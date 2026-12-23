@@ -259,6 +259,11 @@ bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv) {
     return storesThroughAddressesCached(spirv);
 }
 
+bool ProgramStoresThroughAddresses(const ShaderRecompiler::RecompileResult& program) {
+    if (program.meshRecordLayout != 0u && !program.bdaWrites) return false;
+    return ShaderStoresThroughAddresses(program.spirv);
+}
+
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words) {
     if (words.size() < 5 || words[0] != spv::MagicNumber) return true;
     std::unordered_set<std::uint32_t> pointerTypes;
@@ -348,7 +353,7 @@ bool ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         Require(shader.program->bdaAbiVersion == (faults == 0 ? 0u : ShaderRecompiler::BdaAbi::Version), "incompatible BDA ABI version");
         // Rect-list validation needs a fault buffer, but never accesses guest addresses.
         usesBda = usesBda || tables != 0;
-        if (tables != 0 && storesThroughAddressesCached(shader.program->spirv)) bdaReadOnly = false;
+        if (tables != 0 && ProgramStoresThroughAddresses(*shader.program)) bdaReadOnly = false;
         usesFaultBuffer = usesFaultBuffer || faults != 0;
         const bool tableFaultsOnly = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
         faultChecks = faultChecks || tables != 0 || (faults != 0 && (!tableFaultsOnly || shader.program->imageTableFaults != 0 || shader.program->poisonedSrtReads != 0 || shader.program->windowLaneGuards != 0 || shader.program->descriptorFaults != 0 || shader.program->splitStateLanes != 0 || loopGuarded));
