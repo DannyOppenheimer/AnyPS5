@@ -7,6 +7,7 @@
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/RequestMemoryView.hpp"
 #include "BdaAbi.hpp"
+#include "CompiledVariant.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
@@ -85,6 +86,7 @@ bool g_float16NarrowNans = false;
 bool g_directResources = false;
 bool g_mirrorAddressing = false;
 bool g_vectorLoads = false;
+bool g_route = false;
 
 bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_t> spirv) {
     if (g_spirv) {
@@ -151,6 +153,16 @@ bool Replay(const std::filesystem::path& path) {
     if (g_directResources) request.request.target.directResources = true;
     if (g_mirrorAddressing) request.request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::MirrorVersion;
     if (g_vectorLoads) request.request.target.vectorLoads = true;
+    if (g_route) {
+        auto& target = request.request.target;
+        target.directResources = true;
+        target.vectorLoads = true;
+        target.fusedFma = true;
+        target.fastMath = !ShaderRecompiler::ExactF32Arithmetic();
+        target.skipBdaWriteTracking = true;
+        target.spannedShuffleThroughMemory = true;
+        target.twoLaneSpanReadInline = true;
+    }
     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
     if (g_twoLaneSpanReadInline) request.request.target.twoLaneSpanReadInline = true;
     if (g_shaderFma) {
@@ -314,6 +326,7 @@ bool Replay(const std::filesystem::path& path) {
                 phase = "materialize";
                 const auto result = invocation->Materialize(*capture);
                 std::printf("  materialized: %zu SPIR-V words\n", result->spirv.size());
+                if (const auto variant = invocation->Source()->artifact; variant != nullptr) std::printf("  known buffers: %u at dword %u in %s\n", variant->info.bindings.knownBufferCount, variant->info.bindings.KnownBufferDword(), path.filename().string().c_str());
                 return OutputSpirv(path, result->spirv);
             }
             return OutputSpirv(path, ShaderRecompiler::GetPreparedArtifact(*handle).spirv);
@@ -367,7 +380,7 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--direct] [--mirror] [--vector-loads] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--direct] [--mirror] [--vector-loads] [--route] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
         return 2;
     }
     int failures = 0;
@@ -474,6 +487,10 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--vector-loads") {
             g_vectorLoads = true;
+            continue;
+        }
+        if (arguments[i] == "--route") {
+            g_route = true;
             continue;
         }
         try {

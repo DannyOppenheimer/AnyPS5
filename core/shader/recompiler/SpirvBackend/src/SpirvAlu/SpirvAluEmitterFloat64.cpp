@@ -1,6 +1,7 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
+#include <algorithm>
 #include <array>
 #include <initializer_list>
 #include <iterator>
@@ -2087,13 +2088,14 @@ std::uint32_t EmitFPInterpolateF32(SpirvEmitterState& state, std::uint32_t arg0,
     return CallInterpolate(state, arg0, arg1, arg2, false, modeBits);
 }
 
-std::uint32_t EmitFPInterpolateF16(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2, const IrValue* mode) {
+std::uint32_t EmitFPInterpolateF16(SpirvEmitterState& state, const IrValue& inst, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2, const IrValue* mode) {
     const auto modeBits = mode->ImmediateU32();
     if (state.fastMath && (modeBits & ~InterpolationQuiet) == 0u) {
         const auto f32 = TypeF32(state);
         const auto f32x2 = TypeF32Vector(state, 2u);
         const auto fused = state.module.AllocateId();
         state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, f32, fused, GlslStd450(state), GLSLstd450Fma, arg0, arg1, arg2});
+        if (!inst.Uses().empty() && std::ranges::all_of(inst.Uses(), [](const IrValue* user) { return user->Opcode() == IrOpcode::ConvertF16F32; })) return fused;
         const auto pair = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeConstruct, f32x2, pair, fused, ConstantF32(state, 0u));
         const auto packed = state.module.AllocateId();

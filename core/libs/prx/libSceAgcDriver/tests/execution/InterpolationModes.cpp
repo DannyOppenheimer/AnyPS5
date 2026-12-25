@@ -168,6 +168,7 @@ RecompileResult Compile(std::span<const std::uint32_t> modes, bool integer, bool
     IrProgram constants;
     IrBuilder builder(constants);
     builder.SetInsertionPoint(constants.CreateBlock());
+    const auto& unread = constants.CreateValue(IrOpcode::Void, IrType::F32);
     std::array<std::uint32_t, 9> operands{};
     for (std::uint32_t index = 0; index < operands.size(); ++index) operands[index] = load(index);
     for (std::uint32_t slot = 0; slot < modes.size(); ++slot) {
@@ -176,7 +177,7 @@ RecompileResult Compile(std::span<const std::uint32_t> modes, bool integer, bool
             const auto delta = operands[op * 3u];
             const auto coordinate = operands[op * 3u + 1u];
             const auto base = operands[op * 3u + 2u];
-            const auto value = op == 1u ? EmitFPInterpolateF16(state, delta, coordinate, base, flags) : EmitFPInterpolateF32(state, delta, coordinate, base, flags);
+            const auto value = op == 1u ? EmitFPInterpolateF16(state, unread, delta, coordinate, base, flags) : EmitFPInterpolateF32(state, delta, coordinate, base, flags);
             const auto result = op == 1u && !raw ? EmitConvertF16F32(state, value) : Unary(state, spv::OpBitcast, u32, value);
             module.AddFunction(spv::OpStore, address(9u + slot * 3u + op), result);
         }
@@ -398,12 +399,13 @@ RecompileResult CompileChain(std::span<const std::uint32_t> steps, bool half, bo
     IrProgram constants;
     IrBuilder builder(constants);
     builder.SetInsertionPoint(constants.CreateBlock());
+    const auto& unread = constants.CreateValue(IrOpcode::Void, IrType::F32);
     const std::array deltas{load(0u), load(1u), load(2u), load(3u)};
     const auto coordinate = load(4u);
     const auto chain = [&](std::uint32_t value) {
         for (std::uint32_t step = 0; step < steps.size(); ++step) {
             const auto* flags = &builder.Constant(steps[step]);
-            value = half ? EmitFPInterpolateF16(state, deltas[step % 4u], coordinate, value, flags) : EmitFPInterpolateF32(state, deltas[step % 4u], coordinate, value, flags);
+            value = half ? EmitFPInterpolateF16(state, unread, deltas[step % 4u], coordinate, value, flags) : EmitFPInterpolateF32(state, deltas[step % 4u], coordinate, value, flags);
         }
         return value;
     };

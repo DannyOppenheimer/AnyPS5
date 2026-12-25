@@ -1383,6 +1383,7 @@ std::uint32_t EmitPackFloat2x16Rtz(SpirvEmitterState& state, std::uint32_t arg0,
 
 std::uint32_t EmitFPSaturate32(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
+    if (state.fastMath) return EmitExt(state, TypeF32(state), GLSLstd450NClamp, {ctx.Arg(inst, 0), ConstantF32(state, 0u), ConstantF32(state, 0x3f800000u)});
     const auto uncast = [](const IrValue* value) {
         value = value->Resolve();
         while (value->Flags<std::uint64_t>() == 0u && (value->Opcode() == IrOpcode::BitCastU32F32 || value->Opcode() == IrOpcode::BitCastF32U32)) value = value->Argument(0)->Resolve();
@@ -2003,6 +2004,9 @@ std::uint32_t EmitReadFirstLane(SpirvValueEmitContext& ctx, const IrValue& inst)
     if (ctx.state.independentLane) return ctx.Arg(inst, 0);
     auto& state = ctx.state;
     if (state.narrowReadFirstLaneExchange) return EmitNarrowReadFirstLane(ctx, inst);
+    if (ctx.otherHalf == nullptr) {
+        if (const auto shared = EmitSpannedFirstLane(state, ctx.Arg(inst, 0), ctx.Def(inst.Argument(1)))) return *shared;
+    }
     const auto ballot = ctx.Ballot(inst.Argument(1));
     const auto low = state.module.AllocateId();
     const auto high = state.module.AllocateId();
@@ -2778,8 +2782,40 @@ static bool OnlyCompared(const IrValue& value) {
     });
 }
 
-std::uint32_t EmitConvertF32F16(SpirvEmitterState& state, const IrValue& inst, std::uint32_t bits) {
-    if (NarrowF16Field(*inst.Argument(0))) return EmitF16BitsToF32Decoded(state, bits);
+static std::uint32_t EmitUnpackedHalf(SpirvValueEmitContext& ctx, const IrValue& half) {
+    auto& state = ctx.state;
+    const auto masked = [](const IrValue* value, IrOpcode opcode, std::uint32_t mask) {
+        return value->Opcode() == opcode && value->Flags<std::uint64_t>() == 0u && IsU32(value->Argument(1), mask);
+    };
+    const IrValue* word = half.Resolve();
+    while (word->Opcode() == IrOpcode::BitCastF16U16 || word->Opcode() == IrOpcode::ConvertU16U32) word = word->Argument(0)->Resolve();
+    if (word->HasImmediate() || word->Type() != IrType::U32) return 0u;
+    const bool negated = masked(word, IrOpcode::BitwiseXor32, 0x8000u);
+    if (negated) word = word->Argument(0)->Resolve();
+    const bool absolute = masked(word, IrOpcode::BitwiseAnd32, 0x7fffu);
+    if (absolute) word = word->Argument(0)->Resolve();
+    std::uint32_t lane = 0u;
+    if (word->Opcode() == IrOpcode::BitFieldUExtract && IsU32(word->Argument(2), 16u) && (IsU32(word->Argument(1), 0u) || IsU32(word->Argument(1), 16u))) {
+        lane = IsU32(word->Argument(1), 16u) ? 1u : 0u;
+        word = word->Argument(0)->Resolve();
+    }
+    if (word->HasImmediate() || word->Type() != IrType::U32) return 0u;
+    EmitF16DenormPreserve(state);
+    const auto pair = EmitExt(state, TypeF32Vector(state, 2u), GLSLstd450UnpackHalf2x16, {ctx.Def(word)});
+    auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), value, pair, lane);
+    if (absolute) value = EmitFAbsValue(state, value);
+    return negated ? EmitFNegateValue(state, value) : value;
+}
+
+std::uint32_t EmitConvertF32F16(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    auto& state = ctx.state;
+    const bool narrow = NarrowF16Field(*inst.Argument(0));
+    if (!narrow && state.fastMath && state.float16DenormPreserve) {
+        if (const auto value = EmitUnpackedHalf(ctx, *inst.Argument(0)); value != 0u) return value;
+    }
+    const auto bits = ctx.Arg(inst, 0);
+    if (narrow) return EmitF16BitsToF32Decoded(state, bits);
     return inst.Flags<FloatConvertFlags>().nanPayloadUnused || OnlyCompared(inst) ? EmitF16BitsToF32AnyNan(state, bits) : EmitF16BitsToF32(state, bits);
 }
 

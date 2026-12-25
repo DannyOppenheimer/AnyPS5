@@ -2954,6 +2954,7 @@ private:
         if (valid && known) {
             memory.knownBuffer = AddKnownBuffer(InternSource(descriptor), 0u, access != BufferAccess::Read);
             if (access != BufferAccess::Read) NoteKnownWriteExtent(memory.knownBuffer, inst, memory);
+            else NoteFixedRead(memory.knownBuffer, StaticReadEnd(inst, memory));
         }
         if (valid && access != BufferAccess::Read) m_writtenSources.insert(InternSource(descriptor));
         m_info.usesDma = true;
@@ -3009,6 +3010,12 @@ private:
         known.writeEnd = std::max(known.writeEnd, extent->second);
     }
 
+    void NoteFixedRead(std::uint32_t knownIndex, std::uint32_t end) {
+        if (knownIndex >= m_info.knownBuffers.size() || end > KnownBuffer::FixedReadLimitBytes) return;
+        auto& known = m_info.knownBuffers[knownIndex];
+        if (!known.written) known.fixedBytes = std::max(known.fixedBytes, end);
+    }
+
     void DropKnownReadsOfWrittenSources() {
         if (m_writtenSources.empty()) return;
         for (auto& memory : m_program.Resources().memoryInfo) {
@@ -3053,6 +3060,7 @@ private:
         std::uint32_t badDword = 0;
         if (!ValidateSource(descriptor, badDword)) return;
         memory.knownBuffer = AddKnownBuffer(InternSource(descriptor), static_cast<std::uint32_t>(first + bytes));
+        NoteFixedRead(memory.knownBuffer, static_cast<std::uint32_t>(first + bytes));
     }
 
     void ValidateAddressHandle(IrValue* value) const {

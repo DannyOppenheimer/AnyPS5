@@ -124,6 +124,7 @@ std::string_view KindName(Kind kind) {
         case Kind::KnownWriteRefused: return "known-write-refused";
         case Kind::KnownNull: return "known-null";
         case Kind::KnownPrefix: return "known-prefix";
+        case Kind::KnownTail: return "known-tail";
         case Kind::StorageRecordMissing: return "storage-record-missing";
         case Kind::PageFault: return "page-fault";
         case Kind::UpstreamSampled: return "upstream-sampled";
@@ -191,6 +192,7 @@ Severity SeverityOf(Kind kind) {
         case Kind::KnownNull:
         case Kind::TableStorageRejected:
         case Kind::KnownPrefix:
+        case Kind::KnownTail:
         case Kind::StreamDemoted: return Severity::Warn;
         default: return Severity::Info;
     }

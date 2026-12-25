@@ -5,6 +5,7 @@
 #include "SpirvBackend/SpirvBda.hpp"
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvRuntimeBuffer.hpp"
+#include "SpirvBackend/SpirvLaneProof.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
 #include <array>
 #include <cstdio>
@@ -1608,10 +1609,6 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         finish();
     }
     bool emittedNonPhi = false;
-    // Wave LDS ordering (see WaveLdsScope): a barrier separates an LDS write from the next LDS access
-    // and a read from the next write. The block may be entered right after a write.
-    bool ldsWritten = true;
-    bool ldsRead = false;
     for (const IrValue* inst : block->Instructions()) {
         if (selected.deferred.contains(inst)) continue;
         if (inst->Opcode() == IrOpcode::Phi) {
@@ -1657,29 +1654,10 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         } else {
             emittedNonPhi = true;
         }
-        if (state.waveLdsScope != 0) {
-            auto access = SharedAccessOf(inst->Opcode());
-            if (access == SharedAccess::None) {
-                const auto address = AddressOpcodeInfoOf(inst->Opcode()).access;
-                const auto index = inst->Flags<MemoryFlags>().index;
-                const auto& memory = state.program.Resources().memoryInfo;
-                if (address != AddressAccess::None && index < memory.size() && RoutesApertures(state, memory[index])) access = address == AddressAccess::Read ? SharedAccess::Read : address == AddressAccess::Write ? SharedAccess::Write : SharedAccess::Atomic;
-            }
-            if (inst->Opcode() == IrOpcode::Barrier) {
-                ldsWritten = false;
-                ldsRead = false;
-            } else if (access != SharedAccess::None) {
-                const bool writes = access != SharedAccess::Read;
-                if (ldsWritten || (writes && ldsRead)) {
-                    const auto semantics = ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | LdsMemorySemantics(state));
-                    if (state.waveLdsMemoryBarriers && state.waveLdsScope == spv::ScopeSubgroup) state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeSubgroup), semantics);
-                    else state.module.AddFunction(spv::OpControlBarrier, ConstantU32(state, state.waveLdsScope), ConstantU32(state, spv::ScopeWorkgroup), semantics);
-                    ldsWritten = false;
-                    ldsRead = false;
-                }
-                ldsWritten |= writes;
-                ldsRead |= access != SharedAccess::Write;
-            }
+        if (state.waveLdsScope != 0 && state.waveLdsBarriers.contains(inst)) {
+            const auto semantics = ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | LdsMemorySemantics(state));
+            if (state.waveLdsMemoryBarriers && state.waveLdsScope == spv::ScopeSubgroup) state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeSubgroup), semantics);
+            else state.module.AddFunction(spv::OpControlBarrier, ConstantU32(state, state.waveLdsScope), ConstantU32(state, spv::ScopeWorkgroup), semantics);
         }
         const bool shared = state.laneCount == 2u && inst->Type() != IrType::Void && !IrOpcodeHasSideEffects(inst->Opcode()) && state.sharedLaneValues.contains(inst);
         for (std::uint32_t half = 0; half < state.laneCount; half++) {
@@ -1773,6 +1751,42 @@ bool isSelectOpcode(IrOpcode op) {
     return op == IrOpcode::Select || op == IrOpcode::SelectU1 || op == IrOpcode::SelectF32 || op == IrOpcode::SelectU32;
 }
 
+SharedAccess WaveLdsAccessOf(const SpirvEmitterState& state, const IrValue* inst) {
+    const auto access = SharedAccessOf(inst->Opcode());
+    if (access != SharedAccess::None) return access;
+    const auto address = AddressOpcodeInfoOf(inst->Opcode()).access;
+    const auto index = inst->Flags<MemoryFlags>().index;
+    const auto& memory = state.program.Resources().memoryInfo;
+    if (address == AddressAccess::None || index >= memory.size() || !RoutesApertures(state, memory[index])) return SharedAccess::None;
+    return address == AddressAccess::Read ? SharedAccess::Read : address == AddressAccess::Write ? SharedAccess::Write : SharedAccess::Atomic;
+}
+
+struct WaveLdsPending {
+    bool written = false;
+    bool read = false;
+    bool operator==(const WaveLdsPending&) const = default;
+};
+
+template<typename TBarrier>
+WaveLdsPending WalkWaveLds(const SpirvEmitterState& state, const IrBlock* block, WaveLdsPending pending, TBarrier&& barrier) {
+    for (const IrValue* inst : block->Instructions()) {
+        if (inst->Opcode() == IrOpcode::Barrier) {
+            pending = {};
+            continue;
+        }
+        const auto access = WaveLdsAccessOf(state, inst);
+        if (access == SharedAccess::None) continue;
+        const bool writes = access != SharedAccess::Read;
+        if (pending.written || (writes && pending.read)) {
+            barrier(inst);
+            pending = {};
+        }
+        pending.written |= writes;
+        pending.read |= access != SharedAccess::Write;
+    }
+    return pending;
+}
+
 bool isCrossLaneOrBarrierOpcode(const SpirvEmitterState& state, const IrValue* inst, bool allowUniformReadFirstLane, const std::unordered_set<const IrValue*>* uniformValues) {
     switch (inst->Opcode()) {
         case IrOpcode::ReadFirstLane: {
@@ -1808,740 +1822,1006 @@ bool isCrossLaneOrBarrierOpcode(const SpirvEmitterState& state, const IrValue* i
     }
 }
 
-struct WaveMaskAnalyzer {
-    struct BoolExpr {
-        const IrValue* lo = nullptr;
-        const IrValue* hi = nullptr;
-        bool valid() const noexcept { return lo != nullptr; }
-        bool operator==(const BoolExpr& o) const noexcept { return lo == o.lo && hi == o.hi; }
-    };
-    struct BoolExprHash {
-        std::size_t operator()(const BoolExpr& e) const noexcept {
-            return std::hash<std::uintptr_t>{}(reinterpret_cast<std::uintptr_t>(e.lo)) ^
-                   (std::hash<std::uintptr_t>{}(reinterpret_cast<std::uintptr_t>(e.hi)) * 0x9e3779b97f4a7c15ull);
+std::vector<std::uint32_t> ImmediateDominators(const std::vector<std::vector<std::uint32_t>>& successors) {
+    const auto count = static_cast<std::uint32_t>(successors.size());
+    std::vector<std::uint32_t> dominators(count, LaneProof::NoBlock);
+    if (count == 0u) return dominators;
+    std::vector<std::vector<std::uint32_t>> predecessors(count);
+    std::vector<std::uint32_t> number(count, 0u);
+    std::vector<std::uint32_t> postorder;
+    std::vector<bool> seen(count, false);
+    std::vector<std::pair<std::uint32_t, std::size_t>> stack{{0u, 0u}};
+    seen[0] = true;
+    while (!stack.empty()) {
+        auto& [block, next] = stack.back();
+        if (next < successors[block].size()) {
+            const auto successor = successors[block][next++];
+            predecessors[successor].push_back(block);
+            if (!seen[successor]) {
+                seen[successor] = true;
+                stack.emplace_back(successor, 0u);
+            }
+            continue;
         }
-    };
-    using BoolSet = std::unordered_set<BoolExpr, BoolExprHash>;
-    enum class BoolKind { Other, Not, And, Or, Select, Phi };
-    struct BoolDecomp {
-        BoolKind kind = BoolKind::Other;
-        BoolExpr a{};
-        BoolExpr b{};
-        BoolExpr cond{};
-    };
-    struct SelectionCandidate {
-        const IrBlock* block = nullptr;
-        const BlockInfo* info = nullptr;
-        const IrBlock* merge = nullptr;
-        std::unordered_set<const IrBlock*> inside;
-        BoolExpr enterMask{};
-    };
-
-    SpirvEmitterState& state;
-    bool hasLdsWrite = false;
-    std::unordered_map<const IrBlock*, const BlockInfo*> blockInfoMap;
-    BoolExpr assumedFrom{};
-    BoolExpr assumedTo{};
-
-    WaveMaskAnalyzer(SpirvEmitterState& s, bool ldsWrite) : state(s), hasLdsWrite(ldsWrite) {
-        const auto& blocks = state.program.BlockOrder();
-        const auto& blockInfo = state.program.Metadata().blockInfo;
-        blockInfoMap.reserve(blocks.size());
-        for (std::size_t i = 0; i < blocks.size() && i < blockInfo.size(); ++i) {
-            if (blocks[i] != nullptr) blockInfoMap.emplace(blocks[i], &blockInfo[i]);
+        number[block] = static_cast<std::uint32_t>(postorder.size());
+        postorder.push_back(block);
+        stack.pop_back();
+    }
+    dominators[0] = 0u;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto at = postorder.rbegin(); at != postorder.rend(); ++at) {
+            if (*at == 0u) continue;
+            auto chosen = LaneProof::NoBlock;
+            for (auto from : predecessors[*at]) {
+                if (dominators[from] == LaneProof::NoBlock) continue;
+                if (chosen == LaneProof::NoBlock) {
+                    chosen = from;
+                    continue;
+                }
+                while (chosen != from) {
+                    while (number[chosen] < number[from]) chosen = dominators[chosen];
+                    while (number[from] < number[chosen]) from = dominators[from];
+                }
+            }
+            changed |= dominators[*at] != chosen;
+            dominators[*at] = chosen;
         }
     }
+    return dominators;
+}
 
-    static std::unordered_set<const IrBlock*> collectRegion(std::span<const IrBlock* const> starts, const IrBlock* stopBlock) {
-        std::unordered_set<const IrBlock*> inside;
-        std::vector<const IrBlock*> stack;
-        for (const IrBlock* start : starts) {
-            if (start != nullptr && start != stopBlock && inside.insert(start).second) stack.push_back(start);
+class LaneRegions {
+public:
+    explicit LaneRegions(SpirvEmitterState& source) : state(source), successors(successorsOf(source.program)), proof(ImmediateDominators(successors)), uniformValues(WaveUniformValues(source.program)) {
+        const auto& blocks = state.program.BlockOrder();
+        for (std::uint32_t index = 0; index < blocks.size(); ++index) {
+            if (blocks[index] == nullptr) continue;
+            for (const IrValue* inst : blocks[index]->Instructions()) blockOf.emplace(inst, index);
         }
-        while (!stack.empty()) {
-            const IrBlock* current = stack.back();
-            stack.pop_back();
-            for (const IrBlock* succ : current->Successors()) {
-                if (succ != nullptr && succ != stopBlock && inside.insert(succ).second) stack.push_back(succ);
+        predecessors.resize(successors.size());
+        for (std::uint32_t index = 0; index < successors.size(); ++index) {
+            for (const auto next : successors[index]) {
+                if (std::ranges::find(predecessors[next], index) == predecessors[next].end()) predecessors[next].push_back(index);
             }
         }
-        return inside;
+        if (state.program.Metadata().vectorWindowSize != 0u) followWindow();
+        findRegions();
     }
 
-    bool isSafeLiveOut(const IrValue* inst, const std::unordered_set<const IrBlock*>& inside) const {
-        if (state.laneFoldSkip.contains(inst) || state.laneFoldRoots.contains(inst) || isSelectOpcode(inst->Opcode())) return true;
-        if (inst->Opcode() != IrOpcode::Phi) return false;
-        for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
-            const IrValue* arg = inst->Argument(a)->Resolve();
-            if (arg->HasImmediate()) continue;
-            if (inside.contains(arg->Parent()) && !isSelectOpcode(arg->Opcode())) return false;
+    [[nodiscard]] bool Everything() {
+        if (!supported) return false;
+        for (std::size_t index = 0; index < regions.size(); ++index) {
+            if (!holds(regions[index], assumedInside(index, std::vector<bool>(regions.size(), true)))) return false;
         }
         return true;
     }
 
-    BoolExpr normalizeBool(BoolExpr e) const {
-        for (std::uint32_t step = 0; step < 16u && e.lo != nullptr; ++step) {
-            e.lo = e.lo->Resolve();
-            if (e.hi != nullptr) {
-                e.hi = e.hi->Resolve();
-                if (const auto* ballot = ballotOfWords(e.lo, e.hi)) {
-                    e = {ballot->Argument(0)->Resolve(), nullptr};
-                    continue;
+    [[nodiscard]] std::vector<std::uint32_t> Separable() {
+        std::vector<bool> accepted(regions.size());
+        std::vector<std::map<std::vector<bool>, bool>> known(regions.size());
+        for (std::size_t index = 0; index < regions.size(); ++index) accepted[index] = supported && closed(regions[index]) && exchangesNothing(regions[index]);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (std::size_t index = 0; index < regions.size(); ++index) {
+                if (!accepted[index]) continue;
+                bool valid = true;
+                std::vector<bool> around(regions.size());
+                for (std::size_t other = 0; other < regions.size(); ++other) {
+                    if (other == index) continue;
+                    if (!accepted[other] && std::ranges::any_of(regions[other].exits, [&](const Exit& exit) { return contains(regions[index].diverges, exit.block); })) valid = false;
+                    around[other] = accepted[other] && contains(regions[other], regions[index].block);
                 }
-                break;
+                if (valid) {
+                    const auto [entry, added] = known[index].try_emplace(around, false);
+                    if (added) entry->second = holds(regions[index], assumedInside(index, around));
+                    valid = entry->second;
+                }
+                if (valid) continue;
+                accepted[index] = false;
+                changed = true;
             }
-            if (const auto found = state.laneFoldRoots.find(e.lo); found != state.laneFoldRoots.end()) {
-                e = {found->second.first->Resolve(), found->second.second->Resolve()};
+        }
+        std::vector<std::uint32_t> branches;
+        for (std::size_t index = 0; index < regions.size(); ++index) {
+            if (!accepted[index]) continue;
+            for (const auto& exit : regions[index].exits) branches.push_back(infoOf(exit.block).id);
+        }
+        return branches;
+    }
+
+private:
+    using Node = LaneProof::Node;
+    using Facts = std::vector<LaneProof::Literal>;
+    using Words = std::pair<const IrValue*, const IrValue*>;
+    struct Exit {
+        std::uint32_t block = LaneProof::NoBlock;
+        Node stays = LaneProof::True;
+        std::vector<std::uint32_t> after;
+    };
+    struct Region {
+        bool loop = false;
+        std::uint32_t block = LaneProof::NoBlock;
+        std::uint32_t end = LaneProof::NoBlock;
+        std::vector<std::uint32_t> inside;
+        std::vector<std::uint32_t> diverges;
+        std::vector<Exit> exits;
+    };
+    struct Outcome {
+        const IrValue* phi = nullptr;
+        std::vector<std::pair<std::uint32_t, Node>> values;
+    };
+
+    static std::vector<std::vector<std::uint32_t>> successorsOf(const IrProgram& program) {
+        const auto& blocks = program.BlockOrder();
+        std::unordered_map<const IrBlock*, std::uint32_t> indices;
+        for (std::uint32_t index = 0; index < blocks.size(); ++index) indices.emplace(blocks[index], index);
+        std::vector<std::vector<std::uint32_t>> result(blocks.size());
+        for (std::uint32_t index = 0; index < blocks.size(); ++index) {
+            if (blocks[index] == nullptr) continue;
+            for (const IrBlock* successor : blocks[index]->Successors()) {
+                if (const auto found = indices.find(successor); found != indices.end()) result[index].push_back(found->second);
+            }
+        }
+        return result;
+    }
+
+    [[nodiscard]] const BlockInfo& infoOf(std::uint32_t block) const { return state.program.Metadata().blockInfo[block]; }
+    [[nodiscard]] const IrBlock* blockAt(std::uint32_t block) const { return state.program.BlockOrder()[block]; }
+    [[nodiscard]] static bool contains(const std::vector<std::uint32_t>& blocks, std::uint32_t block) { return std::ranges::binary_search(blocks, block); }
+    [[nodiscard]] static bool contains(const Region& region, std::uint32_t block) { return contains(region.inside, block); }
+
+    [[nodiscard]] std::uint32_t indexOf(std::uint32_t id) const {
+        const auto& infos = state.program.Metadata().blockInfo;
+        const auto found = std::ranges::find(infos, id, &BlockInfo::id);
+        return id == InvalidControlFlowId || found == infos.end() ? LaneProof::NoBlock : static_cast<std::uint32_t>(found - infos.begin());
+    }
+
+    [[nodiscard]] std::uint32_t indexOf(const IrBlock* block) const {
+        const auto& blocks = state.program.BlockOrder();
+        const auto found = std::ranges::find(blocks, block);
+        return found == blocks.end() ? LaneProof::NoBlock : static_cast<std::uint32_t>(found - blocks.begin());
+    }
+
+    [[nodiscard]] std::vector<std::uint32_t> reachable(std::uint32_t start, std::uint32_t stop) const {
+        std::vector<std::uint32_t> result;
+        std::vector<bool> seen(successors.size(), false);
+        std::vector<std::uint32_t> stack;
+        const auto visit = [&](std::uint32_t block) {
+            if (block == stop || seen[block]) return;
+            seen[block] = true;
+            result.push_back(block);
+            stack.push_back(block);
+        };
+        visit(start);
+        while (!stack.empty()) {
+            const auto block = stack.back();
+            stack.pop_back();
+            for (const auto successor : successors[block]) visit(successor);
+        }
+        std::ranges::sort(result);
+        return result;
+    }
+
+    void findRegions() {
+        const auto& infos = state.program.Metadata().blockInfo;
+        supported = !successors.empty() && infos.size() == successors.size() && std::ranges::none_of(successors, [](const auto& next) { return std::ranges::find(next, 0u) != next.end(); });
+        if (!supported) return;
+        std::vector<Region> loops;
+        for (std::uint32_t block = 0; block < infos.size(); ++block) {
+            if (!infos[block].terminator.loopHeader || blockAt(block) == nullptr) continue;
+            Region loop;
+            loop.loop = true;
+            loop.block = block;
+            loop.end = indexOf(infos[block].terminator.mergeBlock);
+            supported &= loop.end != LaneProof::NoBlock;
+            if (!supported) return;
+            loop.inside = reachable(block, loop.end);
+            loop.diverges = loop.inside;
+            loops.push_back(std::move(loop));
+        }
+        for (std::uint32_t block = 0; block < infos.size(); ++block) {
+            const auto& terminator = infos[block].terminator;
+            if (blockAt(block) == nullptr || terminator.kind != TerminatorKind::ConditionalBranch || !IsWaveMaskBranch(terminator.condition) || terminator.trueBlock == terminator.falseBlock) continue;
+            const bool leavesWhenAll = terminator.condition == BranchCondition::ExecZero || terminator.condition == BranchCondition::VccZero;
+            const auto skip = indexOf(leavesWhenAll ? terminator.trueBlock : terminator.falseBlock);
+            const auto enter = indexOf(leavesWhenAll ? terminator.falseBlock : terminator.trueBlock);
+            supported &= skip != LaneProof::NoBlock && enter != LaneProof::NoBlock && infos[block].condition != nullptr;
+            if (!supported) return;
+            const auto condition = boolean({infos[block].condition, nullptr});
+            Exit exit{block, leavesWhenAll ? proof.Not(condition) : condition, {}};
+            Region* leaves = nullptr;
+            for (auto& loop : loops) {
+                if (loop.end == skip && contains(loop, block) && (leaves == nullptr || loop.inside.size() < leaves->inside.size())) leaves = &loop;
+            }
+            if (leaves != nullptr) {
+                if (enter != leaves->block) exit.after = reachable(enter, leaves->block);
+                std::erase_if(exit.after, [&](std::uint32_t inside) { return !contains(*leaves, inside); });
+                leaves->exits.push_back(std::move(exit));
                 continue;
             }
-            if (e.lo->Opcode() == IrOpcode::LogicalNot && e.lo->ArgumentCount() == 1u) {
-                const IrValue* inner = e.lo->Argument(0)->Resolve();
-                if (inner->Opcode() == IrOpcode::LogicalNot && inner->ArgumentCount() == 1u) {
-                    e = {inner->Argument(0)->Resolve(), nullptr};
-                    continue;
+            Region selection;
+            selection.block = block;
+            selection.end = skip;
+            selection.inside = reachable(enter, skip);
+            selection.diverges = selection.inside;
+            if (terminator.mergeBlock != infos[skip].id) {
+                const Region* around = nullptr;
+                for (const auto& loop : loops) {
+                    if (contains(loop, block) && (around == nullptr || loop.inside.size() < around->inside.size())) around = &loop;
                 }
+                if (around != nullptr) selection.diverges = around->inside;
             }
-            break;
+            selection.exits.push_back(std::move(exit));
+            regions.push_back(std::move(selection));
         }
-        return e;
+        for (auto& loop : loops) {
+            if (!loop.exits.empty()) regions.push_back(std::move(loop));
+        }
+        std::ranges::stable_sort(regions, [](const Region& left, const Region& right) { return left.inside.size() > right.inside.size(); });
+        for (const auto& [root, words] : state.laneFoldRoots) static_cast<void>(boolean({root, nullptr}));
+        finishPhis();
     }
 
-    BoolDecomp decomposeBool(BoolExpr e) const {
-        e = normalizeBool(e);
-        if (!e.valid() || e.lo->HasImmediate()) return {};
-        if (e.hi == nullptr) {
-            switch (e.lo->Opcode()) {
-                case IrOpcode::LogicalNot:
-                    if (e.lo->ArgumentCount() == 1u) return {BoolKind::Not, normalizeBool({e.lo->Argument(0), nullptr}), {}, {}};
-                    return {};
-                case IrOpcode::LogicalAnd:
-                    if (e.lo->ArgumentCount() == 2u) return {BoolKind::And, normalizeBool({e.lo->Argument(0), nullptr}), normalizeBool({e.lo->Argument(1), nullptr}), {}};
-                    return {};
-                case IrOpcode::LogicalOr:
-                    if (e.lo->ArgumentCount() == 2u) return {BoolKind::Or, normalizeBool({e.lo->Argument(0), nullptr}), normalizeBool({e.lo->Argument(1), nullptr}), {}};
-                    return {};
-                case IrOpcode::SelectU1:
-                    if (e.lo->ArgumentCount() == 3u) return {BoolKind::Select, normalizeBool({e.lo->Argument(1), nullptr}), normalizeBool({e.lo->Argument(2), nullptr}), normalizeBool({e.lo->Argument(0), nullptr})};
-                    return {};
-                case IrOpcode::Phi:
-                    return {BoolKind::Phi, {}, {}, {}};
-                default:
-                    return {};
-            }
+    [[nodiscard]] Node boolean(Words words) {
+        words.first = words.first->Resolve();
+        if (words.second != nullptr) words.second = words.second->Resolve();
+        const auto [low, high] = words;
+        if (high == nullptr) {
+            if (low->HasImmediate()) return low->ImmediateBool() ? LaneProof::True : LaneProof::False;
+        } else {
+            if (foldImmediate(low, 0u) && foldImmediate(high, 0u)) return LaneProof::False;
+            if (foldImmediate(low, 0xffffffffu) && foldImmediate(high, 0xffffffffu)) return LaneProof::True;
         }
-        if (e.hi->HasImmediate() || e.lo->Opcode() != e.hi->Opcode() || e.lo->ArgumentCount() != e.hi->ArgumentCount()) return {};
-        switch (e.lo->Opcode()) {
+        if (const auto found = booleans.find(words); found != booleans.end()) return found->second;
+        const auto node = booleanOf(words);
+        booleans.insert_or_assign(words, node);
+        if (high != nullptr) {
+            wordNodes.try_emplace(low, node);
+            wordNodes.try_emplace(high, node);
+        }
+        return node;
+    }
+
+    [[nodiscard]] Node booleanOf(Words words) {
+        const auto [low, high] = words;
+        if (high != nullptr) {
+            if (const auto* ballot = ballotOfWords(low, high)) return boolean({ballot->Argument(0), nullptr});
+            if (low->HasImmediate() || high->HasImmediate() || low->Opcode() != high->Opcode() || low->ArgumentCount() != high->ArgumentCount()) return wordAtom(words);
+        } else if (const auto found = state.laneFoldRoots.find(low); found != state.laneFoldRoots.end()) {
+            return boolean({found->second.first, found->second.second});
+        }
+        const auto part = [&](std::size_t index) { return boolean({low->Argument(index), high != nullptr ? high->Argument(index) : nullptr}); };
+        switch (low->Opcode()) {
+            case IrOpcode::LogicalNot:
             case IrOpcode::BitwiseNot32:
-                if (e.lo->ArgumentCount() == 1u) return {BoolKind::Not, normalizeBool({e.lo->Argument(0), e.hi->Argument(0)}), {}, {}};
-                return {};
+                return proof.Not(part(0));
+            case IrOpcode::LogicalAnd:
             case IrOpcode::BitwiseAnd32:
-                if (e.lo->ArgumentCount() == 2u) return {BoolKind::And, normalizeBool({e.lo->Argument(0), e.hi->Argument(0)}), normalizeBool({e.lo->Argument(1), e.hi->Argument(1)}), {}};
-                return {};
+                return proof.And(part(0), part(1));
+            case IrOpcode::LogicalOr:
             case IrOpcode::BitwiseOr32:
-                if (e.lo->ArgumentCount() == 2u) return {BoolKind::Or, normalizeBool({e.lo->Argument(0), e.hi->Argument(0)}), normalizeBool({e.lo->Argument(1), e.hi->Argument(1)}), {}};
-                return {};
+                return proof.Or(part(0), part(1));
+            case IrOpcode::LogicalXor:
+            case IrOpcode::BitwiseXor32: {
+                const auto left = part(0);
+                const auto right = part(1);
+                return proof.Select(left, proof.Not(right), right);
+            }
+            case IrOpcode::SelectU1:
+                return proof.Select(boolean({low->Argument(0), nullptr}), part(1), part(2));
             case IrOpcode::SelectU32:
-                if (e.lo->ArgumentCount() == 3u && e.lo->Argument(0)->Resolve() == e.hi->Argument(0)->Resolve()) {
-                    return {BoolKind::Select, normalizeBool({e.lo->Argument(1), e.hi->Argument(1)}), normalizeBool({e.lo->Argument(2), e.hi->Argument(2)}), normalizeBool({e.lo->Argument(0), nullptr})};
-                }
-                return {};
-            case IrOpcode::Phi:
-                if (e.lo->Parent() != e.hi->Parent() || e.lo->ArgumentCount() == 0u) return {};
-                for (std::size_t idx = 0; idx < e.lo->ArgumentCount(); ++idx) {
-                    if (e.lo->PhiBlock(idx) != e.hi->PhiBlock(idx)) return {};
-                }
-                return {BoolKind::Phi, {}, {}, {}};
+                if (high == nullptr || low->Argument(0)->Resolve() != high->Argument(0)->Resolve()) break;
+                return proof.Select(boolean({low->Argument(0), nullptr}), part(1), part(2));
+            case IrOpcode::Phi: {
+                const auto block = homeOf(low);
+                if (block == LaneProof::NoBlock || (high != nullptr && homeOf(high) != block)) break;
+                bool paired = low->ArgumentCount() != 0u;
+                for (std::size_t index = 0; index < low->ArgumentCount(); ++index) paired &= indexOf(low->PhiBlock(index)) != LaneProof::NoBlock && (high == nullptr || low->PhiBlock(index) == high->PhiBlock(index));
+                if (!paired) break;
+                const auto phi = proof.Phi(block, true, high == nullptr && uniformValues.contains(low));
+                unfinished.push_back({phi, words, true});
+                return phi;
+            }
             default:
-                return {};
+                break;
+        }
+        if (high != nullptr) return wordAtom(words);
+        if (!pureResult(low) || low->ArgumentCount() == 0u || low->ArgumentCount() > 3u) return proof.Atom(homeOf(low), true, uniformValues.contains(low));
+        std::vector<Node> operands;
+        for (std::size_t index = 0; index < low->ArgumentCount(); ++index) operands.push_back(value(low->Argument(index)));
+        const auto [operation, added] = operations.try_emplace({low->Opcode(), low->Flags<std::uint64_t>()}, static_cast<std::uint32_t>(operations.size()));
+        return proof.Test(operation->second, std::move(operands));
+    }
+
+    [[nodiscard]] Node wordAtom(Words words) {
+        const auto low = homeOf(words.first);
+        const auto high = homeOf(words.second);
+        return proof.Atom(low == LaneProof::NoBlock || (high != LaneProof::NoBlock && proof.Dominates(low, high)) ? high : low, true);
+    }
+
+    [[nodiscard]] Node value(const IrValue* source) {
+        source = source->Resolve();
+        if (source->Type() == IrType::Bool) return boolean({source, nullptr});
+        if (state.laneFoldSkip.contains(source)) {
+            if (const auto found = wordNodes.find(source); found != wordNodes.end()) return found->second;
+            if (source->Opcode() == IrOpcode::Ballot) return boolean({source->Argument(0), nullptr});
+        }
+        if (source->HasImmediate()) return immediate(source);
+        if (const auto found = values.find(source); found != values.end()) return found->second;
+        Node node = LaneProof::False;
+        const auto home = homeOf(source);
+        if (isSelectOpcode(source->Opcode()) && source->ArgumentCount() == 3u) {
+            const auto condition = boolean({source->Argument(0), nullptr});
+            const auto whenTrue = value(source->Argument(1));
+            node = proof.Select(condition, whenTrue, value(source->Argument(2)));
+        } else if (source->Opcode() == IrOpcode::Phi && home != LaneProof::NoBlock) {
+            node = proof.Phi(home, false, uniformValues.contains(source));
+            unfinished.push_back({node, {source, nullptr}, false});
+        } else if (const auto written = windowBefore.find(source); written != windowBefore.end() && windowSlot(source)) {
+            node = windowContent(written->second, home, *windowSlot(source));
+        } else {
+            node = proof.Atom(home, false, uniformValues.contains(source));
+        }
+        values.insert_or_assign(source, node);
+        return node;
+    }
+
+    struct WindowBlock {
+        std::map<std::uint32_t, const IrValue*> written;
+        const IrValue* overwritten = nullptr;
+    };
+
+    [[nodiscard]] static std::optional<std::uint32_t> windowSlot(const IrValue* access) {
+        const IrValue* index = access->Argument(0)->Resolve();
+        return index->HasImmediate() ? std::optional(index->ImmediateU32()) : std::nullopt;
+    }
+
+    void followWindow() {
+        const auto& blocks = state.program.BlockOrder();
+        windowBlocks.resize(blocks.size());
+        for (std::uint32_t block = 0; block < blocks.size(); ++block) {
+            if (blocks[block] == nullptr) continue;
+            auto& window = windowBlocks[block];
+            for (const IrValue* inst : blocks[block]->Instructions()) {
+                if (inst->Opcode() != IrOpcode::LoadVectorWindow && inst->Opcode() != IrOpcode::StoreVectorWindow) continue;
+                const auto slot = windowSlot(inst);
+                const auto found = slot ? window.written.find(*slot) : window.written.end();
+                windowBefore.emplace(inst, found != window.written.end() ? found->second : window.overwritten);
+                if (inst->Opcode() != IrOpcode::StoreVectorWindow) continue;
+                if (slot) {
+                    window.written.insert_or_assign(*slot, inst);
+                } else {
+                    window.written.clear();
+                    window.overwritten = inst;
+                }
+            }
         }
     }
 
-    std::optional<bool> boolConstDepth(BoolExpr e, std::uint32_t depth) const {
-        e = normalizeBool(e);
-        if (!e.valid() || depth > 12u) return std::nullopt;
-        if (e.hi == nullptr) {
-            if (e.lo->HasImmediate() && e.lo->Type() == IrType::Bool) return e.lo->ImmediateBool();
-        } else if (e.lo->HasImmediate() && e.hi->HasImmediate()) {
-            if (foldImmediate(e.lo, 0u) && foldImmediate(e.hi, 0u)) return false;
-            if (foldImmediate(e.lo, 0xffffffffu) && foldImmediate(e.hi, 0xffffffffu)) return true;
+    [[nodiscard]] Node windowContent(const IrValue* writer, std::uint32_t block, std::uint32_t slot) {
+        if (writer == nullptr) return windowAtEntry(block, slot);
+        if (windowSlot(writer)) return value(writer->Argument(1));
+        const auto [found, added] = windowValues.try_emplace({writer, slot}, LaneProof::False);
+        if (added) found->second = proof.Atom(block, false);
+        return found->second;
+    }
+
+    [[nodiscard]] Node windowAtExit(std::uint32_t block, std::uint32_t slot) {
+        const auto& window = windowBlocks[block];
+        const auto found = window.written.find(slot);
+        return windowContent(found != window.written.end() ? found->second : window.overwritten, block, slot);
+    }
+
+    [[nodiscard]] Node windowAtEntry(std::uint32_t block, std::uint32_t slot) {
+        const auto known = windowEntries.find({block, slot});
+        if (known != windowEntries.end()) return known->second;
+        const auto& from = predecessors[block];
+        const auto node = from.size() == 1u && proof.Dominates(from.front(), block) ? windowAtExit(from.front(), slot) : from.empty() ? proof.Atom(block, false) : proof.Phi(block, false);
+        windowEntries.insert_or_assign({block, slot}, node);
+        if (from.size() > 1u || (from.size() == 1u && !proof.Dominates(from.front(), block))) unfinishedWindows.push_back({node, block, slot});
+        return node;
+    }
+
+    [[nodiscard]] std::vector<std::uint32_t> windowReadFrom(std::uint32_t block) {
+        const std::size_t slots = state.program.Metadata().vectorWindowSize;
+        std::vector<std::uint32_t> result;
+        if (slots == 0u) return result;
+        if (windowLive.empty()) {
+            windowLive.assign(successors.size(), std::vector<bool>(slots, false));
+            const auto& blocks = state.program.BlockOrder();
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (std::uint32_t at = static_cast<std::uint32_t>(blocks.size()); at-- != 0u;) {
+                    if (blocks[at] == nullptr) continue;
+                    std::vector<bool> live(slots, false);
+                    for (const auto next : successors[at]) {
+                        for (std::size_t slot = 0; slot < slots; ++slot) live[slot] = live[slot] || windowLive[next][slot];
+                    }
+                    const auto& instructions = blocks[at]->Instructions();
+                    for (auto inst = instructions.rbegin(); inst != instructions.rend(); ++inst) {
+                        if ((*inst)->Opcode() != IrOpcode::LoadVectorWindow && (*inst)->Opcode() != IrOpcode::StoreVectorWindow) continue;
+                        const bool load = (*inst)->Opcode() == IrOpcode::LoadVectorWindow;
+                        if (const auto slot = windowSlot(*inst); slot && *slot < slots) live[*slot] = load;
+                        else if (load) live.assign(slots, true);
+                    }
+                    if (live == windowLive[at]) continue;
+                    windowLive[at] = std::move(live);
+                    changed = true;
+                }
+            }
         }
-        const auto d = decomposeBool(e);
-        if (d.kind == BoolKind::Not) {
-            if (const auto ca = boolConstDepth(d.a, depth + 1u)) return !*ca;
-            return std::nullopt;
+        for (std::uint32_t slot = 0; slot < slots; ++slot) {
+            if (windowLive[block][slot]) result.push_back(slot);
         }
-        if (d.kind == BoolKind::And) {
-            const auto ca = boolConstDepth(d.a, depth + 1u);
-            if (ca && !*ca) return false;
-            const auto cb = boolConstDepth(d.b, depth + 1u);
-            if (cb && !*cb) return false;
-            if (ca && cb) return *ca && *cb;
-            return std::nullopt;
+        return result;
+    }
+
+    [[nodiscard]] Node immediate(const IrValue* source) {
+        std::uint64_t bits = 0;
+        switch (source->Type()) {
+            case IrType::U8: bits = source->ImmediateU8(); break;
+            case IrType::U16: bits = source->ImmediateU16(); break;
+            case IrType::U32: bits = source->ImmediateU32(); break;
+            case IrType::U64: bits = source->ImmediateU64(); break;
+            case IrType::F16: bits = source->ImmediateF16Bits(); break;
+            case IrType::F32: bits = std::bit_cast<std::uint32_t>(source->ImmediateF32()); break;
+            default: {
+                const auto [found, added] = values.try_emplace(source, LaneProof::False);
+                if (added) found->second = proof.Atom(LaneProof::NoBlock, false, true);
+                return found->second;
+            }
         }
-        if (d.kind == BoolKind::Or) {
-            const auto ca = boolConstDepth(d.a, depth + 1u);
-            if (ca && *ca) return true;
-            const auto cb = boolConstDepth(d.b, depth + 1u);
-            if (cb && *cb) return true;
-            if (ca && cb) return *ca || *cb;
-            return std::nullopt;
+        const auto [found, added] = immediates.try_emplace({source->Type(), bits}, LaneProof::False);
+        if (added) found->second = proof.Atom(LaneProof::NoBlock, false, true);
+        return found->second;
+    }
+
+    [[nodiscard]] bool pureResult(const IrValue* inst) const {
+        const auto opcode = inst->Opcode();
+        if (IrOpcodeHasSideEffects(opcode) || isCrossLaneOrBarrierOpcode(state, inst, false, nullptr) || state.laneFoldSkip.contains(inst)) return false;
+        if (BufferAccessOf(opcode) != BufferAccess::None || SharedAccessOf(opcode) != SharedAccess::None || AddressOpcodeInfoOf(opcode).access != AddressAccess::None || ImageOpcodeInfoOf(opcode).access != ImageAccess::None) return false;
+        switch (opcode) {
+            case IrOpcode::Phi:
+            case IrOpcode::GetRegister:
+            case IrOpcode::LoadBuffer:
+            case IrOpcode::LoadImage:
+            case IrOpcode::LoadShared:
+            case IrOpcode::ImageSampleImplicitLod:
+            case IrOpcode::ImageSampleExplicitLod:
+            case IrOpcode::ImageBvhIntersectRay:
+            case IrOpcode::ShaderClock:
+            case IrOpcode::RealtimeClock:
+            case IrOpcode::GetThreadBitScalarRegister:
+            case IrOpcode::GetScalarMaskTag:
+            case IrOpcode::GetScalarRegister:
+            case IrOpcode::GetVectorRegister:
+            case IrOpcode::LoadVectorWindow:
+            case IrOpcode::LoadSplitState:
+            case IrOpcode::GetGotoVariable:
+            case IrOpcode::GetScc:
+            case IrOpcode::GetVcc:
+            case IrOpcode::GetVccLo:
+            case IrOpcode::GetVccHi:
+            case IrOpcode::GetM0:
+            case IrOpcode::ReadConst:
+            case IrOpcode::ReadConstBuffer:
+                return false;
+            default:
+                return true;
         }
-        if (d.kind == BoolKind::Select) {
-            if (const auto cc = boolConstDepth(d.cond, depth + 1u)) return boolConstDepth(*cc ? d.a : d.b, depth + 1u);
-            const auto ca = boolConstDepth(d.a, depth + 1u);
-            const auto cb = boolConstDepth(d.b, depth + 1u);
-            if (ca && cb && *ca == *cb) return *ca;
-            return std::nullopt;
+    }
+
+    [[nodiscard]] std::uint32_t homeOf(const IrValue* inst) {
+        inst = inst->Resolve();
+        if (inst->HasImmediate()) return LaneProof::NoBlock;
+        if (const auto found = homes.find(inst); found != homes.end()) return found->second;
+        const auto located = blockOf.find(inst);
+        auto home = located != blockOf.end() ? located->second : LaneProof::NoBlock;
+        if (home != LaneProof::NoBlock && pureResult(inst)) {
+            auto deepest = LaneProof::NoBlock;
+            for (std::size_t index = 0; index < inst->ArgumentCount(); ++index) {
+                if (inst->Argument(index) == nullptr) continue;
+                const auto argument = homeOf(inst->Argument(index));
+                if (deepest == LaneProof::NoBlock || (argument != LaneProof::NoBlock && proof.Dominates(deepest, argument))) deepest = argument;
+            }
+            home = deepest;
+        }
+        homes.emplace(inst, home);
+        return home;
+    }
+
+    void finishPhis() {
+        while (!unfinished.empty() || !unfinishedWindows.empty()) {
+            if (!unfinishedWindows.empty()) {
+                const auto [node, block, slot] = unfinishedWindows.back();
+                unfinishedWindows.pop_back();
+                std::vector<LaneProof::Edge> edges;
+                for (const auto from : predecessors[block]) edges.push_back({from, windowAtExit(from, slot)});
+                proof.SetEdges(node, std::move(edges));
+                continue;
+            }
+            const auto [node, words, isBoolean] = unfinished.back();
+            unfinished.pop_back();
+            std::vector<LaneProof::Edge> edges;
+            for (std::size_t index = 0; index < words.first->ArgumentCount(); ++index) {
+                const IrValue* low = words.first->Argument(index);
+                edges.push_back({indexOf(words.first->PhiBlock(index)), isBoolean ? boolean({low, words.second != nullptr ? words.second->Argument(index) : nullptr}) : value(low)});
+            }
+            proof.SetEdges(node, std::move(edges));
+        }
+    }
+
+    [[nodiscard]] Node ready(Node node) {
+        finishPhis();
+        return node;
+    }
+
+    [[nodiscard]] Facts assumedInside(std::size_t index, const std::vector<bool>& accepted) const {
+        Facts facts;
+        const auto block = regions[index].block;
+        for (std::size_t other = 0; other < regions.size(); ++other) {
+            if (other == index || !accepted[other] || !contains(regions[other], block)) continue;
+            for (const auto& exit : regions[other].exits) {
+                if (!regions[other].loop || (contains(exit.after, block) && proof.Dominates(exit.block, block))) facts.emplace_back(exit.stays, true);
+            }
+        }
+        return facts;
+    }
+
+    [[nodiscard]] bool refuted(const Facts& assumed, std::initializer_list<LaneProof::Literal> added) {
+        Facts facts(added);
+        facts.insert(facts.end(), assumed.begin(), assumed.end());
+        return proof.Refute(facts);
+    }
+
+    [[nodiscard]] bool equal(Node left, Node right, const Facts& assumed, std::initializer_list<LaneProof::Literal> added) {
+        if (left == right) return true;
+        Facts facts(added);
+        facts.insert(facts.end(), assumed.begin(), assumed.end());
+        return proof.Equal(left, right, facts);
+    }
+
+    [[nodiscard]] const Facts& leftBehind(Node stays) {
+        const auto [found, added] = leftBehindBy.try_emplace(stays);
+        if (added) {
+            found->second = proof.UniformParts(stays);
+            found->second.emplace_back(stays, false);
+        }
+        return found->second;
+    }
+
+    [[nodiscard]] Node allOf(const Facts& facts) {
+        auto node = LaneProof::True;
+        for (const auto& [fact, holding] : facts) node = proof.And(node, holding ? fact : proof.Not(fact));
+        return node;
+    }
+
+    [[nodiscard]] static Facts with(Facts facts, const Facts& added) {
+        facts.insert(facts.end(), added.begin(), added.end());
+        return facts;
+    }
+
+    [[nodiscard]] bool needsWholeWave(const IrValue* inst) const {
+        return inst->Opcode() == IrOpcode::Barrier || state.waveLdsBarriers.contains(inst);
+    }
+
+    [[nodiscard]] bool closed(const Region& region) const {
+        return std::ranges::all_of(region.inside, [&](std::uint32_t block) {
+            const auto& next = successors[block];
+            return proof.Dominates(region.block, block) && (region.loop || block != region.block) && !next.empty() && next.size() == blockAt(block)->Successors().size() &&
+                   std::ranges::all_of(next, [&](std::uint32_t successor) { return successor == region.end || contains(region, successor); });
+        }) && (region.loop || !proof.Dominates(region.end, region.block));
+    }
+
+    [[nodiscard]] bool exchangesNothing(const Region& region) const {
+        return std::ranges::all_of(region.diverges, [&](std::uint32_t block) {
+            return std::ranges::none_of(blockAt(block)->Instructions(), [&](const IrValue* inst) { return needsWholeWave(inst) || isCrossLaneOrBarrierOpcode(state, inst, false, nullptr); });
+        });
+    }
+
+    [[nodiscard]] std::optional<Node> guardOf(const IrValue* inst) {
+        switch (inst->Opcode()) {
+            case IrOpcode::Reference:
+            case IrOpcode::ReferenceU32:
+            case IrOpcode::DescriptorFault:
+            case IrOpcode::Waitcnt:
+            case IrOpcode::Sendmsg:
+            case IrOpcode::TtraceData:
+            case IrOpcode::InstPrefetch:
+                return LaneProof::False;
+            default:
+                break;
+        }
+        const auto opcode = inst->Opcode();
+        if (BufferAccessOf(opcode) == BufferAccess::None && SharedAccessOf(opcode) == SharedAccess::None && AddressOpcodeInfoOf(opcode).access == AddressAccess::None && ImageOpcodeInfoOf(opcode).access == ImageAccess::None) return std::nullopt;
+        if (inst->ArgumentCount() == 0u) return std::nullopt;
+        const IrValue* guard = inst->Argument(inst->ArgumentCount() - 1u)->Resolve();
+        if (guard->Type() != IrType::Bool) return std::nullopt;
+        return ready(boolean({guard, nullptr}));
+    }
+
+    [[nodiscard]] bool effectsNeed(const std::vector<std::uint32_t>& blocks, const Facts& skipping) {
+        for (const auto block : blocks) {
+            std::vector<Node> checked;
+            for (const IrValue* inst : blockAt(block)->Instructions()) {
+                if (needsWholeWave(inst)) return false;
+                if (!IrOpcodeHasSideEffects(inst->Opcode())) continue;
+                if (inst->Opcode() == IrOpcode::StoreVectorWindow) continue;
+                const auto guard = guardOf(inst);
+                if (!guard) return false;
+                if (*guard == LaneProof::False || std::ranges::find(checked, *guard) != checked.end()) continue;
+                if (!refuted(skipping, {{*guard, true}})) return false;
+                checked.push_back(*guard);
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] std::vector<const IrValue*> phisOf(std::uint32_t block) const {
+        std::vector<const IrValue*> phis;
+        for (const IrValue* inst : blockAt(block)->Instructions()) {
+            if (inst->Opcode() != IrOpcode::Phi) break;
+            phis.push_back(inst);
+        }
+        return phis;
+    }
+
+    [[nodiscard]] std::optional<Node> phiValueFrom(const IrValue* phi, std::uint32_t from) {
+        const auto node = ready(value(phi));
+        for (std::size_t index = 0; index < phi->ArgumentCount(); ++index) {
+            if (indexOf(phi->PhiBlock(index)) != from) continue;
+            if (state.laneFoldSkip.contains(phi)) return proof.OnEdge(node, homeOf(phi), from);
+            return ready(value(phi->Argument(index)));
         }
         return std::nullopt;
     }
 
-    std::optional<bool> boolConst(BoolExpr e) const { return boolConstDepth(e, 0u); }
-
-    BoolExpr boolPhiArg(BoolExpr phi, std::size_t idx) const {
-        return phi.hi == nullptr ? normalizeBool({phi.lo->Argument(idx), nullptr}) : normalizeBool({phi.lo->Argument(idx), phi.hi->Argument(idx)});
+    [[nodiscard]] bool holds(const Region& region, const Facts& assumed) {
+        if (std::ranges::all_of(region.exits, [&](const Exit& exit) { return refuted(region.loop ? leftBehind(exit.stays) : with(assumed, leftBehind(exit.stays)), {}); })) return true;
+        if (!closed(region)) return false;
+        return region.loop ? loopHolds(region, assumed) : selectionHolds(region, assumed);
     }
 
-    bool sameBoolDepth(BoolExpr a, BoolExpr b, std::uint32_t depth) const {
-        a = normalizeBool(a);
-        b = normalizeBool(b);
-        if (!a.valid() || !b.valid()) return false;
-        if (a == b) return true;
-        if (const auto ca = boolConst(a), cb = boolConst(b); ca && cb) return *ca == *cb;
-        if (depth > 6u) return false;
-        const auto da = decomposeBool(a);
-        const auto db = decomposeBool(b);
-        if (da.kind == BoolKind::Other || da.kind != db.kind) return false;
-        switch (da.kind) {
-            case BoolKind::Not: return sameBoolDepth(da.a, db.a, depth + 1u);
-            case BoolKind::And:
-            case BoolKind::Or:
-                return (sameBoolDepth(da.a, db.a, depth + 1u) && sameBoolDepth(da.b, db.b, depth + 1u)) ||
-                       (sameBoolDepth(da.a, db.b, depth + 1u) && sameBoolDepth(da.b, db.a, depth + 1u));
-            case BoolKind::Select:
-                return sameBoolDepth(da.cond, db.cond, depth + 1u) && sameBoolDepth(da.a, db.a, depth + 1u) && sameBoolDepth(da.b, db.b, depth + 1u);
-            case BoolKind::Phi:
-                if (a.lo->Parent() != b.lo->Parent() || a.lo->ArgumentCount() != b.lo->ArgumentCount() || a.lo->ArgumentCount() == 0u) return false;
-                for (std::size_t idx = 0; idx < a.lo->ArgumentCount(); ++idx) {
-                    if (a.lo->PhiBlock(idx) != b.lo->PhiBlock(idx)) return false;
-                    if (boolPhiArg(a, idx) != boolPhiArg(b, idx)) return false;
+    [[nodiscard]] bool selectionHolds(const Region& region, const Facts& assumed) {
+        const auto mask = region.exits.front().stays;
+        const auto skipping = with(assumed, leftBehind(mask));
+        if (!effectsNeed(region.inside, skipping)) return false;
+        for (const IrValue* phi : phisOf(region.end)) {
+            const auto skipped = phiValueFrom(phi, region.block);
+            if (!skipped) return false;
+            bool same = true;
+            for (const auto from : region.inside) {
+                if (std::ranges::find(successors[from], region.end) == successors[from].end()) continue;
+                const auto computed = phiValueFrom(phi, from);
+                if (!computed) return false;
+                same = same && equal(*computed, *skipped, skipping, {});
+            }
+            if (same) continue;
+            const auto gone = allOf(skipping);
+            std::map<std::uint32_t, Node> staleFrom;
+            for (const auto from : region.inside) staleFrom.emplace(from, gone);
+            if (!unreadWhereStale(phi, staleFrom)) return false;
+        }
+        for (const auto slot : windowReadFrom(region.end)) {
+            const auto skipped = ready(windowAtExit(region.block, slot));
+            for (const auto from : region.inside) {
+                if (std::ranges::find(successors[from], region.end) == successors[from].end()) continue;
+                if (!equal(ready(windowAtExit(from, slot)), skipped, skipping, {})) return false;
+            }
+        }
+        return true;
+    }
+
+    struct Reader {
+        const IrValue* user = nullptr;
+        std::size_t operand = 0;
+    };
+
+    [[nodiscard]] static bool readsMemory(IrOpcode opcode) {
+        return opcode == IrOpcode::ReadConst || opcode == IrOpcode::ReadConstBuffer || BufferAccessOf(opcode) == BufferAccess::Read || SharedAccessOf(opcode) == SharedAccess::Read ||
+               AddressOpcodeInfoOf(opcode).access == AddressAccess::Read || ImageOpcodeInfoOf(opcode).access == ImageAccess::Read;
+    }
+
+    [[nodiscard]] bool unreadWhereStale(const IrValue* phi, const std::map<std::uint32_t, Node>& staleFrom) {
+        if (state.laneFoldSkip.contains(phi)) return false;
+        std::map<const IrValue*, Node> stale;
+        std::vector<Reader> readers;
+        std::vector<const IrValue*> pending{phi};
+        stale.emplace(phi, proof.Phi(homeOf(phi), true));
+        while (!pending.empty()) {
+            const IrValue* at = pending.back();
+            pending.pop_back();
+            for (const IrUse& use : at->OperandUses()) {
+                const IrValue* user = use.user;
+                if (!blockOf.contains(user) || state.laneFoldSkip.contains(user)) return false;
+                if (user->Opcode() != IrOpcode::Phi && !pureResult(user) && !readsMemory(user->Opcode())) {
+                    readers.push_back({user, use.operand});
+                    continue;
                 }
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    bool sameValueDepth(const IrValue* a, const IrValue* b, std::uint32_t depth) const {
-        if (a == b) return true;
-        if (a == nullptr || b == nullptr || a->Type() != b->Type() || depth > 6u) return false;
-        a = a->Resolve();
-        b = b->Resolve();
-        if (a == b) return true;
-        if (a->Type() == IrType::Bool) return sameBoolDepth({a, nullptr}, {b, nullptr}, depth);
-        if (a->HasImmediate() && b->HasImmediate()) {
-            switch (a->Type()) {
-                case IrType::U8: return a->ImmediateU8() == b->ImmediateU8();
-                case IrType::U16: return a->ImmediateU16() == b->ImmediateU16();
-                case IrType::U32: return a->ImmediateU32() == b->ImmediateU32();
-                case IrType::U64: return a->ImmediateU64() == b->ImmediateU64();
-                case IrType::F16: return a->ImmediateF16Bits() == b->ImmediateF16Bits();
-                case IrType::F32: return std::bit_cast<std::uint32_t>(a->ImmediateF32()) == std::bit_cast<std::uint32_t>(b->ImmediateF32());
-                default: return false;
+                if (stale.contains(user)) continue;
+                if (stale.size() > 256u) return false;
+                stale.emplace(user, user->Opcode() == IrOpcode::Phi ? proof.Phi(homeOf(user), true) : LaneProof::False);
+                pending.push_back(user);
             }
         }
-        if (a->HasImmediate() || b->HasImmediate() || a->Opcode() != b->Opcode() || a->ArgumentCount() != b->ArgumentCount()) return false;
-        if (a->Opcode() == IrOpcode::Phi) {
-            if (a->Parent() != b->Parent() || a->ArgumentCount() == 0u) return false;
-            for (std::size_t idx = 0; idx < a->ArgumentCount(); ++idx) {
-                if (a->PhiBlock(idx) != b->PhiBlock(idx) || a->Argument(idx)->Resolve() != b->Argument(idx)->Resolve()) return false;
-            }
-            return true;
-        }
-        if (isSelectOpcode(a->Opcode())) {
-            for (std::size_t idx = 0; idx < a->ArgumentCount(); ++idx) {
-                if (!sameValueDepth(a->Argument(idx), b->Argument(idx), depth + 1u)) return false;
-            }
-            return true;
-        }
-        return false;
-    }
-
-    bool sameBool(BoolExpr a, BoolExpr b) const { return sameBoolDepth(a, b, 0u); }
-    bool sameValue(const IrValue* a, const IrValue* b) const { return sameValueDepth(a, b, 0u); }
-
-    BoolExpr enterMaskForBranch(const BlockInfo& info, const IrBlock* skipTarget) const {
-        if (!IsWaveMaskBranch(info.terminator.condition) || info.condition == nullptr) return {};
-        const IrBlock* trueTarget = TargetBlock(state.program, info.terminator.trueBlock);
-        const IrBlock* falseTarget = TargetBlock(state.program, info.terminator.falseBlock);
-        const BoolExpr cond = normalizeBool({info.condition, nullptr});
-        if (falseTarget == skipTarget && trueTarget != skipTarget) return cond;
-        if (trueTarget == skipTarget && falseTarget != skipTarget) {
-            const auto dc = decomposeBool(cond);
-            if (dc.kind == BoolKind::Not) return dc.a;
-            return {};
-        }
-        return {};
-    }
-
-    bool impliesBool(BoolExpr pred, BoolExpr mask, BoolSet& seen, std::uint32_t depth, bool useAssumed = true) const {
-        pred = normalizeBool(pred);
-        mask = normalizeBool(mask);
-        if (!pred.valid() || !mask.valid() || depth > 20u) return false;
-        if (sameBool(pred, mask)) return true;
-        if (useAssumed && assumedFrom.valid() && assumedTo.valid() && sameBool(mask, assumedTo)) {
-            if (sameBool(pred, assumedFrom)) return true;
-            BoolSet sF = seen;
-            if (impliesBool(pred, assumedFrom, sF, depth + 1u, false)) return true;
-        }
-        if (const auto cp = boolConst(pred)) return !*cp;
-        const auto dp = decomposeBool(pred);
-        if (dp.kind == BoolKind::Not) {
-            const auto di = decomposeBool(dp.a);
-            if (di.kind == BoolKind::Not && impliesBool(di.a, mask, seen, depth + 1u, useAssumed)) return true;
-        } else if (dp.kind == BoolKind::And) {
-            if (impliesBool(dp.a, mask, seen, depth + 1u, useAssumed) || impliesBool(dp.b, mask, seen, depth + 1u, useAssumed)) return true;
-        } else if (dp.kind == BoolKind::Select) {
-            if (const auto cf = boolConst(dp.b); cf && !*cf && impliesBool(dp.cond, mask, seen, depth + 1u, useAssumed)) return true;
-            if (impliesBool(dp.a, mask, seen, depth + 1u, useAssumed) && impliesBool(dp.b, mask, seen, depth + 1u, useAssumed)) return true;
-        } else if (dp.kind == BoolKind::Phi) {
-            if (!seen.insert(pred).second) return true;
-            bool allImply = true;
-            for (std::size_t a = 0; a < pred.lo->ArgumentCount(); ++a) {
-                if (!impliesBool(boolPhiArg(pred, a), mask, seen, depth + 1u, useAssumed)) {
-                    allImply = false;
-                    break;
-                }
-            }
-            if (allImply) return true;
-        }
-        const auto dm = decomposeBool(mask);
-        if (dm.kind == BoolKind::And) {
-            BoolSet sA = seen;
-            BoolSet sB = seen;
-            if (impliesBool(pred, dm.a, sA, depth + 1u, useAssumed) && impliesBool(pred, dm.b, sB, depth + 1u, useAssumed)) return true;
-        }
-        return false;
-    }
-
-    bool isTrueWhenInactiveBool(BoolExpr val, BoolExpr mask, BoolSet& seen, std::uint32_t depth) const {
-        val = normalizeBool(val);
-        mask = normalizeBool(mask);
-        if (!val.valid() || !mask.valid() || depth > 20u) return false;
-        if (const auto cv = boolConst(val)) return *cv;
-        const auto dv = decomposeBool(val);
-        if (dv.kind == BoolKind::Not) {
-            BoolSet mSeen;
-            return impliesBool(dv.a, mask, mSeen, 0u);
-        }
-        if (dv.kind == BoolKind::Or) {
-            return isTrueWhenInactiveBool(dv.a, mask, seen, depth + 1u) || isTrueWhenInactiveBool(dv.b, mask, seen, depth + 1u);
-        }
-        if (dv.kind == BoolKind::And) {
-            return isTrueWhenInactiveBool(dv.a, mask, seen, depth + 1u) && isTrueWhenInactiveBool(dv.b, mask, seen, depth + 1u);
-        }
-        if (dv.kind == BoolKind::Select) {
-            return isTrueWhenInactiveBool(dv.a, mask, seen, depth + 1u) && isTrueWhenInactiveBool(dv.b, mask, seen, depth + 1u);
-        }
-        if (dv.kind == BoolKind::Phi) {
-            if (!seen.insert(val).second) return true;
-            for (std::size_t a = 0; a < val.lo->ArgumentCount(); ++a) {
-                if (!isTrueWhenInactiveBool(boolPhiArg(val, a), mask, seen, depth + 1u)) return false;
-            }
-            return true;
-        }
-        return false;
-    }
-
-    bool isSameHeaderBackSelectBool(const BoolDecomp& ds, const std::unordered_set<const IrBlock*>& inside) const {
-        if (ds.kind != BoolKind::Select) return false;
-        const auto dc = decomposeBool(ds.cond);
-        const auto dt = decomposeBool(ds.a);
-        const auto df = decomposeBool(ds.b);
-        if (dc.kind != BoolKind::Phi || dt.kind != BoolKind::Phi || df.kind != BoolKind::Phi) return false;
-        const IrBlock* hdr = ds.cond.lo->Parent();
-        if (hdr == nullptr || ds.a.lo->Parent() != hdr || ds.b.lo->Parent() != hdr || !inside.contains(hdr)) return false;
-        const std::size_t cnt = ds.cond.lo->ArgumentCount();
-        if (cnt == 0u || ds.a.lo->ArgumentCount() != cnt || ds.b.lo->ArgumentCount() != cnt) return false;
-        bool hasIn = false;
-        bool hasOut = false;
-        for (std::size_t a = 0; a < cnt; ++a) {
-            const IrBlock* pred = ds.cond.lo->PhiBlock(a);
-            if (ds.a.lo->PhiBlock(a) != pred || ds.b.lo->PhiBlock(a) != pred) return false;
-            const auto cc = boolConst(boolPhiArg(ds.cond, a));
-            if (!cc) return false;
-            if (inside.contains(pred)) {
-                if (!*cc || !sameBool(boolPhiArg(ds.a, a), boolPhiArg(ds.b, a))) return false;
-                hasIn = true;
+        std::set<const IrValue*> finished;
+        const std::function<Node(const IrValue*)> staleness = [&](const IrValue* source) -> Node {
+            source = source->Resolve();
+            const auto found = stale.find(source);
+            if (found == stale.end()) return LaneProof::False;
+            if (source->Opcode() == IrOpcode::Phi || !finished.insert(source).second) return found->second;
+            Node result = LaneProof::False;
+            if (isSelectOpcode(source->Opcode()) && source->ArgumentCount() == 3u) {
+                result = proof.Or(staleness(source->Argument(0)), proof.Select(boolean({source->Argument(0), nullptr}), staleness(source->Argument(1)), staleness(source->Argument(2))));
             } else {
-                if (*cc) return false;
-                hasOut = true;
+                for (std::size_t index = 0; index < source->ArgumentCount(); ++index) {
+                    if (source->Argument(index) != nullptr) result = proof.Or(result, staleness(source->Argument(index)));
+                }
+            }
+            return found->second = result;
+        };
+        for (const auto& [member, node] : stale) static_cast<void>(staleness(member));
+        for (const auto& [member, node] : stale) {
+            if (member->Opcode() != IrOpcode::Phi) continue;
+            const auto block = blockOf.at(member);
+            std::vector<LaneProof::Edge> edges;
+            for (std::size_t index = 0; index < member->ArgumentCount(); ++index) edges.push_back({indexOf(member->PhiBlock(index)), staleness(member->Argument(index))});
+            for (const auto& region : regions) {
+                if (region.end != block) continue;
+                for (const auto& exit : region.exits) {
+                    const auto left = std::ranges::find(edges, exit.block, &LaneProof::Edge::from);
+                    if (left == edges.end() || left->value == LaneProof::False) continue;
+                    if (region.loop) return false;
+                    const auto skipped = proof.And(allOf(leftBehind(exit.stays)), left->value);
+                    for (auto& edge : edges) {
+                        if (contains(region, edge.from)) edge.value = proof.Or(edge.value, skipped);
+                    }
+                }
+            }
+            if (member == phi) {
+                for (auto& edge : edges) {
+                    if (const auto found = staleFrom.find(edge.from); found != staleFrom.end()) edge.value = proof.Or(edge.value, found->second);
+                }
+            }
+            proof.SetEdges(node, std::move(edges));
+        }
+        finishPhis();
+        const auto never = [&](std::initializer_list<LaneProof::Literal> facts) { return refuted({}, facts); };
+        for (std::uint32_t block = 0; block < successors.size(); ++block) {
+            if (blockAt(block) == nullptr) continue;
+            for (const IrValue* decides : {infoOf(block).condition, infoOf(block).indirectTarget}) {
+                if (decides != nullptr && stale.contains(decides->Resolve()) && !never({{staleness(decides), true}})) return false;
             }
         }
-        return hasIn && hasOut;
+        return std::ranges::all_of(readers, [&](const Reader& reader) {
+            const auto guard = guardOf(reader.user);
+            if (!guard) return false;
+            if (*guard == LaneProof::False) return true;
+            const auto read = staleness(reader.user->Argument(reader.operand));
+            return reader.operand + 1u == reader.user->ArgumentCount() ? never({{read, true}}) : never({{*guard, true}, {read, true}});
+        });
     }
 
-    bool reducesBoolToWhenInactive(BoolExpr value, BoolExpr fallback, BoolExpr mask, const std::unordered_set<const IrBlock*>& inside, BoolSet& seen, std::uint32_t depth) const {
-        value = normalizeBool(value);
-        fallback = normalizeBool(fallback);
-        mask = normalizeBool(mask);
-        if (!value.valid() || !fallback.valid() || !mask.valid() || depth > 24u) return false;
-        if (sameBool(value, fallback)) return true;
-        {
-            BoolSet sVal;
-            BoolSet sFb;
-            if (impliesBool(value, mask, sVal, 0u) && impliesBool(fallback, mask, sFb, 0u)) return true;
-        }
-        const auto dv = decomposeBool(value);
-        if (dv.kind == BoolKind::And) {
-            BoolSet tSeen0;
-            if (isTrueWhenInactiveBool(dv.b, mask, tSeen0, 0u) && reducesBoolToWhenInactive(dv.a, fallback, mask, inside, seen, depth + 1u)) return true;
-            BoolSet tSeen1;
-            if (isTrueWhenInactiveBool(dv.a, mask, tSeen1, 0u) && reducesBoolToWhenInactive(dv.b, fallback, mask, inside, seen, depth + 1u)) return true;
-        }
-        if (dv.kind == BoolKind::Select) {
-            if (isSameHeaderBackSelectBool(dv, inside)) {
-                return reducesBoolToWhenInactive(dv.b, fallback, mask, inside, seen, depth + 1u);
+    [[nodiscard]] std::vector<Outcome> outcomesOf(const Region& region, const std::vector<std::uint32_t>& leaving, bool& complete) {
+        std::vector<Outcome> outcomes;
+        for (const IrValue* phi : phisOf(region.end)) {
+            Outcome outcome{phi, {}};
+            for (const auto from : leaving) {
+                const auto node = phiValueFrom(phi, from);
+                complete &= node.has_value();
+                if (node) outcome.values.emplace_back(from, *node);
             }
-            BoolSet mSeen;
-            if (impliesBool(dv.cond, mask, mSeen, 0u)) {
-                return reducesBoolToWhenInactive(dv.b, fallback, mask, inside, seen, depth + 1u);
-            }
-            return reducesBoolToWhenInactive(dv.a, fallback, mask, inside, seen, depth + 1u) &&
-                   reducesBoolToWhenInactive(dv.b, fallback, mask, inside, seen, depth + 1u);
+            outcomes.push_back(std::move(outcome));
         }
-        if (dv.kind == BoolKind::Phi && inside.contains(value.lo->Parent())) {
-            if (!seen.insert(value).second) return true;
-            for (std::size_t a = 0; a < value.lo->ArgumentCount(); ++a) {
-                if (!reducesBoolToWhenInactive(boolPhiArg(value, a), fallback, mask, inside, seen, depth + 1u)) return false;
+        std::unordered_set<const IrValue*> decidesOutside;
+        for (std::uint32_t block = 0; block < successors.size(); ++block) {
+            if (contains(region, block) || blockAt(block) == nullptr) continue;
+            for (const IrValue* source : {infoOf(block).condition, infoOf(block).indirectTarget}) {
+                if (source != nullptr) decidesOutside.insert(source->Resolve());
+            }
+        }
+        for (const auto block : region.inside) {
+            for (const IrValue* inst : blockAt(block)->Instructions()) {
+                const bool used = decidesOutside.contains(inst) || std::ranges::any_of(inst->Uses(), [&](const IrValue* user) {
+                    const auto found = blockOf.find(user);
+                    return found != blockOf.end() && !contains(region, found->second) && (found->second != region.end || user->Opcode() != IrOpcode::Phi);
+                });
+                if (!used) continue;
+                Outcome outcome;
+                const auto node = ready(value(inst));
+                for (const auto from : leaving) outcome.values.emplace_back(from, node);
+                outcomes.push_back(std::move(outcome));
+            }
+        }
+        for (const auto slot : windowReadFrom(region.end)) {
+            Outcome outcome;
+            for (const auto from : leaving) outcome.values.emplace_back(from, ready(windowAtExit(from, slot)));
+            outcomes.push_back(std::move(outcome));
+        }
+        return outcomes;
+    }
+
+    [[nodiscard]] bool loopHolds(const Region& region, const Facts& assumed) {
+        std::vector<std::uint32_t> latches;
+        std::vector<std::uint32_t> leaving;
+        for (const auto block : region.inside) {
+            if (std::ranges::find(successors[block], region.block) != successors[block].end()) latches.push_back(block);
+            if (std::ranges::find(successors[block], region.end) != successors[block].end()) leaving.push_back(block);
+        }
+        for (const auto& exit : region.exits) {
+            if (!std::ranges::all_of(exit.after, [&](std::uint32_t block) { return proof.Dominates(exit.block, block); })) return false;
+            if (!effectsNeed(exit.after, with(assumed, leftBehind(exit.stays)))) return false;
+        }
+        bool complete = true;
+        const auto outcomes = outcomesOf(region, leaving, complete);
+        if (!complete) return false;
+        const auto goesOn = [&](const Exit& exit, std::uint32_t latch) { return latch == exit.block || contains(exit.after, latch); };
+        std::vector<bool> agreed(outcomes.size(), true);
+        for (std::size_t index = 0; index < outcomes.size(); ++index) {
+            for (const auto& exit : region.exits) {
+                const auto left = std::ranges::find(outcomes[index].values, exit.block, &std::pair<std::uint32_t, Node>::first)->second;
+                for (const auto& [from, node] : outcomes[index].values) {
+                    if (agreed[index] && contains(exit.after, from) && !equal(node, left, with(assumed, leftBehind(exit.stays)), {})) agreed[index] = false;
+                }
+            }
+            if (!agreed[index] && outcomes[index].phi == nullptr) return false;
+        }
+        const bool returns = std::ranges::any_of(region.exits, [&](const Exit& exit) { return std::ranges::any_of(latches, [&](std::uint32_t latch) { return goesOn(exit, latch); }); });
+        if (!returns) {
+            for (std::size_t index = 0; index < outcomes.size(); ++index) {
+                if (!agreed[index] && !unreadWhereStale(outcomes[index].phi, leftBefore(region, leaving, LaneProof::True))) return false;
             }
             return true;
         }
-        return false;
+        std::vector<Node> masks;
+        std::vector<Node> trackers;
+        for (const IrValue* phi : phisOf(region.block)) {
+            const auto node = ready(value(phi));
+            const bool mask = phi->Type() == IrType::Bool || state.laneFoldSkip.contains(phi);
+            if (mask && std::ranges::find(masks, node) == masks.end()) masks.push_back(node);
+            if (std::ranges::find(trackers, node) == trackers.end()) trackers.push_back(node);
+        }
+        for (const auto slot : windowReadFrom(region.end)) {
+            const auto node = ready(windowAtEntry(region.block, slot));
+            if (std::ranges::find(trackers, node) == trackers.end()) trackers.push_back(node);
+        }
+        for (const auto& exit : region.exits) {
+            for (const auto part : proof.BooleanParts(exit.stays)) {
+                if (proof.Available(part, region.block, true) && std::ranges::find(masks, part) == masks.end()) masks.push_back(part);
+            }
+        }
+        return std::ranges::any_of(masks, [&](Node mask) { return goneStaysGone(region, assumed, latches, mask) && outcomesFrozen(region, assumed, latches, leaving, outcomes, agreed, trackers, mask); });
     }
 
-    bool reducesToWhenInactive(const IrValue* value, const IrValue* fallback, BoolExpr mask, const std::unordered_set<const IrBlock*>& inside, std::unordered_set<const IrValue*>& seen, std::uint32_t depth) const {
-        if (value == nullptr || fallback == nullptr || !mask.valid() || depth > 24u) return false;
-        value = value->Resolve();
-        fallback = fallback->Resolve();
-        if (sameValue(value, fallback)) return true;
-        if (value->Type() == IrType::Bool && fallback->Type() == IrType::Bool) {
-            BoolSet bSeen;
-            if (reducesBoolToWhenInactive({value, nullptr}, {fallback, nullptr}, mask, inside, bSeen, 0u)) return true;
-        }
-        if (isSelectOpcode(value->Opcode()) && value->ArgumentCount() == 3u) {
-            BoolSet maskSeen;
-            if (impliesBool({value->Argument(0), nullptr}, mask, maskSeen, 0u)) {
-                return reducesToWhenInactive(value->Argument(2), fallback, mask, inside, seen, depth + 1u);
+    [[nodiscard]] std::map<std::uint32_t, Node> leftBefore(const Region& region, const std::vector<std::uint32_t>& leaving, Node mask) {
+        std::map<std::uint32_t, Node> gone;
+        for (const auto from : leaving) {
+            auto node = proof.Not(mask);
+            for (const auto& exit : region.exits) {
+                if (contains(exit.after, from)) node = proof.Or(node, allOf(leftBehind(exit.stays)));
             }
-            return reducesToWhenInactive(value->Argument(1), fallback, mask, inside, seen, depth + 1u) &&
-                   reducesToWhenInactive(value->Argument(2), fallback, mask, inside, seen, depth + 1u);
+            gone.emplace(from, node);
         }
-        if (value->Opcode() == IrOpcode::Phi && inside.contains(value->Parent())) {
-            if (!seen.insert(value).second) return true;
-            for (std::size_t a = 0; a < value->ArgumentCount(); ++a) {
-                if (!reducesToWhenInactive(value->Argument(a), fallback, mask, inside, seen, depth + 1u)) return false;
-            }
-            return true;
-        }
-        return false;
+        return gone;
     }
 
-    bool checkSelectionRegion(const std::unordered_set<const IrBlock*>& inside, const IrBlock* merge, BoolExpr enterMask) const {
-        for (const IrBlock* b : inside) {
-            for (const IrValue* inst : b->Instructions()) {
-                if (inst->Opcode() == IrOpcode::Barrier || (hasLdsWrite && SharedAccessOf(inst->Opcode()) != SharedAccess::None)) return false;
-                for (const IrValue* user : inst->Uses()) {
-                    if (inside.contains(user->Parent())) continue;
-                    if (user->Parent() == merge && user->Opcode() == IrOpcode::Phi && enterMask.valid()) continue;
-                    if (!isSafeLiveOut(inst, inside)) return false;
-                }
+    [[nodiscard]] bool goneStaysGone(const Region& region, const Facts& assumed, const std::vector<std::uint32_t>& latches, Node mask) {
+        for (const auto latch : latches) {
+            const auto next = proof.OnEdge(mask, region.block, latch);
+            if (!next || !refuted(assumed, {{*next, true}, {mask, false}})) return false;
+            for (const auto& exit : region.exits) {
+                if ((latch == exit.block || contains(exit.after, latch)) && !refuted(with(assumed, leftBehind(exit.stays)), {{*next, true}})) return false;
             }
         }
-        for (const IrValue* inst : merge->Instructions()) {
-            if (inst->Opcode() != IrOpcode::Phi) break;
-            if (state.laneFoldSkip.contains(inst) || state.laneFoldRoots.contains(inst)) continue;
-            const IrValue* first = nullptr;
-            bool allSame = true;
-            bool allSelect = true;
-            for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
-                const IrValue* arg = inst->Argument(a)->Resolve();
-                if (first == nullptr) first = arg;
-                else if (!sameValue(arg, first)) allSame = false;
-                if (arg->HasImmediate() || !isSelectOpcode(arg->Opcode())) allSelect = false;
+        return effectsNeed(region.inside, with(assumed, {{mask, false}}));
+    }
+
+    [[nodiscard]] bool outcomesFrozen(const Region& region, const Facts& assumed, const std::vector<std::uint32_t>& latches, const std::vector<std::uint32_t>& leaving, const std::vector<Outcome>& outcomes, const std::vector<bool>& agreed, const std::vector<Node>& trackers, Node mask) {
+        std::map<Node, bool> frozen;
+        const auto isFrozen = [&](Node tracker) {
+            const auto [entry, added] = frozen.try_emplace(tracker, false);
+            if (added) {
+                entry->second = std::ranges::all_of(latches, [&](std::uint32_t latch) {
+                    const auto next = proof.OnEdge(tracker, region.block, latch);
+                    return next && equal(*next, tracker, assumed, {{mask, false}, {*proof.OnEdge(mask, region.block, latch), false}});
+                });
             }
-            if (allSame || allSelect) continue;
-            if (!enterMask.valid()) return false;
-            const IrValue* skipVal = nullptr;
-            bool hasSkip = false;
-            bool sameSkip = true;
-            for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
-                if (inside.contains(inst->PhiBlock(a))) continue;
-                const IrValue* arg = inst->Argument(a)->Resolve();
-                if (!hasSkip) {
-                    skipVal = arg;
-                    hasSkip = true;
-                } else if (!sameValue(arg, skipVal)) {
-                    sameSkip = false;
-                }
+            return entry->second;
+        };
+        const auto tracks = [&](Node tracker, const Exit& exit, const Outcome& outcome, Node left) {
+            const bool feeds = proof.Mentions(left, tracker, region.block) || std::ranges::any_of(latches, [&](std::uint32_t latch) {
+                const auto next = proof.OnEdge(tracker, region.block, latch);
+                return next && proof.Mentions(*next, left, region.block);
+            });
+            if (!feeds || !isFrozen(tracker)) return false;
+            for (const auto latch : latches) {
+                if (latch != exit.block && !contains(exit.after, latch)) continue;
+                const auto next = proof.OnEdge(tracker, region.block, latch);
+                if (!next || !equal(*next, left, with(assumed, leftBehind(exit.stays)), {{*proof.OnEdge(mask, region.block, latch), false}})) return false;
             }
-            if (!hasSkip || !sameSkip) return false;
-            for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
-                if (!inside.contains(inst->PhiBlock(a))) continue;
-                std::unordered_set<const IrValue*> seen;
-                if (!reducesToWhenInactive(inst->Argument(a), skipVal, enterMask, inside, seen, 0u)) return false;
-            }
+            return std::ranges::all_of(outcome.values, [&](const auto& result) { return equal(result.second, tracker, assumed, {{mask, false}}); });
+        };
+        for (std::size_t index = 0; index < outcomes.size(); ++index) {
+            const auto& outcome = outcomes[index];
+            const bool kept = agreed[index] && std::ranges::all_of(region.exits, [&](const Exit& exit) {
+                const auto left = std::ranges::find(outcome.values, exit.block, &std::pair<std::uint32_t, Node>::first)->second;
+                return (proof.Available(left, region.block, true) && tracks(left, exit, outcome, left)) || std::ranges::any_of(trackers, [&](Node tracker) { return tracks(tracker, exit, outcome, left); });
+            });
+            if (!kept && (outcome.phi == nullptr || !unreadWhereStale(outcome.phi, leftBefore(region, leaving, mask)))) return false;
         }
         return true;
     }
 
-    bool checkLoopRegion(const IrBlock* header, const std::unordered_set<const IrBlock*>& inside, const IrBlock* merge, const IrBlock* cont, std::unordered_set<const IrBlock*>& validatedBreaks) {
-        std::vector<std::pair<const IrBlock*, BoolExpr>> waveExits;
-        for (const IrBlock* b : inside) {
-            const auto found = blockInfoMap.find(b);
-            if (found == blockInfoMap.end()) continue;
-            const BlockInfo& bInfo = *found->second;
-            if (!IsWaveMaskBranch(bInfo.terminator.condition)) continue;
-            const IrBlock* tTarget = TargetBlock(state.program, bInfo.terminator.trueBlock);
-            const IrBlock* fTarget = TargetBlock(state.program, bInfo.terminator.falseBlock);
-            if (tTarget == merge || fTarget == merge) {
-                const BoolExpr stay = enterMaskForBranch(bInfo, merge);
-                if (!stay.valid()) return false;
-                waveExits.emplace_back(b, stay);
-            } else if (cont != nullptr && (tTarget == cont || fTarget == cont) && bInfo.terminator.mergeBlock == InvalidControlFlowId) {
-                return false;
-            }
-        }
-        if (waveExits.empty()) return true;
-        for (const IrBlock* b : inside) {
-            for (const IrValue* inst : b->Instructions()) {
-                if (inst->Opcode() == IrOpcode::Barrier || (hasLdsWrite && SharedAccessOf(inst->Opcode()) != SharedAccess::None)) return false;
-            }
-        }
-        const IrBlock* bodyEntry = (header->Successors().size() == 1u && inside.contains(header->Successors().front())) ? header->Successors().front() : nullptr;
-        const auto singleHeaderBack = [&](const IrValue* hPhi) -> const IrValue* {
-            const IrValue* back = nullptr;
-            for (std::size_t a = 0; a < hPhi->ArgumentCount(); ++a) {
-                if (!inside.contains(hPhi->PhiBlock(a))) continue;
-                const IrValue* arg = hPhi->Argument(a)->Resolve();
-                if (back == nullptr) back = arg;
-                else if (back != arg) return nullptr;
-            }
-            return back;
-        };
-        const auto singleHeaderBackBool = [&](BoolExpr hPhi) -> BoolExpr {
-            const IrValue* loBack = singleHeaderBack(hPhi.lo);
-            if (loBack == nullptr) return {};
-            if (hPhi.hi == nullptr) return normalizeBool({loBack, nullptr});
-            const IrValue* hiBack = singleHeaderBack(hPhi.hi);
-            if (hiBack == nullptr) return {};
-            return normalizeBool({loBack, hiBack});
-        };
-        const auto allOutsideTrueBool = [&](BoolExpr hPhi) -> bool {
-            bool any = false;
-            for (std::size_t a = 0; a < hPhi.lo->ArgumentCount(); ++a) {
-                if (inside.contains(hPhi.lo->PhiBlock(a))) continue;
-                const auto cc = boolConst(boolPhiArg(hPhi, a));
-                if (!cc || !*cc) return false;
-                any = true;
-            }
-            return any;
-        };
-        std::function<bool(BoolExpr, BoolExpr, BoolExpr, std::uint32_t)> impliesAssuming;
-        impliesAssuming = [&](BoolExpr pred, BoolExpr target, BoolExpr assumed, std::uint32_t depth) -> bool {
-            pred = normalizeBool(pred);
-            target = normalizeBool(target);
-            if (!pred.valid() || !target.valid() || depth > 12u) return false;
-            if (assumed.valid() && sameBool(target, assumed)) return true;
-            BoolSet s;
-            if (impliesBool(pred, target, s, 0u)) return true;
-            const auto dt = decomposeBool(target);
-            if (dt.kind == BoolKind::And) {
-                return impliesAssuming(pred, dt.a, assumed, depth + 1u) && impliesAssuming(pred, dt.b, assumed, depth + 1u);
-            }
-            return false;
-        };
-        std::vector<BoolExpr> headerBoolPhis;
-        for (const IrValue* inst : header->Instructions()) {
-            if (inst->Opcode() != IrOpcode::Phi) break;
-            if (inst->Type() == IrType::Bool) headerBoolPhis.push_back({inst, nullptr});
-            else if (const auto pairIt = state.laneFoldPhiPair.find(inst); pairIt != state.laneFoldPhiPair.end()) headerBoolPhis.push_back({inst, pairIt->second});
-        }
-        const auto preservesWhenInactive = [&](BoolExpr loopPhi, BoolExpr backVal) -> bool {
-            std::function<bool(const IrValue*, std::uint32_t)> checkScalar;
-            checkScalar = [&](const IrValue* v, std::uint32_t depth) -> bool {
-                if (v == nullptr || depth > 8u) return false;
-                v = v->Resolve();
-                if (v->HasImmediate() || !inside.contains(v->Parent())) return true;
-                for (const IrValue* hPhi : header->Instructions()) {
-                    if (hPhi->Opcode() != IrOpcode::Phi) break;
-                    const IrValue* hBack = singleHeaderBack(hPhi);
-                    if (hBack == nullptr) continue;
-                    std::unordered_set<const IrValue*> s1;
-                    std::unordered_set<const IrValue*> s2;
-                    if (reducesToWhenInactive(v, hPhi, loopPhi, inside, s1, 0u) && reducesToWhenInactive(hBack, v, backVal, inside, s2, 0u)) {
-                        return true;
-                    }
-                }
-                if (IrOpcodeHasSideEffects(v->Opcode()) || v->Opcode() == IrOpcode::Phi || v->ArgumentCount() == 0u) return false;
-                for (std::size_t a = 0; a < v->ArgumentCount(); ++a) {
-                    if (!checkScalar(v->Argument(a), depth + 1u)) return false;
-                }
-                return true;
-            };
-            std::function<bool(BoolExpr, std::uint32_t)> checkBool;
-            checkBool = [&](BoolExpr v, std::uint32_t depth) -> bool {
-                v = normalizeBool(v);
-                if (!v.valid() || depth > 8u) return false;
-                if (boolConst(v) || (!inside.contains(v.lo->Parent()) && (v.hi == nullptr || !inside.contains(v.hi->Parent())))) return true;
-                for (const BoolExpr& hPhi : headerBoolPhis) {
-                    const BoolExpr hBack = singleHeaderBackBool(hPhi);
-                    if (!hBack.valid()) continue;
-                    BoolSet s1;
-                    BoolSet s2;
-                    if (reducesBoolToWhenInactive(v, hPhi, loopPhi, inside, s1, 0u) && reducesBoolToWhenInactive(hBack, v, backVal, inside, s2, 0u)) {
-                        return true;
-                    }
-                }
-                const auto dv = decomposeBool(v);
-                if (dv.kind == BoolKind::Not) return checkBool(dv.a, depth + 1u);
-                if (dv.kind == BoolKind::And || dv.kind == BoolKind::Or) return checkBool(dv.a, depth + 1u) && checkBool(dv.b, depth + 1u);
-                if (dv.kind == BoolKind::Select) return checkBool(dv.cond, depth + 1u) && checkBool(dv.a, depth + 1u) && checkBool(dv.b, depth + 1u);
-                if (v.hi == nullptr) return checkScalar(v.lo, depth + 1u);
-                return false;
-            };
-            return checkBool(backVal, 0u);
-        };
-        BoolExpr loopMask{};
-        BoolExpr provenLoopBack{};
-        for (const BoolExpr& cand : headerBoolPhis) {
-            const BoolExpr back = singleHeaderBackBool(cand);
-            if (!back.valid()) continue;
-            bool headerExitsOnLoopMask = false;
-            for (const auto& [exitBlock, stay] : waveExits) {
-                if ((exitBlock == header || exitBlock == bodyEntry) && sameBool(stay, cand)) {
-                    headerExitsOnLoopMask = true;
-                    break;
-                }
-            }
-            BoolSet monoSeen;
-            bool monotonic = impliesBool(back, cand, monoSeen, 0u);
-            bool preserved = false;
-            if (!monotonic && headerExitsOnLoopMask && allOutsideTrueBool(cand)) {
-                preserved = preservesWhenInactive(cand, back);
-                monotonic = preserved;
-            }
-            if (!monotonic) continue;
-            bool coversAll = true;
-            for (const auto& [exitBlock, stay] : waveExits) {
-                BoolSet s2;
-                if (!impliesAssuming(back, stay, headerExitsOnLoopMask ? cand : BoolExpr{}, 0u) || (!headerExitsOnLoopMask && !impliesBool(stay, cand, s2, 0u))) {
-                    coversAll = false;
-                    break;
-                }
-            }
-            if (coversAll) {
-                loopMask = cand;
-                if (preserved) provenLoopBack = back;
-                break;
-            }
-        }
-        if (!loopMask.valid()) return false;
-        struct AssumedScope {
-            WaveMaskAnalyzer& owner;
-            BoolExpr prevFrom;
-            BoolExpr prevTo;
-            AssumedScope(WaveMaskAnalyzer& o, BoolExpr from, BoolExpr to) : owner(o), prevFrom(o.assumedFrom), prevTo(o.assumedTo) {
-                owner.assumedFrom = from;
-                owner.assumedTo = to;
-            }
-            ~AssumedScope() {
-                owner.assumedFrom = prevFrom;
-                owner.assumedTo = prevTo;
-            }
-        } assumedScope(*this, provenLoopBack, provenLoopBack.valid() ? loopMask : BoolExpr{});
-        const auto isInvariantHeaderPhi = [&](const IrValue* hPhi, const IrValue*& outBack) -> bool {
-            if (hPhi == nullptr || hPhi->Opcode() != IrOpcode::Phi || hPhi->Parent() != header || !loopMask.valid()) return false;
-            const IrValue* back = singleHeaderBack(hPhi);
-            if (back == nullptr) return false;
-            std::unordered_set<const IrValue*> seen;
-            if (!reducesToWhenInactive(back, hPhi, loopMask, inside, seen, 0u)) return false;
-            outBack = back;
-            return true;
-        };
-        std::unordered_map<const IrBlock*, BoolExpr> exitStayMap;
-        for (const auto& [exitBlock, stay] : waveExits) exitStayMap.emplace(exitBlock, stay);
-        for (const IrBlock* b : inside) {
-            for (const IrValue* inst : b->Instructions()) {
-                for (const IrValue* user : inst->Uses()) {
-                    if (inside.contains(user->Parent())) continue;
-                    if (user->Parent() == merge && user->Opcode() == IrOpcode::Phi && loopMask.valid()) continue;
-                    if (isSafeLiveOut(inst, inside)) continue;
-                    const IrValue* hBack = nullptr;
-                    if (!isInvariantHeaderPhi(inst, hBack)) return false;
-                    for (const auto& [exitBlock, stay] : waveExits) {
-                        std::unordered_set<const IrValue*> seen;
-                        if (!reducesToWhenInactive(hBack, inst, stay, inside, seen, 0u)) return false;
-                    }
-                }
-            }
-        }
-        for (const IrValue* inst : merge->Instructions()) {
-            if (inst->Opcode() != IrOpcode::Phi) break;
-            if (state.laneFoldSkip.contains(inst) || state.laneFoldRoots.contains(inst)) continue;
-            const IrValue* first = nullptr;
-            bool allSame = true;
-            bool allSelect = true;
-            for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
-                const IrValue* arg = inst->Argument(a)->Resolve();
-                if (first == nullptr) first = arg;
-                else if (!sameValue(arg, first)) allSame = false;
-                if (arg->HasImmediate() || !isSelectOpcode(arg->Opcode())) allSelect = false;
-            }
-            if (allSame || allSelect) continue;
-            if (!loopMask.valid()) return false;
-            bool matched = false;
-            for (const IrValue* hPhi : header->Instructions()) {
-                if (hPhi->Opcode() != IrOpcode::Phi) break;
-                const IrValue* hBack = nullptr;
-                if (!isInvariantHeaderPhi(hPhi, hBack)) continue;
-                bool edgesOk = true;
-                for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
-                    const IrBlock* pred = inst->PhiBlock(a);
-                    const IrValue* arg = inst->Argument(a)->Resolve();
-                    if (!inside.contains(pred)) {
-                        edgesOk = false;
-                        break;
-                    }
-                    std::unordered_set<const IrValue*> sLoop;
-                    if (!reducesToWhenInactive(arg, hPhi, loopMask, inside, sLoop, 0u)) {
-                        edgesOk = false;
-                        break;
-                    }
-                    if (const auto foundStay = exitStayMap.find(pred); foundStay != exitStayMap.end()) {
-                        std::unordered_set<const IrValue*> sExit;
-                        if (!reducesToWhenInactive(hBack, arg, foundStay->second, inside, sExit, 0u)) {
-                            edgesOk = false;
-                            break;
-                        }
-                    }
-                }
-                if (edgesOk) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) return false;
-        }
-        for (const auto& [exitBlock, stay] : waveExits) {
-            const auto found = blockInfoMap.find(exitBlock);
-            if (found != blockInfoMap.end() && found->second->terminator.mergeBlock == InvalidControlFlowId) {
-                validatedBreaks.insert(exitBlock);
-            }
-        }
-        return true;
-    }
+    struct UnfinishedPhi {
+        Node node = LaneProof::False;
+        Words words;
+        bool isBoolean = false;
+    };
+
+    struct UnfinishedWindow {
+        Node node = LaneProof::False;
+        std::uint32_t block = LaneProof::NoBlock;
+        std::uint32_t slot = 0;
+    };
+
+    SpirvEmitterState& state;
+    std::vector<std::vector<std::uint32_t>> successors;
+    std::vector<std::vector<std::uint32_t>> predecessors;
+    LaneProof proof;
+    bool supported = true;
+    std::unordered_map<const IrValue*, std::uint32_t> blockOf;
+    std::unordered_map<const IrValue*, std::uint32_t> homes;
+    std::unordered_map<const IrValue*, Node> values;
+    std::unordered_map<const IrValue*, Node> wordNodes;
+    std::map<Words, Node> booleans;
+    std::map<std::pair<IrType, std::uint64_t>, Node> immediates;
+    std::vector<UnfinishedPhi> unfinished;
+    std::vector<WindowBlock> windowBlocks;
+    std::unordered_map<const IrValue*, const IrValue*> windowBefore;
+    std::map<std::pair<const IrValue*, std::uint32_t>, Node> windowValues;
+    std::map<std::pair<std::uint32_t, std::uint32_t>, Node> windowEntries;
+    std::vector<UnfinishedWindow> unfinishedWindows;
+    std::vector<std::vector<bool>> windowLive;
+    std::map<std::pair<IrOpcode, std::uint64_t>, std::uint32_t> operations;
+    std::vector<Region> regions;
+    std::unordered_set<const IrValue*> uniformValues;
+    std::map<Node, Facts> leftBehindBy;
 };
+
+void PlanWaveLdsBarriers(SpirvEmitterState& state) {
+    state.waveLdsBarriers.clear();
+    static const bool acrossBlocks = std::getenv("APS5_NO_WAVE_LDS_FLOW") == nullptr;
+    if (state.program.Resources().stage != IrShaderStage::Compute) return;
+    const auto& blocks = state.program.BlockOrder();
+    std::unordered_map<const IrBlock*, WaveLdsPending> left;
+    const auto entered = [&](const IrBlock* block) {
+        if (!acrossBlocks) return WaveLdsPending{true, false};
+        WaveLdsPending pending;
+        if (block->Predecessors().empty() && block != blocks.front()) pending.written = true;
+        for (const IrBlock* from : block->Predecessors()) {
+            const auto found = left.find(from);
+            if (found == left.end()) continue;
+            pending.written |= found->second.written;
+            pending.read |= found->second.read;
+        }
+        return pending;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const IrBlock* block : blocks) {
+            if (block == nullptr) continue;
+            const auto pending = WalkWaveLds(state, block, entered(block), [](const IrValue*) {});
+            const auto [entry, added] = left.try_emplace(block, pending);
+            if (!added && entry->second == pending) continue;
+            changed |= !added || pending != WaveLdsPending{};
+            entry->second = pending;
+        }
+    }
+    for (const IrBlock* block : blocks) {
+        if (block != nullptr) static_cast<void>(WalkWaveLds(state, block, entered(block), [&](const IrValue* inst) { state.waveLdsBarriers.insert(inst); }));
+    }
+}
 
 bool CanUseIndependentLane(SpirvEmitterState& state) {
     static const bool enabled = std::getenv("APS5_RECODE_NO_INDEPENDENT_LANE") == nullptr;
@@ -2555,7 +2835,6 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
     const auto* workgroup = state.inputInfo.compute;
     const std::uint32_t threads = workgroup != nullptr ? std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u) : 0u;
     const auto uniformValues = WaveUniformValues(state.program);
-    bool hasLdsWrite = false;
     state.independentLane = true;
     state.laneFoldReady = false;
     prepareLaneFold(state);
@@ -2565,7 +2844,6 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
         for (const IrValue* inst : block->Instructions()) {
             const auto sharedAccess = SharedAccessOf(inst->Opcode());
             if (sharedAccess != SharedAccess::None && sharedAccess != SharedAccess::Read) {
-                hasLdsWrite = true;
                 if (threads == 0u || threads > state.program.WaveSize()) {
                     ok = false;
                     break;
@@ -2578,85 +2856,7 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
         }
         if (!ok) break;
     }
-    if (ok) {
-        const auto& blocks = state.program.BlockOrder();
-        const auto& blockInfo = state.program.Metadata().blockInfo;
-        if (blocks.size() != blockInfo.size()) {
-            ok = false;
-        } else {
-            WaveMaskAnalyzer analyzer(state, hasLdsWrite);
-            std::unordered_set<const IrBlock*> validatedBreaks;
-            for (std::size_t i = 0; i < blocks.size() && ok; ++i) {
-                if (blocks[i] == nullptr) continue;
-                const auto& info = blockInfo[i];
-                if (!info.terminator.loopHeader) continue;
-                if (info.terminator.mergeBlock == InvalidControlFlowId) {
-                    ok = false;
-                    break;
-                }
-                const IrBlock* merge = TargetBlock(state.program, info.terminator.mergeBlock);
-                const IrBlock* cont = info.terminator.continueBlock != InvalidControlFlowId ? TargetBlock(state.program, info.terminator.continueBlock) : nullptr;
-                const std::array<const IrBlock*, 1> starts{blocks[i]};
-                const auto inside = WaveMaskAnalyzer::collectRegion(starts, merge);
-                bool hasWaveMaskBranch = false;
-                for (const IrBlock* b : inside) {
-                    const auto found = analyzer.blockInfoMap.find(b);
-                    if (found != analyzer.blockInfoMap.end() && IsWaveMaskBranch(found->second->terminator.condition)) {
-                        hasWaveMaskBranch = true;
-                        break;
-                    }
-                }
-                if (hasWaveMaskBranch && !analyzer.checkLoopRegion(blocks[i], inside, merge, cont, validatedBreaks)) ok = false;
-            }
-            std::vector<WaveMaskAnalyzer::SelectionCandidate> selections;
-            for (std::size_t i = 0; i < blocks.size() && ok; ++i) {
-                if (blocks[i] == nullptr) continue;
-                const auto& info = blockInfo[i];
-                if (info.terminator.loopHeader || !IsWaveMaskBranch(info.terminator.condition)) continue;
-                if (validatedBreaks.contains(blocks[i])) continue;
-                if (info.terminator.mergeBlock == InvalidControlFlowId) {
-                    ok = false;
-                    break;
-                }
-                const IrBlock* merge = TargetBlock(state.program, info.terminator.mergeBlock);
-                const auto& succs = blocks[i]->Successors();
-                std::vector<const IrBlock*> starts(succs.begin(), succs.end());
-                auto inside = WaveMaskAnalyzer::collectRegion(starts, merge);
-                const auto enterMask = analyzer.enterMaskForBranch(info, merge);
-                selections.push_back({blocks[i], &info, merge, std::move(inside), enterMask});
-            }
-            std::ranges::stable_sort(selections, [](const auto& a, const auto& b) { return a.inside.size() > b.inside.size(); });
-            std::vector<std::pair<const std::unordered_set<const IrBlock*>*, WaveMaskAnalyzer::BoolExpr>> validatedEnclosing;
-            for (const auto& sel : selections) {
-                if (!ok) break;
-                bool impliedByEnclosing = false;
-                if (sel.enterMask.valid()) {
-                    for (const auto& [outerInside, outerMask] : validatedEnclosing) {
-                        if (!outerMask.valid() || !outerInside->contains(sel.block)) continue;
-                        WaveMaskAnalyzer::BoolSet seen;
-                        if (analyzer.impliesBool(outerMask, sel.enterMask, seen, 0u)) {
-                            impliedByEnclosing = true;
-                            break;
-                        }
-                    }
-                }
-                if (impliedByEnclosing) {
-                    for (const IrBlock* b : sel.inside) {
-                        for (const IrValue* inst : b->Instructions()) {
-                            if (inst->Opcode() == IrOpcode::Barrier || (hasLdsWrite && SharedAccessOf(inst->Opcode()) != SharedAccess::None)) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if (!ok) break;
-                    }
-                } else if (!analyzer.checkSelectionRegion(sel.inside, sel.merge, sel.enterMask)) {
-                    ok = false;
-                }
-                if (ok) validatedEnclosing.emplace_back(&sel.inside, sel.enterMask);
-            }
-        }
-    }
+    ok = ok && LaneRegions(state).Everything();
     if (!ok) {
         state.independentLane = false;
         state.laneFoldReady = false;
@@ -2679,94 +2879,8 @@ void PlanIndependentSelectionBranches(SpirvEmitterState& state) {
         state.requirements.bufferAtomicLocks || state.requirements.imageAtomicLocks) {
         return;
     }
-    const auto& blocks = state.program.BlockOrder();
-    const auto& blockInfo = state.program.Metadata().blockInfo;
-    if (blocks.size() != blockInfo.size()) return;
     prepareLaneFold(state);
-    WaveMaskAnalyzer analyzer(state, true);
-    std::vector<WaveMaskAnalyzer::SelectionCandidate> selections;
-    for (std::size_t i = 0; i < blocks.size(); ++i) {
-        if (blocks[i] == nullptr) continue;
-        const auto& info = blockInfo[i];
-        if (info.terminator.kind != TerminatorKind::ConditionalBranch || info.terminator.loopHeader || !IsWaveMaskBranch(info.terminator.condition)) continue;
-        if (info.terminator.mergeBlock == InvalidControlFlowId || info.terminator.trueBlock == info.terminator.falseBlock) continue;
-        const IrBlock* merge = TargetBlock(state.program, info.terminator.mergeBlock);
-        const auto& succs = blocks[i]->Successors();
-        std::vector<const IrBlock*> starts(succs.begin(), succs.end());
-        auto inside = WaveMaskAnalyzer::collectRegion(starts, merge);
-        if (inside.empty()) continue;
-        const auto enterMask = analyzer.enterMaskForBranch(info, merge);
-        selections.push_back({blocks[i], &info, merge, std::move(inside), enterMask});
-    }
-    if (selections.empty()) return;
-    std::ranges::stable_sort(selections, [](const auto& a, const auto& b) { return a.inside.size() < b.inside.size(); });
-    const auto isPureSelectionBody = [&](const WaveMaskAnalyzer::SelectionCandidate& sel) {
-        for (const IrBlock* b : sel.inside) {
-            const auto found = analyzer.blockInfoMap.find(b);
-            if (found == analyzer.blockInfoMap.end()) return false;
-            const auto& term = found->second->terminator;
-            if ((term.kind != TerminatorKind::Branch && term.kind != TerminatorKind::ConditionalBranch) || !term.indirectTargets.empty()) return false;
-            for (const IrBlock* succ : b->Successors()) {
-                if (succ == nullptr || (succ != sel.merge && !sel.inside.contains(succ))) return false;
-            }
-            for (const IrValue* inst : b->Instructions()) {
-                if (SharedAccessOf(inst->Opcode()) != SharedAccess::None) return false;
-                if (isCrossLaneOrBarrierOpcode(state, inst, false, nullptr)) return false;
-            }
-        }
-        return true;
-    };
-    for (const auto& sel : selections) {
-        if (!isPureSelectionBody(sel)) continue;
-        bool nestedOk = true;
-        for (const IrBlock* b : sel.inside) {
-            const auto found = analyzer.blockInfoMap.find(b);
-            if (found == analyzer.blockInfoMap.end()) {
-                nestedOk = false;
-                break;
-            }
-            const auto& bInfo = *found->second;
-            if (IsWaveMaskBranch(bInfo.terminator.condition) && !state.independentSelectionBlocks.contains(bInfo.id)) {
-                nestedOk = false;
-                break;
-            }
-        }
-        if (!nestedOk) continue;
-        if (!analyzer.checkSelectionRegion(sel.inside, sel.merge, sel.enterMask)) continue;
-        state.independentSelectionBlocks.insert(sel.info->id);
-    }
-    for (auto it = selections.rbegin(); it != selections.rend(); ++it) {
-        const auto& sel = *it;
-        if (state.independentSelectionBlocks.contains(sel.info->id) || !sel.enterMask.valid()) continue;
-        if (!isPureSelectionBody(sel)) continue;
-        std::vector<std::uint32_t> impliedInner;
-        bool nestedOk = true;
-        for (const IrBlock* b : sel.inside) {
-            const auto found = analyzer.blockInfoMap.find(b);
-            if (found == analyzer.blockInfoMap.end()) {
-                nestedOk = false;
-                break;
-            }
-            const auto& bInfo = *found->second;
-            if (!IsWaveMaskBranch(bInfo.terminator.condition) || state.independentSelectionBlocks.contains(bInfo.id)) continue;
-            if (bInfo.terminator.loopHeader || bInfo.terminator.mergeBlock == InvalidControlFlowId) {
-                nestedOk = false;
-                break;
-            }
-            const IrBlock* innerMerge = TargetBlock(state.program, bInfo.terminator.mergeBlock);
-            const auto innerMask = analyzer.enterMaskForBranch(bInfo, innerMerge);
-            WaveMaskAnalyzer::BoolSet seen;
-            if (!innerMask.valid() || !analyzer.impliesBool(sel.enterMask, innerMask, seen, 0u)) {
-                nestedOk = false;
-                break;
-            }
-            impliedInner.push_back(bInfo.id);
-        }
-        if (!nestedOk) continue;
-        if (!analyzer.checkSelectionRegion(sel.inside, sel.merge, sel.enterMask)) continue;
-        state.independentSelectionBlocks.insert(sel.info->id);
-        for (const auto id : impliedInner) state.independentSelectionBlocks.insert(id);
-    }
+    for (const auto id : LaneRegions(state).Separable()) state.independentSelectionBlocks.insert(id);
 }
 
 bool EndedWavesMayStay(const IrProgram& program) {

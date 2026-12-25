@@ -354,6 +354,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.fastMath = target.fastMath;
     state.skipBdaWriteTracking = target.skipBdaWriteTracking;
     state.splitWaves = halfHost && target.spannedWaves && target.splitWaveGroups && !state.requirements.computeDerivatives ? SplitWaveCount(state, *workgroup) : 1u;
+    PlanWaveLdsBarriers(state);
     state.independentLane = halfHost && state.splitWaves <= 1u && CanUseIndependentLane(state);
     state.spannedWave = !state.independentLane && halfHost && target.spannedWaves && program.Resources().stage == IrShaderStage::Compute && !state.requirements.computeDerivatives && (std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u) == 64u || state.splitWaves > 1u);
     if (state.spannedWave) PlanIndependentSelectionBranches(state);

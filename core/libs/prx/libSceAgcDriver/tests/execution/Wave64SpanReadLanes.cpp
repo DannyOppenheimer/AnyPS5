@@ -215,6 +215,7 @@ void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool mixed) {
 
 int main() {
     try {
+        setenv("APS5_RECODE_NO_INDEPENDENT_LANE", "1", 1);
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const GuestBlock guest;

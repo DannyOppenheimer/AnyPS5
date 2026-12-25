@@ -55,6 +55,9 @@ std::optional<SpirvEmitterState::BdaAnchor> KnownBdaAnchor(SpirvEmitterState& st
 void EmitKnownBdaAnchors(SpirvEmitterState& state);
 bool KnownBdaBuffer(const SpirvEmitterState& state, const MemoryInfo& memory);
 bool StraightKnownBdaRead(const SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& memory, std::uint32_t bits);
+[[nodiscard]] bool FixedKnownReads(const SpirvEmitterState& state);
+std::optional<std::array<std::uint32_t, 4>> EmitFixedKnownRead(SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& memory, std::uint32_t used);
+
 struct KnownBdaTarget {
     std::uint32_t served = 0;
     std::uint32_t inside = 0;

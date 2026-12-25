@@ -275,6 +275,8 @@ struct SpirvEmitterState {
         std::uint32_t device = 0;
         std::uint32_t offset = 0;
         bool alwaysServed = false;
+        std::uint32_t wordDevice = 0;
+        std::uint32_t fixedBytes = 0;
     };
     std::vector<BdaAnchor> bdaAnchors;
     std::vector<BdaAnchor> knownAnchors;
@@ -298,6 +300,7 @@ struct SpirvEmitterState {
     // Execution scope of the barriers that keep one guest wave's LDS accesses in program order across
     // host invocations (see WaveLdsScope); 0 when none are emitted.
     std::uint32_t waveLdsScope = 0;
+    std::unordered_set<const IrValue*> waveLdsBarriers;
     bool insideLdsLock = false;
     // Debug aid (APS5_LOOP_GUARD=<exits>): after that many evaluated loop exits an invocation leaves its
     // loops, and the first loop that ran out is reported as a LoopLimit fault instead of hanging the GPU.

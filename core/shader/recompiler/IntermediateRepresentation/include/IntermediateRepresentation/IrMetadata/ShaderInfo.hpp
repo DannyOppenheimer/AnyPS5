@@ -12,11 +12,14 @@
 namespace ShaderRecompiler {
 
 struct KnownBuffer {
+    static constexpr std::uint32_t FixedReadLimitBytes = 4096;
+
     std::uint32_t source = 0;
     std::uint32_t pointerBytes = 0;
     bool written = false;
     std::uint32_t writeBegin = 0;
     std::uint32_t writeEnd = 0;
+    std::uint32_t fixedBytes = 0;
 
     [[nodiscard]] bool Pointer() const { return pointerBytes != 0u; }
     [[nodiscard]] bool WriteBounded() const { return writeEnd > writeBegin; }

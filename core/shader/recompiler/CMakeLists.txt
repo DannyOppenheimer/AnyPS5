@@ -156,6 +156,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvRuntimeBuffer.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvSpecialization.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvSpannedUniformity.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvLaneProof.cpp
 
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvMemory/SpirvBufferAccess.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvMemory/SpirvScratchPool.cpp
@@ -456,6 +457,21 @@ function(add_shader_recompiler target runtimeTarget)
         target_link_libraries(${target} PRIVATE SPIRV-Tools-opt SPIRV-Tools-static)
     endif()
     target_compile_definitions(${target} PUBLIC ANYPS5_ENABLE_SPIRV_TOOLS=$<BOOL:${ANYPS5_ENABLE_SPIRV_TOOLS}>)
+    if(BUILD_TESTING AND NOT TARGET lane_proof_tests)
+        add_test_executable(lane_proof_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/LaneProofTests.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvLaneProof.cpp")
+        target_include_directories(lane_proof_tests PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include")
+        set_target_properties(lane_proof_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(lane_proof_tests)
+        add_test(NAME lane_proof COMMAND lane_proof_tests)
+        set_tests_properties(lane_proof PROPERTIES TIMEOUT 20)
+        if(MINGW)
+            target_link_libraries(lane_proof_tests PRIVATE libc)
+            set_tests_properties(lane_proof PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
     if(BUILD_TESTING AND NOT TARGET spanned_uniformity_tests)
         add_test_executable(spanned_uniformity_tests
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpannedUniformityTests.cpp"

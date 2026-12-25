@@ -92,7 +92,13 @@ namespace ShaderRecompiler
             state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4u), result, low, high, ConstantU32(state, 0u), ConstantU32(state, 0u));
         }
 
-        void SpannedBallot(SpirvEmitterState& state, std::uint32_t result, std::uint32_t predicate) {
+        struct HalfBallots {
+            std::uint32_t parityVariable = 0;
+            std::uint32_t parity = 0;
+            std::uint32_t base = 0;
+        };
+
+        HalfBallots StoreHalfBallot(SpirvEmitterState& state, std::uint32_t predicate) {
             const auto lane = SpannedLane(state);
             const auto native = state.module.AllocateId();
             EmitHostSubgroupBallot(state, native, predicate);
@@ -104,12 +110,22 @@ namespace ShaderRecompiler
             const auto base = EmitBinaryU32(state, spv::OpShiftLeftLogical, EmitBinaryU32(state, spv::OpBitwiseAnd, parity, ConstantU32(state, 1u)), ConstantU32(state, 1u));
             const auto own = EmitAddU32(state, base, EmitBinaryU32(state, spv::OpShiftRightLogical, lane, ConstantU32(state, 5u)));
             state.module.AddFunction(spv::OpAtomicStore, SpannedBallotSlot(state, own), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsMaskNone), half);
-            SpannedBarrier(state);
+            return {parityVariable, parity, base};
+        }
+
+        std::pair<std::uint32_t, std::uint32_t> LoadHalfBallots(SpirvEmitterState& state, const HalfBallots& stored) {
             const auto low = state.module.AllocateId();
-            state.module.AddFunction(spv::OpLoad, TypeU32(state), low, SpannedBallotSlot(state, base));
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), low, SpannedBallotSlot(state, stored.base));
             const auto high = state.module.AllocateId();
-            state.module.AddFunction(spv::OpLoad, TypeU32(state), high, SpannedBallotSlot(state, EmitBinaryU32(state, spv::OpBitwiseOr, base, ConstantU32(state, 1u))));
-            state.module.AddFunction(spv::OpStore, parityVariable, EmitBinaryU32(state, spv::OpBitwiseXor, parity, ConstantU32(state, 1u)));
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), high, SpannedBallotSlot(state, EmitBinaryU32(state, spv::OpBitwiseOr, stored.base, ConstantU32(state, 1u))));
+            state.module.AddFunction(spv::OpStore, stored.parityVariable, EmitBinaryU32(state, spv::OpBitwiseXor, stored.parity, ConstantU32(state, 1u)));
+            return {low, high};
+        }
+
+        void SpannedBallot(SpirvEmitterState& state, std::uint32_t result, std::uint32_t predicate) {
+            const auto stored = StoreHalfBallot(state, predicate);
+            SpannedBarrier(state);
+            const auto [low, high] = LoadHalfBallots(state, stored);
             state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4u), result, low, high, ConstantU32(state, 0u), ConstantU32(state, 0u));
         }
 
@@ -140,6 +156,29 @@ namespace ShaderRecompiler
             else state.module.AddFunction(spv::OpCopyObject, type, result, read);
         }
 
+    }
+
+    std::optional<std::uint32_t> EmitSpannedFirstLane(SpirvEmitterState& state, std::uint32_t value, std::uint32_t active) {
+        if (!state.spannedWave || state.spannedAnySubgroup) return std::nullopt;
+        const auto parityVariable = SpannedExchangeParity(state);
+        const auto parity = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, TypeU32(state), parity, parityVariable);
+        const auto base = EmitBinaryU32(state, spv::OpShiftLeftLogical, EmitBinaryU32(state, spv::OpBitwiseAnd, parity, ConstantU32(state, 1u)), ConstantU32(state, 6u));
+        state.module.AddFunction(spv::OpStore, SpannedSlot(state, EmitAddU32(state, base, SpannedLane(state))), value);
+        const auto stored = StoreHalfBallot(state, active);
+        SpannedBarrier(state);
+        const auto [low, high] = LoadHalfBallots(state, stored);
+        const auto firstOf = [&](std::uint32_t half) {
+            const auto first = state.module.AllocateId();
+            state.module.AddFunction(spv::OpExtInst, TypeU32(state), first, GlslStd450(state), GLSLstd450FindILsb, half);
+            return first;
+        };
+        const auto zero = ConstantU32(state, 0u);
+        const auto upper = Select(state, TypeU32(state), Binary(state, spv::OpINotEqual, TypeBool(state), high, zero), EmitAddU32(state, firstOf(high), ConstantU32(state, 32u)), zero);
+        const auto lane = Select(state, TypeU32(state), Binary(state, spv::OpINotEqual, TypeBool(state), low, zero), firstOf(low), upper);
+        const auto read = SpannedLoad(state, EmitAddU32(state, base, lane));
+        state.module.AddFunction(spv::OpStore, parityVariable, EmitBinaryU32(state, spv::OpBitwiseXor, parity, ConstantU32(state, 1u)));
+        return read;
     }
 
     bool HostSubgroupSingleLane(const SpirvEmitterState& state) {

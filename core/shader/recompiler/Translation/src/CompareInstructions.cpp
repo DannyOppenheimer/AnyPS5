@@ -127,9 +127,14 @@ void TranslationContext::emitFloatCompare(const RdnaInstruction& inst, IrOpcode 
             emitCompareConstant(inst, true, false, cmpx);
             return;
         }
-        if ((f32DenormalFlush & 1u) != 0u && lhsConstant.has_value() != rhsConstant.has_value()) {
+        const bool hostCompare = fastMath && (!floatMode.has_value() || ((floatMode->floatMode >> 4u) & 3u) == 0u);
+        if ((hostCompare || (f32DenormalFlush & 1u) != 0u) && lhsConstant.has_value() != rhsConstant.has_value()) {
             const IrOpcode oriented = lhsConstant.has_value() ? mirroredFloatCompare(opcode) : opcode;
             emitCompareResult(inst, floatCompareWithConstant(oriented, IrU32(lhsConstant.has_value() ? *rhsBits : *lhsBits), lhsConstant.has_value() ? *lhsConstant : *rhsConstant), false, cmpx);
+            return;
+        }
+        if (hostCompare) {
+            emitCompareResult(inst, IrU1(ir.Emit(opcode, IrType::U1, {&ir.BitCastF32(*lhsBits), &ir.BitCastF32(*rhsBits)})), false, cmpx);
             return;
         }
         if ((f32DenormalFlush & 1u) == 0u) {

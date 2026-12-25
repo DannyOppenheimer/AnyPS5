@@ -8,6 +8,7 @@
 
 namespace ShaderRecompiler {
 
+void PlanWaveLdsBarriers(SpirvEmitterState& state);
 [[nodiscard]] bool CanUseIndependentLane(SpirvEmitterState& state);
 void PlanIndependentSelectionBranches(SpirvEmitterState& state);
 void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& functionState, const IrProgram& program);

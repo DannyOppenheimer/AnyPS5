@@ -777,6 +777,41 @@ bool StraightKnownBdaRead(const SpirvEmitterState& state, const IrValue& inst, c
     return bits == 32u && KnownBdaBuffer(state, memory) && memory.knownBuffer < known.size() && !known[memory.knownBuffer].written && !BdaCoherent(state, inst);
 }
 
+bool FixedKnownReads(const SpirvEmitterState& state) {
+    static const bool off = std::getenv("APS5_NO_FIXED_KNOWN_READS") != nullptr;
+    return !off && state.vectorLoads && state.program.Metadata().directResources;
+}
+
+std::optional<std::array<std::uint32_t, 4>> EmitFixedKnownRead(SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& memory, std::uint32_t used) {
+    if (used == 0u || used > 15u || !StraightKnownBdaRead(state, inst, memory, 32u)) return std::nullopt;
+    if (memory.kind != ResourceKind::ScalarAddress && memory.kind != ResourceKind::ScalarBuffer) return std::nullopt;
+    const IrValue* argument = inst.ArgumentCount() > 1u ? inst.Argument(1)->Resolve() : nullptr;
+    if (argument == nullptr || !argument->HasImmediate() || argument->Type() != IrType::U32) return std::nullopt;
+    const auto anchor = KnownBdaAnchor(state, memory);
+    if (!anchor || anchor->fixedBytes == 0u) return std::nullopt;
+    const auto displacement = memory.kind == ResourceKind::ScalarAddress ? static_cast<std::int64_t>(static_cast<std::int32_t>(memory.offset)) : static_cast<std::int64_t>(memory.offset);
+    const auto begin = static_cast<std::int64_t>(argument->ImmediateU32()) + displacement;
+    const auto first = static_cast<std::uint32_t>(std::countr_zero(used));
+    const auto last = 31u - static_cast<std::uint32_t>(std::countl_zero(used));
+    if (begin < 0 || (begin & 3) != 0 || begin + (last + 1u) * 4u > anchor->fixedBytes) return std::nullopt;
+    const auto address = Binary(state, spv::OpIAdd, TypeScalarU64(state), anchor->wordDevice, BdaConstant(state, static_cast<std::uint64_t>(begin) + first * 4u));
+    std::array<std::uint32_t, 4> values{};
+    values.fill(ConstantU32(state, 0u));
+    if (first == last) {
+        const auto pointer = state.module.AllocateId();
+        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, address);
+        values[first] = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, TypeU32(state), values[first], pointer, BdaAccessMask(false), 4u);
+        state.stableLoads.push_back(values[first]);
+        return values;
+    }
+    const auto loaded = LoadBdaVector(state, *anchor, address, last - first + 1u);
+    for (std::uint32_t dword = first; dword <= last; ++dword) {
+        if ((used & (1u << dword)) != 0u) values[dword] = ExtractU32(state, loaded, dword - first);
+    }
+    return values;
+}
+
 namespace {
 
 bool knownAnchorsPerRead() {
@@ -797,6 +832,10 @@ SpirvEmitterState::BdaAnchor emitKnownAnchor(SpirvEmitterState& state, std::uint
     anchor.offset = BdaConstant(state, 0u);
     const auto& known = state.program.Info().knownBuffers;
     anchor.alwaysServed = knownBuffer < known.size() && !known[knownBuffer].written;
+    if (anchor.alwaysServed && FixedKnownReads(state) && known[knownBuffer].fixedBytes != 0u) {
+        anchor.fixedBytes = known[knownBuffer].fixedBytes;
+        anchor.wordDevice = Binary(state, spv::OpBitwiseAnd, u64, anchor.device, BdaConstant(state, ~std::uint64_t{3u}));
+    }
     return anchor;
 }
 

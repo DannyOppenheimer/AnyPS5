@@ -21,6 +21,7 @@ enum class Kind : std::uint32_t {
     KnownWriteRefused,
     KnownNull,
     KnownPrefix,
+    KnownTail,
     StorageRecordMissing,
     PageFault,
     UpstreamSampled,

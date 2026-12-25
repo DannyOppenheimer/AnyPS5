@@ -214,6 +214,7 @@ std::uint32_t GuestAddressLow(SpirvValueEmitContext& ctx, const IrValue& inst, c
 }
 
 std::array<std::uint32_t, 4> ReadBdaDwords(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t dwords, std::uint32_t used) {
+    if (const auto fixed = EmitFixedKnownRead(ctx.state, inst, mem, used != 0u ? used : UsedBdaDwords(inst, dwords))) return *fixed;
     const auto lookup = [&] { return EmitBdaDwordReads(ctx, inst, GuestAddressBase(ctx, inst, mem), mem.offset, dwords, false, used); };
     if (const auto known = KnownBdaAnchor(ctx.state, mem)) return EmitKnownOrLookup(ctx.state, inst, *known, GuestAddressLow(ctx, inst, mem), static_cast<std::int32_t>(mem.offset), 32u, dwords, used, lookup);
     const auto* anchor = FindBdaAnchor(ctx.state, inst);
@@ -222,6 +223,9 @@ std::array<std::uint32_t, 4> ReadBdaDwords(SpirvValueEmitContext& ctx, const IrV
 }
 
 std::uint32_t ReadBda(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t bits) {
+    if (bits == 32u) {
+        if (const auto fixed = EmitFixedKnownRead(ctx.state, inst, mem, 1u)) return (*fixed)[0];
+    }
     const auto lookup = [&] { return std::array<std::uint32_t, 4>{EmitBdaRead(ctx, inst, GuestAddress(ctx, inst, mem), bits)}; };
     auto immediate = mem.offset;
     if (mem.kind == ResourceKind::ScalarAddress) immediate &= ~3u;
@@ -1785,9 +1789,24 @@ void EmitReadConstBuffer(SpirvValueEmitContext& ctx, const IrValue& inst) {
         if (!members.empty() && alike) {
             std::array<const IrValue*, 4> loads{&inst, nullptr, nullptr, nullptr};
             for (const auto& member : members) loads[member.second] = member.first;
+            std::uint32_t used = 0u;
+            for (std::uint32_t dword = 0; dword < loads.size(); ++dword) used |= loads[dword] != nullptr ? 1u << dword : 0u;
+            if (const auto fixed = EmitFixedKnownRead(state, inst, mem, used)) {
+                const auto vector = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4u), vector, (*fixed)[0], (*fixed)[1], (*fixed)[2], (*fixed)[3]);
+                for (const auto& member : members) state.bdaGroupedLoads[member.first] = {vector, member.second};
+                ctx.Define(inst, (*fixed)[0]);
+                return;
+            }
             const auto all = EmitRuntimeScalarBufferLoads(ctx, loads);
             for (const auto& member : members) state.bdaGroupedLoads[member.first] = {all, member.second};
             ctx.Define(inst, extract(all, 0u));
+            return;
+        }
+    }
+    if (mem.gpuDescriptor) {
+        if (const auto fixed = EmitFixedKnownRead(state, inst, mem, 1u)) {
+            ctx.Define(inst, (*fixed)[0]);
             return;
         }
     }

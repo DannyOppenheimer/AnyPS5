@@ -3,6 +3,7 @@
 
 #include "SpirvBackend/SpirvEmitterState.hpp"
 #include <cstdint>
+#include <optional>
 
 namespace ShaderRecompiler {
 
@@ -12,6 +13,7 @@ void EmitHostSubgroupBallot(SpirvEmitterState& state, std::uint32_t result, std:
 void EmitSubgroupBallotFindLsb(SpirvEmitterState& state, std::uint32_t result, std::uint32_t ballot);
 void EmitSubgroupShuffle(SpirvEmitterState& state, std::uint32_t type, std::uint32_t result, std::uint32_t value, std::uint32_t lane);
 bool WaveSumUsable(const SpirvEmitterState& state);
+std::optional<std::uint32_t> EmitSpannedFirstLane(SpirvEmitterState& state, std::uint32_t value, std::uint32_t active);
 bool EmitWaveSum(SpirvEmitterState& state, std::uint32_t result, std::uint32_t value);
 void EmitSubgroupShuffleInHalf(SpirvEmitterState& state, std::uint32_t type, std::uint32_t result, std::uint32_t value, std::uint32_t lane);
 void EmitSubgroupElect(SpirvEmitterState& state, std::uint32_t result);

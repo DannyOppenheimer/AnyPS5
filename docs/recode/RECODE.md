@@ -409,6 +409,28 @@ Optimisations have broken these before, so:
   only while its device is attached. `APS5_RECODE_TABLE_TAKEOVER=0` and `APS5_RECODE_TABLE_UPLOAD_AT_RECORD=1`
   turn these off. Tests: `testWaitersHearOfNewAndSeededRecords`, `testUploadsSurviveADetachWhileWriting`.
 
+- **I21. Shaders read the first bytes of a known buffer without a range check, so the driver has to back
+  them.** The recompiler gives every known buffer a `fixedBytes` (at most
+  `KnownBuffer::FixedReadLimitBytes`, 4 KB): the end of the reads at fixed positions, which carry no check.
+  Whoever fills in a known buffer's address for a draw or dispatch must keep bytes `[0, fixedBytes)`
+  readable and zero past the buffer's end (`KnownReads`). A buffer shorter than that gets a copy with zeros
+  behind it, a mapping of the full length when the GPU owns it, or the zero block; a buffer the shader
+  writes never has fixed reads. A path that hands out a raw address without this check reads a neighbour's
+  bytes or loses the device. `APS5_NO_FIXED_KNOWN_READS` turns the unchecked reads off. The totals line
+  counts short buffers, and `known-tail` notes the ones served without a copy. Tests:
+  `agc_unified_known_reads`.
+
+- **I22. A wave64 shader drops a lane exchange only on a proof, and an exchange never sits in a branch that
+  lanes take differently.** On 32-lane hosts one group runs as two subgroups that meet at barriers. A
+  barrier inside a branch only some lanes take hangs the GPU, so `SpannedBarrierInDivergentFlow` rejects
+  such a module and the shader falls back to two lanes per invocation; that count has to stay 0 in a replay
+  of the saved shaders. A region runs lane by lane (`LaneRegions`) only when `LaneProof` shows that a lane
+  whose own mask bit is clear has no effect inside and ends with the same values, and a question it cannot
+  answer counts as no. Workgroup-memory barriers follow the plan in `PlanWaveLdsBarriers`, where an
+  access takes a barrier when any path into it leaves an earlier access unordered. `APS5_RECODE_NO_INDEPENDENT_LANE` and
+  `APS5_NO_WAVE_LDS_FLOW` turn these off. Tests: `lane_proof`, `agc_driver_read_first_lane`,
+  `agc_driver_spanned_ballot_sequence`, `agc_driver_lds_mask_waterfall`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
