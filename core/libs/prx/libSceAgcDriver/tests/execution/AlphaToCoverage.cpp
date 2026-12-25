@@ -207,7 +207,12 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::size_t
     cx[0x3b8] = TiledAttrib3;
     cx[0x390] = static_cast<std::uint32_t>(address >> 40u);
     const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
-    Require(color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.elementBytes == 8 && color.samples == samples && color.bytes * samples == bytes, "the 16_16_16_16 float target did not decode as a 256x128 RGBA16F surface");
+#if ANYPS5_UNIFIED
+    const auto decodedBytes = color.bytes;
+#else
+    const auto decodedBytes = color.bytes * samples;
+#endif
+    Require(color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.elementBytes == 8 && color.samples == samples && decodedBytes == bytes, "the 16_16_16_16 float target did not decode as a 256x128 RGBA16F surface");
     return color;
 }
 
