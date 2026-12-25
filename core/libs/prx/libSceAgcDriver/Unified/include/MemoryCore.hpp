@@ -282,7 +282,7 @@ public:
     std::vector<DirtyRange> ConsumeDirty(DeferredConsumeWork* deferred = nullptr, const ConsumeHooks& hooks = {});
     static std::string ConsumeReport();
     std::vector<DirtyRange> ConsumeDirtyQuick();
-    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr, std::uint64_t busyFloor = 0u);
+    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr, std::uint64_t busyFloor = 0u, const ConsumeHooks& hooks = {});
     void FinishConsume(const DeferredConsumeWork& deferred);
     void BumpConsumeEpoch() {
         consumeEpoch.fetch_add(1, std::memory_order_release);

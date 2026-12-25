@@ -21,6 +21,7 @@ public:
     void AnnounceEverything();
     void AnnouncePages(std::span<const std::uint64_t> pages);
     void Announce(std::span<const DirtyRange> ranges);
+    void AnnounceSpans(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans);
 
 private:
     std::uint32_t slot;

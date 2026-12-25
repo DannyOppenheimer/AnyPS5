@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordTape.hpp"
@@ -954,6 +955,7 @@ public:
                     parkedMissed = waited.kind == OpKind::Wait && Labels::Table().IssuedAfter(waited.address, static_cast<std::size_t>(waited.size), 0u, [&](std::uint64_t value) { return Pm4::WaitCompares(waited.function, waited.value, waited.mask, value); }).has_value();
                 }
                 parked = std::move(item);
+                if (!parkedForPipeline) QueueFor(queue).HoldAhead(true);
                 if (parkedForPipeline) {
                     setPipelineHostStall(true);
                     setPipelineClockPause(true);
@@ -1046,6 +1048,7 @@ public:
             if (!renderingReady(*parked)) {
                 if (renderingStopped) {
                     parked.reset();
+                    QueueFor(queue).HoldAhead(false);
                     return true;
                 }
                 if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
@@ -1071,6 +1074,7 @@ public:
         auto item = std::move(*parked);
         parked.reset();
         if (item.operation.kind == OpKind::RenderingWait) MemoryCore::Get().BumpConsumeEpoch();
+        QueueFor(queue).HoldAhead(false);
         stage("finishing an operation");
         finish(item);
         CommandEncoder::Flush();
@@ -1583,7 +1587,7 @@ private:
         stage("building a draw pipeline");
         static const bool buildsInline = std::getenv("APS5_RECODE_DRAW_PIPELINES_INLINE") != nullptr;
         if (parkable && !buildsInline) {
-            if (Record::RecordDrawPipelinePending(device.graphicsContextRef(), *item.resolved, true)) {
+            if (item.resolved->aheadPipeline.Get() == nullptr && Record::RecordDrawPipelinePending(device.graphicsContextRef(), *item.resolved, true)) {
                 parkNext = true;
                 parkedForPipeline = true;
                 setPipelineHostStall(true);
@@ -2618,6 +2622,7 @@ void runSharedThread() {
             std::fprintf(stderr, "[recode-record-thread] stalls with every queue parked that released a held flip: %llu\n", static_cast<unsigned long long>(shared.stallReleases.load()));
             std::fprintf(stderr, "[recode-record-thread] queues %zu, operations %llu, parks %llu, resumes %llu, token yields %llu, idle sleeps %llu, holds for earlier work %llu (%llu given up)\n", held.size(), static_cast<unsigned long long>(shared.operations.load()), static_cast<unsigned long long>(shared.parks.load()), static_cast<unsigned long long>(shared.resumes.load()), static_cast<unsigned long long>(shared.yields.load()), static_cast<unsigned long long>(shared.idles.load()), static_cast<unsigned long long>(earlier.Holding()), static_cast<unsigned long long>(earlier.GivenUp()));
             if (blocks) std::fprintf(stderr, "%s\n%s\n", Waits::CensusLine().c_str(), ConsumePublishes::CensusLine().c_str());
+            if (RecordAhead::Enabled()) std::fprintf(stderr, "%s\n", RecordAhead::CensusLine().c_str());
         }
         if (auto* hook = parkedStallHook.load(std::memory_order_acquire); hook != nullptr) {
             if (ran || !allParked || anyAwaitsOwn || chosen != nullptr) {
@@ -2668,6 +2673,11 @@ void ensureShared(std::uint32_t queue) {
     if (shared.started) return;
     shared.started = true;
     std::thread([] { runRecordWorker(runSharedThread); }).detach();
+    if (!RecordAhead::Enabled()) return;
+    std::thread([] {
+        AgcDriver::DriverDetail::NameDriverThread("rc ahead");
+        RecordAhead::Run(&Record::PrepareAhead);
+    }).detach();
 }
 
 }

@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include <array>
 #include <cstdint>
@@ -90,6 +91,7 @@ void EndDispatchPipelineWait();
 bool RecordDispatch(const Graphics::Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason);
 void PrebuildDraw(const Graphics::Context& context, const Resolve::ResolvedDraw& draw);
 bool RecordDrawPipelinePending(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, bool prioritize = false);
+[[nodiscard]] RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission);
 void PrebuildDispatch(const Graphics::Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch);
 void RefuseUnrecorded(std::string_view work, std::uint64_t codeAddress, std::string_view reason);
 void NoteExistingDraw(std::uint64_t firstCode, std::uint64_t lastCode, const Pm4::DrawParameters& parameters);

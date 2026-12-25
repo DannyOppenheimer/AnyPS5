@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include <algorithm>
@@ -101,6 +102,16 @@ void RecordQueue::noteTakenLocked(const Item& item) {
     syncExpectedLocked();
 }
 
+void RecordQueue::feedAheadLocked(const Item& item) {
+    const auto kind = item.operation.kind;
+    if (kind == OpKind::Wait || kind == OpKind::RenderingWait) ahead->Push({nullptr, counts.pushed, item.operation.submission, true});
+    else if (item.resolved != nullptr && !item.ReplacesDraw() && (IsDraw(kind) || IsDispatch(kind))) ahead->Push({item.resolved, counts.pushed, item.operation.submission, false});
+}
+
+void RecordQueue::HoldAhead(bool hold) {
+    if (ahead != nullptr) ahead->Hold(hold);
+}
+
 void RecordQueue::Expect(std::uint64_t submission) {
     std::lock_guard lock(mutex);
     expected.push_back(submission);
@@ -117,6 +128,7 @@ void RecordQueue::Push(Item item) {
     bool notify = false;
     {
         std::lock_guard lock(mutex);
+        if (ahead != nullptr) feedAheadLocked(item);
         items.push_back(std::move(item));
         counts.pushed++;
         counts.deepest = std::max(counts.deepest, items.size());
@@ -135,6 +147,7 @@ std::optional<Item> RecordQueue::TryPop() {
     items.pop_front();
     noteTakenLocked(item);
     counts.popped++;
+    if (ahead != nullptr) ahead->NotePopped(counts.popped);
     syncFrontLocked();
     return item;
 }
@@ -196,6 +209,7 @@ std::optional<Item> RecordQueue::Pop(std::chrono::milliseconds wait) {
     items.pop_front();
     noteTakenLocked(item);
     counts.popped++;
+    if (ahead != nullptr) ahead->NotePopped(counts.popped);
     syncFrontLocked();
     return item;
 }
@@ -250,6 +264,7 @@ RecordQueue& QueueFor(std::uint32_t queue) {
     if (held == nullptr) {
         held = std::make_unique<Entry>();
         held->id = queue;
+        held->items.FeedAhead(RecordAhead::Attach());
         for (std::size_t step = 0; step < KnownQueues; ++step) {
             auto& slot = known[(first + step) % KnownQueues];
             if (slot.load(std::memory_order_relaxed) != nullptr) continue;

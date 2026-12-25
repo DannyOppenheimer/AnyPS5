@@ -2968,6 +2968,98 @@ bool excludedStages(const Resolve::ResolvedDraw& draw, std::string& reason) {
     return true;
 }
 
+struct DrawPipelineFastEntry {
+    VkDevice device = VK_NULL_HANDLE;
+    VkDescriptorSetLayout heap = VK_NULL_HANDLE;
+    const Graphics::State* stateRaw = nullptr;
+    std::weak_ptr<const Graphics::State> state;
+    std::uint32_t stageCount = 0;
+    bool split = false;
+    std::array<const ShaderRecompiler::RecompileResult*, 4> resultRaws{};
+    std::array<std::weak_ptr<const ShaderRecompiler::RecompileResult>, 4> results{};
+    std::array<std::uint32_t, 4> stages{};
+    std::array<std::uint32_t, 4> pushOffsets{};
+    std::uint64_t vertexHash = 0;
+    Graphics::VertexInputLayout vertexInput;
+    std::vector<std::uint32_t> key0;
+    std::vector<std::uint32_t> key1;
+    VkDescriptorSetLayout mainLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout fragmentLayout = VK_NULL_HANDLE;
+    std::uint64_t pipelineHash = 0;
+    std::weak_ptr<Graphics::Pipeline> pipeline;
+};
+
+bool sameVertexInput(const Graphics::VertexInputLayout& left, const Graphics::VertexInputLayout& right) {
+    const auto sameBinding = [](const VkVertexInputBindingDescription& a, const VkVertexInputBindingDescription& b) { return a.binding == b.binding && a.stride == b.stride && a.inputRate == b.inputRate; };
+    const auto sameAttribute = [](const VkVertexInputAttributeDescription& a, const VkVertexInputAttributeDescription& b) { return a.location == b.location && a.binding == b.binding && a.format == b.format && a.offset == b.offset; };
+    return std::ranges::equal(left.bindings, right.bindings, sameBinding) && std::ranges::equal(left.attributes, right.attributes, sameAttribute) && left.zeroLayoutLocations == right.zeroLayoutLocations;
+}
+
+class DrawPipelineFastCache {
+public:
+    struct Place {
+        std::size_t slot = 0;
+        std::uint64_t vertexHash = 0;
+    };
+
+    static Place PlaceOf(const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, const Graphics::VertexInputLayout& vertexInput, VkDescriptorSetLayout heap) {
+        std::uint64_t h = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(draw.state.get())) ^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap)) << 7u);
+        for (const auto& st : stages) {
+            h = (h ^ static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(st.program.result.get())) ^ (static_cast<std::uint64_t>(st.program.pushOffset) << 3u) ^ static_cast<std::uint64_t>(st.program.stage)) * 0x100000001b3ull;
+        }
+        Place place;
+        place.vertexHash = static_cast<std::uint64_t>(vertexInput.bindings.size()) ^ (static_cast<std::uint64_t>(vertexInput.attributes.size()) << 16u);
+        for (const auto& b : vertexInput.bindings) place.vertexHash = (place.vertexHash ^ b.binding ^ (static_cast<std::uint64_t>(b.stride) << 8u) ^ (static_cast<std::uint64_t>(b.inputRate) << 32u)) * 0x100000001b3ull;
+        for (const auto& a : vertexInput.attributes) place.vertexHash = (place.vertexHash ^ a.location ^ (static_cast<std::uint64_t>(a.binding) << 8u) ^ (static_cast<std::uint64_t>(a.format) << 16u) ^ (static_cast<std::uint64_t>(a.offset) << 32u)) * 0x100000001b3ull;
+        h ^= place.vertexHash;
+        for (const auto word : draw.layout.keys[0]) h = (h ^ word) * 0x100000001b3ull;
+        for (const auto word : draw.layout.keys[1]) h = (h ^ word) * 0x100000001b3ull;
+        if (draw.layout.split) h ^= 0x9e3779b97f4a7c15ull;
+        place.slot = static_cast<std::size_t>(h ^ (h >> 17u)) & (Entries - 1u);
+        return place;
+    }
+
+    [[nodiscard]] const DrawPipelineFastEntry* Find(const Place& place, const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, const Graphics::VertexInputLayout& vertexInput, VkDescriptorSetLayout heap) const {
+        const auto& entry = entries[place.slot];
+        if (entry.device != context.device || entry.heap != heap || entry.stateRaw != draw.state.get() || entry.stageCount != stages.size() || entry.split != draw.layout.split || entry.vertexHash != place.vertexHash) return nullptr;
+        if (entry.key0 != draw.layout.keys[0] || entry.key1 != draw.layout.keys[1] || entry.state.expired() || entry.state.owner_before(draw.state) || draw.state.owner_before(entry.state) || !sameVertexInput(entry.vertexInput, vertexInput)) return nullptr;
+        for (std::size_t i = 0; i < stages.size(); ++i) {
+            const auto& st = stages[i].program;
+            if (entry.resultRaws[i] != st.result.get() || entry.stages[i] != static_cast<std::uint32_t>(st.stage) || entry.pushOffsets[i] != st.pushOffset || entry.results[i].expired() || entry.results[i].owner_before(st.result) || st.result.owner_before(entry.results[i])) return nullptr;
+        }
+        return &entry;
+    }
+
+    void Store(const Place& place, const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, const Graphics::VertexInputLayout& vertexInput, const Graphics::PipelineSetLayouts& sets, std::uint64_t hash, const std::shared_ptr<Graphics::Pipeline>& pipeline) {
+        auto& entry = entries[place.slot];
+        entry.device = context.device;
+        entry.heap = sets.heap;
+        entry.stateRaw = draw.state.get();
+        entry.state = draw.state;
+        entry.stageCount = static_cast<std::uint32_t>(stages.size());
+        entry.split = draw.layout.split;
+        entry.vertexHash = place.vertexHash;
+        entry.vertexInput = vertexInput;
+        entry.key0 = draw.layout.keys[0];
+        entry.key1 = draw.layout.keys[1];
+        entry.mainLayout = sets.main;
+        entry.fragmentLayout = sets.fragment;
+        entry.pipelineHash = hash;
+        entry.pipeline = pipeline;
+        for (std::size_t i = 0; i < stages.size(); ++i) {
+            const auto& st = stages[i].program;
+            entry.resultRaws[i] = st.result.get();
+            entry.results[i] = st.result;
+            entry.stages[i] = static_cast<std::uint32_t>(st.stage);
+            entry.pushOffsets[i] = st.pushOffset;
+        }
+    }
+
+private:
+    static constexpr std::size_t Entries = 2048u;
+    std::array<DrawPipelineFastEntry, Entries> entries{};
+};
+
 class DrawRecorder {
 public:
 #ifdef AGC_LOOP_GUARD_TEST
@@ -3182,6 +3274,82 @@ public:
             const auto [address, bytes] = Resolve::KnownBufferSpan(infos[index], values[index]);
             visit(address, bytes, infos[index].written);
         }
+    }
+
+    static void collectLargeReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::span<const Resolve::ResolvedStage> stages, std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) {
+        out.clear();
+        if (!decodeReads.empty()) out.insert(out.end(), decodeReads.begin(), decodeReads.end());
+        for (const auto& stage : stages) {
+            forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool written) {
+                if (written || address == 0u || bytes <= KnownCopyLimitBytes) return;
+                out.emplace_back(address, bytes);
+            });
+        }
+    }
+
+    static std::size_t ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission) {
+        struct Scratch {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> dirty;
+            std::uint64_t quiet = 0;
+            std::uint64_t locked = 0;
+        };
+        static FastTls<Scratch> scratchTls;
+        auto& scratch = scratchTls.Get();
+        const bool readsPageTable = std::ranges::any_of(work.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
+        collectLargeReads(readsPageTable ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(work.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, work.stages, scratch.reads);
+        if (scratch.reads.empty()) return 0;
+        std::sort(scratch.reads.begin(), scratch.reads.end());
+        scratch.reads.erase(std::unique(scratch.reads.begin(), scratch.reads.end()), scratch.reads.end());
+        const MemoryCore::RecordingSubmission recording(submission);
+        auto& core = MemoryCore::Get();
+        const auto floor = core.BusyCheckFloor();
+        core.Pages().DirtyRangesIn(scratch.reads, true, scratch.dirty, scratch.quiet, scratch.locked, floor, nullptr);
+        if (scratch.dirty.empty()) return 0;
+        return RouteMemory::ConsumeIn(scratch.dirty, true, nullptr, floor);
+    }
+
+    bool FindPipelineAhead(const Context& context, const Resolve::ResolvedDraw& draw) {
+        std::lock_guard aheadLock(aheadMutex);
+        if (attachedDevice.load(std::memory_order_acquire) != context.device) return false;
+        const auto* heap = Resolve::HeapDevice();
+        if (heap == nullptr || draw.state == nullptr || draw.stages.empty() || draw.stages.size() > 4u || DrawPipelinePending(context, draw)) return false;
+        const auto& attributes = draw.stages.front().program.vertexAttributes;
+        Graphics::VertexInputLayout vertexInput;
+        if (!attributes.empty()) {
+            vertexInput = Graphics::BuildVertexInputLayout(context, attributes);
+            for (std::size_t index = 0; index < attributes.size(); ++index) {
+                if (vertexInput.attributes[index].format != Graphics::DecodeVertexFormat(attributes[index]).format) return false;
+            }
+        }
+        static FastTls<DrawPipelineFastCache> cacheTls;
+        auto& cache = cacheTls.Get();
+        const auto publish = [&](VkDescriptorSetLayout main, VkDescriptorSetLayout fragment, std::uint64_t hash, const std::shared_ptr<Graphics::Pipeline>& pipeline) {
+            auto made = std::make_unique<RecordAhead::FoundPipeline>();
+            *made = {handleBits(context.device), handleBits(heap->Layout()), handleBits(main), handleBits(fragment), hash, pipeline};
+            draw.aheadPipeline.Publish(std::move(made));
+            return true;
+        };
+        const auto place = DrawPipelineFastCache::PlaceOf(draw, draw.stages, vertexInput, heap->Layout());
+        if (const auto* found = cache.Find(place, context, draw, draw.stages, vertexInput, heap->Layout()); found != nullptr) {
+            if (const auto kept = found->pipeline.lock(); kept != nullptr) return publish(found->mainLayout, found->fragmentLayout, found->pipelineHash, kept);
+        }
+        Graphics::PipelineSetLayouts sets;
+        sets.split = draw.layout.split;
+        sets.heap = heap->Layout();
+        sets.main = setLayout(context, draw, 0);
+        if (sets.split) sets.fragment = setLayout(context, draw, 1);
+        const auto mainKey = layoutKeyFor(draw, 0);
+        const auto fragmentKey = layoutKeyFor(draw, 1);
+        sets.mainKey = mainKey;
+        sets.fragmentKey = fragmentKey;
+        std::vector<Graphics::CompiledShader> shaders;
+        for (const auto& stage : draw.stages) shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
+        std::uint64_t hash = 0;
+        const auto pipeline = Graphics::CachedPipeline(context, *draw.state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL, nullptr, &hash);
+        if (pipeline == nullptr || hash == 0u) return false;
+        cache.Store(place, context, draw, draw.stages, vertexInput, sets, hash, pipeline);
+        return publish(sets.main, sets.fragment, hash, pipeline);
     }
 
     static bool layoutUsesGds(const Bindings::Layout& layout) {
@@ -4291,6 +4459,7 @@ public:
 
     void Detach(const Context& context) {
         const VkDevice replaced = context.device;
+        std::lock_guard aheadLock(aheadMutex);
         listReplayStops.store(true, std::memory_order_release);
         while (listReplaying.load(std::memory_order_acquire)) std::this_thread::yield();
         listReplayStops.store(false, std::memory_order_release);
@@ -6315,12 +6484,6 @@ private:
         RecordPlans::Note(RecordPlans::Count::PrologueSpans, batch.spans.size());
         RecordPlans::Note(RecordPlans::Count::PrologueBytes, batch.bytes);
         StageCosts::Note(StageCosts::Stage::RunPrologue, elapsed(started), 1u);
-    }
-
-    static bool sameVertexInput(const Graphics::VertexInputLayout& left, const Graphics::VertexInputLayout& right) {
-        const auto sameBinding = [](const VkVertexInputBindingDescription& a, const VkVertexInputBindingDescription& b) { return a.binding == b.binding && a.stride == b.stride && a.inputRate == b.inputRate; };
-        const auto sameAttribute = [](const VkVertexInputAttributeDescription& a, const VkVertexInputAttributeDescription& b) { return a.location == b.location && a.binding == b.binding && a.format == b.format && a.offset == b.offset; };
-        return std::ranges::equal(left.bindings, right.bindings, sameBinding) && std::ranges::equal(left.attributes, right.attributes, sameAttribute) && left.zeroLayoutLocations == right.zeroLayoutLocations;
     }
 
     static std::uint64_t vertexInputHash(const Graphics::VertexInputLayout& input) {
@@ -12420,35 +12583,26 @@ private:
         std::vector<std::uint32_t> mainKey;
         std::vector<std::uint32_t> fragmentKey;
         std::uint64_t storeHash = 0;
-        DrawPipelineFastEntry* fastPipeSlot = nullptr;
-        std::uint64_t fastPipeVHash = 0;
-        if (pipeline == nullptr && draw.state != nullptr && !stages.empty() && stages.size() <= 4u) {
-            std::uint64_t h = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(draw.state.get())) ^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sets.heap)) << 7u);
-            for (const auto& st : stages) {
-                h = (h ^ static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(st.program.result.get())) ^ (static_cast<std::uint64_t>(st.program.pushOffset) << 3u) ^ static_cast<std::uint64_t>(st.program.stage)) * 0x100000001b3ull;
-            }
-            fastPipeVHash = static_cast<std::uint64_t>(vertexInput.bindings.size()) ^ (static_cast<std::uint64_t>(vertexInput.attributes.size()) << 16u);
-            for (const auto& b : vertexInput.bindings) fastPipeVHash = (fastPipeVHash ^ b.binding ^ (static_cast<std::uint64_t>(b.stride) << 8u) ^ (static_cast<std::uint64_t>(b.inputRate) << 32u)) * 0x100000001b3ull;
-            for (const auto& a : vertexInput.attributes) fastPipeVHash = (fastPipeVHash ^ a.location ^ (static_cast<std::uint64_t>(a.binding) << 8u) ^ (static_cast<std::uint64_t>(a.format) << 16u) ^ (static_cast<std::uint64_t>(a.offset) << 32u)) * 0x100000001b3ull;
-            h ^= fastPipeVHash;
-            for (const auto word : draw.layout.keys[0]) h = (h ^ word) * 0x100000001b3ull;
-            for (const auto word : draw.layout.keys[1]) h = (h ^ word) * 0x100000001b3ull;
-            if (draw.layout.split) h ^= 0x9e3779b97f4a7c15ull;
-            fastPipeSlot = &drawPipelineFastCache[static_cast<std::size_t>(h ^ (h >> 17u)) & (drawPipelineFastCache.size() - 1u)];
-            if (fastPipeSlot->device == context.device && fastPipeSlot->heap == sets.heap && fastPipeSlot->stateRaw == draw.state.get() && fastPipeSlot->stageCount == stages.size() && fastPipeSlot->split == draw.layout.split && fastPipeSlot->vertexHash == fastPipeVHash && fastPipeSlot->key0 == draw.layout.keys[0] && fastPipeSlot->key1 == draw.layout.keys[1] && !fastPipeSlot->state.expired() && !fastPipeSlot->state.owner_before(draw.state) && !draw.state.owner_before(fastPipeSlot->state)) {
-                bool match = sameVertexInput(fastPipeSlot->vertexInput, vertexInput);
-                for (std::size_t i = 0; match && i < stages.size(); ++i) {
-                    const auto& st = stages[i].program;
-                    if (fastPipeSlot->resultRaws[i] != st.result.get() || fastPipeSlot->stages[i] != static_cast<std::uint32_t>(st.stage) || fastPipeSlot->pushOffsets[i] != st.pushOffset || fastPipeSlot->results[i].expired() || fastPipeSlot->results[i].owner_before(st.result) || st.result.owner_before(fastPipeSlot->results[i])) match = false;
+        std::optional<DrawPipelineFastCache::Place> fastPipe;
+        if (pipeline == nullptr) {
+            if (const auto* made = draw.aheadPipeline.Get(); made != nullptr && made->device == handleBits(context.device) && made->heap == handleBits(sets.heap)) {
+                pipeline = Graphics::TouchCachedPipeline(context, made->hash, std::static_pointer_cast<Graphics::Pipeline>(made->pipeline.lock()));
+                if (pipeline != nullptr) {
+                    sets.main = handleFrom<VkDescriptorSetLayout>(made->mainLayout);
+                    sets.fragment = handleFrom<VkDescriptorSetLayout>(made->fragmentLayout);
+                    storeHash = made->hash;
                 }
-                if (match) {
-                    if (auto kept = fastPipeSlot->pipeline.lock(); kept != nullptr) {
-                        pipeline = Graphics::TouchCachedPipeline(context, fastPipeSlot->pipelineHash, kept);
-                        if (pipeline != nullptr) {
-                            sets.main = fastPipeSlot->mainLayout;
-                            sets.fragment = fastPipeSlot->fragmentLayout;
-                            storeHash = fastPipeSlot->pipelineHash;
-                        }
+            }
+        }
+        if (pipeline == nullptr && draw.state != nullptr && !stages.empty() && stages.size() <= 4u) {
+            fastPipe = DrawPipelineFastCache::PlaceOf(draw, stages, vertexInput, sets.heap);
+            if (const auto* found = drawPipelineFastCache.Find(*fastPipe, context, draw, stages, vertexInput, sets.heap); found != nullptr) {
+                if (auto kept = found->pipeline.lock(); kept != nullptr) {
+                    pipeline = Graphics::TouchCachedPipeline(context, found->pipelineHash, kept);
+                    if (pipeline != nullptr) {
+                        sets.main = found->mainLayout;
+                        sets.fragment = found->fragmentLayout;
+                        storeHash = found->pipelineHash;
                     }
                 }
             }
@@ -12467,29 +12621,7 @@ private:
         }
         if (pipeline == nullptr) {
             pipeline = Graphics::CachedPipeline(context, state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL, nullptr, &storeHash);
-            if (pipeline != nullptr && fastPipeSlot != nullptr && storeHash != 0u) {
-                fastPipeSlot->device = context.device;
-                fastPipeSlot->heap = sets.heap;
-                fastPipeSlot->stateRaw = draw.state.get();
-                fastPipeSlot->state = draw.state;
-                fastPipeSlot->stageCount = static_cast<std::uint32_t>(stages.size());
-                fastPipeSlot->split = draw.layout.split;
-                fastPipeSlot->vertexHash = fastPipeVHash;
-                fastPipeSlot->vertexInput = vertexInput;
-                fastPipeSlot->key0 = draw.layout.keys[0];
-                fastPipeSlot->key1 = draw.layout.keys[1];
-                fastPipeSlot->mainLayout = sets.main;
-                fastPipeSlot->fragmentLayout = sets.fragment;
-                fastPipeSlot->pipelineHash = storeHash;
-                fastPipeSlot->pipeline = pipeline;
-                for (std::size_t i = 0; i < stages.size(); ++i) {
-                    const auto& st = stages[i].program;
-                    fastPipeSlot->resultRaws[i] = st.result.get();
-                    fastPipeSlot->results[i] = st.result;
-                    fastPipeSlot->stages[i] = static_cast<std::uint32_t>(st.stage);
-                    fastPipeSlot->pushOffsets[i] = st.pushOffset;
-                }
-            }
+            if (pipeline != nullptr && fastPipe.has_value() && storeHash != 0u) drawPipelineFastCache.Store(*fastPipe, context, draw, stages, vertexInput, sets, storeHash, pipeline);
         }
         const auto pipelineSpent = splitTimers ? elapsed(phase) : std::uint64_t{0};
         totals.graphicsPipelineNanoseconds += pipelineSpent;
@@ -15865,14 +15997,7 @@ private:
             hMark = TickClock::now();
         }
         auto collectStart = costs ? TickClock::now() : TickClock::time_point{};
-        largeKnownReadsScratch.clear();
-        if (!decodeReads.empty()) largeKnownReadsScratch.insert(largeKnownReadsScratch.end(), decodeReads.begin(), decodeReads.end());
-        for (const auto& stage : stages) {
-            forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool written) {
-                if (written || address == 0u || bytes <= KnownCopyLimitBytes) return;
-                largeKnownReadsScratch.emplace_back(address, bytes);
-            });
-        }
+        collectLargeReads(decodeReads, stages, largeKnownReadsScratch);
         if (costs) costs->collectNs += elapsed(collectStart);
         if (largeKnownReadsScratch.empty()) return;
         std::vector<DrawReadCosts::Range> known;
@@ -17040,27 +17165,7 @@ private:
     MapBuffer* lastMapEntry = nullptr;
     std::uint64_t mapUseClock = 0;
     std::uint64_t mapBytes = 0;
-    struct DrawPipelineFastEntry {
-        VkDevice device = VK_NULL_HANDLE;
-        VkDescriptorSetLayout heap = VK_NULL_HANDLE;
-        const Graphics::State* stateRaw = nullptr;
-        std::weak_ptr<const Graphics::State> state;
-        std::uint32_t stageCount = 0;
-        bool split = false;
-        std::array<const ShaderRecompiler::RecompileResult*, 4> resultRaws{};
-        std::array<std::weak_ptr<const ShaderRecompiler::RecompileResult>, 4> results{};
-        std::array<std::uint32_t, 4> stages{};
-        std::array<std::uint32_t, 4> pushOffsets{};
-        std::uint64_t vertexHash = 0;
-        Graphics::VertexInputLayout vertexInput;
-        std::vector<std::uint32_t> key0;
-        std::vector<std::uint32_t> key1;
-        VkDescriptorSetLayout mainLayout = VK_NULL_HANDLE;
-        VkDescriptorSetLayout fragmentLayout = VK_NULL_HANDLE;
-        std::uint64_t pipelineHash = 0;
-        std::weak_ptr<Graphics::Pipeline> pipeline;
-    };
-    std::array<DrawPipelineFastEntry, 2048> drawPipelineFastCache{};
+    DrawPipelineFastCache drawPipelineFastCache;
     std::unordered_map<std::uint64_t, TableImages> tableImages;
     std::unordered_map<std::uint64_t, std::uint64_t> lineageLastId;
     std::uint64_t tableImagesClock = 0;
@@ -17260,6 +17365,7 @@ private:
     std::uint32_t mostBuildsAtOnce = 0;
     SrwMutex pipelineMutex;
     SrwMutex layoutMutex;
+    SrwMutex aheadMutex;
     std::atomic<VkDevice> attachedDevice{VK_NULL_HANDLE};
     std::atomic<VulkanDevice*> attachedOwner{nullptr};
     std::atomic<std::uint64_t> pipelinesQueued{0};
@@ -18457,6 +18563,15 @@ void PrebuildDraw(const Context& context, const Resolve::ResolvedDraw& draw) {
 bool RecordDrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw, bool prioritize) {
     if (!RecordActive()) return false;
     return shared().DrawPipelinePending(context, draw, prioritize);
+}
+
+RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission) {
+    if (!RecordActive()) return {};
+    RecordAhead::Prepared prepared;
+    prepared.ranges = DrawRecorder::ConsumeReadsAhead(work, submission);
+    if (!IsDraw(work.operation.kind)) return prepared;
+    if (const auto device = Resolve::AttachedDevice(); device != nullptr) prepared.pipeline = shared().FindPipelineAhead(device->graphicsContextRef(), work);
+    return prepared;
 }
 
 bool RecordDispatchPrecheck(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::string& reason) {

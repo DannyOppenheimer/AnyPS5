@@ -362,8 +362,13 @@ Optimisations have broken these before, so:
   safety step raise the floor for every submission (`BumpConsumeEpoch`); a new submission raises it only
   for itself (`NoteSubmissionEpoch`). Any new place where the game can hand data to work already
   submitted must call `BumpConsumeEpoch`, or draws read old bytes. Only code that records an operation
-  may pass `BusyCheckFloor()` to a consume; everything else uses the current epoch. Tests:
-  `testBusyCheckServesEarlierFloors`, and the submission cases in `UnifiedProtector.cpp`.
+  may pass `BusyCheckFloor()` to a consume; everything else uses the current epoch. The helper thread
+  `rc ahead` (`RecordAhead`) counts as such code under two conditions: it sets
+  `MemoryCore::RecordingSubmission` to the operation's submission first, and it never looks at an
+  operation behind a wait its queue still has queued or parked. The record thread repeats every memory
+  check, so a late or disabled helper changes nothing but time. Tests:
+  `testBusyCheckServesEarlierFloors`, the submission cases in `UnifiedProtector.cpp`, and
+  `testAheadTakesWorkUpToAWait` (`UnifiedRecordQueue.cpp`).
 
 - **I17. Content hashes mix their lanes with multiplications, never with shifts and XOR alone.** Symptom:
   a page or descriptor block that really changed is taken as unchanged and the GPU keeps old bytes until the
@@ -381,8 +386,11 @@ Optimisations have broken these before, so:
   all known waits for every consume (`Await`). Every path that takes a page (hashed, watched, rearmed)
   has to announce it first. A lane may skip its consume only when one that **started** after the
   submission took its number has **finished** (`ConsumeTickets`): one that was already running may have
-  passed the page before the game wrote it. Tests: `agc_unified_consume_publishes`,
-  `testConsumeAnnouncesWhatItReturns` (`UnifiedProtector.cpp`).
+  passed the page before the game wrote it. A consume of given ranges announces those ranges under the
+  consume lock and before it cleans anything, and reads the GPU-written sequence there too, so a GPU write
+  recorded meanwhile is not overwritten by its upload (`NoteDirtyUnlessWrittenAfter`). Tests:
+  `agc_unified_consume_publishes`, `testConsumeAnnouncesWhatItReturns` and the ranged case in
+  `UnifiedProtector.cpp`.
 
 - **I19. A page the table history covers is flushed before any word of it comes from guest memory.** The
   history (`TableUpdates`) serves a table page without waiting for the GPU's own copy, so the flush is

@@ -1163,7 +1163,7 @@ FastTlsScalar& MemoryCore::recordingEpoch() {
     return epoch;
 }
 
-std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, DeferredConsumeWork* deferred, std::uint64_t busyFloor) {
+std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, DeferredConsumeWork* deferred, std::uint64_t busyFloor, const ConsumeHooks& hooks) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
     static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
     if (!alwaysLocked && !rehashEveryDraw) {
@@ -1183,6 +1183,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     MemoryCoreTimedMutex timedMutex(mutex);
     std::unique_lock lock(timedMutex);
     const CleaningScope cleaning(*this);
+    if (hooks.begin != nullptr) hooks.begin(hooks.context);
     auto& changes = consumeChangesScratch;
     changes.clear();
     if (costs) costs->lockNs += readCostNow() - lockStart;

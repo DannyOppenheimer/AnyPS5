@@ -1,6 +1,9 @@
 #include "prx/libSceAgcDriver/Unified/include/DepthExpand.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <thread>
@@ -208,6 +211,137 @@ void testEarlierWorkIsHeldForABoundedTime() {
     Expect(!off.Holds(5, start), "a zero limit never holds");
 }
 
+
+Loop::Item workOf(std::uint64_t submission, OpKind kind, const int& slot) {
+    auto item = itemOf(0, kind);
+    item.operation.submission = submission;
+    item.resolved = standIn(slot);
+    return item;
+}
+
+void testAheadTakesWorkUpToAWait() {
+    static const int slots[4] = {};
+    Loop::RecordQueue queue;
+    RecordAhead::Feed feed;
+    queue.FeedAhead(&feed);
+    std::vector<RecordAhead::Entry> taken;
+    Expect(feed.Take(taken, 16) == 0 && feed.Stopped() == RecordAhead::Stop::None, "nothing is taken from an empty queue");
+    queue.Push(workOf(3, OpKind::Draw, slots[0]));
+    queue.Push(itemOf(0, OpKind::LabelStore));
+    queue.Push(workOf(4, OpKind::Dispatch, slots[1]));
+    auto metadata = workOf(4, OpKind::Draw, slots[2]);
+    metadata.colorMetadataPass = std::shared_ptr<const AgcDriver::Graphics::ColorMetadataPass>(reinterpret_cast<const AgcDriver::Graphics::ColorMetadataPass*>(&slots[3]), [](const AgcDriver::Graphics::ColorMetadataPass*) {});
+    queue.Push(std::move(metadata));
+    queue.Push(itemOf(0, OpKind::Wait));
+    queue.Push(workOf(5, OpKind::Draw, slots[2]));
+    Expect(feed.Take(taken, 16) == 2 && taken.size() == 2, "resolved draws and dispatches before the wait are taken");
+    Expect(taken[0].index == 0 && taken[0].submission == 3 && taken[1].index == 2 && taken[1].submission == 4, "each keeps its place in the queue and its submission");
+    Expect(taken[1].work.get() == reinterpret_cast<const Resolve::ResolvedDraw*>(&slots[1]), "the taken work is the queued one");
+    taken.clear();
+    Expect(feed.Take(taken, 16) == 0 && feed.Stopped() == RecordAhead::Stop::Gate, "work behind a queued wait is not taken");
+    for (unsigned index = 0; index < 4u; ++index) static_cast<void>(queue.TryPop());
+    Expect(feed.Take(taken, 16) == 0 && feed.Popped() == 4u, "the wait still holds while it is queued");
+    static_cast<void>(queue.TryPop());
+    queue.HoldAhead(true);
+    Expect(feed.Take(taken, 16) == 0 && feed.Stopped() == RecordAhead::Stop::Held, "a parked wait holds the work behind it");
+    queue.HoldAhead(false);
+    Expect(feed.Take(taken, 16) == 1 && taken.front().index == 5 && taken.front().submission == 5, "the work behind a wait is taken once the wait is over");
+}
+
+void testAFoundPipelineStaysWithItsOperation() {
+    const auto make = [](std::uint64_t hash) {
+        auto found = std::make_unique<RecordAhead::FoundPipeline>();
+        found->hash = hash;
+        return found;
+    };
+    RecordAhead::PipelineSlot slot;
+    Expect(slot.Get() == nullptr, "an operation starts without a found pipeline");
+    slot.Publish(make(7));
+    Expect(slot.Get() != nullptr && slot.Get()->hash == 7, "the published pipeline is found");
+    const auto* first = slot.Get();
+    slot.Publish(make(9));
+    Expect(slot.Get() == first && first->hash == 7, "a second result never replaces one that may be in use");
+    const RecordAhead::PipelineSlot copy(slot);
+    Expect(copy.Get() == nullptr, "a copied operation looks for its own pipeline");
+    auto pipeline = std::make_shared<int>(1);
+    auto held = make(3);
+    held->pipeline = pipeline;
+    RecordAhead::PipelineSlot weak;
+    weak.Publish(std::move(held));
+    Expect(weak.Get()->pipeline.lock() == pipeline, "the pipeline is reached while it lives");
+    pipeline.reset();
+    Expect(weak.Get()->pipeline.expired(), "a found pipeline is not kept alive");
+}
+
+void testAheadKeepsItsLead() {
+    static const int slot = 0;
+    constexpr std::uint64_t Lead = RecordAhead::Feed::Lead;
+    Loop::RecordQueue queue;
+    RecordAhead::Feed feed;
+    queue.FeedAhead(&feed);
+    for (std::uint64_t index = 0; index < 3u * Lead; ++index) queue.Push(workOf(1, OpKind::Draw, slot));
+    std::vector<RecordAhead::Entry> taken;
+    while (feed.Take(taken, 16) != 0u) {}
+    Expect(taken.size() == Lead && taken.back().index == Lead - 1u && feed.Stopped() == RecordAhead::Stop::Lead, "the helper stops a limited lead in front of the queue");
+    for (std::uint64_t index = 0; index < Lead / 2u - 1u; ++index) static_cast<void>(queue.TryPop());
+    Expect(feed.Take(taken, 16) == 0, "it goes on only once half the lead is used up");
+    static_cast<void>(queue.TryPop());
+    while (feed.Take(taken, 16) != 0u) {}
+    Expect(taken.size() == Lead + Lead / 2u && taken.back().index == Lead + Lead / 2u - 1u, "then it fills the lead again");
+    for (std::uint64_t index = 0; index < 2u * Lead; ++index) static_cast<void>(queue.TryPop());
+    taken.clear();
+    Expect(feed.Take(taken, 1) == 1 && taken.front().index == 2u * Lead + Lead / 2u && feed.Late() == Lead, "work the queue has given out already is passed over");
+}
+
+void testAheadBesideAProducerAndAConsumer() {
+    static const int slot = 0;
+    constexpr std::uint64_t Items = 200000u;
+    Loop::RecordQueue queue;
+    RecordAhead::Feed feed;
+    queue.FeedAhead(&feed);
+    std::atomic<std::uint64_t> openedWaits{0};
+    std::atomic<bool> done{false};
+    std::thread producer([&] {
+        for (std::uint64_t index = 0; index < Items; ++index) queue.Push(index % 97u == 96u ? itemOf(0, OpKind::Wait) : workOf(index / 97u, OpKind::Draw, slot));
+    });
+    std::thread consumer([&] {
+        for (std::uint64_t index = 0; index < Items;) {
+            const auto item = queue.TryPop();
+            if (!item) {
+                std::this_thread::yield();
+                continue;
+            }
+            if (item->operation.kind == OpKind::Wait) openedWaits.fetch_add(1u, std::memory_order_release);
+            ++index;
+        }
+        done.store(true, std::memory_order_release);
+    });
+    std::vector<RecordAhead::Entry> taken;
+    std::uint64_t next = 0;
+    std::uint64_t seen = 0;
+    bool ordered = true;
+    bool placed = true;
+    bool behindWaits = true;
+    while (!done.load(std::memory_order_acquire)) {
+        taken.clear();
+        if (feed.Take(taken, 16) == 0u) std::this_thread::yield();
+        for (const auto& entry : taken) {
+            ordered = ordered && entry.index >= next;
+            next = entry.index + 1u;
+            placed = placed && entry.submission == entry.index / 97u && entry.index % 97u != 96u;
+            behindWaits = behindWaits && openedWaits.load(std::memory_order_acquire) + 1u >= entry.submission;
+            ++seen;
+        }
+    }
+    producer.join();
+    consumer.join();
+    taken.clear();
+    while (feed.Take(taken, 16) != 0u) {}
+    Expect(ordered && placed, "work comes in queue order with its own submission");
+    Expect(behindWaits, "no work is taken from behind a wait that is still queued");
+    Expect(seen + taken.size() + feed.Late() == Items - Items / 97u, "every resolved operation is taken or passed over once");
+}
+
 }
 
 int main() {
@@ -219,6 +353,10 @@ int main() {
     testCollectLeadingDraws();
     testExpectedSubmissionsEndInOrder();
     testEarlierWorkIsHeldForABoundedTime();
+    testAheadTakesWorkUpToAWait();
+    testAFoundPipelineStaysWithItsOperation();
+    testAheadKeepsItsLead();
+    testAheadBesideAProducerAndAConsumer();
     if (failures != 0) return 1;
     std::printf("agc_unified_record_queue_tests passed\n");
     return 0;

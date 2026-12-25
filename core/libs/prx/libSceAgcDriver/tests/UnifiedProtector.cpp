@@ -421,6 +421,32 @@ void testWriteFaultOpensACleanPage() {
     release(base);
 }
 
+void testRangedConsumeAnnouncesBeforeItCleans() {
+    const auto base = reserve();
+    if (base == 0) return;
+    auto& core = MemoryCore::Get();
+    core.Register(base, 4 * PageBytes);
+    struct Seen {
+        std::uint64_t page = 0;
+        unsigned calls = 0;
+        bool dirty = true;
+    } seen{base + PageBytes, 0u, true};
+    const ConsumeHooks hooks{&seen, [](void* context) {
+        auto& held = *static_cast<Seen*>(context);
+        ++held.calls;
+        held.dirty = held.dirty && MemoryCore::Get().Pages().StateOf(held.page) == PageState::CpuDirty;
+    }};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base + PageBytes, PageBytes}}};
+    const auto first = core.ConsumeDirtyIn(span, true, nullptr, nullptr, 0u, hooks);
+    Expect(first == std::vector<DirtyRange>{{base + PageBytes, PageBytes}}, "a ranged consume takes the dirty page of its range");
+    Expect(seen.calls == 1u && seen.dirty, "it announces itself while the page is still dirty");
+    Expect(core.Pages().StateOf(base) == PageState::CpuDirty, "a page beside its range stays dirty");
+    static_cast<void>(core.ConsumeDirtyIn(span, true, nullptr, nullptr, 0u, hooks));
+    Expect(seen.calls <= 2u, "each consume announces itself at most once");
+    core.Unregister(base, 4 * PageBytes);
+    release(base);
+}
+
 void testCoreMutexReentrancyDeclinesFault() {
     const auto base = reserve();
     if (base == 0) return;
@@ -1429,6 +1455,7 @@ int main() {
     testApplySkipsNeverArmedPages();
     testDeferredChangesFlushAsRuns();
     testWriteFaultOpensACleanPage();
+    testRangedConsumeAnnouncesBeforeItCleans();
     testCoreMutexReentrancyDeclinesFault();
     testRearmedUnprovenPageMadeNoAccessDoesNotDeadlock();
     testGuardedReadRecoversUnderCoreMutexAndPreApplyMapGen();

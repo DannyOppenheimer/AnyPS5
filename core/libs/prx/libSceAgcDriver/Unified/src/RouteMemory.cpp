@@ -707,9 +707,24 @@ std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> s
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
     {
-        ConsumePublishes::Scope publish;
-        publish.AnnounceEverything();
-        ranges = spans.empty() ? MemoryCore::Get().ConsumeDirtyQuick() : MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck, vertex, &deferred, busyFloor);
+        struct Publish {
+            std::span<const std::pair<std::uint64_t, std::uint64_t>> spans;
+            std::optional<ConsumePublishes::Scope> scope;
+            std::uint64_t writtenSeq = 0;
+        } publish{spans, std::nullopt, 0u};
+        const auto begin = [](void* context) {
+            auto& started = *static_cast<Publish*>(context);
+            started.scope.emplace();
+            if (started.spans.empty()) started.scope->AnnounceEverything();
+            else started.scope->AnnounceSpans(started.spans);
+            started.writtenSeq = MemoryCore::Get().Written().Capture(0u).sequence;
+        };
+        if (spans.empty()) {
+            begin(&publish);
+            ranges = MemoryCore::Get().ConsumeDirtyQuick();
+        } else {
+            ranges = MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck, vertex, &deferred, busyFloor, ConsumeHooks{&publish, begin});
+        }
         if (!ranges.empty()) {
             const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
             UploadClash::CheckUploads(upload);
@@ -719,7 +734,7 @@ std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> s
             if (Downgrades::Watching()) {
                 for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by a consume of a draw's reads", range.address, range.size);
             }
-            ResidencyService::Get().NoteDirty(upload);
+            ResidencyService::Get().NoteDirtyUnlessWrittenAfter(upload, publish.writtenSeq);
         }
     }
     if (!deferred.changes.empty() || !deferred.notifyRanges.empty()) MemoryCore::Get().FinishConsume(deferred);

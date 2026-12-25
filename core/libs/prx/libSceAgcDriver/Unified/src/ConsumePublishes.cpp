@@ -157,6 +157,18 @@ void Scope::Announce(std::span<const DirtyRange> ranges) {
     addRanges(slots[slot], runs);
 }
 
+void Scope::AnnounceSpans(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+    if (slot == SlotCount || spans.empty()) return;
+    static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> runsTls;
+    auto& runs = runsTls.Get();
+    runs.clear();
+    for (const auto& [address, size] : spans) {
+        if (size != 0u) runs.emplace_back(address & ~(PageBytes - 1u), (address + size + PageBytes - 1u) & ~(PageBytes - 1u));
+    }
+    std::lock_guard lock(slots[slot].mutex);
+    addRanges(slots[slot], runs);
+}
+
 bool ByRange() {
     static const bool enabled = [] {
         const char* value = RouteValue("APS5_RECODE_PUBLISH_BY_RANGE");

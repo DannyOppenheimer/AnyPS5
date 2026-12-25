@@ -102,6 +102,16 @@ void testLaterAnnouncementsAdd() {
     Expect(waitsForRelease(publisher, [&] { ConsumePublishes::AwaitOver(later); }), "a later announcement covers its whole page");
 }
 
+void testSpansCoverTheirPages() {
+    const std::array spans{Range{Base + 2u * PageBytes + 0x10u, PageBytes}, Range{Base + 9u * PageBytes, 0u}, Range{Base + 6u * PageBytes, 1u}};
+    Publisher publisher([&](ConsumePublishes::Scope& scope) { scope.AnnounceSpans(spans); });
+    const std::array beside{pagesAt(0u, 2u), pagesAt(4u, 2u), pagesAt(7u, 20u)};
+    ConsumePublishes::AwaitOver(beside);
+    Expect(!publisher.Queued(), "pages beside announced spans do not wait");
+    const std::array last{Range{Base + 4u * PageBytes - 1u, Base + 4u * PageBytes}};
+    Expect(waitsForRelease(publisher, [&] { ConsumePublishes::AwaitOver(last); }), "a span given as address and size covers every page it touches");
+}
+
 void testFullWaits() {
     const std::array apart{pagesAt(100u, 1u)};
     {
@@ -287,6 +297,7 @@ int main() {
     Waits::SetEnabled(true);
     testOnlyOverlappingRangesWait();
     testLaterAnnouncementsAdd();
+    testSpansCoverTheirPages();
     testFullWaits();
     testOwnScopeDoesNotWait();
     testMorePublishesThanSlots();

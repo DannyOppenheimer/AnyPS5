@@ -30,6 +30,10 @@ namespace AgcDriver::Unified::Resolve {
 struct ResolvedDraw;
 }
 
+namespace AgcDriver::Unified::RecordAhead {
+class Feed;
+}
+
 namespace AgcDriver::Unified::Loop {
 
 struct Item {
@@ -85,6 +89,8 @@ public:
     std::size_t CollectLeadingDraws(std::size_t skip, std::size_t limit, std::vector<std::shared_ptr<const Resolve::ResolvedDraw>>& out) const;
     std::size_t CollectLeadingPipelineOps(std::size_t skip, std::size_t limit, std::vector<std::pair<bool, std::shared_ptr<const Resolve::ResolvedDraw>>>& out) const;
     void Close();
+    void FeedAhead(RecordAhead::Feed* feed) { ahead = feed; }
+    void HoldAhead(bool hold);
     [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] std::optional<std::uint64_t> FrontSubmission() const;
     [[nodiscard]] std::optional<std::uint64_t> ExpectedSubmission() const;
@@ -95,6 +101,7 @@ private:
     void syncFrontLocked();
     void syncExpectedLocked();
     void noteTakenLocked(const Item& item);
+    void feedAheadLocked(const Item& item);
 
     mutable SrwMutex mutex;
     SrwCondVar ready;
@@ -103,6 +110,7 @@ private:
     QueueCounts counts;
     bool closed = false;
     std::uint32_t popWaiters = 0;
+    RecordAhead::Feed* ahead = nullptr;
     std::atomic<bool> hasFront{false};
     std::atomic<std::uint64_t> frontSubmission{0};
     std::atomic<std::uint64_t> expectedSubmission{NoSubmission};

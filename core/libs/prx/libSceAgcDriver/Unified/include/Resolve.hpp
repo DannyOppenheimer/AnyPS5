@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Unified/include/PacketTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Programs.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Ranges.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <cstdint>
@@ -82,6 +83,7 @@ struct ResolvedDraw {
     mutable std::vector<std::uint64_t> readHashes;
     std::shared_ptr<const void> lanePlan;
     DrawOffsets offsets;
+    RecordAhead::PipelineSlot aheadPipeline;
 };
 
 [[nodiscard]] DrawOffsets OffsetsOf(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> userData, std::uint32_t firstUserSgpr, std::uint32_t userDataBase, std::uint32_t hiddenUserWords);
