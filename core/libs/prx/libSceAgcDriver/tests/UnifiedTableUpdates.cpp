@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -206,6 +207,37 @@ void testAwaitedWrite() {
     Expect(!unknown.Pending(), "its end clears it");
 }
 
+void testBlockingWait() {
+    using Clock = std::chrono::steady_clock;
+    DecodeOrder order;
+    Expect(DecodeOrder::Write{}.Await(Clock::now()), "nothing to wait for ends at once");
+    order.NotePushed(0, 10, [] { return std::optional<std::uint32_t>(40u); });
+    const auto write = order.EarlierWrite(0, 15);
+    const auto began = Clock::now();
+    Expect(!write.Await(began + std::chrono::milliseconds(20)) && Clock::now() - began >= std::chrono::milliseconds(20), "the wait gives up at its limit and not before");
+    for (std::uint32_t round = 0; round < 200u; ++round) {
+        const auto submission = 20u + round;
+        order.NotePushed(0, submission, [] { return std::optional<std::uint32_t>(8u); });
+        const auto awaited = order.EarlierWrite(0, submission + 1u);
+        std::atomic<bool> waiting{false};
+        std::atomic<bool> landed{false};
+        bool ended = false;
+        bool early = false;
+        std::thread waiter([&] {
+            waiting.store(true);
+            ended = awaited.Await(Clock::now() + std::chrono::seconds(20));
+            early = !landed.load();
+        });
+        while (!waiting.load()) std::this_thread::yield();
+        if (round % 4u != 0u) std::this_thread::sleep_for(std::chrono::microseconds(round * 2u));
+        landed.store(true);
+        if (round % 2u == 0u) order.NoteApplied({0, submission, 8});
+        else order.NoteDecoded(0, submission);
+        waiter.join();
+        Expect(ended && !early, "a waiter wakes when the write is applied or its submission ends");
+    }
+}
+
 void testAppliedPoints() {
     AppliedPoints applied;
     const Point first{0, 40, 12};
@@ -262,6 +294,7 @@ int main() {
     testReadsDuringUpdates();
     testDecodeOrder();
     testAwaitedWrite();
+    testBlockingWait();
     testAppliedPoints();
     testLastTableWrite();
     if (failures == 0) std::puts("table updates: all passed");

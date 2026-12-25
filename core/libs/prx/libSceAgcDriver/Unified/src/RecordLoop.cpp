@@ -1021,6 +1021,13 @@ public:
         requireResidency(parked->operation.submission);
         const auto& operation = parked->operation;
         if (parkedForPipeline) {
+            if (!Resolve::TakeRenewed(*parked)) {
+                if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
+                    parkedWarned = now;
+                    std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s for a dispatch to be decoded again (submission %llu, packet offset %u)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), static_cast<unsigned long long>(operation.submission), operation.packetOffset);
+                }
+                return false;
+            }
             const auto device = Resolve::AttachedDevice();
             if (device != nullptr && parked->resolved != nullptr) {
                 const bool pending = IsDraw(operation.kind) ? Record::RecordDrawPipelinePending(device->graphicsContextRef(), *parked->resolved, true) : Record::RecordDispatchPipelinePending(device->graphicsContextRef(), *device, *parked->resolved);
@@ -1708,7 +1715,20 @@ private:
         }
     }
 
+    void parkForBuild(VulkanDevice& device) {
+        setDispatchPipelineWait(true);
+        parkNext = true;
+        parkedForPipeline = true;
+        setPipelineHostStall(true);
+        StoryQueueParked_nid_no_patch(queue, true);
+        startAhead(device);
+    }
+
     void dispatch(VulkanDevice& device, const Item& item) {
+        if (item.early != nullptr && !Resolve::EarlyHolds(item)) {
+            parkForBuild(device);
+            return;
+        }
         if (item.resolved == nullptr) {
             Record::RefuseUnrecorded("dispatch", 0, "");
             totals().refused.fetch_add(1, std::memory_order_relaxed);
@@ -1729,12 +1749,7 @@ private:
             }
         }
         if (parkable && Record::RecordDispatchPipelinePending(context, device, *item.resolved)) {
-            setDispatchPipelineWait(true);
-            parkNext = true;
-            parkedForPipeline = true;
-            setPipelineHostStall(true);
-            StoryQueueParked_nid_no_patch(queue, true);
-            startAhead(device);
+            parkForBuild(device);
             return;
         }
         stage("dispatch precheck");
@@ -2852,6 +2867,10 @@ bool WaitPassed(std::uint32_t queue, std::uint64_t submission, std::uint32_t pac
 LoopCounts Counts() {
     const auto& held = totals();
     return {held.draws.load(), held.dispatches.load(), held.refused.load(), held.labels.load(), held.labelsAtOnce.load(), held.interrupts.load(), held.waits.load(), held.waitsFromTable.load(), held.waitsFromGuest.load(), held.waitPolls.load(), held.copies.load(), held.copiesOnCpu.load(), held.flips.load()};
+}
+
+bool OneRecordThread() {
+    return oneRecordThread();
 }
 
 bool KeepsRecorder() {

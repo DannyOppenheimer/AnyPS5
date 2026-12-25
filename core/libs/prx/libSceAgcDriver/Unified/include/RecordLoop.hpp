@@ -48,6 +48,7 @@ bool WaitCaughtUp(std::chrono::milliseconds limit);
 void PrintRecentWaits();
 void RequestSubmit(std::uint64_t serial);
 [[nodiscard]] bool KeepsRecorder();
+[[nodiscard]] bool OneRecordThread();
 
 class RecordMutexType {
 public:

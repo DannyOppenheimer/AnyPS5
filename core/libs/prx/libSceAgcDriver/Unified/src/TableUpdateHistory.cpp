@@ -4,6 +4,7 @@
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 
 namespace AgcDriver::Unified::TableUpdates {
 
@@ -315,6 +316,35 @@ bool AppliedPoints::Contains(const Point& at) const {
     return at.Present() && std::ranges::find(points, at) != points.end();
 }
 
+void DecodeOrder::Item::Advance() const {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (waiters.load(std::memory_order_relaxed) == 0u) return;
+    {
+        std::lock_guard lock(waitMutex);
+    }
+    advanced.notify_all();
+}
+
+bool DecodeOrder::Write::Await(std::chrono::steady_clock::time_point until) const {
+    constexpr auto Spun = std::chrono::microseconds(20);
+    const auto began = std::chrono::steady_clock::now();
+    while (Pending()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= until) return false;
+        if (now - began < Spun) {
+            std::this_thread::yield();
+            continue;
+        }
+        item->waiters.fetch_add(1, std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        std::unique_lock lock(item->waitMutex);
+        item->advanced.wait_for(lock, until - now, [&] { return !Pending(); });
+        lock.unlock();
+        item->waiters.fetch_sub(1, std::memory_order_relaxed);
+    }
+    return true;
+}
+
 void DecodeOrder::NotePushed(std::uint32_t queue, std::uint64_t submission, LastWrite lastWrite) {
     if (queue >= Queues) return;
     auto item = std::make_shared<Item>();
@@ -333,6 +363,7 @@ void DecodeOrder::NoteApplied(const Point& at) {
     for (const auto& item : lane.pending) {
         if (item->submission != at.submission) continue;
         item->applied.store(std::uint64_t{at.offset} + 1u, std::memory_order_release);
+        item->Advance();
         return;
     }
 }
@@ -344,6 +375,7 @@ void DecodeOrder::NoteDecoded(std::uint32_t queue, std::uint64_t submission) {
     std::lock_guard lock(lane.mutex);
     while (!lane.pending.empty() && lane.pending.front()->submission <= submission) {
         lane.pending.front()->decoded.store(true, std::memory_order_release);
+        lane.pending.front()->Advance();
         finished.push_back(std::move(lane.pending.front()));
         lane.pending.pop_front();
     }

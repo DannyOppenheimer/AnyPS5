@@ -431,6 +431,27 @@ Optimisations have broken these before, so:
   `APS5_NO_WAVE_LDS_FLOW` turn these off. Tests: `lane_proof`, `agc_driver_read_first_lane`,
   `agc_driver_spanned_ballot_sequence`, `agc_driver_lds_mask_waterfall`.
 
+- **I23. A compute-queue dispatch decoded ahead of its waits is checked again when it is recorded.** Symptom
+  before any rule: NaN lighting history at the beach, because a dispatch of queue 48 read a descriptor
+  before the wait that ordered it had passed and took the storage of last frame's HDR colour. The first
+  rule let a compute lane decode only after its last ordering wait was recorded; that kept each such lane
+  waiting 26 to 29 ms a frame and the record thread waiting for the lanes. Rule now: the lane decodes at
+  once and the dispatch carries a `Witness`, a copy of every range the decode read. The witness is taken
+  between two decodes and the second one is used, so no write can fall between a read and its copy. The
+  record thread checks it when the dispatch's turn comes. Changed bytes, a GPU write over a range, a range
+  that was the GPU's or unreadable when it was decoded, or a dropped table that I12 followed all mean:
+  decode again now. A builder does that while the queue is parked like for a pipeline build, because the
+  record thread may have to submit the work the new decode waits for; never decode on the record thread.
+  A program that needed it once waits for its turn from then on (`TurnKeepers`). Ranges of a followed
+  table are not compared, since the reader's own version of them does not change (I12). That holds only
+  once the earlier updates are in, so a submission whose wait for them ran into the 500 ms limit (seen
+  while the graphics lane sat 30 s in first shader builds) is not decoded early.
+  A decode step that reads guest memory must list the range in `decodeReads` or in the table ranges of
+  its capture, or the check cannot see it. `[recode-early-compute]` counts dispatches decoded early and
+  again, and names each program that keeps its turn; `APS5_RECODE_EARLY_COMPUTE=0` returns to the first
+  rule and `=renew` decodes every 16th dispatch again to exercise that path. Tests:
+  `agc_unified_early_resolve`, `testBlockingWait` in `UnifiedTableUpdates.cpp`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

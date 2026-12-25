@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Reports.hpp"
+#include "prx/libSceAgcDriver/Unified/include/EarlyResolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
@@ -227,6 +228,7 @@ void Report() {
     if (Resolve::Active()) std::fputs((Resolve::Line() + "\n").c_str(), stderr);
     if (Record::RecordActive()) std::fputs((Record::RecordLine() + "\n").c_str(), stderr);
     if (Resolve::Active() && TableUpdates::Enabled()) std::fputs((TableUpdates::Line() + "\n").c_str(), stderr);
+    if (Resolve::Active() && EarlyResolve::Enabled()) std::fputs((EarlyResolve::Line() + "\n").c_str(), stderr);
     if (!Intake::Active()) {
         const auto memory = memoryLine() + Record::VerifyLine() + Record::HandoffLine() + Proof::VerdictLine();
         if (!memory.empty()) std::fputs(memory.c_str(), stderr);

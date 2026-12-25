@@ -39,6 +39,10 @@ class SurfaceTable;
 struct Surface;
 }
 
+namespace AgcDriver::Unified::Loop {
+struct Item;
+}
+
 namespace AgcDriver::Unified::Resolve {
 
 struct KnownBufferMemo {
@@ -92,6 +96,8 @@ struct ResolvedDraw {
 
 [[nodiscard]] std::uint64_t HashGuestRange(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool ChecksReads(std::uint64_t codeAddress);
+[[nodiscard]] bool EarlyHolds(const Loop::Item& item);
+[[nodiscard]] bool TakeRenewed(Loop::Item& item);
 
 [[nodiscard]] bool Active();
 [[nodiscard]] bool DispatchesActive();

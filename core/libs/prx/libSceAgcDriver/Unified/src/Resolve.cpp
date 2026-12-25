@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
+#include "prx/libSceAgcDriver/Unified/include/EarlyResolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Rectangles.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -968,6 +969,8 @@ bool resolvesAfterRecord(std::uint32_t queue) {
     return std::ranges::any_of(queues, [&](std::uint32_t listed) { return listed == ~0u || listed == queue; });
 }
 
+constexpr std::uint32_t LaneQueues = 64;
+
 bool resolvesAfterWaits(std::uint32_t queue) {
     static const int mode = [] {
         const char* text = std::getenv("APS5_RECODE_RESOLVE_AFTER_WAITS");
@@ -975,6 +978,10 @@ bool resolvesAfterWaits(std::uint32_t queue) {
         return text != nullptr && std::strcmp(text, "all") == 0 ? 2 : 1;
     }();
     return mode == 2 || (mode == 1 && queue != 0u);
+}
+
+bool resolvesEarly(std::uint32_t queue) {
+    return EarlyResolve::Enabled() && queue < LaneQueues && resolvesAfterWaits(queue) && !resolvesAfterRecord(queue) && Loop::OneRecordThread();
 }
 
 bool orderingWait(const Operation& operation) {
@@ -1011,6 +1018,28 @@ void awaitOwnRecord(std::uint32_t queue) {
     if (state.timeouts.fetch_add(1, std::memory_order_relaxed) < 20u) std::fprintf(stderr, "[recode-resolve-after-record] queue 0x%x waited 2 s for submission %llu offset %u to be recorded\n", queue, static_cast<unsigned long long>(last.first), last.second);
 }
 
+std::uint64_t computeProgram(const QueueState& state) {
+    return (static_cast<std::uint64_t>(DriverDetail::readRegister(state.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(DriverDetail::readRegister(state.shader, 0x20d) & 0xffu) << 40u);
+}
+
+template <typename Stages, typename Program>
+std::vector<EarlyResolve::Range> readsOf(const std::vector<EarlyResolve::Range>& decoded, const Stages& stages, Program program) {
+    auto reads = decoded;
+    for (const auto& stage : stages) {
+        const StageProgram& built = program(stage);
+        if (built.capture != nullptr) reads.insert(reads.end(), built.capture->snapshot.tables.ranges.begin(), built.capture->snapshot.tables.ranges.end());
+    }
+    return reads;
+}
+
+std::vector<EarlyResolve::Range> readsOf(const ProgramSet& programs) {
+    return readsOf(programs.decodeReads, programs.stages, [](const StageProgram& stage) -> const StageProgram& { return stage; });
+}
+
+std::vector<EarlyResolve::Range> readsOf(const ResolvedDraw& resolved) {
+    return readsOf(resolved.decodeReads, resolved.stages, [](const ResolvedStage& stage) -> const StageProgram& { return stage.program; });
+}
+
 struct BuiltDrawJob {
     Operation operation;
     QueueState queueState;
@@ -1026,6 +1055,8 @@ struct BuiltDrawJob {
     bool replayed = false;
     bool learn = false;
     std::shared_ptr<const ResolvedDraw> check;
+    std::shared_ptr<EarlyDispatch> early;
+    std::function<void(BuiltDrawJob&)> renew;
     std::vector<PatchWord> patch;
     std::vector<Plans::StageLearn> learned;
     ShaderRecompiler::SpirvTarget wave32;
@@ -1046,6 +1077,18 @@ struct BuiltDrawJob {
     SrwMutex doneMutex;
     SrwCondVar doneCv;
 };
+
+}
+
+struct EarlyDispatch {
+    std::uint64_t program = 0;
+    EarlyResolve::Witness witness;
+    std::shared_ptr<BuiltDrawJob> again;
+    std::shared_ptr<const ResolvedDraw> renewed;
+    std::atomic<bool> done{false};
+};
+
+namespace {
 
 class KnownBufferAnalyzer {
 public:
@@ -1117,11 +1160,38 @@ public:
                 worker();
             }).detach();
         }
-        queue.push_back(std::move(job));
+        if (job->renew) queue.push_front(std::move(job));
+        else queue.push_back(std::move(job));
         cv.notify_one();
     }
 
 private:
+    static void build(BuiltDrawJob& job) {
+        ProgramInputs inputs{job.queueState, *job.submission->shaders, *job.context, job.target, job.fixedSlots, job.templates, job.verify};
+        if (job.dispatch) {
+            inputs.computeWave32 = &job.wave32;
+            inputs.computeWave64 = &job.wave64;
+            job.built = BuildComputeProgram(inputs, job.operation.dispatch, job.programs, job.reason);
+        } else {
+            job.built = BuildPrograms(inputs, job.operation.draw, job.programs, job.reason);
+        }
+    }
+
+    static void buildWitnessed(BuiltDrawJob& job) {
+        constexpr std::uint32_t Rounds = 3;
+        auto& witness = job.early->witness;
+        witness = EarlyResolve::Witness::Unknown();
+        build(job);
+        for (std::uint32_t round = 0; round < Rounds && job.built; ++round) {
+            auto taken = EarlyResolve::Witness::Take(readsOf(job.programs), EarlyResolve::GuestAccess());
+            job.programs = {};
+            build(job);
+            if (!job.built || !taken.Covers(readsOf(job.programs))) continue;
+            witness = std::move(taken);
+            return;
+        }
+    }
+
     void worker() {
         for (;;) {
             std::shared_ptr<BuiltDrawJob> job;
@@ -1140,14 +1210,8 @@ private:
             setResolvingQueue(job->operation.queue);
             const TableUpdates::PointScope tablePoint({job->operation.queue, job->operation.submission, job->operation.packetOffset});
             try {
-                ProgramInputs inputs{job->queueState, *job->submission->shaders, *job->context, job->target, job->fixedSlots, job->templates, job->verify};
-                if (job->dispatch) {
-                    inputs.computeWave32 = &job->wave32;
-                    inputs.computeWave64 = &job->wave64;
-                    job->built = BuildComputeProgram(inputs, job->operation.dispatch, job->programs, job->reason);
-                } else {
-                    job->built = BuildPrograms(inputs, job->operation.draw, job->programs, job->reason);
-                }
+                if (job->early != nullptr) buildWitnessed(*job);
+                else build(*job);
                 if (job->built && prepare) prepare(job->programs);
             } catch (const std::exception& error) {
                 job->built = false;
@@ -1166,7 +1230,8 @@ private:
                 job->done.store(true, std::memory_order_release);
             }
             job->doneCv.notify_all();
-            if (committed && workerCommits()) committed(job->operation.queue);
+            if (job->renew) job->renew(*job);
+            else if (committed && workerCommits()) committed(job->operation.queue);
         }
     }
 
@@ -1341,6 +1406,110 @@ public:
         TableUpdates::NoteApplied(at);
     }
 
+    struct PlanAttempt {
+        std::shared_ptr<const ResolvedDraw> resolved;
+        bool verify = false;
+        bool learn = false;
+        std::vector<PatchWord> patch;
+    };
+
+    void awaitTurn(std::uint32_t queue) {
+        if (resolvesEarly(queue)) drainQueue(queue, 0u, false, "awaiting builds: before an operation that keeps its turn");
+        awaitOwnRecord(queue);
+    }
+
+    std::shared_ptr<BuiltDrawJob> dispatchJob(const Operation& operation, const ResolveInput& state) {
+        auto job = std::make_shared<BuiltDrawJob>();
+        job->operation = operation;
+        copyBuildState(job->queueState, state.Live());
+        job->submission = state.CurrentSubmission();
+        job->item.submission = state.Held();
+        job->context = context.get();
+        job->target = target;
+        job->fixedSlots = fixedSlots;
+        job->templates = &templates;
+        job->verify = verifyTemplates();
+        job->dispatch = true;
+        job->wave32 = computeWave32;
+        job->wave64 = computeWave64;
+        return job;
+    }
+
+    std::shared_ptr<EarlyDispatch> earlyDispatch(const Operation& operation, const ResolveInput& state) {
+        const auto queue = operation.queue;
+        if (!resolvesEarly(queue)) {
+            awaitOwnRecord(queue);
+            return nullptr;
+        }
+        auto& waited = orderingWaits[queue];
+        if (!waited.has_value()) return nullptr;
+        if (Loop::Passed(queue, waited->first, waited->second)) {
+            waited.reset();
+            return nullptr;
+        }
+        const auto program = computeProgram(state.Live());
+        if (tableMissed[queue] == operation.submission || EarlyResolve::Keepers().Keeps(program)) {
+            awaitTurn(queue);
+            return nullptr;
+        }
+        auto early = std::make_shared<EarlyDispatch>();
+        early->program = program;
+        early->again = dispatchJob(operation, state);
+        EarlyResolve::NoteEarly();
+        return early;
+    }
+
+    PlanAttempt attemptDispatch(const Operation& operation, const ResolveInput& state, EarlyDispatch* early) {
+        if (!Plans::Enabled()) return {};
+        auto attempt = attemptReplay(operation, state, true);
+        if (early == nullptr || attempt.resolved == nullptr || attempt.verify) return attempt;
+        early->witness = EarlyResolve::Witness::Take(readsOf(*attempt.resolved), EarlyResolve::GuestAccess());
+        attempt = attemptReplay(operation, state, true, true);
+        if (attempt.resolved != nullptr && !attempt.verify && !early->witness.Covers(readsOf(*attempt.resolved))) attempt = {};
+        return attempt;
+    }
+
+    bool EarlyHolds(const Loop::Item& item) {
+        auto& early = *item.early;
+        if (early.again == nullptr) return true;
+        const auto verdict = EarlyResolve::CheckAtRecord(early.witness);
+        if (verdict == EarlyResolve::Verdict::Holds) return true;
+        EarlyResolve::NoteRenewed(early.program, verdict);
+        auto job = std::move(early.again);
+        early.again.reset();
+        job->renew = [this, held = std::weak_ptr<EarlyDispatch>(item.early)](BuiltDrawJob& built) {
+            if (const auto target = held.lock()) renewDispatch(built, *target);
+        };
+        builderPool.Submit(std::move(job), [this](std::uint32_t queue) { askCommit(queue); }, [this](ProgramSet& programs) { prepareTables(programs); });
+        return false;
+    }
+
+    void renewDispatch(BuiltDrawJob& job, EarlyDispatch& early) {
+        std::shared_ptr<const ResolvedDraw> dispatch;
+        std::shared_ptr<VulkanDevice> device;
+        const Graphics::Context* bound = nullptr;
+        const auto previous = currentResolvingQueue();
+        setResolvingQueue(job.operation.queue);
+        try {
+            const TableUpdates::PointScope tablePoint({job.operation.queue, job.operation.submission, job.operation.packetOffset});
+            {
+                std::lock_guard lock(mutex);
+                dispatch = finishBuiltDispatch(job);
+                device = attached;
+                bound = context.get();
+            }
+            noteWriters(job.operation, dispatch.get());
+            if (dispatch != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *dispatch);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[recode-resolve] decoding a dispatch again threw: %s\n", error.what());
+            dispatch = nullptr;
+        }
+        setResolvingQueue(previous);
+        early.renewed = std::move(dispatch);
+        early.done.store(true, std::memory_order_release);
+        Loop::Wake();
+    }
+
     void Consume(const Operation& operation, const ResolveInput& state) {
         const TableUpdates::Point tablePoint{operation.queue, operation.submission, operation.packetOffset};
         const TableUpdates::PointScope tableScope(tablePoint);
@@ -1348,7 +1517,7 @@ public:
             if (operation.kind == OpKind::SubmissionEnd) TableUpdates::NoteDecoded(operation.queue, operation.submission);
             else if (operation.kind == OpKind::Copy || operation.kind == OpKind::Fill) TableUpdates::Drop(operation.address, operation.size);
             else if (IsDraw(operation.kind) || IsDispatch(operation.kind)) {
-                if (operation.queue < tableAwaited.size() && std::exchange(tableAwaited[operation.queue], operation.submission) != operation.submission) TableUpdates::AwaitEarlier(tablePoint);
+                if (operation.queue < tableAwaited.size() && std::exchange(tableAwaited[operation.queue], operation.submission) != operation.submission && !TableUpdates::AwaitEarlier(tablePoint)) tableMissed[operation.queue] = operation.submission;
                 if (operation.kind == OpKind::Dispatch) applyTableUpdate(operation, state);
             }
         }
@@ -1369,26 +1538,17 @@ public:
                     drainQueue(operation.queue, 0u, false, "awaiting builds: pending writers before a pooled dispatch");
                     waitCapturedWriters(operation.queue);
                 }
-                awaitOwnRecord(operation.queue);
-                auto attempt = Plans::Enabled() ? attemptReplay(operation, state, true) : PlanAttempt{};
+                auto early = earlyDispatch(operation, state);
+                auto attempt = attemptDispatch(operation, state, early.get());
                 if (attempt.resolved != nullptr && !attempt.verify) {
-                    pushReplayed(operation, state, std::move(attempt.resolved), true);
+                    pushReplayed(operation, state, std::move(attempt.resolved), true, std::move(early));
                     return;
                 }
-                auto job = std::make_shared<BuiltDrawJob>();
-                job->operation = operation;
-                copyBuildState(job->queueState, state.Live());
-                job->submission = state.CurrentSubmission();
+                auto job = dispatchJob(operation, state);
                 job->item = loopItem(operation, nullptr, state);
-                job->context = context.get();
-                job->target = target;
-                job->fixedSlots = fixedSlots;
-                job->templates = &templates;
-                job->verify = verifyTemplates();
-                job->dispatch = true;
+                job->item.early = early;
+                job->early = std::move(early);
                 takeAttempt(*job, std::move(attempt));
-                job->wave32 = computeWave32;
-                job->wave64 = computeWave64;
                 {
                     std::lock_guard pendingLock(pendingMutex);
                     pushPendingLocked(operation.queue, job);
@@ -1402,7 +1562,7 @@ public:
             std::shared_ptr<const ResolvedDraw> dispatch;
             std::shared_ptr<VulkanDevice> device;
             const Graphics::Context* bound = nullptr;
-            awaitOwnRecord(operation.queue);
+            awaitTurn(operation.queue);
             waitCapturedWriters(operation.queue);
             {
                 const auto loadStarted = queueLoadStart();
@@ -1428,7 +1588,9 @@ public:
         }
         if (!IsDraw(operation.kind)) {
             if (Plans::Enabled()) Plans::Note(Plans::Miss::Sync);
-            if (workerCommits() && Loop::OwnsLoop() && (!orderingWait(operation) || (!resolvesAfterRecord(operation.queue) && !resolvesAfterWaits(operation.queue))) && deferBehindBuilds(operation, state)) return;
+            const bool ordering = orderingWait(operation);
+            if (ordering && operation.queue < LaneQueues) orderingWaits[operation.queue].emplace(operation.submission, operation.packetOffset);
+            if (workerCommits() && Loop::OwnsLoop() && (!ordering || resolvesEarly(operation.queue) || (!resolvesAfterRecord(operation.queue) && !resolvesAfterWaits(operation.queue))) && deferBehindBuilds(operation, state)) return;
             drainQueue(operation.queue, 0u, false, "awaiting builds: before a non-draw");
             if (Loop::OwnsLoop()) {
                 Loop::QueueFor(operation.queue).Push(loopItem(operation, nullptr, state));
@@ -1470,7 +1632,7 @@ public:
                 drainQueue(operation.queue, 0u, false, "awaiting builds: pending writers before a pooled draw");
                 waitCapturedWriters(operation.queue);
             }
-            awaitOwnRecord(operation.queue);
+            awaitTurn(operation.queue);
             auto attempt = Plans::Enabled() ? attemptReplay(operation, state, false) : PlanAttempt{};
             if (attempt.resolved != nullptr && !attempt.verify) {
                 pushReplayed(operation, state, std::move(attempt.resolved), false);
@@ -1501,7 +1663,7 @@ public:
         std::shared_ptr<VulkanDevice> device;
         const Graphics::Context* bound = nullptr;
         if (operation.resolved) {
-            awaitOwnRecord(operation.queue);
+            awaitTurn(operation.queue);
             waitCapturedWriters(operation.queue);
             const auto loadStarted = queueLoadStart();
             std::lock_guard lock(mutex);
@@ -1875,20 +2037,15 @@ private:
         return resolveStages(totals, std::move(draw), job.programs, job.queueState, beforeTargets, slotsStarted, learned);
     }
 
-    struct PlanAttempt {
-        std::shared_ptr<const ResolvedDraw> resolved;
-        bool verify = false;
-        bool learn = false;
-        std::vector<PatchWord> patch;
-    };
-
-    std::array<std::uint64_t, 64> tableAwaited{};
+    std::array<std::uint64_t, LaneQueues> tableAwaited{};
+    std::array<std::uint64_t, LaneQueues> tableMissed{};
+    std::array<std::optional<std::pair<std::uint64_t, std::uint32_t>>, LaneQueues> orderingWaits{};
 
     static std::shared_ptr<const DriverDetail::ShaderSnapshot> lookupProgram(const void* registry, std::uint64_t address, std::uint8_t type) {
         return DriverDetail::ProgramSnapshot(*static_cast<const DriverDetail::ShaderRegistry*>(registry), address, {type});
     }
 
-    PlanAttempt attemptReplay(const Operation& operation, const ResolveInput& state, bool dispatch) {
+    PlanAttempt attemptReplay(const Operation& operation, const ResolveInput& state, bool dispatch, bool repeated = false) {
         PlanAttempt attempt;
         const auto started = std::chrono::steady_clock::now();
         const auto frame = Plans::Frame();
@@ -1984,6 +2141,7 @@ private:
         }
         if (miss == Plans::Miss::Check && check != Plans::Check::Count) Plans::NoteCheck(check);
         if (attempt.learn) attempt.patch.assign(patch.begin(), patch.end());
+        if (repeated && miss == Plans::Miss::None) return attempt;
         if (miss != Plans::Miss::GpuWritten && Plans::IsIndirectDraw(operation)) Plans::Note(miss == Plans::Miss::None ? Plans::Count::IndirectReplayed : Plans::Count::IndirectMissed);
         Plans::Note(miss);
         StageCosts::Note(StageCosts::Stage::Replay, elapsed(started), miss == Plans::Miss::None ? 1u : 0u);
@@ -2006,9 +2164,10 @@ private:
         else static_cast<void>(Record::RecordDrawPipelinePending(*bound, draw, false));
     }
 
-    void pushReplayed(const Operation& operation, const ResolveInput& state, std::shared_ptr<const ResolvedDraw> resolved, bool dispatch) {
+    void pushReplayed(const Operation& operation, const ResolveInput& state, std::shared_ptr<const ResolvedDraw> resolved, bool dispatch, std::shared_ptr<EarlyDispatch> early = nullptr) {
         const auto queue = operation.queue;
         auto item = loopItem(operation, resolved, state);
+        item.early = std::move(early);
         if (queue < FastQueueCounts && inFlightQueueCounts[queue].load(std::memory_order_acquire) == 0u) {
             finishReplayed(operation, *resolved, dispatch);
             Loop::QueueFor(queue).Push(std::move(item));
@@ -3836,6 +3995,18 @@ std::uint64_t HashGuestRange(std::uint64_t address, std::uint64_t bytes) {
         hash *= 0x100000001b3ull;
     }
     return hash == 0u ? 1u : hash;
+}
+
+bool EarlyHolds(const Loop::Item& item) {
+    return shared().EarlyHolds(item);
+}
+
+bool TakeRenewed(Loop::Item& item) {
+    if (item.early == nullptr || item.early->again != nullptr) return true;
+    if (!item.early->done.load(std::memory_order_acquire)) return false;
+    item.resolved = std::move(item.early->renewed);
+    item.early.reset();
+    return true;
 }
 
 bool ChecksReads(std::uint64_t codeAddress) {

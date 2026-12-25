@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
-#include <thread>
 
 namespace AgcDriver::Unified::TableUpdates {
 
@@ -87,6 +86,10 @@ std::uint64_t Changes() {
     return totals().changes.load(std::memory_order_acquire);
 }
 
+std::uint64_t Drops() {
+    return totals().dropped.load(std::memory_order_acquire) + totals().refused.load(std::memory_order_acquire);
+}
+
 void Apply(const Scatter& scatter, const Point& at) {
     std::vector<std::uint32_t> slots(scatter.count);
     std::vector<std::uint32_t> words(static_cast<std::size_t>(scatter.count) * scatter.entryBytes / sizeof(std::uint32_t));
@@ -158,8 +161,9 @@ void NoteDecoded(std::uint32_t queue, std::uint64_t submission) {
     if (Enabled()) order().NoteDecoded(queue, submission);
 }
 
-void AwaitEarlier(const Point& at) {
+bool AwaitEarlier(const Point& at) {
     std::optional<std::chrono::steady_clock::time_point> began;
+    bool reached = true;
     for (std::uint32_t queue = 0; queue < 64u; ++queue) {
         if (queue == at.queue || !history().WrittenByOther(queue)) continue;
         const auto write = order().EarlierWrite(queue, at.submission);
@@ -168,17 +172,14 @@ void AwaitEarlier(const Point& at) {
             began = std::chrono::steady_clock::now();
             totals().waits.fetch_add(1, std::memory_order_relaxed);
         }
-        while (write.Pending()) {
-            if (std::chrono::steady_clock::now() - *began >= WaitLimit) {
-                totals().timeouts.fetch_add(1, std::memory_order_relaxed);
-                break;
-            }
-            std::this_thread::yield();
-        }
+        if (write.Await(*began + WaitLimit)) continue;
+        reached = false;
+        totals().timeouts.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!began.has_value()) return;
+    if (!began.has_value()) return reached;
     const auto started = *began;
     totals().waitNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+    return reached;
 }
 
 std::string Line() {

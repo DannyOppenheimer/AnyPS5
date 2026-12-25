@@ -28,6 +28,7 @@ struct DepthExpandPass;
 
 namespace AgcDriver::Unified::Resolve {
 struct ResolvedDraw;
+struct EarlyDispatch;
 }
 
 namespace AgcDriver::Unified::RecordAhead {
@@ -49,6 +50,7 @@ struct Item {
     std::shared_ptr<const Graphics::ColorMetadataPass> colorMetadataPass;
     const char* offsetRefusal = nullptr;
     std::shared_ptr<const Graphics::DepthExpandPass> depthExpandPass;
+    std::shared_ptr<Resolve::EarlyDispatch> early;
     [[nodiscard]] bool ReplacesDraw() const { return colorMetadataPass != nullptr || depthExpandPass != nullptr; }
 };
 

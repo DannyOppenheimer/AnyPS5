@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -140,18 +141,24 @@ public:
     using LastWrite = std::function<std::optional<std::uint32_t>()>;
 
     struct Item {
+        void Advance() const;
+
         std::uint64_t submission = 0;
         SrwMutex mutex;
         LastWrite find;
         std::optional<std::uint32_t> last{UntilDecoded};
         std::atomic<std::uint64_t> applied{0};
         std::atomic<bool> decoded{false};
+        mutable SrwMutex waitMutex;
+        mutable SrwCondVar advanced;
+        mutable std::atomic<std::uint32_t> waiters{0};
     };
 
     struct Write {
         std::shared_ptr<const Item> item;
         std::uint32_t offset = 0;
 
+        bool Await(std::chrono::steady_clock::time_point until) const;
         [[nodiscard]] bool Pending() const { return item != nullptr && !item->decoded.load(std::memory_order_acquire) && item->applied.load(std::memory_order_acquire) <= offset; }
     };
 
@@ -177,13 +184,14 @@ private:
 [[nodiscard]] Cover Read(std::uint64_t address, std::uint64_t bytes, std::span<std::byte> out);
 [[nodiscard]] std::uint64_t Stamp(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] std::uint64_t Changes();
+[[nodiscard]] std::uint64_t Drops();
 void Apply(const Scatter& scatter, const Point& at);
 void Drop(std::uint64_t address, std::uint64_t bytes, std::uint64_t program = 0);
 void NoteWrite(const Point& at, std::uint64_t address, std::uint64_t bytes, std::uint64_t program);
 void NotePushed(const std::shared_ptr<const DriverDetail::Submission>& submission);
 void NoteApplied(const Point& at);
 void NoteDecoded(std::uint32_t queue, std::uint64_t submission);
-void AwaitEarlier(const Point& at);
+bool AwaitEarlier(const Point& at);
 [[nodiscard]] std::string Line();
 
 class PointScope {
