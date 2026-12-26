@@ -1147,36 +1147,24 @@ unmap (0.66 ms; now `AllocationRanges`, accepted run `we-c7`: p50 21.22 to 20.61
 and a short path for repeated dispatches is not worth building: 75 direct repeats a frame cost 0.5 ms and 150 indirect ones about 1.3,
 nearly all with images that change each time. The time is in about 290 different dispatches a frame, 6.4 ms.
 
-**S2. The recorder in two stages.** After S1. Expected gain, judged again 26 Dec with the start of draw chains in the model: 2 to
-3 ms, not the 4 to 6 first written (22.9 to 20.8 ms late, 29.9 to 26.8 in the cabin, all kinds of operation on B). The first chained draw of
-a run needs the finished second half of the draw that opens it, and write notes must stay on A.
+**S2. The recorder in two stages: closed on 26 Dec (built for dispatches, no gain).** The second half of every dispatch that could go
+(about 285 a frame) ran on a second thread, `rc second`. One run each against `we-c7` (p50 20.61, recorder 24.47):
 
-Recorder time by the state a part uses (profile `we-p1`, ms a frame, late / cabin): memory checks and uploads 1.8 / 2.9, known
-buffers and shader words 2.7 / 3.9, write notes 0.8 / 1.0, inputs and arguments 0.7 / 1.0, image tables 2.7 / 3.5, deferred images
-1.8 / 2.4, hand-overs and write-backs 2.4 / 3.6, targets and passes 0.9 / 1.6, sets, pipelines and commands 1.2 / 1.9, bodies
-2.5 / 4.4, chained draws 1.8 / 4.3, loop 2.2 / 3.6, batch end 1.1 / 1.6, waits 1.9 / 0.6. Of the 2.4 ms in known buffers only 0.4 is
-copying, so a stage that only writes would take over 1 to 2 ms. The cut is therefore between the two halves of an operation:
+| Run | p50 | Recorder |
+|---|---|---|
+| `wr-a2`, on | 22.98 | 26.76 |
+| `wq-d3`, on, second thread kept awake on a core of its own | 22.28 | 27.36 |
+| `wq-d2`, on, kept awake on the record thread's own core | 26.34 | 30.23 |
+| `wq-d4`, same library, switched off | 21.46 | 26.36 |
 
-- *A, the record thread, in order:* the loop, labels and waits, everything about images (tables, deferred images, hand-overs,
-  write-backs, targets), all write notes, pass and batch limits. It hands each operation on as one record.
-- *B, one more thread, in the same order:* read checks, known-buffer choices and copies, shader words, sets, inputs, pipelines and the
-  commands of the operation, while A works on the next one.
-- *B owns its state.* Its caches, ring and recorder are reached from A only through an accessor that waits until B is empty.
-  Whatever is not yet split, or is rare (a write-back, a new image, a submit, a diagnostic), takes that way and runs as before.
-- *Rules:* B runs only while A holds the record lock, and A empties B before giving the lock up, before a submit, before a label or
-  flip is released, and before any store to guest memory. Notes of an operation are made in A, so the image checks of the
-  next operation see them. Batch numbers are given out by A; B never submits.
-- *Construction.* One draw recorder object. Only easy operations go to B: draws on the targets of the draw before, without storage images,
-  mesh stage or diagnostics; dispatches without pending image layouts. Everything else waits until B is empty and runs as before.
-  B never looks at image tables.
-- **Measured before building** (trace of one run, 1,300 whole and 700 to 2,900 chained operations a frame, replayed on two threads with
-  the real conflicts; decisions kept on A are 60 % of a chained draw, 25 to 40 % of a draw's second half, 15 to 25 % of a
-  dispatch's): recorder 23.8 to 18.8-19.5 ms late, 29.1 to 21.8-22.7 in the cabin (too good: see the corrected gain above). Dispatches alone give 0.9 ms, chained draws alone
-  0.8, draws alone 1.3: the gain comes only when B need not be empty between kinds. A queue of 4 keeps most of it.
-- *Conflicts.* A write that touches what an earlier waiting operation still reads: almost never (0.05 ms). 200 of 530 dispatches write
-  what they read themselves (2 ms if A waits): their notes go to B's end, and A waits only before an operation that touches them.
-- Build order: (i) divide the bodies with a record between them, one thread, same command stream; (ii) B on its thread for all
-  three kinds, each with its own switch. Off switch, and off by itself below eight hardware threads.
+- The rewritten code alone costs 1.9 ms (`wq-d4`); the cause was not looked for. Handing over adds 0.4 ms instead of saving 0.9.
+- The two threads rarely overlap: after a dispatch mostly a draw follows, which had to wait. 1.8 ms of work moved, 1.5 ms of waiting came back.
+- Work on another core takes 40 % longer (6.8 against 4.8 us a dispatch) because the data sits in the first core's cache; waking costs 0.35 us.
+- The best case for all kinds of operation was 2 to 3 ms of the 8 needed, and draws are the riskier part. The first run (`wr-a1`) froze: the record
+  thread waited for the second while it held the depth lock. That was fixed, but it shows what the design costs in stability.
+- Code kept outside the repository: `Recode/work/s2/split/second-half.patch` (on `f18ba63599`). Look at it again only with a design in which
+  the second thread shares almost no data with the first.
+- Record-replay plans stay on: `wp-a1` (off) against `vx-c1`: recorder 22.56 to 24.36 ms, 99th percentile 33.95 to 41.06.
 
 **S3. GPU: the game's jobs and waits only.** In the measured order of the table in 2.3:
 - (a) overlap of independent compute (built, I28; stays off for now). 26 Dec: two clean 330 s runs of 007 without a device loss, Astro Bot
@@ -1190,7 +1178,7 @@ copying, so a stage that only writes would take over 1 to 2 ms. The cut is there
 - (f) a second compute queue, last, only if still needed (the user's decision).
 
 **S4. Lane 0 and the CPU total.** `commitJob` and `finishBuiltDraw` (26 % of lane 0) to the commit thread,
-pooled memory instead of allocation, `rc ahead` without repeated looks, the encoder thread gone with S2.
+pooled memory instead of allocation, `rc ahead` without repeated looks.
 The cabin decides here: 293 ms of CPU a frame today against about 160 that eight cores can give
 (estimate: 60 % of 16 hardware threads for 16.7 ms).
 
@@ -1203,12 +1191,12 @@ transfer queue. Target: no frame above 33 ms in the scene, 99 % under 20 ms.
 recorder 24.47 to 22.59, cabin 34.0 to 31.1, GPU level. Against the last profiled build (`vx-a1`): p50 22.23 to 19.23, 99th percentile
 44.9 to 34.0, recorder 26.34 to 22.56, GPU 21.77 to 20.34. From 90 s on the GPU (21.1 ms) is now slower than the recorder (19.4).
 
-**Order.** S0, S1, S2, with the parts of S3 pulled forward whenever the GPU is the slower side, then S4
-and S5. Each step: unit tests, one run against the last accepted run (`scripts\onerun.sh`), clip and
+**Order (changed 26 Dec, after S2 was closed; user: "Don't be afraid to go a different direction").** S0 and S1 are done. Now S3 (GPU), then less work a
+frame on the record thread (what repeats is skipped or finished by the builders; each idea is first bounded with a throwaway build), then S4 and S5. Each step: unit tests, one run against the last accepted run (`scripts\onerun.sh`), clip and
 magenta check, a long run per batch that could affect stability.
 
-**How sure.** The late shots reach 60 with S0 to S3: each part of that sum is measured on a frozen frame or in a
-profile. The cabin needs all steps and has little room; if the CPU total there stays above about 175 ms it
+**How sure.** Without S2 nothing measured yet brings the record thread (24.5 ms, 22.6 with the profile-guided build) to 16.7 ms;
+the GPU parts are measured on a frozen frame. The cabin needs all steps and has little room; if the CPU total there stays above about 175 ms it
 lands at 45 to 55 fps, and the plan is revised then.
 
 **Not part of the plan:** a lower output resolution, generated frames, skipped work, per-title patches.
