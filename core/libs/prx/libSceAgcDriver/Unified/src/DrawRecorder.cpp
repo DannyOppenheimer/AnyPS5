@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/HelperMerges.hpp"
+#include "prx/libSceAgcDriver/Unified/include/SpillCheck.hpp"
 #include "prx/libSceAgcDriver/Unified/include/KnownReads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
@@ -2761,6 +2762,10 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
     return true;
 }
 
+struct MergeRefused final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct ComputePipeline {
     VkDevice device = VK_NULL_HANDLE;
     PFN_vkDestroyPipeline destroyPipeline = nullptr;
@@ -4432,7 +4437,7 @@ public:
             std::snprintf(text, sizeof(text), "; overlap within a barrier epoch: %llu clash with an image or an argument, %llu kept apart (%llu for reads and %llu for writes at unknown addresses), %llu argument checks recorded ahead, %llu used", static_cast<unsigned long long>(totals.dispatchesClashing), static_cast<unsigned long long>(totals.dispatchesApart), static_cast<unsigned long long>(totals.dispatchesApartReads), static_cast<unsigned long long>(totals.dispatchesApartStores), static_cast<unsigned long long>(totals.argumentChecksAhead), static_cast<unsigned long long>(totals.argumentChecksReused));
             line += text;
         }
-        line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list; helper merges " + std::to_string(helperMergesAtOnce.load(std::memory_order_relaxed)) + " at once, " + std::to_string(helperMergesBuilt.load(std::memory_order_relaxed)) + " built behind, " + std::to_string(helperMergesSkipped.load(std::memory_order_relaxed)) + " skipped, " + std::to_string(helperMerges.Waiting()) + " waiting";
+        line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list; helper merges " + std::to_string(helperMergesAtOnce.load(std::memory_order_relaxed)) + " at once, " + std::to_string(helperMergesBuilt.load(std::memory_order_relaxed)) + " built behind, " + std::to_string(helperMergesSkipped.load(std::memory_order_relaxed)) + " skipped, " + std::to_string(helperMergesRefused.load(std::memory_order_relaxed)) + " refused, " + std::to_string(helperMerges.Waiting()) + " waiting";
         std::snprintf(text, sizeof(text), "; table maps %llu hits, %llu uploads (%.1f MiB), %llu retired, %zu held (%.1f MiB); table images %llu reused, %llu bound (%llu whole), %llu elements bound, %llu checked for a refresh, %llu depth kept, %llu retired, %zu held, %llu rebased (%llu elements kept, %llu changed), elements stale %llu touched and %llu unbound; compressed records beside another format %llu; consumes for CPU-written mirror inputs %llu",static_cast<unsigned long long>(totals.mapHits), static_cast<unsigned long long>(totals.mapUploads), static_cast<double>(totals.mapUploadBytes) / 1048576.0, static_cast<unsigned long long>(totals.mapRetired), maps.size(), static_cast<double>(mapBytes) / 1048576.0, static_cast<unsigned long long>(totals.tableImageHits), static_cast<unsigned long long>(totals.tableImageBuilds), static_cast<unsigned long long>(totals.tableImageWhole), static_cast<unsigned long long>(totals.tableImageBinds), static_cast<unsigned long long>(totals.tableImageRefreshes), static_cast<unsigned long long>(totals.tableImageDepthKept), static_cast<unsigned long long>(totals.tableImageRetired), tableImages.size(), static_cast<unsigned long long>(totals.tableImageRebased), static_cast<unsigned long long>(totals.tableImageRebasedKept), static_cast<unsigned long long>(totals.tableImageRebasedChanged), static_cast<unsigned long long>(totals.tableImageStaleTouched), static_cast<unsigned long long>(totals.tableImageStaleUnbound), static_cast<unsigned long long>(totals.compressedAliases), static_cast<unsigned long long>(inputConsumes().load(std::memory_order_relaxed)));
         line += text;
         line += "; table maps written ahead " + std::to_string(totals.mapsPrepared) + " (large ones copied when recorded " + std::to_string(totals.mapsCopiedLarge) + "), tables taken over while still referenced " + std::to_string(totals.tablesTakenOver) + ", changed back to an older version " + std::to_string(totals.tablesReturned) + ", followed the version they were built from " + std::to_string(totals.tablesFromPrevious) + ", changes listed by the mirror " + std::to_string(totals.tableChangesListed);
@@ -8198,10 +8203,27 @@ private:
             try {
                 live->PublishMerged(buildComputePipeline(job));
                 helperMergesBuilt.fetch_add(1, std::memory_order_relaxed);
+            } catch (const MergeRefused& refused) {
+                noteMergeRefused(refused);
             } catch (const std::exception& error) {
                 if (helperMergesSkipped.fetch_add(1, std::memory_order_relaxed) == 0u) std::fprintf(stderr, "[recode-record] first helper merge failure: %s\n", error.what());
             }
         });
+    }
+
+    void noteMergeRefused(const MergeRefused& refused) {
+        constexpr std::uint64_t MostLines = 32;
+        if (helperMergesRefused.fetch_add(1, std::memory_order_relaxed) < MostLines) std::fprintf(stderr, "[recode-record] helper merge refused: %s\n", refused.what());
+    }
+
+    static std::string mergeFault(const PipelineJob& job, std::span<const std::byte> cache) {
+        const auto finding = SpillCheck::CheckPipelineCache(cache);
+        if (finding.verdict == SpillCheck::Verdict::Clean) return {};
+        char text[160];
+        const auto module = static_cast<unsigned long long>(job.result->spirv.ContentHash().low);
+        if (finding.verdict == SpillCheck::Verdict::Unreadable) std::snprintf(text, sizeof(text), "module %016llx: its compiled code cannot be checked", module);
+        else std::snprintf(text, sizeof(text), "module %016llx: instruction %u reads %s spill slot 0x%x before it is written", module, finding.instruction, finding.shared ? "shared" : "local", finding.offset);
+        return text;
     }
 
     static std::shared_ptr<ComputePipeline> buildComputePipeline(const PipelineJob& job) {
@@ -8244,6 +8266,7 @@ private:
         const bool useFeedback = context.pipelineCreationFeedback || Downgrades::Active();
         if (useFeedback) info.pNext = &feedback;
         VkResult created = VK_SUCCESS;
+        std::string refused;
         const auto lockStarted = TickClock::now();
         const auto filePath = computeCachePath(job);
         if (!filePath.empty()) {
@@ -8253,6 +8276,11 @@ private:
                 ShaderRecompiler::WriteFileAtomically(filePath, diskBytes);
             }
             const bool useDisk = hadDisk;
+            if (job.merged && useDisk) refused = mergeFault(job, diskBytes);
+            if (!refused.empty()) {
+                context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
+                throw MergeRefused(refused);
+            }
             const auto createCache = context.Function<PFN_vkCreatePipelineCache>("vkCreatePipelineCache");
             const auto destroyCache = context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache");
             VkPipelineCache localCache = VK_NULL_HANDLE;
@@ -8273,12 +8301,14 @@ private:
             if (created == VK_SUCCESS && (!loadedFromDisk || (useFeedback && (whole.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0u && (whole.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) == 0u))) {
                 const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
                 std::size_t outBytes = 0;
+                if (job.merged) refused = "its compiled code cannot be read back";
                 if (getData(context.device, localCache, &outBytes, nullptr) == VK_SUCCESS && outBytes > 0) {
                     std::vector<std::byte> out(outBytes);
                     const auto readRes = getData(context.device, localCache, &outBytes, out.data());
                     if ((readRes == VK_SUCCESS || readRes == VK_INCOMPLETE) && outBytes > 0) {
                         out.resize(outBytes);
                         static_cast<void>(Graphics::StripNvidiaPipelineCacheDict(out));
+                        if (job.merged) refused = mergeFault(job, out);
                         std::error_code ec;
                         std::filesystem::create_directories(filePath.parent_path(), ec);
                         ShaderRecompiler::WriteFileAtomically(filePath, out);
@@ -8294,6 +8324,7 @@ private:
         }
         context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
         Graphics::Check(created, "vkCreateComputePipelines recode dispatch");
+        if (!refused.empty()) throw MergeRefused(refused);
         return made;
     }
 
@@ -8526,6 +8557,10 @@ private:
             if (job->merged) {
                 try {
                     made = buildComputePipeline(*job);
+                } catch (const MergeRefused& error) {
+                    noteMergeRefused(error);
+                    job->merged = false;
+                    mergeFailed = true;
                 } catch (const std::exception& error) {
                     if (helperMergesSkipped.fetch_add(1, std::memory_order_relaxed) == 0u) std::fprintf(stderr, "[recode-record] first helper merge failure: %s\n", error.what());
                     job->merged = false;
@@ -18511,6 +18546,7 @@ private:
     std::atomic<std::uint64_t> helperMergesAtOnce{0};
     std::atomic<std::uint64_t> helperMergesBuilt{0};
     std::atomic<std::uint64_t> helperMergesSkipped{0};
+    std::atomic<std::uint64_t> helperMergesRefused{0};
     VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout workgroupLayout = VK_NULL_HANDLE;
     std::shared_ptr<WorkgroupMemoryBuffer> workgroupMemory;

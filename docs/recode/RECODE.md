@@ -589,7 +589,7 @@ Optimisations have broken these before, so:
   (a) The only change to a module is that all its functions lose the `DontInline` flag. Descriptors, layout,
   specialization, push constants and subgroup size stay those of the first build, so either pipeline may be
   bound at any dispatch. Merging is on by default only for NVIDIA 617 and newer: drivers 591.86 to 610.74 hung
-  on raw reads merged into their caller (`8c04efcfbc`), and 617.42 needs I27.
+  on raw reads merged into their caller (`8c04efcfbc`), and 617.42 needs I27 and I36.
   (b) The merged pipeline is published once, by one atomic store after it is complete, and both live as long
   as the object that holds them. A dispatch reads the handle once and binds what it read.
   (c) The merged binary has its own file (`-merged<revision>.bin`), so a run with the switch off never loads it.
@@ -711,6 +711,23 @@ Optimisations have broken these before, so:
   formats than in a full resolve. Now `TableDiff` names the key that already has the value, `TablePatcher` counts the uses of records and
   elements and takes freed ones again (`ResolvedImageTables::freeRecords`; the map no longer grows), and `tableElementWords` is shared.
   Guard: `verifyImageTablePatches` (`agc_shader_table_patches`), 3,000 random updates against a full resolve.
+
+- **I36. A merged build is used only if its compiled code writes every register spill before reading it.** Symptom
+  (Astro Bot, 26 Dec): the device is lost at an address without its upper 32 bits (`0xa0a1a000`, `0xa221b000`,
+  `0x971b4000`), in dispatches `5b0cd1decbcb5219` and `c3c32b662983c015`, after 70 s to 390 s of the first cutscene, never
+  with `APS5_RECODE_HELPER_MERGES=0`. Cause, read from the compiled code: in very large merged shaders NVIDIA's
+  compiler (617.42) keeps registers in the workgroup's shared or local memory, and where only the lower half of an
+  address changes (`address & ~3`) it reads the slot of the upper half before anything has written it. The value is
+  what an earlier job left there, often the right one, so a long run without a loss proves nothing. No SPIR-V form
+  avoids it: choosing the two halves apart (`e87780350e`, taken back) moved the fault to another shader.
+  Fix: `SpillCheck` (`Unified/src/SpillCheck.cpp`) walks the compiled code of every merged build, fresh or from
+  disk, over all branches. A slot read on any path before a store refuses the build, and the plain one stays; so
+  does code it cannot follow (calls, indirect jumps, an unknown format). Refusals are in the log
+  (`helper merge refused`) and in the census line (`refused`). 26 Dec: 5 of 669 merged shaders of five games, all
+  Astro Bot's, both shaders that crashed among them; none in 007.
+  Some plain builds read a slot early too, but they have calls the check does not follow, so it says nothing about them.
+  Offline: `agc_unified_spill_check_tests <pipeline cache files>` prints the verdict of each file.
+  Tests: `agc_unified_spill_check_tests`.
 
 **Checking a change against these rules**
 
