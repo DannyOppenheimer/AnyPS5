@@ -157,6 +157,7 @@ struct Totals {
     std::atomic<std::uint64_t> waits{0};
     std::atomic<std::uint64_t> waitsFromTable{0};
     std::atomic<std::uint64_t> waitsFromGuest{0};
+    std::atomic<std::uint64_t> waitsFromOwnStores{0};
     std::atomic<std::uint64_t> waitPolls{0};
     std::atomic<std::uint64_t> copies{0};
     std::atomic<std::uint64_t> copiesOnCpu{0};
@@ -2183,14 +2184,25 @@ private:
         const auto readable = [&] { return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size)); };
         const bool pending = LabelsPending(operation.address, static_cast<std::size_t>(operation.size));
         if (!pending) {
-            if (readable() && compares(Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)))) {
-                totals().waitsFromGuest.fetch_add(1, std::memory_order_relaxed);
-                MemoryCore::Get().BumpConsumeEpoch();
-                RouteMemory::ConsumeNow();
-                noteWait(operation, 'g', Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)), started);
+            if (!readable()) return false;
+            static const bool skipsOwnStores = std::getenv("APS5_RECODE_OWN_LABEL_CHECKS") == nullptr;
+            const auto latest = skipsOwnStores ? Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)) : std::nullopt;
+            const auto guest = Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size));
+            if (!compares(guest)) {
+                waitSources.Blocked(operation.address, guest, latest);
+                return false;
+            }
+            totals().waitsFromGuest.fetch_add(1, std::memory_order_relaxed);
+            if (waitSources.OwnStore(operation.address, guest, latest)) {
+                totals().waitsFromOwnStores.fetch_add(1, std::memory_order_relaxed);
+                MemoryCore::Get().BumpStateEpoch();
+                noteWait(operation, 'o', guest, started);
                 return true;
             }
-            return false;
+            MemoryCore::Get().BumpConsumeEpoch();
+            RouteMemory::ConsumeNow();
+            noteWait(operation, 'g', guest, started);
+            return true;
         }
         static const bool guestOnly = std::getenv("APS5_RECODE_WAITS_FROM_GUEST") != nullptr;
         if (guestOnly) return false;
@@ -2284,6 +2296,7 @@ private:
     std::size_t lastStageSlot = 0;
     std::array<Decided, 8> decided{};
     std::size_t decidedNext = 0;
+    Labels::WaitSources waitSources;
     std::array<Stored, 6> recent{};
     std::size_t recentNext = 0;
     TickClock::time_point lastWork{};
@@ -2866,7 +2879,7 @@ bool WaitPassed(std::uint32_t queue, std::uint64_t submission, std::uint32_t pac
 
 LoopCounts Counts() {
     const auto& held = totals();
-    return {held.draws.load(), held.dispatches.load(), held.refused.load(), held.labels.load(), held.labelsAtOnce.load(), held.interrupts.load(), held.waits.load(), held.waitsFromTable.load(), held.waitsFromGuest.load(), held.waitPolls.load(), held.copies.load(), held.copiesOnCpu.load(), held.flips.load()};
+    return {held.draws.load(), held.dispatches.load(), held.refused.load(), held.labels.load(), held.labelsAtOnce.load(), held.interrupts.load(), held.waits.load(), held.waitsFromTable.load(), held.waitsFromGuest.load(), held.waitPolls.load(), held.copies.load(), held.copiesOnCpu.load(), held.flips.load(), held.waitsFromOwnStores.load()};
 }
 
 bool OneRecordThread() {
@@ -2910,8 +2923,8 @@ void PrintRecentWaits() {
 std::string Line() {
     const auto counts = Counts();
     char text[1024];
-    std::snprintf(text, sizeof(text), "draws %llu, dispatches %llu, refused %llu; label stores %llu (%llu at once on the CPU), interrupts %llu; waits %llu (%llu from the label table, %llu from guest memory, %llu polls); copies %llu (%llu on the CPU in stream order, %.1f MiB; %llu in the mirror; %llu read from the mirror after their batch); run-time stores %llu (%llu landed in order, %llu refused); occlusion dumps %llu; constant RAM dumps %llu; indirect buffers changed after decode %llu; pass write seals %llu; flips %llu (%llu released by the loop, %llu by the worker); guarded operations %llu (%llu skipped, %llu conditions read); predicated operations with no guard %llu; idle reaps %llu",
-                  static_cast<unsigned long long>(counts.draws), static_cast<unsigned long long>(counts.dispatches), static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(counts.labels), static_cast<unsigned long long>(counts.labelsAtOnce), static_cast<unsigned long long>(counts.interrupts), static_cast<unsigned long long>(counts.waits), static_cast<unsigned long long>(counts.waitsFromTable), static_cast<unsigned long long>(counts.waitsFromGuest), static_cast<unsigned long long>(counts.waitPolls), static_cast<unsigned long long>(counts.copies), static_cast<unsigned long long>(counts.copiesOnCpu), static_cast<double>(totals().copiedBytes.load()) / 1048576.0, static_cast<unsigned long long>(totals().copiesOnGpu.load()), static_cast<unsigned long long>(totals().copiesFromMirror.load()),static_cast<unsigned long long>(totals().runTimeStores.load()), static_cast<unsigned long long>(totals().runTimeStoresInOrder.load()), static_cast<unsigned long long>(totals().runTimeRefused.load()), static_cast<unsigned long long>(totals().sampleDumps.load()), static_cast<unsigned long long>(totals().constantRamDumps.load()), static_cast<unsigned long long>(totals().refreshedSegments.load()), static_cast<unsigned long long>(totals().seals.load()), static_cast<unsigned long long>(counts.flips), static_cast<unsigned long long>(totals().flipsReleased.load()), static_cast<unsigned long long>(totals().flipsReleasedByWorker.load()), static_cast<unsigned long long>(totals().guarded.load()), static_cast<unsigned long long>(totals().skipped.load()), static_cast<unsigned long long>(totals().conditionsRead.load()), static_cast<unsigned long long>(totals().predicated.load()), static_cast<unsigned long long>(totals().idleReaps.load()));
+    std::snprintf(text, sizeof(text), "draws %llu, dispatches %llu, refused %llu; label stores %llu (%llu at once on the CPU), interrupts %llu; waits %llu (%llu from the label table, %llu from guest memory, %llu of them stored by the GPU, %llu polls); copies %llu (%llu on the CPU in stream order, %.1f MiB; %llu in the mirror; %llu read from the mirror after their batch); run-time stores %llu (%llu landed in order, %llu refused); occlusion dumps %llu; constant RAM dumps %llu; indirect buffers changed after decode %llu; pass write seals %llu; flips %llu (%llu released by the loop, %llu by the worker); guarded operations %llu (%llu skipped, %llu conditions read); predicated operations with no guard %llu; idle reaps %llu",
+                  static_cast<unsigned long long>(counts.draws), static_cast<unsigned long long>(counts.dispatches), static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(counts.labels), static_cast<unsigned long long>(counts.labelsAtOnce), static_cast<unsigned long long>(counts.interrupts), static_cast<unsigned long long>(counts.waits), static_cast<unsigned long long>(counts.waitsFromTable), static_cast<unsigned long long>(counts.waitsFromGuest), static_cast<unsigned long long>(counts.waitsFromOwnStores), static_cast<unsigned long long>(counts.waitPolls), static_cast<unsigned long long>(counts.copies), static_cast<unsigned long long>(counts.copiesOnCpu), static_cast<double>(totals().copiedBytes.load()) / 1048576.0, static_cast<unsigned long long>(totals().copiesOnGpu.load()), static_cast<unsigned long long>(totals().copiesFromMirror.load()),static_cast<unsigned long long>(totals().runTimeStores.load()), static_cast<unsigned long long>(totals().runTimeStoresInOrder.load()), static_cast<unsigned long long>(totals().runTimeRefused.load()), static_cast<unsigned long long>(totals().sampleDumps.load()), static_cast<unsigned long long>(totals().constantRamDumps.load()), static_cast<unsigned long long>(totals().refreshedSegments.load()), static_cast<unsigned long long>(totals().seals.load()), static_cast<unsigned long long>(counts.flips), static_cast<unsigned long long>(totals().flipsReleased.load()), static_cast<unsigned long long>(totals().flipsReleasedByWorker.load()), static_cast<unsigned long long>(totals().guarded.load()), static_cast<unsigned long long>(totals().skipped.load()), static_cast<unsigned long long>(totals().conditionsRead.load()), static_cast<unsigned long long>(totals().predicated.load()), static_cast<unsigned long long>(totals().idleReaps.load()));
     std::size_t handed = 0;
     std::size_t reached = 0;
     {

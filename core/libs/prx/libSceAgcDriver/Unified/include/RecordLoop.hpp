@@ -29,6 +29,7 @@ struct LoopCounts {
     std::uint64_t copies = 0;
     std::uint64_t copiesOnCpu = 0;
     std::uint64_t flips = 0;
+    std::uint64_t waitsFromOwnStores = 0;
 };
 
 void SetInterruptHook(InterruptHook hook, void* owner);

@@ -26,6 +26,9 @@ inline constexpr std::uint32_t NoSpan = ~0u;
 struct Mirror {
     std::uint64_t id = 0;
     std::uint64_t lineage = 0;
+    std::uint64_t previous = 0;
+    bool samePositions = false;
+    std::vector<std::uint32_t> changed;
     std::vector<std::uint32_t> map;
     std::vector<std::shared_ptr<const void>> owners;
     std::uint32_t slotBase = 0;
@@ -139,6 +142,7 @@ private:
         std::vector<std::uint32_t> pending;
         std::vector<Heap::ImageUse> uses;
         bool complete = false;
+        bool deferredMoved = false;
     };
 
     struct SpanScan {
@@ -154,8 +158,8 @@ private:
     [[nodiscard]] bool fill(const Cached* base, Cached& out, std::string& reason);
     void index(Cached& out);
     [[nodiscard]] bool refillInPlace(Cached& entry, const SpanScan& scan, std::string& reason, bool& slotsChanged, std::span<const std::uint32_t> differing = {});
-    [[nodiscard]] std::shared_ptr<Mirror> makeMirror(const Cached& entry, std::span<const std::uint32_t> map, const Mirror* previous, PreparedTables* prepared);
-    [[nodiscard]] std::shared_ptr<const Mirror> publish(Cached& entry, const ShaderRecompiler::ResolvedImageTables& tables, bool slotsChanged, std::vector<Heap::ImageUse>* uses, PreparedTables* prepared = nullptr);
+    [[nodiscard]] std::shared_ptr<Mirror> makeMirror(const Cached& entry, std::span<const std::uint32_t> map, const Mirror* previous, PreparedTables* prepared, const std::vector<std::uint32_t>* differing = nullptr);
+    [[nodiscard]] std::shared_ptr<const Mirror> publish(Cached& entry, const ShaderRecompiler::ResolvedImageTables& tables, bool slotsChanged, std::vector<Heap::ImageUse>* uses, PreparedTables* prepared = nullptr, const std::vector<std::uint32_t>* differing = nullptr);
     [[nodiscard]] bool inherit(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::uint64_t key, std::uint64_t shape, std::string& reason, std::shared_ptr<const Mirror>& out, std::vector<Heap::ImageUse>* uses, PreparedTables* prepared);
     void recordShapePredecessor(std::uint64_t shape, const void* tables, const void* replaced = nullptr);
     void prune();

@@ -540,8 +540,8 @@ bool PageTable::OwnedBy(std::uint64_t address, std::uint64_t size) const {
 std::vector<std::uint64_t> PageTable::BusyPages() const {
     std::lock_guard lock(mutex);
     std::vector<std::uint64_t> busy;
-    for (const auto* list : {&dirty, &parkedBusy}) {
-        for (const auto page : *list) {
+    for (const auto list : {std::span<const std::uint64_t>(dirty), std::span<const std::uint64_t>(parkedBusy), walkRest()}) {
+        for (const auto page : list) {
             const auto* region = regionOf(page);
             if (region == nullptr) continue;
             const auto slot = slotOf(page);
@@ -555,7 +555,7 @@ std::vector<std::uint64_t> PageTable::BusyPages() const {
 
 bool PageTable::BusyHashDue() const {
     std::lock_guard lock(mutex);
-    return !hashesBusyOncePerFrame() || !framePaced || !busyHashedOnce || busyHashedEpoch != frameEpoch;
+    return !hashesBusyOncePerFrame() || !framePaced || !busyHashedOnce || busyHashedEpoch != frameEpoch || (!walkRest().empty() && !walkLeavesBusy);
 }
 
 std::vector<ProtectionChange> PageTable::Unregister(std::uint64_t address, std::uint64_t size) {
@@ -601,37 +601,53 @@ void PageTable::AdvanceFrame() {
     ++frameEpoch;
 }
 
-std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written, const TakeNotice& notice) {
+std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written, const TakeNotice& notice, ConsumeSlice* slice) {
     std::lock_guard lock(mutex);
+    if (slice != nullptr) slice->more = false;
+    if (slice != nullptr && slice->walk != 0u && slice->walk != walkSerial) return {};
     drainFaults();
-    ++consumeEpoch;
-    ++counts.consumes;
-    std::vector<std::uint64_t> pages;
-    pages.swap(dirty);
+    if (slice == nullptr || slice->walk == 0u) {
+        ++consumeEpoch;
+        ++counts.consumes;
+        std::vector<std::uint64_t> found;
+        found.swap(dirty);
+        const auto rest = walkRest();
+        const bool leaves = written && hashesBusyOncePerFrame() && framePaced && busyHashedOnce && busyHashedEpoch == frameEpoch && (rest.empty() || walkLeavesBusy);
+        found.insert(found.end(), rest.begin(), rest.end());
+        if (written) {
+            busyHashedOnce = true;
+            busyHashedEpoch = frameEpoch;
+        }
+        if (!leaves) {
+            found.insert(found.end(), parkedBusy.begin(), parkedBusy.end());
+            parkedBusy.clear();
+        } else if (!parkedBusy.empty()) {
+            std::erase_if(parkedBusy, [&](std::uint64_t page) {
+                const auto* region = regionOf(page, false);
+                if (region == nullptr) return true;
+                const auto slot = slotOf(page);
+                const auto bit = std::uint64_t{1} << (slot % 64);
+                if ((region->listed[slot / 64].load(std::memory_order_relaxed) & bit) == 0) return true;
+                const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
+                if (!pageGpuWritten && (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0 && region->states[slot] == PageState::CpuDirty) return false;
+                found.push_back(page);
+                return true;
+            });
+        }
+        std::sort(found.begin(), found.end());
+        found.erase(std::unique(found.begin(), found.end()), found.end());
+        walkPages = std::move(found);
+        walkNext = 0;
+        walkLeavesBusy = leaves;
+        ++walkSerial;
+        if (slice != nullptr) slice->walk = walkSerial;
+    }
+    const bool leavesBusy = walkLeavesBusy;
+    const auto rest = walkRest();
+    const auto pages = slice != nullptr && slice->most != 0u ? rest.first(std::min(rest.size(), slice->most)) : rest;
+    walkNext += pages.size();
+    if (slice != nullptr) slice->more = walkNext < walkPages.size();
     std::vector<DirtyRange> ranges;
-    const bool leavesBusy = written && hashesBusyOncePerFrame() && framePaced && busyHashedOnce && busyHashedEpoch == frameEpoch;
-    if (written) {
-        busyHashedOnce = true;
-        busyHashedEpoch = frameEpoch;
-    }
-    if (!leavesBusy) {
-        pages.insert(pages.end(), parkedBusy.begin(), parkedBusy.end());
-        parkedBusy.clear();
-    } else if (!parkedBusy.empty()) {
-        std::erase_if(parkedBusy, [&](std::uint64_t page) {
-            const auto* region = regionOf(page, false);
-            if (region == nullptr) return true;
-            const auto slot = slotOf(page);
-            const auto bit = std::uint64_t{1} << (slot % 64);
-            if ((region->listed[slot / 64].load(std::memory_order_relaxed) & bit) == 0) return true;
-            const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
-            if (!pageGpuWritten && (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0 && region->states[slot] == PageState::CpuDirty) return false;
-            pages.push_back(page);
-            return true;
-        });
-    }
-    std::sort(pages.begin(), pages.end());
-    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     const auto staysBusy = [&](const Region& region, std::size_t slot, std::uint64_t bit) {
         return leavesBusy && region.busyUntil[slot] > frameEpoch && (region.gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) == 0u && (region.unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0u;
     };

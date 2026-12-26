@@ -1396,12 +1396,20 @@ thread_local std::uint32_t coreMutexDepth = 0;
 void CoreMutex::lock() {
 #ifdef _WIN32
     static_assert(sizeof(SRWLOCK) == sizeof(void*));
-    AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&native));
+    if (TryAcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&native)) == 0) {
+        waiting.fetch_add(1u, std::memory_order_seq_cst);
+        AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&native));
+        waiting.fetch_sub(1u, std::memory_order_release);
+    }
     std::atomic_signal_fence(std::memory_order_seq_cst);
     coreMutexDepthSet(coreMutexDepthGet() + 1u);
     std::atomic_signal_fence(std::memory_order_seq_cst);
 #else
-    native.lock();
+    if (!native.try_lock()) {
+        waiting.fetch_add(1u, std::memory_order_seq_cst);
+        native.lock();
+        waiting.fetch_sub(1u, std::memory_order_release);
+    }
     std::atomic_signal_fence(std::memory_order_seq_cst);
     ++coreMutexDepth;
     std::atomic_signal_fence(std::memory_order_seq_cst);

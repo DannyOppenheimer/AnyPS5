@@ -831,7 +831,7 @@ std::size_t pendingLimit() {
     static const std::size_t limit = [] {
         const char* value = std::getenv("APS5_RECODE_PENDING_LIMIT");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
-        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{24};
+        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{96};
     }();
     return limit;
 }

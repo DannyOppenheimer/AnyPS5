@@ -131,6 +131,30 @@ void LabelTable::Clear() {
     widest = 0;
 }
 
+WaitSources::Source* WaitSources::sourceOf(std::uint64_t address) {
+    if (const auto found = sources.find(address); found != sources.end()) return &found->second;
+    if (sources.size() >= MostAddresses) {
+        std::erase_if(sources, [](const auto& entry) { return !entry.second.processor; });
+        if (sources.size() >= MostAddresses) return nullptr;
+    }
+    return &sources[address];
+}
+
+bool WaitSources::OwnStore(std::uint64_t address, std::uint64_t guest, const std::optional<Issued>& latest) {
+    if (!latest) return false;
+    auto* source = sourceOf(address);
+    if (source == nullptr) return false;
+    if (latest->value != guest) source->processor = true;
+    const bool fresh = latest->stamp > source->used;
+    source->used = std::max(source->used, latest->stamp);
+    return fresh && !source->processor;
+}
+
+void WaitSources::Blocked(std::uint64_t address, std::uint64_t guest, const std::optional<Issued>& latest) {
+    if (!latest || latest->value == guest) return;
+    if (auto* source = sourceOf(address); source != nullptr) source->used = std::max(source->used, latest->stamp);
+}
+
 LabelTable& Table() {
     static LabelTable table;
     return table;

@@ -131,9 +131,15 @@ bool publishesHeldBack() {
     return (Loop::RecordMutex().HeldByThisThread() || GuestMemory::GpuMutex().HeldByThisThread()) && !ResidencyService::Get().PreparesOffRecordMutex();
 }
 
-void consumeMemory() {
-    if (!Installed()) return;
-    const auto start = std::chrono::steady_clock::now();
+std::size_t consumeSlicePages() {
+    static const std::size_t pages = [] {
+        const char* value = RouteValue("APS5_RECODE_CONSUME_SLICE_PAGES");
+        return value != nullptr && *value != '\0' ? static_cast<std::size_t>(std::strtoull(value, nullptr, 10)) : std::size_t{128};
+    }();
+    return pages;
+}
+
+std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk) {
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
     {
@@ -151,7 +157,7 @@ void consumeMemory() {
             [](void* context, std::span<const std::uint64_t> pages) { static_cast<Publish*>(context)->scope->AnnouncePages(pages); },
             [](void* context, std::span<const DirtyRange> taken) { static_cast<Publish*>(context)->scope->Announce(taken); },
         };
-        ranges = MemoryCore::Get().ConsumeDirty(&deferred, hooks);
+        ranges = MemoryCore::Get().ConsumeDirty(&deferred, hooks, &walk);
         if (Downgrades::Watching()) {
             for (const auto& range : ranges) Downgrades::WatchTouch("a CPU-dirty range", range.address, range.size);
             Downgrades::WatchPoll();
@@ -171,16 +177,31 @@ void consumeMemory() {
         }
     }
     MemoryCore::Get().FinishConsume(deferred);
+    return ranges;
+}
+
+void consumeMemory(std::size_t pagesPerSlice) {
+    if (!Installed()) return;
+    const auto start = std::chrono::steady_clock::now();
+    auto& totals = Counts();
+    MemoryCore::ConsumeWalk walk;
+    walk.slice.most = pagesPerSlice;
+    std::uint64_t bytes = 0;
+    std::uint64_t found = 0;
+    for (;;) {
+        const auto ranges = consumeSlice(walk);
+        for (const auto& range : ranges) bytes += range.size;
+        found += ranges.size();
+        if (!walk.slice.more) break;
+        MemoryCore::Get().LetWaitersPass();
+    }
     if (Mirror::WritesEnabled()) {
         MemoryCore::Get().LandAhead();
         MemoryCore::Get().LandOpened();
     }
     const auto nanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
-    auto& totals = Counts();
-    std::uint64_t bytes = 0;
-    for (const auto& range : ranges) bytes += range.size;
     totals.consumes.fetch_add(1, std::memory_order_relaxed);
-    totals.ranges.fetch_add(ranges.size(), std::memory_order_relaxed);
+    totals.ranges.fetch_add(found, std::memory_order_relaxed);
     totals.dirtyBytes.fetch_add(bytes, std::memory_order_relaxed);
     totals.consumeNanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
     auto seen = totals.maxConsumeNanoseconds.load(std::memory_order_relaxed);
@@ -699,7 +720,11 @@ void NoteGpuWrites(GuestRanges ranges) {
 }
 
 void ConsumeNow() {
-    if (Active()) consumeMemory();
+    if (Active()) consumeMemory(0u);
+}
+
+void ConsumeInSlices() {
+    if (Active()) consumeMemory(consumeSlicePages());
 }
 
 std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, std::uint64_t busyFloor) {
@@ -760,6 +785,12 @@ bool UploadsPendingNow() {
 bool UploadsPending() {
     if (!ServesOwned()) return false;
     AwaitPublishes();
+    return ResidencyService::Get().Pending();
+}
+
+bool UploadsPendingBeside(GuestRanges ranges) {
+    if (!ServesOwned()) return false;
+    AwaitPublishesOver(ranges);
     return ResidencyService::Get().Pending();
 }
 

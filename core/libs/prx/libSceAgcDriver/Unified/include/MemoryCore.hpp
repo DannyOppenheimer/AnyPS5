@@ -131,8 +131,10 @@ public:
     bool try_lock();
     void unlock();
     static bool HeldByThisThread() noexcept;
+    [[nodiscard]] std::uint32_t Waiting() const noexcept { return waiting.load(std::memory_order_seq_cst); }
 
 private:
+    std::atomic<std::uint32_t> waiting{0};
 #ifdef _WIN32
     void* native = nullptr;
 #else
@@ -279,7 +281,13 @@ public:
         std::vector<DirtyRange> notifyRanges;
         const char* watchLabel = nullptr;
     };
-    std::vector<DirtyRange> ConsumeDirty(DeferredConsumeWork* deferred = nullptr, const ConsumeHooks& hooks = {});
+    struct ConsumeWalk {
+        ConsumeSlice slice;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> hashes;
+        std::size_t next = 0;
+    };
+    std::vector<DirtyRange> ConsumeDirty(DeferredConsumeWork* deferred = nullptr, const ConsumeHooks& hooks = {}, ConsumeWalk* walk = nullptr);
+    void LetWaitersPass();
     static std::string ConsumeReport();
     std::vector<DirtyRange> ConsumeDirtyQuick();
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr, std::uint64_t busyFloor = 0u, const ConsumeHooks& hooks = {});
@@ -484,8 +492,9 @@ private:
     void applyStagedReclaimChanges(std::vector<ProtectionChange>& changes);
     bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {}, std::byte* preResolvedView = nullptr, std::vector<ProtectionChange>* deferredChanges = nullptr);
     void resolverLoop();
+    [[nodiscard]] bool sameAsStored(std::uint64_t page, std::uint64_t hash) const;
 
-    SrwMutex hashMutex;
+    CountedMutex hashMutex;
     SrwMutex collectMutex;
     CoreMutex mutex;
     PageTable pages;

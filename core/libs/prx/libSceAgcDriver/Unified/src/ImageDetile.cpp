@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <deque>
@@ -288,9 +289,12 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
         }
         commands = recorder.Commands();
         timing = recorder.BeginGpuTiming(DetileTimingKey);
-        if (RouteMemory::UploadsPending()) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> read;
+        read.reserve(served.size());
+        for (const auto& entry : served) read.emplace_back((*entry.surface)->key.address, (*entry.surface)->key.address + (*entry.surface)->key.bytes);
+        if (RouteMemory::UploadsPendingBeside(read)) {
             std::vector<std::shared_ptr<void>> kept;
-            if (RouteMemory::RecordUploads(commands, kept) != 0u) {
+            if (RouteMemory::RecordPendingUploads(commands, kept) != 0u) {
                 for (auto& object : kept) recorder.Keep(std::move(object));
             }
         }
@@ -731,9 +735,9 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
         timing = recorder.BeginGpuTiming(DetileTimingKey);
     }
     bool uploaded = false;
-    if (RouteMemory::UploadsPending()) {
+    if (RouteMemory::UploadsPendingBeside(std::array{std::pair{key.address, key.address + key.bytes}})) {
         std::vector<std::shared_ptr<void>> kept;
-        if (RouteMemory::RecordUploads(commands, kept) != 0u) {
+        if (RouteMemory::RecordPendingUploads(commands, kept) != 0u) {
             uploaded = true;
             for (auto& object : kept) recorder.Keep(std::move(object));
         }
@@ -869,9 +873,9 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
         timing = recorder.BeginGpuTiming(DetileTimingKey);
     }
     bool uploaded = false;
-    if (RouteMemory::UploadsPending()) {
+    if (RouteMemory::UploadsPendingBeside(std::array{std::pair{key.address, key.address + key.bytes}})) {
         std::vector<std::shared_ptr<void>> kept;
-        if (RouteMemory::RecordUploads(commands, kept) != 0u) {
+        if (RouteMemory::RecordPendingUploads(commands, kept) != 0u) {
             uploaded = true;
             for (auto& object : kept) recorder.Keep(std::move(object));
         }
@@ -1026,16 +1030,19 @@ bool SurfaceDetiler::depthPlanes(const DepthRecord& record, VkImageAspectFlags a
     return true;
 }
 
-VkCommandBuffer SurfaceDetiler::depthCommands(Graphics::Recorder& recorder) {
+VkCommandBuffer SurfaceDetiler::depthCommands(Graphics::Recorder& recorder, std::span<const DepthPlane> planes) {
     const auto serial = recorder.OpenBatchSerial();
     if (serial != batch) {
         detiler->BeginBatch();
         batch = serial;
     }
     const auto commands = recorder.Commands();
-    if (RouteMemory::UploadsPending()) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> touched;
+    touched.reserve(planes.size());
+    for (const auto& plane : planes) touched.emplace_back(plane.address, plane.address + plane.geometry.guestBytes);
+    if (RouteMemory::UploadsPendingBeside(touched)) {
         std::vector<std::shared_ptr<void>> kept;
-        if (RouteMemory::RecordUploads(commands, kept) != 0u) {
+        if (RouteMemory::RecordPendingUploads(commands, kept) != 0u) {
             for (auto& object : kept) recorder.Keep(std::move(object));
         }
     }
@@ -1049,7 +1056,7 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
     std::vector<DepthPlane> planes;
     std::uint64_t stagingBytes = 0;
     if (!depthPlanes(*record, activeMask, planes, stagingBytes, reason)) return false;
-    const auto commands = depthCommands(recorder);
+    const auto commands = depthCommands(recorder, planes);
     const auto timing = recorder.BeginGpuTiming(DetileTimingKey);
     auto staging = acquireScratch(static_cast<std::size_t>(stagingBytes));
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1124,7 +1131,7 @@ bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::sha
     std::vector<DepthPlane> planes;
     std::uint64_t stagingBytes = 0;
     if (!depthPlanes(*record, activeMask, planes, stagingBytes, reason)) return false;
-    const auto commands = depthCommands(recorder);
+    const auto commands = depthCommands(recorder, planes);
     const auto timing = recorder.BeginGpuTiming(DetileTimingKey);
     auto staging = acquireScratch(static_cast<std::size_t>(stagingBytes));
     const bool optimal = DepthOptimalLayoutEnabled();

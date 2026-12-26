@@ -46,6 +46,23 @@ private:
 #endif
 };
 
+class CountedMutex {
+public:
+    void lock() {
+        if (native.try_lock()) return;
+        waiting.fetch_add(1u, std::memory_order_seq_cst);
+        native.lock();
+        waiting.fetch_sub(1u, std::memory_order_release);
+    }
+    [[nodiscard]] bool try_lock() { return native.try_lock(); }
+    void unlock() { native.unlock(); }
+    [[nodiscard]] std::uint32_t Waiting() const noexcept { return waiting.load(std::memory_order_seq_cst); }
+
+private:
+    SrwMutex native;
+    std::atomic<std::uint32_t> waiting{0};
+};
+
 class SrwCondVar {
 public:
     SrwCondVar() noexcept = default;

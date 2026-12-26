@@ -166,7 +166,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         if (decoding && onLane) {
             static const bool hooked = [] {
                 Lanes().SetPrepare([](std::uint64_t ticket, bool frameEnd) {
-                    if (!consumeTickets().Cover(ticket, [] { RouteMemory::ConsumeNow(); })) RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
+                    if (!consumeTickets().Cover(ticket, [] { RouteMemory::ConsumeInSlices(); })) RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
                     MemoryCore::Get().BumpStateEpoch();
                     if (frameEnd) RouteMemory::AdvanceFrame();
                     StreamMemory::NoteSubmission();

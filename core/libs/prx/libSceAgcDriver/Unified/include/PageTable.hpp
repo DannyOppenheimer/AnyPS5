@@ -114,6 +114,12 @@ struct GpuTake {
     std::vector<DirtyRange> open;
 };
 
+struct ConsumeSlice {
+    std::size_t most = 0;
+    std::uint64_t walk = 0;
+    bool more = false;
+};
+
 struct TakeNotice {
     void* context = nullptr;
     void (*takes)(void* context, std::span<const std::uint64_t> pages) = nullptr;
@@ -149,7 +155,7 @@ public:
         void (*onLoopBegin)(void* context) = nullptr;
         void (*onLoopEnd)(void* context) = nullptr;
     };
-    std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const TakeNotice& notice = {});
+    std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const TakeNotice& notice = {}, ConsumeSlice* slice = nullptr);
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const std::function<void(std::span<const std::uint64_t>, std::span<const std::uint8_t>)>& prepare = {}, std::size_t* pageCursor = nullptr);
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const ConsumeCallbacks& callbacks);
     void AdvanceFrame();
@@ -516,6 +522,11 @@ private:
     std::atomic<std::uint64_t> chunkFirstFaults{0};
     std::vector<std::uint64_t> dirty;
     std::vector<std::uint64_t> parkedBusy;
+    [[nodiscard]] std::span<const std::uint64_t> walkRest() const noexcept { return std::span(walkPages).subspan(walkNext); }
+    std::vector<std::uint64_t> walkPages;
+    std::size_t walkNext = 0;
+    std::uint64_t walkSerial = 0;
+    bool walkLeavesBusy = false;
     static bool parksBusy();
     std::uint32_t consumeEpoch = 0;
     std::uint32_t frameEpoch = 0;

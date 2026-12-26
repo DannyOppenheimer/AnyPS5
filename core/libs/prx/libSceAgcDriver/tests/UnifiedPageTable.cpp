@@ -872,7 +872,75 @@ void testUnprovenPageMarkedBusyCheckedInSameEpoch() {
     Expect(changed.size() == 1u && changed.front() == DirtyRange{unprovenAddr, PageBytes}, "modified unproven page is reported after invalidation");
 }
 
+void testSlicesTakeEveryPageOnce() {
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    table.Register(Base, 10u * PageBytes);
+    const auto consumes = table.Counts().consumes;
+    ConsumeSlice slice{4u};
+    Expect(table.ConsumeDirty(changes, {}, {}, &slice) == std::vector<DirtyRange>{{Base, 4u * PageBytes}} && slice.more, "the first slice returns its own pages");
+    Expect(table.StateOf(Base + 4u * PageBytes) == PageState::CpuDirty && table.StateOf(Base) == PageState::CpuClean, "pages of a later slice stay open");
+    Expect(table.HandleWrite(Base + PageBytes, changes), "a page behind the cursor is written again");
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> taken{{Base + 5u * PageBytes, PageBytes}};
+    Expect(table.ConsumeDirtyIn(taken, changes) == std::vector<DirtyRange>{{Base + 5u * PageBytes, PageBytes}}, "an operation takes a page the walk has not reached");
+    Expect(table.ConsumeDirty(changes, {}, {}, &slice) == std::vector<DirtyRange>{{Base + 4u * PageBytes, 4u * PageBytes}} && slice.more, "the second slice passes over the page taken in between");
+    Expect(table.ConsumeDirty(changes, {}, {}, &slice) == std::vector<DirtyRange>{{Base + 8u * PageBytes, 2u * PageBytes}} && !slice.more, "the last slice returns the rest");
+    Expect(table.Counts().consumes == consumes + 1u, "the slices count as one consume");
+    Expect(table.ConsumeDirty(changes) == std::vector<DirtyRange>{{Base + PageBytes, PageBytes}}, "the page written behind the cursor is left for the next consume");
+}
+
+void testWholeConsumeTakesOverAWalk() {
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    table.Register(Base, 6u * PageBytes);
+    ConsumeSlice slice{2u};
+    static_cast<void>(table.ConsumeDirty(changes, {}, {}, &slice));
+    Expect(slice.more, "four pages are left after the first slice");
+    Expect(table.ConsumeDirty(changes) == std::vector<DirtyRange>{{Base + 2u * PageBytes, 4u * PageBytes}}, "a whole consume returns the pages the walk had left");
+    Expect(table.HandleWrite(Base + 3u * PageBytes, changes), "a page is written after the whole consume");
+    Expect(table.ConsumeDirty(changes, {}, {}, &slice).empty() && !slice.more, "the walk that was taken over ends");
+    Expect(table.ConsumeDirty(changes) == std::vector<DirtyRange>{{Base + 3u * PageBytes, PageBytes}}, "the later write is still found");
+}
+
+void testSlicesHashEveryBusyPage() {
+    constexpr std::uint64_t Pages = 5u;
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    for (std::uint64_t page = 0; page < Pages; ++page) table.Register(Base + page * 32u * PageBytes, PageBytes);
+    table.AdvanceFrame();
+    static_cast<void>(table.ConsumeDirty(changes));
+    std::vector<std::uint64_t> checked;
+    const PageTable::WriteCheck written = [&](std::uint64_t page, bool isProven) {
+        if (!isProven) checked.push_back(page);
+        return true;
+    };
+    for (int frame = 0; frame < 3; ++frame) {
+        table.AdvanceFrame();
+        for (std::uint64_t page = 0; page < Pages; ++page) {
+            if (table.StateOf(Base + page * 32u * PageBytes) == PageState::CpuClean) table.HandleWrite(Base + page * 32u * PageBytes, changes);
+        }
+        static_cast<void>(table.ConsumeDirty(changes, written));
+    }
+    Expect(table.BusyPages().size() == Pages, "every page written in three frames is busy");
+    table.AdvanceFrame();
+    checked.clear();
+    ConsumeSlice slice{2u};
+    Expect(table.ConsumeDirty(changes, written, {}, &slice).size() == 2u && checked.size() == 2u, "the first slice hashes two busy pages");
+    Expect(table.BusyPages().size() == Pages && table.BusyHashDue(), "pages the walk has not reached still count as busy and due");
+    Expect(table.ConsumeDirty(changes, written).size() == Pages, "a whole consume reports the busy pages the walk had left");
+    for (std::uint64_t page = 0; page < Pages; ++page) {
+        Expect(std::ranges::find(checked, Base / PageBytes + page * 32u) != checked.end(), "no busy page goes unhashed when a walk is taken over");
+    }
+    Expect(!table.BusyHashDue(), "the busy pages are done for this frame");
+    checked.clear();
+    static_cast<void>(table.ConsumeDirty(changes, written));
+    Expect(checked.empty(), "a later consume of the frame leaves them alone");
+}
+
 int main() {
+    testSlicesTakeEveryPageOnce();
+    testWholeConsumeTakesOverAWalk();
+    testSlicesHashEveryBusyPage();
     testBusyCheckServesEarlierFloors();
     testUnprovenPageMarkedBusyCheckedInSameEpoch();
     testAlreadyCheckedInAndLoopHooks();

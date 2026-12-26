@@ -451,6 +451,26 @@ Optimisations have broken these before, so:
   again, and names each program that keeps its turn; `APS5_RECODE_EARLY_COMPUTE=0` returns to the first
   rule and `=renew` decodes every 16th dispatch again to exercise that path. Tests:
   `agc_unified_early_resolve`, `testBlockingWait` in `UnifiedTableUpdates.cpp`.
+- **I24. A check of the CPU-written pages may be skipped only without losing a write.** No picture fault
+  stands behind this one; it holds the conditions under which two waits of the record thread were removed.
+  (a) A wait that a value the GPU itself stored has answered raises no floor (I16): the processor signals
+  its writes with a store of its own, never with ours. `Labels::WaitSources` calls a value ours only when
+  it equals the newest store in the label table and no earlier wait of the queue used that store. A store
+  the processor was seen to overwrite counts as used, and an address the processor answered once is
+  always checked. `APS5_RECODE_OWN_LABEL_CHECKS` returns to checking every wait.
+  (b) Image copies and write-backs wait for a check on another thread only when it took a page they
+  touch (`UploadsPendingBeside`), and must name every range they read or write.
+  (c) A lane checks in slices and releases the locks in between (`ConsumeInSlices`,
+  `APS5_RECODE_CONSUME_SLICE_PAGES`). The page table keeps the list of a walk, so a page no slice has
+  reached is still dirty for every operation, and a whole check (`ConsumeNow`, the only kind the record
+  thread may use) takes over what a walk has left. A walk is finished only when each of its pages was
+  published by itself or by the check that took it over. Building the list again for every slice made
+  loading 40 % slower (first attempt, dropped).
+  (d) The hash of a busy page taken before the locks settles the page only when it equals the stored
+  one: then the GPU copy holds what the page held after the check began. Any other result is hashed again
+  under the locks. Requiring that nothing else had changed meanwhile threw nearly all early hashes away.
+  Tests: `testWaitOnAFreshStoreNeedsNoCheck`, `testSlicesTakeEveryPageOnce`,
+  `testWholeConsumeTakesOverAWalk`, `testSlicesHashEveryBusyPage`.
 
 **Checking a change against these rules**
 

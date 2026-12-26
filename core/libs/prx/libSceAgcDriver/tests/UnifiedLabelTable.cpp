@@ -125,9 +125,40 @@ void testLargeStoresAreFoundByWord() {
     Expect(!table.Latest(0x7000, 4).has_value(), "a cleared table has no stores");
 }
 
+void testWaitOnAFreshStoreNeedsNoCheck() {
+    LabelTable table;
+    WaitSources sources;
+    const auto one = bytesOf(1u);
+    const auto note = [&] { static_cast<void>(table.Note(0x8000, std::span(one).first(4), 0)); };
+    const auto latest = [&] { return table.Latest(0x8000, 4); };
+    Expect(!sources.OwnStore(0x8000, 1u, latest()), "a label no store is known for is the processor's");
+    note();
+    Expect(sources.OwnStore(0x8000, 1u, latest()), "a wait that finds the GPU's fresh store needs no check");
+    Expect(!sources.OwnStore(0x8000, 1u, latest()), "the same store does not answer a second wait, the processor may have reset and set the label");
+    note();
+    Expect(sources.OwnStore(0x8000, 1u, latest()), "the next store answers the next wait");
+    note();
+    sources.Blocked(0x8000, 0u, latest());
+    Expect(!sources.OwnStore(0x8000, 1u, latest()), "a store the processor was seen to overwrite does not answer the wait");
+    note();
+    sources.Blocked(0x8000, 1u, latest());
+    Expect(sources.OwnStore(0x8000, 1u, latest()), "a wait held by the store's own value leaves the store fresh");
+    note();
+    Expect(!sources.OwnStore(0x8000, 2u, latest()), "a value the GPU did not store is the processor's");
+    note();
+    Expect(!sources.OwnStore(0x8000, 1u, latest()), "a label the processor answered once is always checked");
+    for (std::uint64_t index = 0; index < WaitSources::MostAddresses + 8u; ++index) {
+        static_cast<void>(table.Note(0x100000 + index * 8u, std::span(one).first(4), 0));
+        Expect(sources.OwnStore(0x100000 + index * 8u, 1u, table.Latest(0x100000 + index * 8u, 4)), "many labels keep being answered");
+    }
+    note();
+    Expect(!sources.OwnStore(0x8000, 1u, latest()), "the processor's label is remembered when others are dropped");
+}
+
 }
 
 int main() {
+    testWaitOnAFreshStoreNeedsNoCheck();
     testTimestampOrder();
     testLargeStoresAreFoundByWord();
     testIssuedAfterFindsALaterStore();

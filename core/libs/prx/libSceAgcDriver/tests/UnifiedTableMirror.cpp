@@ -652,6 +652,71 @@ void testWrittenMapsMatchTheirMirror() {
     Expect(WordsOf(plain, 60u) == base->map, "a mirror without changes is written as it is");
 }
 
+void testMirrorsListWhatChangedSinceTheOneBefore() {
+    FakeDevice device;
+    SlotTable table(device, 512u, 8u, 4u);
+    Events::ChangeLog shared;
+    Events::ChangeLog imageLog;
+    Memo memo(shared, imageLog);
+    std::set<std::uint32_t> ready;
+    auto owner = std::make_shared<int>(0);
+    Refill refill(table, memo,
+                  [&](const SlotRequest& request) -> std::optional<ResolvedImage> {
+                      const Span span{0x300000000ull + request.words[0] * Events::RegionBytes, 0x1000u};
+                      if (!ready.contains(request.words[0])) return ResolvedImage{{}, span, true};
+                      return ResolvedImage{{0x1000u + request.words[0], 1u, owner}, span, false};
+                  },
+                  [](const SlotRequest&) -> std::optional<ResolvedSampler> { return std::nullopt; });
+    Tables::TableMirror mirror(refill, shared, imageLog);
+    std::map<std::uint64_t, std::shared_ptr<const Tables::Mirror>> seen;
+    std::uint32_t random = 12345u;
+    const auto next = [&](std::uint32_t limit) {
+        random = random * 1664525u + 1013904223u;
+        return (random >> 8u) % limit;
+    };
+    std::vector<std::vector<std::uint32_t>> versions(3u);
+    for (std::uint32_t version = 0; version < versions.size(); ++version) {
+        for (std::uint32_t index = 0; index < 100u; ++index) versions[version].push_back(1u + index + (index < version * 10u ? 200u : 0u));
+    }
+    std::size_t listed = 0;
+    std::size_t listedChanges = 0;
+    std::string reason;
+    std::shared_ptr<ShaderRecompiler::ResolvedImageTables> held;
+    for (unsigned round = 0; round < 400u; ++round) {
+        auto& words = versions[next(3u)];
+        for (std::uint32_t change = next(4u); change != 0u; --change) words[next(static_cast<std::uint32_t>(words.size()))] = 1u + next(500u);
+        if (next(16u) == 0u) words.push_back(1u + next(500u));
+        if (next(16u) == 0u && words.size() > 80u) words.pop_back();
+        if (next(8u) == 0u) {
+            const auto toggled = words[next(static_cast<std::uint32_t>(words.size()))];
+            if (!ready.insert(toggled).second) ready.erase(toggled);
+            static_cast<void>(imageLog.Note(0x300000000ull + toggled * Events::RegionBytes, 0x100u));
+        }
+        if (held == nullptr || next(3u) != 0u) held = Tables(words);
+        const auto built = mirror.Build(held, reason);
+        Expect(built != nullptr, "a changing table keeps mirroring");
+        if (built == nullptr) return;
+        seen[built->id] = built;
+        if (!built->samePositions) continue;
+        const auto before = seen.find(built->previous);
+        Expect(before != seen.end(), "a mirror names a version that was handed out");
+        if (before == seen.end()) return;
+        const auto& old = before->second->deferred;
+        bool matches = old.size() == built->deferred.size();
+        std::vector<std::uint32_t> changed;
+        for (std::size_t position = 0; matches && position < old.size(); ++position) {
+            const auto& left = old[position];
+            const auto& right = built->deferred[position];
+            matches = left.index == right.index;
+            if (left.request.kind != right.request.kind || left.request.flags != right.request.flags || left.request.words != right.request.words) changed.push_back(static_cast<std::uint32_t>(position));
+        }
+        Expect(matches && changed == built->changed, "the positions a mirror lists are the ones a full compare finds");
+        ++listed;
+        listedChanges += changed.size();
+    }
+    Expect(listed > 100u && listedChanges > 100u, "most versions list their changes");
+}
+
 void testMirrorsCarryTheMapWrittenAhead() {
     Tables::Uploads::Get().Attach(FakeBlock);
     Fixture fixture;
@@ -695,6 +760,7 @@ int main() {
     testUploadsSurviveADetachWhileWriting();
     testWrittenMapsMatchTheirMirror();
     testMirrorsCarryTheMapWrittenAhead();
+    testMirrorsListWhatChangedSinceTheOneBefore();
     testMapDeltaMatchesAFullCompare();
     testElementIndexRecentRangesFastpath();
     testElementIndexAtAddressAndChanged();

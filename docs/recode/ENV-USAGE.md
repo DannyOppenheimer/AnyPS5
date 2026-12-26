@@ -120,7 +120,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `8000` | Microseconds `keepRecorderMoving()` defers a non-urgent pending-label submit while a render pass is open (`0`/unset keeps `8000`). |
 | `APS5_RECODE_IDLE_SUBMIT_US` | `1500` | Microseconds `settleIdle()` defers submitting an open batch when no urgent EOP interrupt is pending (`0`/unset keeps `1500`). |
 | `APS5_RECODE_POOL_WORKERS` | `4` | Builder pool worker thread count (`1–16`). |
-| `APS5_RECODE_PENDING_LIMIT` | `24` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
+| `APS5_RECODE_PENDING_LIMIT` | `96` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
 | `APS5_RECODE_PARKED_RECORDS` / `PARKED_MIB` | `256` / `384` | Caps unused parked retired device images by record count and total MiB (lowered from `512` / `1024`). |
 | `APS5_RECODE_MIRROR_IDLE_FRAMES` | `180` | Idle frames before an untouched 2 MiB mirror granule is unbound (lowered from `300`). |
 | `APS5_RECODE_SPLIT_TIMERS` | `1` | Opt-in fine-grained per-substage `steady_clock` timers inside `DrawRecorder` hot loops (off by default). |

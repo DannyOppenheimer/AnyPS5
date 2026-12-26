@@ -59,6 +59,24 @@ private:
     std::atomic<std::uint64_t> serial{0};
 };
 
+class WaitSources {
+public:
+    [[nodiscard]] bool OwnStore(std::uint64_t address, std::uint64_t guest, const std::optional<Issued>& latest);
+    void Blocked(std::uint64_t address, std::uint64_t guest, const std::optional<Issued>& latest);
+
+    static constexpr std::size_t MostAddresses = 4096;
+
+private:
+    struct Source {
+        std::uint64_t used = 0;
+        bool processor = false;
+    };
+
+    Source* sourceOf(std::uint64_t address);
+
+    std::unordered_map<std::uint64_t, Source> sources;
+};
+
 LabelTable& Table();
 
 }

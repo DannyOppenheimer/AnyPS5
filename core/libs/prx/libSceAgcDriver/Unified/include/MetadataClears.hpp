@@ -129,16 +129,6 @@ private:
     };
     std::map<std::uint64_t, Target> targets;
     std::map<std::pair<std::uint64_t, std::uint64_t>, SpanEntry> spans;
-    struct FlatSpan {
-        std::uint64_t begin = 0;
-        std::uint64_t end = 0;
-        std::uint64_t prefixMaxEnd = 0;
-        std::uint64_t targetAddress = 0;
-        Target* target = nullptr;
-        bool isCmask = false;
-    };
-    std::vector<FlatSpan> flatSpans;
-    bool flatSpansDirty = false;
     std::uint64_t longestSpan = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyWrites;
     std::size_t earlyNext = 0;

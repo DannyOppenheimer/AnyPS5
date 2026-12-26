@@ -81,6 +81,7 @@ bool ResidentDrawInputs();
 void NoteDriverStore(std::uint64_t address, std::uint64_t bytes);
 void NoteGpuWrites(GuestRanges ranges);
 bool UploadsPending();
+bool UploadsPendingBeside(GuestRanges ranges);
 bool PublishesInFlight();
 void AwaitPublishes();
 void AwaitPublishesOver(GuestRanges ranges);
@@ -89,6 +90,7 @@ bool UploadsPendingOverlapping(const std::function<bool(std::uint64_t, std::uint
 bool UploadsPendingOverlappingRanges(GuestRanges ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra = {}, std::uint64_t* probes = nullptr);
 bool UploadsPendingNowOverlappingRanges(GuestRanges ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra = {}, std::uint64_t* probes = nullptr);
 void ConsumeNow();
+void ConsumeInSlices();
 std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, std::uint64_t busyFloor = 0u);
 std::size_t RecordUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
 std::size_t RecordPendingUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);

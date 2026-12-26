@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -152,6 +153,7 @@ std::atomic<std::uint64_t> lockFreeWrites{0};
 
 std::array<std::atomic<std::uint64_t>, 8> consumeStageNanoseconds{};
 std::atomic<std::uint64_t> consumeHashes{0};
+std::atomic<std::uint64_t> earlyHashesKept{0};
 std::atomic<std::uint64_t> unlockedHashNanoseconds{0};
 
 struct DirtyRegionTally {
@@ -838,20 +840,31 @@ std::string MemoryCore::ConsumeReport() {
     std::array<double, 8> stages{};
     for (std::size_t index = 0; index < stages.size(); ++index) stages[index] = static_cast<double>(consumeStageNanoseconds[index].exchange(0, std::memory_order_relaxed)) / 1e6;
     char text[384];
-    std::snprintf(text, sizeof(text), "hashing before the lock %.1f ms, lock wait %.1f ms,table walk %.1f ms (of it hashing %.1f ms over %llu pages), protect %.1f ms, rearmed checks %.1f ms, unchanged rehash %.1f ms, notes %.1f ms, narrowing %.1f ms", static_cast<double>(unlockedHashNanoseconds.exchange(0, std::memory_order_relaxed)) / 1e6, stages[0], stages[1], stages[7], static_cast<unsigned long long>(consumeHashes.exchange(0, std::memory_order_relaxed)), stages[2], stages[3], stages[4], stages[5], stages[6]);
+    std::snprintf(text, sizeof(text), "hashing before the lock %.1f ms, lock wait %.1f ms,table walk %.1f ms (of it hashing %.1f ms over %llu pages, %llu settled by their early hash), protect %.1f ms, rearmed checks %.1f ms, unchanged rehash %.1f ms, notes %.1f ms, narrowing %.1f ms", static_cast<double>(unlockedHashNanoseconds.exchange(0, std::memory_order_relaxed)) / 1e6, stages[0], stages[1], stages[7], static_cast<unsigned long long>(consumeHashes.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(earlyHashesKept.exchange(0, std::memory_order_relaxed)), stages[2], stages[3], stages[4], stages[5], stages[6]);
     return text + dirtyRegionReport();
 }
 
-std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, const ConsumeHooks& hooks) {
+void MemoryCore::LetWaitersPass() {
+    constexpr std::uint32_t MostPauses = 1500u;
+    for (std::uint32_t pause = 0; pause < MostPauses && (hashMutex.Waiting() != 0u || mutex.Waiting() != 0u); ++pause) Waits::Pause();
+}
+
+bool MemoryCore::sameAsStored(std::uint64_t page, std::uint64_t hash) const {
+    const auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
+    if (page != 0u && fast.page == page) return fast.hash == hash;
+    const auto found = busyHashes.find(page);
+    return found != busyHashes.end() && found->second == hash;
+}
+
+std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, const ConsumeHooks& hooks, ConsumeWalk* walk) {
     static const bool hashBusy = std::getenv("APS5_RECODE_NO_BUSY_HASH") == nullptr;
     static const bool unlockedHash = std::getenv("APS5_RECODE_LOCKED_HASH") == nullptr;
     static const bool hashesOutsideLocks = std::getenv("APS5_RECODE_HASH_UNDER_HASH_LOCK") == nullptr;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> precomputed;
-    const auto busyGenBefore = busyHashGen.load(std::memory_order_acquire);
-    const auto consumeEpochBefore = consumeEpoch.load(std::memory_order_acquire);
-    const auto busyCheckBefore = busyCheckEpoch.load(std::memory_order_acquire);
-    const auto writeFaultBefore = writeFaultEpoch.load(std::memory_order_acquire);
-    if (hashBusy && unlockedHash && hashesOutsideLocks && stagedHashesActive.load(std::memory_order_acquire) && pages.BusyHashDue()) {
+    ConsumeWalk whole;
+    auto& current = walk != nullptr ? *walk : whole;
+    auto& precomputed = current.hashes;
+    const bool begins = current.slice.walk == 0u;
+    if (begins && hashBusy && unlockedHash && hashesOutsideLocks && stagedHashesActive.load(std::memory_order_acquire) && pages.BusyHashDue()) {
         const auto started = consumeClock();
         const auto busyPages = pages.BusyPages();
         struct BusyBatchScratch {
@@ -893,7 +906,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     std::vector<std::pair<std::uint64_t, bool>> hashed;
     std::uint64_t okBegin = 0;
     std::uint64_t okEnd = 0;
-    if (precomputed.empty() && hashBusy && unlockedHash && !hashesOutsideLocks && stagedHashesActive.load(std::memory_order_acquire) && pages.BusyHashDue()) {
+    if (begins && hashBusy && unlockedHash && !hashesOutsideLocks && stagedHashesActive.load(std::memory_order_acquire) && pages.BusyHashDue()) {
         enterPublish();
         const auto started = consumeClock();
         const auto busyPages = pages.BusyPages();
@@ -908,19 +921,6 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     std::unique_lock lock(timedMutex);
     const CleaningScope cleaning(*this);
     enterPublish();
-    if (!precomputed.empty() && stagedHashesActive.load(std::memory_order_acquire) &&
-        busyHashGen.load(std::memory_order_acquire) == busyGenBefore &&
-        consumeEpoch.load(std::memory_order_acquire) == consumeEpochBefore &&
-        busyCheckEpoch.load(std::memory_order_acquire) == busyCheckBefore &&
-        writeFaultEpoch.load(std::memory_order_acquire) == writeFaultBefore) {
-        std::shared_lock<SrwMutex> busySharedLock(busyMutex);
-        if (stagedHashes) {
-            hashed.reserve(precomputed.size());
-            for (const auto& [page, hash] : precomputed) {
-                hashed.emplace_back(page, rehashKnown(page, false, hash, &busySharedLock));
-            }
-        }
-    }
     auto stageStarted = consumeClock();
     if (lockStarted != 0u) consumeStageNanoseconds[0].fetch_add(stageStarted - lockStarted, std::memory_order_relaxed);
     const auto stage = [&](std::size_t index) {
@@ -931,14 +931,24 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     };
     std::vector<DirtyRange> watchedRanges;
     std::vector<ProtectionChange> fallbackRearm;
-    if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRuns(), watchedRanges, fallbackRearm, hooks);
+    if (begins && pages.AnyWatched()) pollWatchedRuns(pages.WatchedRuns(), watchedRanges, fallbackRearm, hooks);
     std::vector<ProtectionChange> changes;
     std::vector<std::uint64_t> unchanged;
     std::size_t hashedCursor = 0;
     const int directReadableHint = probesBeforeGuardedHash() ? -1 : 1;
-    const PageTable::WriteCheck written = [this, &hashed, &hashedCursor, &unchanged, &okBegin, &okEnd, directReadableHint](std::uint64_t page, bool proven) {
+    std::shared_lock<SrwMutex> busySharedLock(busyMutex, std::defer_lock);
+    const PageTable::WriteCheck written = [this, &current, &precomputed, &busySharedLock, &hashed, &hashedCursor, &unchanged, &okBegin, &okEnd, directReadableHint](std::uint64_t page, bool proven) {
         bool changed = false;
         bool matched = false;
+        if (!busySharedLock.owns_lock()) busySharedLock.lock();
+        if (!proven && stagedHashes && !precomputed.empty()) {
+            while (current.next < precomputed.size() && precomputed[current.next].first < page) ++current.next;
+            if (current.next < precomputed.size() && precomputed[current.next].first == page && sameAsStored(page, precomputed[current.next].second)) {
+                earlyHashesKept.fetch_add(1, std::memory_order_relaxed);
+                unchanged.push_back(page);
+                return false;
+            }
+        }
         if (!proven && !hashed.empty()) {
             while (hashedCursor < hashed.size() && hashed[hashedCursor].first < page) ++hashedCursor;
             if (hashedCursor < hashed.size() && hashed[hashedCursor].first == page) {
@@ -948,7 +958,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
         }
         if (!matched) {
             const auto started = consumeClock();
-            changed = rehash(page, proven, okBegin, okEnd, directReadableHint, nullptr, nullptr, nullptr, nullptr, true);
+            changed = rehash(page, proven, okBegin, okEnd, directReadableHint, nullptr, nullptr, nullptr, nullptr, true, &busySharedLock);
             if (started != 0u) consumeStageNanoseconds[7].fetch_add(consumeClock() - started, std::memory_order_relaxed);
             consumeHashes.fetch_add(1, std::memory_order_relaxed);
         }
@@ -958,8 +968,9 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     auto ranges = [&] {
         const ProbeReadGuard probeGuard;
         static const PageTable::WriteCheck unchecked;
-        return pages.ConsumeDirty(changes, hashBusy ? written : unchecked, TakeNotice{hooks.context, hooks.takesPages});
+        return pages.ConsumeDirty(changes, hashBusy ? written : unchecked, TakeNotice{hooks.context, hooks.takesPages}, &current.slice);
     }();
+    if (busySharedLock.owns_lock()) busySharedLock.unlock();
     stage(1);
     tryPromoteToWatch(changes);
     if (!fallbackRearm.empty()) changes.insert(changes.end(), fallbackRearm.begin(), fallbackRearm.end());
