@@ -1,4 +1,5 @@
 #include "prx/libc/include/StoryFrame.hpp"
+#include "prx/libSceAgcDriver/Unified/include/AllocationRanges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/BuildBudget.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
@@ -2451,30 +2452,22 @@ struct InputRange {
     std::size_t merged = 0;
 };
 
+std::optional<AllocationSpan> registeredSpan(std::uint64_t address) {
+    const auto found = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+    if (!found || found->bytes == 0u) return std::nullopt;
+    return AllocationSpan{found->address, found->address + found->bytes};
+}
+
 std::uint64_t unclampedInputEnd(const ShaderRecompiler::VertexAttribute& attribute, std::uint64_t address, std::uint64_t end) {
     constexpr std::uint64_t Cap = 64ull << 20u;
     static const bool extends = std::getenv("APS5_RECODE_NO_UNCLAMPED_INPUT_RANGES") == nullptr;
     if (!extends || !mirrorMode() || Graphics::NullVertexDescriptor(attribute)) return end;
     const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
     if (stride == 0u || Graphics::VertexBufferOutOfBoundsSelect(attribute) > 1u) return end;
-    struct UnclampedAllocCache {
-        std::uint64_t allocGen = 0;
-        std::uint64_t begin = 0;
-        std::uint64_t end = 0;
-    };
-    static FastTls<std::array<UnclampedAllocCache, 256>> cacheTls;
-    auto& cache = cacheTls.Get();
-    const auto allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    const std::size_t slot = static_cast<std::size_t>(((address >> 20u) * 11400714819323198485ull) >> 56u) & (cache.size() - 1u);
-    const auto& cached = cache[slot];
-    if (cached.allocGen == allocGen && cached.end > cached.begin && address >= cached.begin && address < cached.end) {
-        return std::max(end, std::min<std::uint64_t>(cached.end, address + Cap));
-    }
-    const auto found = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
-    if (!found || found->bytes == 0u || found->address > address) return end;
-    const auto foundEnd = found->address + found->bytes;
-    cache[slot] = {allocGen, found->address, foundEnd};
-    return std::max(end, std::min<std::uint64_t>(foundEnd, address + Cap));
+    static FastTls<AllocationRanges<registeredSpan, GuestAllocations::GuestAllocationsChangesSince_nid_no_patch>> rangesTls;
+    const auto found = rangesTls.Get().Find(address, GuestAllocations::GuestAllocationsGeneration_nid_postfix());
+    if (!found) return end;
+    return std::max(end, std::min<std::uint64_t>(found->end, address + Cap));
 }
 
 bool mergesInputs() {
