@@ -58,6 +58,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <map>
+#include <random>
 #include <future>
 #include <memory>
 #include <new>
@@ -6090,6 +6091,117 @@ void verifyImageTableResolutionGrowth() {
         }
         require(allocations <= 12u, ("image table resolution: " + std::to_string(count) + " distinct elements required " + std::to_string(allocations) + " allocations, expected a fixed number of output arrays").c_str());
     }
+}
+
+void verifyImageTablePatches() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    constexpr std::uint32_t Keys = 96u;
+    constexpr std::uint32_t InvalidValue = 7u;
+    ImageResource image;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Uint;
+    image.read = true;
+    image.tableOperation = TableOperation::Supported;
+    ShaderInfo info;
+    info.images.assign(2u, image);
+    info.images[0].table = 0u;
+    info.images[1].table = 1u;
+    for (const auto& resource : info.images) info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(resource));
+    info.samplers.resize(2u);
+    info.samplers[1].table = 2u;
+    info.sampledPairs.push_back({0u, 0u});
+    info.sampledPairs.push_back({1u, 0u});
+    ResourceSnapshot snapshot;
+    snapshot.samplers.assign(2u, {{0x600u, 0x00fff000u, 0x06f03fa0u, 0u}, 4u});
+    snapshot.tables.tables.resize(3u);
+    const auto describe = [&](std::uint32_t value) {
+        if (value == 0u) return DescriptorValue{{}, 8u, 0xffu};
+        auto words = TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull + value * 256ull}), TableFormat32UInt, TableType2D);
+        if (value == InvalidValue) words[1] |= 0x1ffu << 20u;
+        return DescriptorValue{words, 8u, 0xffu};
+    };
+    const auto fill = [&](ImageTableColumnSnapshot& column, std::uint64_t base, const std::vector<std::uint32_t>& values) {
+        column.base = base;
+        column.size = 32u * Keys;
+        column.records = Keys;
+        column.keys = Keys;
+        std::map<std::uint32_t, std::uint32_t> known;
+        std::vector<std::uint32_t> codes;
+        std::vector<DescriptorValue> words;
+        for (const auto value : values) {
+            const auto [found, inserted] = known.try_emplace(value, static_cast<std::uint32_t>(words.size()));
+            if (inserted) words.push_back(describe(value));
+            codes.push_back(found->second);
+        }
+        column.codes = SharedValues<std::uint32_t>(std::move(codes));
+        column.words = SharedValues<DescriptorValue>(std::move(words));
+    };
+    {
+        auto& samplers = snapshot.tables.tables[2];
+        samplers.base = 0x400000u;
+        samplers.size = 48u;
+        samplers.records = 3u;
+        samplers.keys = 3u;
+        samplers.codes = SharedValues<std::uint32_t>({0u, 1u, 2u});
+        samplers.words = SharedValues<DescriptorValue>({{{0x600u, 0x00fff000u, 0x06f03fa0u, 0u}, 4u, 0xfu}, {{0x400u, 0x00fff000u, 0x06f03fa0u, 0u}, 4u, 0xfu}, {{0x200u, 0x00fff000u, 0x06f03fa0u, 0u}, 4u, 0xfu}});
+    }
+    using Seen = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::array<std::uint32_t, 8>, std::uint32_t, std::uint64_t>;
+    const auto look = [&](const ResolvedImageTables& tables, std::uint32_t table, std::uint32_t key) {
+        const auto code = tables.map.at(tables.map.at(Abi::TableHeader(table) + Abi::TableMapStart) + key);
+        if (code == Abi::NullCode) return Seen{};
+        const auto flags = (code & Abi::PoisonFlag) != 0u ? code : tables.map.at(code + Abi::ImageRecordFlags);
+        if ((flags & Abi::PoisonFlag) != 0u) {
+            const auto& record = tables.poison.at(flags & ~Abi::PoisonFlag);
+            return Seen{1u, static_cast<std::uint32_t>(record.reason), record.resource, record.words, 0u, 0u};
+        }
+        const auto& element = tables.elements.at(tables.map.at(code + Abi::ImageRecordElement));
+        return Seen{2u, flags, tables.map.at(code + Abi::ImageRecordDword3), element.words, static_cast<std::uint32_t>(element.kind), element.samplers};
+    };
+    std::mt19937 random(20261226u);
+    std::array<std::vector<std::uint32_t>, 2> values;
+    std::uint32_t fresh = 1000u;
+    for (auto& column : values) {
+        for (std::uint32_t key = 0; key < Keys; ++key) column.push_back(random() % 48u);
+    }
+    constexpr std::uint64_t memoKey = 0x7061746368657300ull;
+    for (std::uint32_t table = 0; table < values.size(); ++table) fill(snapshot.tables.tables[table], 0x200000u + table * 0x100000u, values[table]);
+    auto held = std::make_shared<const ResolvedImageTables>(ResourceMaterializer::ResolveImageTables(info, snapshot));
+    const auto words = held->map.size();
+    for (std::uint32_t round = 0; round < 3000u; ++round) {
+        const auto before = snapshot.tables.tables;
+        for (std::uint32_t table = 0; table < values.size(); ++table) {
+            auto& column = values[table];
+            if (random() % 4u == 0u) continue;
+            if (random() % 3u == 0u) {
+                const auto from = column[random() % Keys];
+                const auto to = random() % 5u == 0u ? 0u : ++fresh;
+                for (auto& value : column) value = value == from ? to : value;
+            }
+            for (auto change = random() % 6u; change != 0u; --change) {
+                const auto pick = random() % 8u;
+                column[random() % Keys] = pick == 0u ? 0u : pick == 1u ? InvalidValue : pick < 5u ? column[random() % Keys] : pick == 5u ? random() % 48u : ++fresh;
+            }
+            fill(snapshot.tables.tables[table], 0x200000u + table * 0x100000u, column);
+        }
+        const char* refusal = "";
+        const auto patched = ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, before, *held, refusal);
+        require(patched != nullptr, ("image table patch: refused an update: " + std::string(refusal)).c_str());
+        const auto full = ResourceMaterializer::ResolveImageTables(info, snapshot);
+        for (std::uint32_t table = 0; table < values.size(); ++table) {
+            for (std::uint32_t key = 0; key < Keys; ++key) {
+                require(look(*patched, table, key) == look(full, table, key), ("image table patch: round " + std::to_string(round) + " table " + std::to_string(table) + " key " + std::to_string(key) + " names another image than a full resolve").c_str());
+            }
+        }
+        require(patched->map.at(Abi::HeaderElementCount) == patched->elements.size(), "image table patch: the header names another element count");
+        require(patched->map.at(Abi::HeaderSamplerFaults) == patched->map.at(Abi::HeaderElementFaults) + patched->elements.size(), "image table patch: the sampler faults do not follow the element faults");
+        require(patched->map.size() == patched->map.at(Abi::HeaderSamplerFaults) + patched->samplers.size(), "image table patch: a sampler has no fault word");
+        held = patched;
+    }
+    require(held->elements.size() <= 2u * Keys, "image table patch: unused elements were not taken again");
+    require(held->map.size() <= words + 2u * Keys * (Abi::ImageRecordWords + 1u), ("image table patch: the map grew from " + std::to_string(words) + " to " + std::to_string(held->map.size()) + " words").c_str());
+    std::cout << "image table patches passed\n";
 }
 
 void verifyEmptyImageTableResolution() {
@@ -16159,6 +16271,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--table-binding-growth") {
             verifyImageTableBindingGrowth();
             std::cout << "Image and sampler table bindings preserve metadata with bounded allocations\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--table-patches") {
+            verifyImageTablePatches();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-resolution-growth") {

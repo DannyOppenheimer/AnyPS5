@@ -32,8 +32,6 @@ struct ResolutionCounts {
     std::uint64_t movedMore = 0;
     std::uint64_t movePatched = 0;
     std::uint64_t moveMismatches = 0;
-    std::uint64_t wordsDiffering = 0;
-    std::uint64_t wordsCompared = 0;
     std::uint64_t patchRefused = 0;
     std::map<std::string, std::uint64_t> refusals;
     std::uint64_t changedSize = 0;

@@ -98,24 +98,6 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> movedResolution(con
     return moved;
 }
 
-std::pair<std::uint64_t, std::uint64_t> differingWords(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& before, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& after) {
-    std::uint64_t differing = 0;
-    std::uint64_t total = 0;
-    for (std::size_t index = 0; index < before.size() && index < after.size(); ++index) {
-        const auto& a = before[index].words;
-        const auto& b = after[index].words;
-        total += b.size();
-        if (a.Shares(b) || a.size() != b.size()) {
-            if (a.size() != b.size()) differing += b.size();
-            continue;
-        }
-        for (std::size_t word = 0; word < b.size(); ++word) {
-            if (!(a[word].dwords == b[word].dwords) || a[word].dwordCount != b[word].dwordCount) differing++;
-        }
-    }
-    return {differing, total};
-}
-
 bool sameResolution(const ShaderRecompiler::ResolvedImageTables& left, const ShaderRecompiler::ResolvedImageTables& right) {
     if (left.map != right.map || left.faults != right.faults || left.elements.size() != right.elements.size() || left.samplers.size() != right.samplers.size() || left.poison.size() != right.poison.size()) return false;
     for (std::size_t index = 0; index < left.elements.size(); ++index) {
@@ -224,8 +206,6 @@ void addCounts(ResolutionCounts& counts, const ResolutionCounts& added) {
     counts.movedMore += added.movedMore;
     counts.movePatched += added.movePatched;
     counts.moveMismatches += added.moveMismatches;
-    counts.wordsDiffering += added.wordsDiffering;
-    counts.wordsCompared += added.wordsCompared;
     counts.patchRefused += added.patchRefused;
 }
 
@@ -297,11 +277,6 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
         const auto change = latestColumns->nested.size() != snapshot.tables.nested.size() ? Change::Tables : std::min(classifyColumns(latestColumns->tables, snapshot.tables.tables, moved), classifyColumns(latestColumns->nested, snapshot.tables.nested, moved));
         if (moved) (change == Change::Identities ? noted.movedOnly : change == Change::Words ? noted.movedWords : noted.movedMore)++;
         noteChange(noted, change);
-        if (change == Change::Words) {
-            const auto [differing, total] = differingWords(latestColumns->tables, snapshot.tables.tables);
-            noted.wordsDiffering += differing;
-            noted.wordsCompared += total;
-        }
         static const bool patchesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_PATCH") != nullptr;
         static const bool patchesWords = std::getenv("APS5_RECODE_TABLE_PATCH_OFF") == nullptr;
         if (patchesWords && (change == Change::Words || change == Change::Identities || change == Change::Codes)) {

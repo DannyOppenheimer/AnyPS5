@@ -51,6 +51,7 @@ struct ResolvedImageTables {
     std::vector<ImageTableElement> elements;
     std::vector<ImageTableSamplerElement> samplers;
     std::vector<ImageTablePoisonRecord> poison;
+    std::vector<std::uint32_t> freeRecords;
     std::uint32_t faults = 0;
 
     bool operator==(const ResolvedImageTables& other) const = default;

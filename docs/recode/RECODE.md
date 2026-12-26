@@ -700,6 +700,14 @@ Optimisations have broken these before, so:
   stores a stamp only when its range holds the whole range read (`KeepStamp`). Builders meeting the same new version wait at most
   2 ms for the one building it, and only with a valid stamp, when no GPU write is pending on the table. Guard:
   `verifyOffsetTableStamp` (`agc_shader_table_snapshot_reuse`).
+- **I35. In a patched image table every key with the same value shares one record, and patch and full resolve build an entry with the
+  same function.** Fault (found by test, 26 Dec, not seen on screen for certain): a changed key whose value another key already had got a
+  second record. When that value changed later, only the first record followed, so the second key kept naming an old image (a wrong
+  texture for as long as the table was patched). Two more in the same code: the sampler fault words were a quarter of what the shader
+  indexes, so a table sampler could read the image slots as its fault; and packed storage images were converted by a shorter list of
+  formats than in a full resolve. Now `TableDiff` names the key that already has the value, `TablePatcher` counts the uses of records and
+  elements and takes freed ones again (`ResolvedImageTables::freeRecords`; the map no longer grows), and `tableElementWords` is shared.
+  Guard: `verifyImageTablePatches` (`agc_shader_table_patches`), 3,000 random updates against a full resolve.
 
 **Checking a change against these rules**
 
@@ -1117,11 +1125,14 @@ What was found (`wl-r1`, `wl-t1`):
 - A new version was rebuilt by several builders at once.
 
 Steps:
-- (a) stamp exactly the range that is read (I34); builders that meet the same new version wait for the one building it, at most 2 ms;
+- (a) done (`5eea445e1b`; `wm-p1`: reading columns 17.8 -> about 5 ms of builder work a frame, all builders about 61 -> 50): stamp exactly the range that is read (I34); builders that meet the same new version wait for the one building it, at most 2 ms;
   reads inside a shared table block are served from it instead of copying the block out;
-- (b) `PatchImageTables` (about 16 patches a frame at 0.45 ms): no copy of the whole resolved table, no recount of element uses;
+- (b) built (I35): `PatchImageTables` (about 16 patches a frame at 0.45 ms, 29 changed entries of 12,700). Two versions are compared once
+  for all shaders (`TableDiff`), known images are found by a mark instead of a search through all elements, freed records are used again,
+  a second compare that only fed a counter is gone. The copy of the resolved table (about 1 MB) stays;
 - (c) `FindPrepared`: no thread waits for another table's patch; content compares become pointer compares;
-- (d) kernel time of the builders (likely blocks above 1 MiB, new pages each time; not proven yet).
+- (d) kernel time of the builders: `HostAllocator` now keeps blocks up to 4 MiB (was 1 MiB); allocation is otherwise spread thin
+  (3.6 ms, largest caller 0.6).
 
 Resolved tables are 92 % distinct between shaders, so sharing those gains nothing.
 
