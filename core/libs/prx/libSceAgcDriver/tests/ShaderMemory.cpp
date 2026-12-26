@@ -4435,6 +4435,33 @@ VectorLoadCounts CountVectorLoads(std::span<const std::uint32_t> words) {
     return counts;
 }
 
+std::uint32_t CountSelectedAddressLoads(std::span<const std::uint32_t> words) {
+    std::map<std::uint32_t, std::vector<std::uint32_t>> definitions;
+    std::set<std::uint32_t> wide;
+    std::vector<std::uint32_t> pointers;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        require(count != 0u && count <= words.size() - cursor, "raw reads: truncated SPIR-V instruction");
+        const auto op = words[cursor] & 0xffffu;
+        if (op == spv::OpTypeInt && words[cursor + 2] == 64u) wide.insert(words[cursor + 1]);
+        if (op == spv::OpConvertUToPtr || op == spv::OpSelect || op == spv::OpIAdd || op == spv::OpBitwiseAnd) {
+            auto& definition = definitions[words[cursor + 2]];
+            definition.assign(words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
+            definition[0] = op;
+        }
+        if (op == spv::OpLoad && count >= 4u) pointers.push_back(words[cursor + 3]);
+        cursor += count;
+    }
+    const auto selected = [&](const auto& self, std::uint32_t id) -> bool {
+        const auto found = definitions.find(id);
+        if (found == definitions.end()) return false;
+        const auto& definition = found->second;
+        if (definition[0] == spv::OpSelect) return wide.contains(definition[1]);
+        return std::any_of(definition.begin() + 3, definition.end(), [&](std::uint32_t operand) { return self(self, operand); });
+    };
+    return static_cast<std::uint32_t>(std::ranges::count_if(pointers, [&](std::uint32_t pointer) { return definitions.contains(pointer) && definitions[pointer][0] == spv::OpConvertUToPtr && selected(selected, pointer); }));
+}
+
 void verifyVectorLoads() {
     using namespace ShaderRecompiler;
     alignas(4096) static TableGuest guest;
@@ -4474,6 +4501,7 @@ void verifyVectorLoads() {
         require(plainKey != vectorKey, "vector loads: the switch does not reach the recompile cache key");
         const auto before = CountVectorLoads(plain.result->spirv);
         const auto after = CountVectorLoads(vector.result->spirv);
+        require(CountSelectedAddressLoads(plain.result->spirv) == 0u && CountSelectedAddressLoads(vector.result->spirv) == 0u, "raw reads: a known buffer read chooses its address with a 64-bit select");
         require(before.vectorLoads == 0u, "vector loads: the default compile emitted a vector load");
         require(after.vectorLoads >= (scalar ? 2u : 1u), "vector loads: the known buffer's adjacent dwords were not read with one vector load");
         require(after.scalarLoads < before.scalarLoads, "vector loads: the vector compile kept every per-dword load");

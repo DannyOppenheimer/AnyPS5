@@ -498,6 +498,15 @@ Optimisations have broken these before, so:
   arrived after the first draw belong to a later submission; they are listed as memory written later.
   Tests: `agc_unified_draw_chain_tests`.
 
+- **I27. The address of a raw memory read is never the result of a 64-bit choice.** Symptom: the device is lost
+  at an address equal to a buffer's address with its upper 32 bits missing (buffer `0x47f15a0a30`, fault page
+  `0xf15a1000`). Cause: a bounded raw read chose between `base + offset` and `base` with 64-bit `OpSelect`s, and
+  NVIDIA's compiler (617.42) loses the upper half of such a choice in some shaders, always once the helper
+  functions of the shader are merged (I26). Fix: the 32-bit offset is chosen (`offset` or 0) and added to the base
+  once (`EmitStraightBdaRead`, `SpirvBdaRead.cpp`); the misaligned tail word does the same. A new raw read keeps
+  to that form.
+  Tests: `agc_shader_memory` (`CountSelectedAddressLoads`, the raw vector loads compiled both ways).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

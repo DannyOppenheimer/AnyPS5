@@ -507,7 +507,7 @@ std::uint32_t EmitElectedBdaRange(SpirvEmitterState& state, std::uint32_t type, 
     return result;
 }
 
-std::uint32_t BdaAnchorHolds(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t low, std::int32_t immediate, std::uint32_t bytes, std::uint32_t& translated) {
+std::uint32_t BdaAnchorHolds(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t low, std::int32_t immediate, std::uint32_t bytes, std::uint32_t& translated, std::uint32_t* outOffset = nullptr) {
     const auto u64 = TypeScalarU64(state);
     const auto boolean = TypeBool(state);
     auto offset = Binary(state, spv::OpIAdd, u64, anchor.offset, Unary(state, spv::OpUConvert, u64, low));
@@ -516,6 +516,7 @@ std::uint32_t BdaAnchorHolds(SpirvEmitterState& state, const SpirvEmitterState::
     const auto fits = Binary(state, spv::OpUGreaterThanEqual, boolean, anchor.size, width);
     const auto inside = Binary(state, spv::OpULessThanEqual, boolean, offset, Binary(state, spv::OpISub, u64, anchor.size, width));
     translated = Binary(state, spv::OpIAdd, u64, anchor.device, offset);
+    if (outOffset != nullptr) *outOffset = offset;
     return Binary(state, spv::OpLogicalAnd, boolean, fits, inside);
 }
 
@@ -697,10 +698,11 @@ std::uint32_t SelectU32Vector(SpirvEmitterState& state, std::uint32_t condition,
     return Select(state, type, words[2], vector, none);
 }
 
-std::array<std::uint32_t, 4> EmitStraightBdaRead(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t inside, std::uint32_t translated, std::uint32_t first, std::uint32_t last, std::uint32_t used, std::array<std::uint32_t, 4> values, bool aligned = false) {
+std::array<std::uint32_t, 4> EmitStraightBdaRead(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t inside, std::uint32_t offset, std::uint32_t first, std::uint32_t last, std::uint32_t used, std::array<std::uint32_t, 4> values, bool aligned = false) {
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
-    const auto address = Select(state, u64, inside, translated, anchor.device);
+    const auto kept = Select(state, u32, inside, Unary(state, spv::OpUConvert, u32, offset), ConstantU32(state, 0u));
+    const auto address = Binary(state, spv::OpIAdd, u64, anchor.device, Unary(state, spv::OpUConvert, u64, kept));
     const auto base = Binary(state, spv::OpBitwiseAnd, u64, address, BdaConstant(state, ~std::uint64_t{3u}));
     if (aligned && state.vectorLoads && last > first) {
         const auto count = last - first + 1u;
@@ -735,10 +737,12 @@ std::array<std::uint32_t, 4> EmitStraightBdaRead(SpirvEmitterState& state, const
     }
     const auto word = [&](std::uint32_t index) {
         if (words[index] != 0u) return words[index];
-        auto element = index == 0u ? base : Binary(state, spv::OpIAdd, u64, base, BdaConstant(state, index * 4u));
+        auto element = base;
         if (index == span) {
-            const auto previous = span == 1u ? base : Binary(state, spv::OpIAdd, u64, base, BdaConstant(state, (span - 1u) * 4u));
-            element = Select(state, u64, Binary(state, spv::OpINotEqual, TypeBool(state), misaligned, ConstantU32(state, 0u)), element, previous);
+            const auto tail = Select(state, u32, Binary(state, spv::OpINotEqual, TypeBool(state), misaligned, ConstantU32(state, 0u)), ConstantU32(state, index * 4u), ConstantU32(state, (span - 1u) * 4u));
+            element = Binary(state, spv::OpIAdd, u64, base, Unary(state, spv::OpUConvert, u64, tail));
+        } else if (index != 0u) {
+            element = Binary(state, spv::OpIAdd, u64, base, BdaConstant(state, index * 4u));
         }
         const auto pointer = state.module.AllocateId();
         state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, element);
@@ -908,13 +912,14 @@ std::array<std::uint32_t, 4> EmitBoundedBdaRead(SpirvEmitterState& state, const 
     const bool coherent = BdaCoherent(state, inst);
     const bool volatileRead = coherent || !anchor.alwaysServed;
     std::uint32_t translated = 0;
-    const auto inside = BdaAnchorHolds(state, anchor, low, static_cast<std::int32_t>(static_cast<std::uint32_t>(immediate) + first * 4u), bytes, translated);
+    std::uint32_t offset = 0;
+    const auto inside = BdaAnchorHolds(state, anchor, low, static_cast<std::int32_t>(static_cast<std::uint32_t>(immediate) + first * 4u), bytes, translated, &offset);
     if (bits == 32u && !volatileRead && !BdaKnownReadsBranch()) {
         static const bool scalarAligned = std::getenv("APS5_NO_SCALAR_ALIGNED_READS") == nullptr;
         const auto& memories = state.program.Resources().memoryInfo;
         const auto memoryIndex = inst.Flags<MemoryFlags>().index;
         const bool aligned = scalarAligned && memoryIndex < memories.size() && (memories[memoryIndex].kind == ResourceKind::ScalarAddress || memories[memoryIndex].kind == ResourceKind::ScalarBuffer);
-        return EmitStraightBdaRead(state, anchor, inside, translated, first, last, used, values, aligned);
+        return EmitStraightBdaRead(state, anchor, inside, offset, first, last, used, values, aligned);
     }
     const auto outsideExit = state.currentLabel;
     const auto insideLabel = state.module.AllocateId();
