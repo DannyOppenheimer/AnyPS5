@@ -299,6 +299,17 @@ bool SameBacking(const SurfaceKey& left, const SurfaceKey& right) {
     return Graphics::BlockWidth(left.format) == 1u && Graphics::BlockWidth(right.format) == 1u && Graphics::BytesPerElement(left.format) == Graphics::BytesPerElement(right.format);
 }
 
+bool SameBlockTexels(const SurfaceKey& left, const SurfaceKey& right) {
+    if (left.address != right.address || left.bytes != right.bytes || left.mips != right.mips || left.samples != right.samples) return false;
+    const auto leftBlock = Graphics::BlockWidth(left.format);
+    const auto rightBlock = Graphics::BlockWidth(right.format);
+    if ((leftBlock == 1u) == (rightBlock == 1u) || Graphics::BytesPerElement(left.format) != Graphics::BytesPerElement(right.format)) return false;
+    const auto& blocks = leftBlock != 1u ? left : right;
+    const auto& texels = leftBlock != 1u ? right : left;
+    const auto edge = std::max(leftBlock, rightBlock);
+    return (blocks.width + edge - 1u) / edge == texels.width && (blocks.height + edge - 1u) / edge == texels.height;
+}
+
 std::shared_ptr<DeviceSurface> SurfaceDevice::CreateFromResource(const SurfaceKey&, const Graphics::GuestTextureResource&, std::string& reason) {
     reason = "surface device cannot create from a resource";
     return nullptr;

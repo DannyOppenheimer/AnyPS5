@@ -105,6 +105,32 @@ void testMultisampleKeys() {
     Expect(!KeyOf(image, reason), "multisample mip chain accepted");
 }
 
+void testBlockTexelViews() {
+    SurfaceKey blocks = Key(0x2075520000ull);
+    blocks.bytes = 0x4000000;
+    blocks.format = 173;
+    blocks.tileMode = 3;
+    blocks.width = blocks.height = 8160;
+    SurfaceKey texels = blocks;
+    texels.format = 75;
+    texels.tileMode = 27;
+    texels.width = texels.height = 2040;
+    Expect(SameBlockTexels(blocks, texels) && SameBlockTexels(texels, blocks), "a quarter-size view holds the blocks of a compressed texture");
+    Expect(!SameBacking(blocks, texels), "a texel view needs its own record");
+    Expect(!SameBlockTexels(blocks, blocks) && !SameBlockTexels(texels, texels), "two views of one kind are not block and texel views");
+    auto other = texels;
+    other.width = 1020;
+    Expect(!SameBlockTexels(blocks, other), "another size is unrelated");
+    other = texels;
+    other.address += 0x10000;
+    Expect(!SameBlockTexels(blocks, other), "another place is unrelated");
+    other = texels;
+    other.format = 62;
+    Expect(!SameBlockTexels(blocks, other), "texels smaller than a block are unrelated");
+    blocks.width = 8158;
+    Expect(SameBlockTexels(blocks, texels), "a partly used last block counts");
+}
+
 void testSurfacesAreSharedAndQueued() {
     FakeDevice device;
     Events::ChangeLog shared;
@@ -852,6 +878,7 @@ int main() {
     testReclaimEvictsIdleReadySurfaces();
     testGpuWrittenSurfacesAreLeftToTheExistingCache();
     testImageSetNotesAreNotGpuWrites();
+    testBlockTexelViews();
     testSurfacesAreSharedAndQueued();
     testWritesMakeSurfacesStale();
     testRefusals();

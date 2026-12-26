@@ -806,6 +806,18 @@ Optimisations have broken these before, so:
   Where: `NoteViewWrite` in `GuestMemory.cpp`, `MemoryCore::NoteStoredBeside`, `MemoryCore::narrowShared`;
   `APS5_RECODE_STORE_MARKS=0` turns it off.
   Tests: `agc_unified_gpu_written`.
+- **I43. A block-compressed texture and its quarter-size texel view are one content.** Symptom (Stray, 26 Dec): pipes,
+  ground and walls get no baked light, the auto-exposure then turns the background white. The lightmap atlas
+  (8160x8160 BC3 at `0x2075520000`) read as black.
+  Cause: compute program `9094a54de3d76838` writes the tiles through a 2040x2040 view with one 16-byte texel per block.
+  The rule that keeps a GPU-written record beside a read of another size took the two for unrelated, so the texture was
+  filled from old memory. A later write would have started its new record cleared and lost the earlier tiles.
+  Rule: two keys with the same place and size, one of them block-compressed and the other with one texel per block, are
+  the same content. A read hands the writer's record over, and a writer's record starts from the older content, never
+  cleared.
+  Where: `Images::SameBlockTexels`, `keepsBlockTexels`, `holdsBlockTexels`, `ownedRecord` in `DrawRecorder.cpp`;
+  `APS5_RECODE_BLOCK_TEXELS=0` turns it off.
+  Tests: `agc_unified_images`.
 
 **Checking a change against these rules**
 

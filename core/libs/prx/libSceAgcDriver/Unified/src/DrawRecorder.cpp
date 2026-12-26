@@ -1001,6 +1001,7 @@ struct Totals {
     std::uint64_t readShapesKept = 0;
     std::uint64_t readShapesRetiredOnWrite = 0;
     std::uint64_t readSizesKeptOverWrites = 0;
+    std::uint64_t blockTexelViews = 0;
     std::uint64_t readOffsetsKeptOverWrites = 0;
     std::uint64_t sameBackingSeveral = 0;
     std::uint64_t newerOverlapping = 0;
@@ -4481,7 +4482,7 @@ public:
             for (const auto& [kind, count] : totals.foreignOverlaps) line += " " + kind + " " + std::to_string(count) + ",";
             line.pop_back();
         }
-        line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write, " + std::to_string(totals.readSizesKeptOverWrites) + " GPU-written records kept beside a read of another size, " + std::to_string(totals.readOffsetsKeptOverWrites) + " beside a read at another base address)" + "; widebuffer writes that kept their images " + std::to_string(totals.wideWritesKept) + "; float records zeroed instead of filled from memory " + std::to_string(totals.floatsZeroed) + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
+        line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write, " + std::to_string(totals.readSizesKeptOverWrites) + " GPU-written records kept beside a read of another size, " + std::to_string(totals.blockTexelViews) + " handed over between block-compressed and texel views, " + std::to_string(totals.readOffsetsKeptOverWrites) + " beside a read at another base address)" + "; widebuffer writes that kept their images " + std::to_string(totals.wideWritesKept) + "; float records zeroed instead of filled from memory " + std::to_string(totals.floatsZeroed) + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
         line += "; records handed to another shape " + std::to_string(totals.shapesHandedOver) + " (" + std::to_string(totals.writeBacks) + " written back into the mirror, " + std::to_string(totals.writeBackBytes >> 20u) + " MiB, " + writeBacksByAskText() + ", " + std::to_string(totals.writeBackRefusals) + " refused, " + std::to_string(totals.staleShapes) + " not written back: memory changed since their GPU write, " + std::to_string(totals.writeBacksUnserved) + " retired unwritten: the write-back was refused); draws with a recode depth record " + std::to_string(totals.depthRecordDraws) + " (" + std::to_string(Images::Depths().Size()) + " records, " + std::to_string(Images::Depths().Counts().cleared) + " started from their clear value, " + std::to_string(Images::Depths().Counts().refused) + " refused, " + std::to_string(Images::Depths().Counts().superseded) + " superseded by a record over their memory, " + std::to_string(Images::Depths().Counts().retired) + " retired by colour or storage writes, " + std::to_string(Images::Depths().Counts().stencilMoves) + " storage writes of only their stencil, " + std::to_string(Images::ReusedDepthImages()) + " built on a reused image, " + std::to_string(Images::Depths().Counts().htileWrites) + " driver writes over HTILE, " + std::to_string(totals.depthRecordsSampled) + " sampled reads of them (" + std::to_string(totals.depthArraysSampled) + " as layer arrays, " + std::to_string(totals.depthArrayGathers) + " array gathers, " + std::to_string(totals.depthLayersSampled) + " of a later layer), " + std::to_string(totals.depthBufferReads) + " buffer reads of their memory, " + std::to_string(totals.depthWriteBacks) + " depth write-backs into the mirror for them, " + std::to_string(totals.depthWriteBackRefusals) + " refused; " + std::to_string(totals.depthSeeds) + " started from memory (" + std::to_string(totals.depthSeedRefusals) + " refused), HTILE writes re-cleared " + std::to_string(totals.depthHtileClears) + ", HTILE writes without a clear " + std::to_string(totals.depthHtileOther) + "; CPU writes over their planes " + std::to_string(Images::Depths().Counts().cpuPlaneWrites) + ", seeded again from memory " + std::to_string(totals.depthReseeds) + ", seeded from a superseded record " + std::to_string(totals.depthSupersedeSeeds) + "; GPU writes over HTILE " + std::to_string(Images::Depths().Counts().gpuHtileWrites) +", checked for a clear on the GPU " + std::to_string(totals.depthGpuHtileClears) + " (" + std::to_string(totals.depthGpuHtileRefusals) + " refused), HTILE set to expanded after a clear " + std::to_string(totals.depthHtileExpanded) + " (" + std::to_string(totals.depthHtileExpandRefusals) + " refused)); targets and sampled views served as layers of a containing record " + std::to_string(totals.layerTargets) + ", records copied in as layers of a new record " + std::to_string(totals.layersAbsorbed) + " (" + std::to_string(totals.layersAbsorbedOverChanges) + " over a change note); CPU-content records detiled again after their memory changed " + std::to_string(totals.recordsRefreshed);
         line += "; flips from a GPU-written record " + std::to_string(flipsFromNewRecords.load(std::memory_order_relaxed)) + ", over a record not GPU-written " + std::to_string(flipsFromOldRecords.load(std::memory_order_relaxed)) + ", with no record " + std::to_string(flipsWithoutRecords.load(std::memory_order_relaxed)) + ", presented straight from the record " + std::to_string(flipsPresentedFromRecords.load(std::memory_order_relaxed)) + " (" + std::to_string(presentCatchUpTimeouts.load(std::memory_order_relaxed)) + " before the record loop caught up)";
         {
@@ -15212,7 +15213,7 @@ private:
                 const bool needStorage = color.samples <= 1u && !Images::ColorOptimalLayoutEnabled();
                 auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy, needStorage);
                 poisonRecord(context, adopted.get());
-                if ((replaced || (clearsTransientWrites() && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
+                if ((replaced || (!holdsBlockTexels(ownedKey->surface) && clearsTransientWrites() && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
                 if (adopted != nullptr && (ownedKey->surface.mips > 1u || zeroesAllNewTargets()) && zeroesNewChains() && context.recorder != nullptr) zeroRecord(context, *context.recorder, *table, *adopted);
                 owned = table->Seed(adopted);
                 absorbLayers(context, *table, owned, absorbed);
@@ -15471,6 +15472,31 @@ private:
         return any;
     }
 
+    static bool blockTexelsOn() {
+        static const bool on = [] {
+            const char* value = std::getenv("APS5_RECODE_BLOCK_TEXELS");
+            return value == nullptr || std::strcmp(value, "0") != 0;
+        }();
+        return on;
+    }
+
+    bool holdsBlockTexels(const Images::SurfaceKey& key) const {
+        return !blockTexelPlaces.empty() && blockTexelPlaces.contains({key.address, key.bytes, key.width, key.height});
+    }
+
+    bool keepsBlockTexels(const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key) {
+        if (!blockTexelsOn()) return false;
+        for (const auto& record : overlapping) {
+            if (!record->seeded || record->retired || !Images::SameBlockTexels(record->key, key)) continue;
+            const auto& texels = Graphics::IsBlockCompressed(key.format) ? record->key : key;
+            if (blockTexelPlaces.size() >= BlockTexelPlaceLimit) blockTexelPlaces.clear();
+            blockTexelPlaces.insert({texels.address, texels.bytes, texels.width, texels.height});
+            totals.blockTexelViews++;
+            return true;
+        }
+        return holdsBlockTexels(key);
+    }
+
     void noteNewestRecord(const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key) {
         const Images::Surface* first = nullptr;
         const Images::Surface* newest = nullptr;
@@ -15535,7 +15561,8 @@ private:
             }
         }
         if (replaced == nullptr) totals.shapesReadFirst++;
-        if (replaced != nullptr && !handsOverThroughMemory() && replacesWrittenShapes(table, overlapping, key)) {
+        const bool blockTexels = keepsBlockTexels(overlapping, key);
+        if (replaced != nullptr && !blockTexels && !handsOverThroughMemory() && replacesWrittenShapes(table, overlapping, key)) {
             if (!pendingGhosts.empty()) {
                 const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
                 clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));
@@ -15551,7 +15578,7 @@ private:
             noteOwned(3);
             return nullptr;
         }
-        const bool willStartCleared = replaced != nullptr && !handsOverThroughMemory() && clearsTransientWrites() && Events::GpuWrites().ChangedSince(key.address, key.bytes, 0u);
+        const bool willStartCleared = replaced != nullptr && !blockTexels && !handsOverThroughMemory() && clearsTransientWrites() && Events::GpuWrites().ChangedSince(key.address, key.bytes, 0u);
         if (willStartCleared && !pendingGhosts.empty()) {
             const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
             clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));
@@ -15591,7 +15618,7 @@ private:
                 totals.readShapesKept++;
                 continue;
             }
-            if (replaced == nullptr && keepsWrittenSizesForReads() && record->gpuNewer && record->key.width != key.width && record->key.height != key.height) {
+            if (replaced == nullptr && keepsWrittenSizesForReads() && record->gpuNewer && record->key.width != key.width && record->key.height != key.height && !(blockTexelsOn() && Images::SameBlockTexels(record->key, key))) {
                 totals.readSizesKeptOverWrites++;
                 if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
                 if (skippedStamp != nullptr && record->stamp > *skippedStamp) *skippedStamp = record->stamp;
@@ -16114,7 +16141,7 @@ private:
             record = table->Create(surface, request.words, why, true);
             created = record != nullptr;
             poisonRecord(context, record.get());
-            const bool clearNew = !wide && (replaced || (directWrite && clearsTransientWrites() && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u)) || (speculativeTable && skippedGpuNewer && clearsTransientWrites()));
+            const bool clearNew = !wide && (replaced || (directWrite && !holdsBlockTexels(surface) && clearsTransientWrites() && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u)) || (speculativeTable && skippedGpuNewer && clearsTransientWrites()));
             if (clearNew && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record, false, !speculativeTable);
             record = table->Seed(record);
             if (record != nullptr) {
@@ -18417,6 +18444,8 @@ private:
     std::vector<std::uint8_t> blockDirtyScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> drawReadRangesScratch;
     std::vector<std::shared_ptr<Images::Surface>> ownedOverlapScratch;
+    static constexpr std::size_t BlockTexelPlaceLimit = 1024;
+    std::set<std::array<std::uint64_t, 4>> blockTexelPlaces;
     std::vector<std::shared_ptr<Images::Surface>> heldOverlapScratch;
     std::uint64_t tableRetirements = 0;
     std::uint64_t retiredCursor = 0;
