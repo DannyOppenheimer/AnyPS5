@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "../ViewedGuestBlock.hpp"
 #include <cstring>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -21,8 +22,7 @@ class GuestBlock {
 public:
     explicit GuestBlock(std::size_t bytes) : size(bytes) {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(size, size));
-        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, size, PAGE_READWRITE, size);
+        block = ViewedGuestBlock::Allocate(size);
 #else
         constexpr std::uintptr_t FirstHint = std::uintptr_t{2} << 32u;
         constexpr std::uintptr_t Limit = std::uintptr_t{1} << 40u;
@@ -39,10 +39,7 @@ public:
 
     ~GuestBlock() {
         GuestAllocations::Mutation().Remove(block);
-#ifdef _WIN32
-        GuestArena::GuestArenaReset_nid_postfix(block, size);
-        GuestArena::GuestArenaRelease_nid_postfix(block, size);
-#else
+#ifndef _WIN32
         munmap(block, size);
 #endif
     }

@@ -1,0 +1,5 @@
+foreach(test aba_readback cancel_readback atomic64)
+    if(TEST agc_driver_unified_${test})
+        set_property(TEST agc_driver_unified_${test} APPEND PROPERTY ENVIRONMENT "APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1")
+    endif()
+endforeach()

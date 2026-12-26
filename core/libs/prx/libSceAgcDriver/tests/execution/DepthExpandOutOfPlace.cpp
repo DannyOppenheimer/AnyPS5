@@ -155,7 +155,7 @@ bool unifiedProbe = false;
 
 #ifdef ANYPS5_UNIFIED
 std::uint8_t* NewArenaBlock(std::size_t bytes) {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     return ViewedGuestBlock::Allocate(bytes);
 #else
     constexpr std::uint32_t ReadWriteProtection = 0x04;

@@ -64,14 +64,10 @@ alignas(256) constexpr std::array<std::uint32_t, 4> WhitePixelCode{0x7e0e02f2u, 
 class GuestBlock {
 public:
     explicit GuestBlock(std::size_t bytes) : size(bytes) {
-#if defined(_WIN32) || defined(__APPLE__)
+#ifdef __APPLE__
         block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(size, size));
-#ifdef _WIN32
-        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, size, PAGE_READWRITE, size);
-#else
         constexpr std::uint32_t ReadWriteProtection = 0x04;
         if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, size, ReadWriteProtection, size);
-#endif
 #else
         block = ViewedGuestBlock::Allocate(size);
 #endif
@@ -82,7 +78,7 @@ public:
 
     ~GuestBlock() {
         GuestAllocations::Mutation().Remove(block);
-#if defined(_WIN32) || defined(__APPLE__)
+#ifdef __APPLE__
         GuestArena::GuestArenaReset_nid_postfix(block, size);
         GuestArena::GuestArenaRelease_nid_postfix(block, size);
 #endif

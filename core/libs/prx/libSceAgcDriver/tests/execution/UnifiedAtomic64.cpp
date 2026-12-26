@@ -9,12 +9,14 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "../ViewedGuestBlock.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <new>
 #include <span>
 #include <string>
 #include <vector>
@@ -30,7 +32,17 @@ struct alignas(16384) Guest {
     Block current;
     Block raw;
 };
-Guest guest{};
+
+Guest& AllocateGuest() {
+#if defined(__linux__) || defined(_WIN32)
+    auto* block = ViewedGuestBlock::Allocate(sizeof(Guest));
+    Require(block != nullptr, "cannot allocate a viewed guest block");
+    return *new (block) Guest{};
+#else
+    static Guest guest{};
+    return guest;
+#endif
+}
 
 alignas(256) constexpr std::array<std::uint32_t, 64> Add{
     0x8f118910, 0x34060083, 0x4a060611, 0xe0341000, 0x80000a03, 0xbf8c3f70, 0x7e100280,
@@ -60,7 +72,7 @@ void Append(std::vector<std::uint32_t>& words, const std::uint32_t* code, std::u
         words.insert(words.end(), {static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(base >> 32u), sizeof(Block), 0x31016facu});
     }
     words.insert(words.end(), image.begin(), image.end());
-    words.insert(words.end(), {0xc0031500u, 1u, 1u, 1u, 0x41u});
+    words.insert(words.end(), {0xc0031500u, 1u, 1u, 1u, 0x41u, 0xc0004600u, 0x407u});
 }
 
 Block Result(const Block& output) {
@@ -74,6 +86,7 @@ void Check() {
     constexpr std::uint64_t neighbor = 0x7195bb3a43e70055ull;
     constexpr std::uint64_t poison = 0xdeadbeefdeadbeefull;
     constexpr std::uint32_t lanes = 64;
+    auto& guest = AllocateGuest();
     guest.texels.fill(neighbor);
     guest.texels[0] = start;
     guest.increments.fill(1u);
@@ -121,7 +134,7 @@ void Check() {
     Require(Result(guest.current)[0] == start + lanes, "image read after carry lost the final value");
     const auto raw = Result(guest.raw);
     for (std::uint32_t y = 0; y < 8u; ++y) {
-        for (std::uint32_t x = 0; x < 8u; ++x) Require(raw[y * pitch + x] == (x == 0u && y == 0u ? start + lanes : neighbor), "wrong overlapping buffer read at " + std::to_string(x) + "," + std::to_string(y));
+        for (std::uint32_t x = 0; x < 8u; ++x) Require(raw[y * pitch + x] == (x == 0u && y == 0u ? start + lanes : neighbor), "wrong overlapping buffer read at " + std::to_string(x) + "," + std::to_string(y) + ": " + std::to_string(raw[y * pitch + x]));
     }
 }
 

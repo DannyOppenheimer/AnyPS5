@@ -1,6 +1,6 @@
 #pragma once
 
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 #include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
@@ -8,8 +8,15 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 namespace ViewedGuestBlock {
 
@@ -31,6 +38,28 @@ inline std::uint8_t* Resolve(std::uintptr_t address, std::size_t bytes) {
     return nullptr;
 }
 
+#ifdef _WIN32
+inline std::uint8_t* Allocate(std::size_t bytes) {
+    constexpr std::size_t Alignment = 65536;
+    const auto slot = RangeCount.load(std::memory_order_relaxed);
+    if (bytes == 0 || slot == Ranges.size()) return nullptr;
+    const auto span = (bytes + Alignment - 1u) & ~(Alignment - 1u);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, static_cast<DWORD>(span >> 32u), static_cast<DWORD>(span), nullptr);
+    if (section == nullptr) return nullptr;
+    auto* view = static_cast<std::uint8_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, span));
+    auto* block = view == nullptr ? nullptr : static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(span, Alignment));
+    if (block == nullptr) {
+        if (view != nullptr) UnmapViewOfFile(view);
+        CloseHandle(section);
+        return nullptr;
+    }
+    GuestArena::GuestArenaMap_nid_postfix(block, span, section, 0, PAGE_READWRITE);
+    Ranges[slot] = {reinterpret_cast<std::uintptr_t>(block), span, view};
+    RangeCount.store(slot + 1u, std::memory_order_release);
+    GuestArena::GuestArenaSetViewResolver_nid_no_patch(&Resolve);
+    return block;
+}
+#else
 inline std::uint8_t* Allocate(std::size_t bytes) {
     constexpr std::uintptr_t Alignment = 65536;
     constexpr std::uintptr_t Window = std::uintptr_t{1} << 32u;
@@ -64,6 +93,7 @@ inline std::uint8_t* Allocate(std::size_t bytes) {
     GuestArena::GuestArenaSetViewResolver_nid_no_patch(&Resolve);
     return block;
 }
+#endif
 
 }
 #endif

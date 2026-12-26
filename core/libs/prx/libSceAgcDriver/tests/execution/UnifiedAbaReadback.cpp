@@ -68,6 +68,7 @@ void Run(AgcDriver::VulkanDevice& device, bool cancelOnly) {
     } registration{base};
     const std::array span{std::pair{base, bytes}};
     const auto consume = [&] {
+        core.BumpConsumeEpoch();
         const auto ranges = core.ConsumeDirtyIn(span);
         return core.WithoutGpuWritten(ranges);
     };

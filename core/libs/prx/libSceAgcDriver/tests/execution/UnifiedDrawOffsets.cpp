@@ -67,8 +67,8 @@ constexpr std::uint32_t RenderTargetTileMode = 0x1b;
 
 alignas(256) constexpr std::array<std::uint32_t, 30> FetchVertexCode{
     0x7e020280u, 0x7e040280u,
-    0xd70f6a05u, 0x00020a10u,
-    0xd70f6a08u, 0x00021011u,
+    0xd70f7d05u, 0x00020a10u,
+    0xd70f7d08u, 0x00021011u,
     0xf4080506u, 0xfa000000u,
     0xf4080606u, 0xfa000010u,
     0x02060b08u,
@@ -142,10 +142,7 @@ void RegisterPixel() {
 class GuestBlock {
 public:
     GuestBlock() {
-#ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, 65536));
-        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, PAGE_READWRITE, BlockBytes);
-#elif defined(__linux__)
+#if defined(_WIN32) || defined(__linux__)
         block = ViewedGuestBlock::Allocate(BlockBytes);
 #endif
         Require(block != nullptr, "draw offsets: cannot allocate a guest block");
