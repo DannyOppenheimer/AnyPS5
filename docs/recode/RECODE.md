@@ -1198,7 +1198,10 @@ The cabin decides here: 293 ms of CPU a frame today against about 160 that eight
 recorder: pipelines from a stored list at load time, textures from the lane's 24 ms of lead on the
 transfer queue. Target: no frame above 33 ms in the scene, 99 % under 20 ms.
 
-**S6.** Profile-guided build again (about -10 % CPU), second long run, the other titles.
+**S6.** Profile-guided build again (about -10 % CPU), second long run, the other titles. Built 26 Dec on `2d4cd217a9` (training run
+`pgo-train-7`, accepted run `vx-c1`). Against the same source without a profile (`we-c7`): p50 20.61 to 19.23 ms, frame 25.32 to 23.70,
+recorder 24.47 to 22.59, cabin 34.0 to 31.1, GPU level. Against the last profiled build (`vx-a1`): p50 22.23 to 19.23, 99th percentile
+44.9 to 34.0, recorder 26.34 to 22.56, GPU 21.77 to 20.34. From 90 s on the GPU (21.1 ms) is now slower than the recorder (19.4).
 
 **Order.** S0, S1, S2, with the parts of S3 pulled forward whenever the GPU is the slower side, then S4
 and S5. Each step: unit tests, one run against the last accepted run (`scripts\onerun.sh`), clip and
