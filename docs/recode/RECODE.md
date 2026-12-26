@@ -1157,7 +1157,7 @@ nearly all with images that change each time. The time is in about 290 different
 | `wq-d2`, on, kept awake on the record thread's own core | 26.34 | 30.23 |
 | `wq-d4`, same library, switched off | 21.46 | 26.36 |
 
-- The rewritten code alone costs 1.9 ms (`wq-d4`); the cause was not looked for. Handing over adds 0.4 ms instead of saving 0.9.
+- `wq-d4` is no evidence that the rewritten code costs anything: `we-c8`, the accepted library run again half an hour later, was just as slow (p50 21.35, recorder 26.69) because other programs were busy. Against that run the split off is level, and on it is 0.9 to 1.6 ms worse at p50 and no better in the recorder. The gain hoped for is still missing.
 - The two threads rarely overlap: after a dispatch mostly a draw follows, which had to wait. 1.8 ms of work moved, 1.5 ms of waiting came back.
 - Work on another core takes 40 % longer (6.8 against 4.8 us a dispatch) because the data sits in the first core's cache; waking costs 0.35 us.
 - The best case for all kinds of operation was 2 to 3 ms of the 8 needed, and draws are the riskier part. The first run (`wr-a1`) froze: the record
