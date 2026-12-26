@@ -73,6 +73,11 @@ bool Refused() {
     return refusedFlag().load(std::memory_order_relaxed);
 }
 
+static bool marksDriverStores() {
+    const char* value = RouteValue("APS5_RECODE_STORE_MARKS");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
 bool Installed() {
     static const bool installed = [] {
         const bool ok = MemoryCore::Get().Install();
@@ -80,6 +85,7 @@ bool Installed() {
             static const GuestMemory::ViewWriteHooks hooks{
                 [] { MemoryCore::Get().BeginViewWrite(); },
                 [] { MemoryCore::Get().EndViewWrite(); },
+                marksDriverStores() ? +[](std::uint64_t address, std::uint64_t bytes) { MemoryCore::Get().NoteStoredBeside(address, bytes); } : nullptr,
             };
             GuestMemory::SetViewWriteHooks(&hooks);
         } else {

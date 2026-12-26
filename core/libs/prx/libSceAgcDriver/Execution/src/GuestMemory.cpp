@@ -3503,11 +3503,18 @@ void SetViewWriteHooks(const ViewWriteHooks* hooks) {
 
 struct NoteViewWrite {
     const ViewWriteHooks* hooks;
-    NoteViewWrite() : hooks(viewWriteHooks.load(std::memory_order_acquire)) {
+    std::uint64_t address;
+    std::uint64_t bytes;
+    NoteViewWrite(std::uint64_t address, std::uint64_t bytes) : hooks(viewWriteHooks.load(std::memory_order_acquire)), address(address), bytes(bytes) {
+        noteStored();
         if (hooks != nullptr && hooks->begin != nullptr) hooks->begin();
     }
     ~NoteViewWrite() {
         if (hooks != nullptr && hooks->end != nullptr) hooks->end();
+        noteStored();
+    }
+    void noteStored() const {
+        if (hooks != nullptr && hooks->stored != nullptr) hooks->stored(address, bytes);
     }
     NoteViewWrite(const NoteViewWrite&) = delete;
     NoteViewWrite& operator=(const NoteViewWrite&) = delete;
@@ -3540,7 +3547,7 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
     BreakProofs();
     const BreakWhenStored breakStored;
     const NoteStore noteStore(address, bytes);
-    const NoteViewWrite noteViewWrite;
+    const NoteViewWrite noteViewWrite(address, bytes);
     const auto stampStored = [complete](WriteTracker& tracker, OwnStoreRanges stored) -> std::uint64_t {
         if (std::none_of(stored.begin(), stored.end(), [](const auto& range) { return range.second > range.first; })) return 0;
         ++tracker.generation;

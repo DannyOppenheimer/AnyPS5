@@ -202,6 +202,7 @@ void SetGpuWriteHook(StoreHook hook);
 struct ViewWriteHooks {
     void (*begin)() = nullptr;
     void (*end)() = nullptr;
+    void (*stored)(std::uint64_t address, std::uint64_t bytes) = nullptr;
 };
 void SetViewWriteHooks(const ViewWriteHooks* hooks);
 void MarkProofThread();

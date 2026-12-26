@@ -332,6 +332,43 @@ void testHostLoadOverGpuBytes(bool noted) {
     core->SetHost(nullptr);
 }
 
+void testDriverStoreBesideMirror(bool sharedBefore) {
+    PlaneHost host;
+    auto core = std::make_unique<MemoryCore>();
+    core->Protection().Track([](std::uintptr_t, std::size_t, std::uint32_t, bool* held) {
+        *held = false;
+        return true;
+    });
+    core->SetHost(&host);
+    core->Register(host.base, PageBytes);
+    const auto upload = [&] {
+        const auto ranges = core->ConsumeDirty();
+        for (const auto& range : ranges) std::copy_n(host.guest.data() + (range.address - host.base), range.size, host.mirror.data() + (range.address - host.base));
+        return ranges;
+    };
+    static_cast<void>(core->PrepareHostWrite(host.base, PageBytes));
+    host.guest.fill(std::byte{0x28});
+    static_cast<void>(upload());
+    if (sharedBefore) core->TrackGpuShared(host.base, PageBytes);
+    constexpr std::uint64_t Label = 0x450;
+    std::fill_n(host.guest.begin() + Label, 8, std::byte{});
+    core->NoteStoredBeside(host.base + Label, 8);
+    core->NoteStoredBeside(host.base + Label, 8);
+    if (!sharedBefore) core->TrackGpuShared(host.base, PageBytes);
+    host.mirror[0] = std::byte{0x77};
+    Expect(core->PrepareHostWrite(host.base + Label + 4, 4), "the reused label page may be written");
+    host.guest[Label + 4] = std::byte{0xfc};
+    host.guest[Label + 5] = std::byte{0x03};
+    Expect(upload() == std::vector<DirtyRange>{{host.base + Label, 8}}, "only the label's bytes go up again");
+    Expect(std::equal(host.guest.begin() + Label, host.guest.begin() + Label + 8, host.mirror.begin() + Label) && host.mirror[0] == std::byte{0x77},
+           "a value written over a label reaches the GPU whole and its neighbours stay");
+    static_cast<void>(core->PrepareHostWrite(host.base + Label, 1));
+    host.guest[Label] = std::byte{0x11};
+    Expect(upload() == std::vector<DirtyRange>{{host.base + Label, 1}}, "the label is sent again once");
+    core->Unregister(host.base, PageBytes);
+    core->SetHost(nullptr);
+}
+
 void testHostSettleScope() {
     GpuWritten written;
     written.Note(0x1000, 0x100, 5, WritePolicy::SettleBeforeHostWrite);
@@ -548,6 +585,8 @@ int main() {
     testHostSettleScope();
     testHostLoadOverGpuBytes(true);
     testHostLoadOverGpuBytes(false);
+    testDriverStoreBesideMirror(true);
+    testDriverStoreBesideMirror(false);
     testPlaneReplacement();
     testNotedBytesArePending();
     testTakeWaitsForTheWritingBatch();

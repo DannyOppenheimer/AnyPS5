@@ -1509,6 +1509,32 @@ void MemoryCore::NoteMirrorAhead(std::uint64_t address, std::uint64_t size) {
     if (size != 0u && address + size > address) pages.NoteMirrorAhead(address, size);
 }
 
+void MemoryCore::NoteStoredBeside(std::uint64_t address, std::uint64_t size) {
+    if (size == 0u || address + size < address || CoreMutex::HeldByThisThread()) return;
+    const auto end = address + size;
+    const auto isTracked = [&](std::uint64_t page) {
+        const auto state = pages.StateOf(page);
+        return state != PageState::Untracked && state != PageState::Reserved;
+    };
+    auto page = address & ~(PageBytes - 1u);
+    while (page < end && !isTracked(page)) page += PageBytes;
+    if (page >= end) return;
+    MemoryCoreHold lock(mutex);
+    for (; page < end; page += PageBytes) {
+        if (!isTracked(page)) continue;
+        auto first = static_cast<std::size_t>(std::max(page, address) - page);
+        auto last = static_cast<std::size_t>(std::min(page + PageBytes, end) - page);
+        auto& ranges = landedInShared[page];
+        std::erase_if(ranges, [&](const auto& range) {
+            if (range.second < first || last < range.first) return false;
+            first = std::min<std::size_t>(first, range.first);
+            last = std::max<std::size_t>(last, range.second);
+            return true;
+        });
+        ranges.emplace_back(first, last);
+    }
+}
+
 void MemoryCore::TrackGpuShared(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return;
     MemoryCoreHold lock(mutex);

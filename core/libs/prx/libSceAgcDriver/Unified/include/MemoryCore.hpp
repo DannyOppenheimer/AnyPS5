@@ -366,6 +366,7 @@ public:
     void ReleaseStoredBytes(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);
     void TrackGpuShared(std::uint64_t address, std::uint64_t size);
     void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
+    void NoteStoredBeside(std::uint64_t address, std::uint64_t size);
     void LandDiff(std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, bool pipelined = false);
     void FlushGpuWrites(std::uint64_t address, std::uint64_t size);
     bool SettleGpuWrites(std::uint64_t address, std::uint64_t size);

@@ -794,6 +794,18 @@ Optimisations have broken these before, so:
   their range first.
   Where: `takeDirtyIn` and `StartGpuContent` in `RouteMemory.cpp`, `startCleared`, `startDepth`.
   Tests: `agc_driver_unified_atomic64`, `agc_driver_unified_depth_drawn` (need a GPU).
+- **I42. Bytes the driver stores into guest memory only are sent with the next CPU change of their page.** Symptom
+  (Stray, 26 Dec): the GPU device is lost 10 to 16 s after start in about one start in four, in the exposure draw
+  `baa9dd2702665495`, whose loop count is a constant. Guest memory held `0x000003fc`, the GPU copy `0x280003fc`.
+  Cause: a finished batch's label is stored into guest memory through the second view, so the page stays clean and the
+  GPU copy keeps what the label covered. The game then reused the page for constants. The old contents for the byte
+  comparison were taken after the label, so a new byte equal to the label's was taken for unchanged and never sent.
+  Rule: every store the driver makes into guest memory through its own view notes its exact bytes, before and after the
+  store, and the next CPU change of that page sends them whatever the comparison says. Only those bytes: the rest of the
+  page may be newer in the GPU copy (I40).
+  Where: `NoteViewWrite` in `GuestMemory.cpp`, `MemoryCore::NoteStoredBeside`, `MemoryCore::narrowShared`;
+  `APS5_RECODE_STORE_MARKS=0` turns it off.
+  Tests: `agc_unified_gpu_written`.
 
 **Checking a change against these rules**
 
