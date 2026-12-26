@@ -541,6 +541,11 @@ void runFlipRelease(const std::function<void()>& release) {
     FrameTimeline::Note(FrameTimeline::Point::Released);
 }
 
+void raiseCheckFloor() {
+    MemoryCore::Get().BumpConsumeEpoch();
+    RecordAhead::FloorRaised();
+}
+
 ReadbackAhead::Fence labelFence(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode) {
     std::uint64_t value = 0;
     if (!bytes.empty()) std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
@@ -924,7 +929,7 @@ public:
         if (safetyDue) {
             lastSubmission = item.operation.submission;
             lastThreadEpochBump = lastWork;
-            MemoryCore::Get().BumpConsumeEpoch();
+            raiseCheckFloor();
         } else if (newSubmission) {
             lastSubmission = item.operation.submission;
             if (lastThreadEpochBump == TickClock::time_point{}) lastThreadEpochBump = lastWork;
@@ -956,7 +961,7 @@ public:
                     parkedMissed = waited.kind == OpKind::Wait && Labels::Table().IssuedAfter(waited.address, static_cast<std::size_t>(waited.size), 0u, [&](std::uint64_t value) { return Pm4::WaitCompares(waited.function, waited.value, waited.mask, value); }).has_value();
                 }
                 parked = std::move(item);
-                if (!parkedForPipeline) QueueFor(queue).HoldAhead(true);
+                if (!parkedForPipeline && (parked->operation.kind == OpKind::RenderingWait || !RecordAhead::PassesWaits())) QueueFor(queue).HoldAhead(true);
                 if (parkedForPipeline) {
                     setPipelineHostStall(true);
                     setPipelineClockPause(true);
@@ -1048,7 +1053,7 @@ public:
             StoryQueueParked_nid_no_patch(queue, false);
             auto item = std::move(*parked);
             parked.reset();
-            MemoryCore::Get().BumpConsumeEpoch();
+            raiseCheckFloor();
             Step(std::move(item));
             return true;
         }
@@ -1081,7 +1086,7 @@ public:
         }
         auto item = std::move(*parked);
         parked.reset();
-        if (item.operation.kind == OpKind::RenderingWait) MemoryCore::Get().BumpConsumeEpoch();
+        if (item.operation.kind == OpKind::RenderingWait) raiseCheckFloor();
         QueueFor(queue).HoldAhead(false);
         stage("finishing an operation");
         finish(item);
@@ -1162,7 +1167,7 @@ private:
         } else {
             burstNeedsFence = true;
         }
-        if (item.operation.kind == OpKind::RenderingWait || item.operation.kind == OpKind::Flip) MemoryCore::Get().BumpConsumeEpoch();
+        if (item.operation.kind == OpKind::RenderingWait || item.operation.kind == OpKind::Flip) raiseCheckFloor();
         if (submitRequest().load(std::memory_order_relaxed) != 0u) honourSubmitRequest();
         if (++opsSinceKeep >= 8u || !graphicsOp) {
             opsSinceKeep = 0;
@@ -2194,7 +2199,7 @@ private:
                 noteWait(operation, 'o', guest, started);
                 return true;
             }
-            MemoryCore::Get().BumpConsumeEpoch();
+            raiseCheckFloor();
             RouteMemory::ConsumeNow();
             noteWait(operation, 'g', guest, started);
             return true;
@@ -2699,7 +2704,7 @@ void ensureShared(std::uint32_t queue) {
     if (!RecordAhead::Enabled()) return;
     std::thread([] {
         AgcDriver::DriverDetail::NameDriverThread("rc ahead");
-        RecordAhead::Run(&Record::PrepareAhead);
+        RecordAhead::Run(&Record::PrepareAhead, RecordAhead::PassesWaits() ? RecordAhead::Floor{[] { return MemoryCore::Get().BusyFloorEpoch(); }} : nullptr);
     }).detach();
 }
 

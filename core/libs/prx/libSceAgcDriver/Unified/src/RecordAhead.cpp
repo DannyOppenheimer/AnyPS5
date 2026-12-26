@@ -30,6 +30,8 @@ struct Totals {
     std::atomic<std::uint64_t> consumed{0};
     std::atomic<std::uint64_t> ranges{0};
     std::atomic<std::uint64_t> pipelines{0};
+    std::atomic<std::uint64_t> again{0};
+    std::atomic<std::uint64_t> againTaken{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Stop::Count)> stops{};
 };
 
@@ -100,8 +102,8 @@ void Feed::NotePopped(std::uint64_t count) noexcept {
 }
 
 void Feed::Hold(bool hold) noexcept {
-    held.store(hold, std::memory_order_seq_cst);
-    if (!hold) wake();
+    const bool was = held.exchange(hold, std::memory_order_seq_cst);
+    if (was && !hold) wake();
 }
 
 bool Feed::stopAt(std::uint64_t count, Stop reason) noexcept {
@@ -157,7 +159,18 @@ std::size_t Feed::Take(std::vector<Entry>& out, std::size_t limit) {
     return taken;
 }
 
-void Run(Prepare prepare) {
+std::size_t Feed::TakeKept(std::uint64_t floor, std::vector<Entry>& out) {
+    const auto passed = popped.load(std::memory_order_acquire);
+    while (!kept.empty() && kept.front().index < passed) kept.pop_front();
+    if (floor == keptFloor) return 0;
+    keptFloor = floor;
+    const auto count = kept.size();
+    for (auto& entry : kept) out.push_back(std::move(entry));
+    kept.clear();
+    return count;
+}
+
+void Run(Prepare prepare, Floor floor) {
     std::vector<Feed*> feeds;
     std::vector<Entry> batch;
     std::uint64_t seenAttached = 0;
@@ -178,6 +191,17 @@ void Run(Prepare prepare) {
         bool worked = false;
         for (auto* feed : feeds) {
             batch.clear();
+            if (floor != nullptr && feed->TakeKept(floor(), batch) != 0u) {
+                worked = true;
+                for (auto& entry : batch) {
+                    if (feed->Popped() > entry.index) continue;
+                    counts.again.fetch_add(1u, std::memory_order_relaxed);
+                    const auto prepared = prepare(*entry.work, entry.submission, true);
+                    if (prepared.ranges != 0u) counts.againTaken.fetch_add(1u, std::memory_order_relaxed);
+                    if (prepared.busy) feed->Keep(std::move(entry));
+                }
+                batch.clear();
+            }
             const auto lateBefore = feed->Late();
             if (feed->Take(batch, BatchLimit) == 0u) {
                 counts.late.fetch_add(feed->Late() - lateBefore, std::memory_order_relaxed);
@@ -186,13 +210,14 @@ void Run(Prepare prepare) {
             }
             worked = true;
             std::uint64_t late = feed->Late() - lateBefore;
-            for (const auto& entry : batch) {
+            for (auto& entry : batch) {
                 if (feed->Popped() > entry.index) {
                     ++late;
                     continue;
                 }
                 counts.looked.fetch_add(1u, std::memory_order_relaxed);
-                const auto prepared = prepare(*entry.work, entry.submission);
+                const auto prepared = prepare(*entry.work, entry.submission, false);
+                if (floor != nullptr && prepared.busy) feed->Keep(std::move(entry));
                 if (prepared.pipeline) counts.pipelines.fetch_add(1u, std::memory_order_relaxed);
                 if (prepared.ranges == 0u) continue;
                 counts.consumed.fetch_add(1u, std::memory_order_relaxed);
@@ -214,6 +239,18 @@ bool Enabled() {
     return enabled;
 }
 
+bool PassesWaits() {
+    static const bool passes = [] {
+        const char* value = RouteValue("APS5_RECODE_AHEAD_PAST_WAITS");
+        return value == nullptr || value[0] != '0';
+    }();
+    return passes;
+}
+
+void FloorRaised() noexcept {
+    if (Enabled() && PassesWaits()) wake();
+}
+
 Feed* Attach() {
     if (!Enabled()) return nullptr;
     auto& held = shared();
@@ -231,9 +268,9 @@ std::uint64_t WakeSerial() noexcept {
 std::string CensusLine() {
     auto& counts = totals();
     const auto take = [](std::atomic<std::uint64_t>& count) { return static_cast<unsigned long long>(count.exchange(0u, std::memory_order_relaxed)); };
-    char text[384];
-    std::snprintf(text, sizeof(text), "[recode-ahead] operations looked at ahead of the record thread %llu, reached too late %llu; memory taken for %llu (%llu ranges), pipelines found for %llu; stops: lead %llu, wait %llu, held %llu, nothing queued %llu",
-                  take(counts.looked), take(counts.late), take(counts.consumed), take(counts.ranges), take(counts.pipelines),
+    char text[512];
+    std::snprintf(text, sizeof(text), "[recode-ahead] operations looked at ahead of the record thread %llu, reached too late %llu; memory taken for %llu (%llu ranges), pipelines found for %llu; looked at again %llu, memory taken for %llu of them; stops: lead %llu, wait %llu, held %llu, nothing queued %llu",
+                  take(counts.looked), take(counts.late), take(counts.consumed), take(counts.ranges), take(counts.pipelines), take(counts.again), take(counts.againTaken),
                   take(counts.stops[static_cast<std::size_t>(Stop::Lead)]), take(counts.stops[static_cast<std::size_t>(Stop::Gate)]),
                   take(counts.stops[static_cast<std::size_t>(Stop::Held)]), take(counts.stops[static_cast<std::size_t>(Stop::None)]));
     return text;

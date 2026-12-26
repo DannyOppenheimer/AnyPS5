@@ -249,12 +249,14 @@ bool PageTable::beginOpening(Region& region, std::size_t slot, bool requireHash)
     return false;
 }
 
-bool PageTable::BeginWriteFault(std::uint64_t address) {
+bool PageTable::BeginWriteFault(std::uint64_t address, std::uint64_t epoch) {
     const auto page = firstPage(address);
     auto* region = tracked(page);
     const auto slot = slotOf(page);
     if (region == nullptr || !beginOpening(*region, slot, false)) return false;
     const auto bit = std::uint64_t{1} << (slot % 64);
+    const bool uploaded = (region->hashed[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
+    region->firstWriteEpoch[slot].store(uploaded ? epoch : std::uint64_t{0}, std::memory_order_release);
     const auto pendingAt = [&](std::size_t other) { return (region->faulted[other / 64].load(std::memory_order_relaxed) & (std::uint64_t{1} << (other % 64))) != 0; };
     if ((slot > 0 && pendingAt(slot - 1)) || (slot + 1 < RegionPages && pendingAt(slot + 1))) adjacentFaults.fetch_add(1, std::memory_order_relaxed);
     const auto chunk = slot & ~std::size_t{15};
@@ -312,7 +314,7 @@ bool PageTable::WaitOpening(std::uint64_t address) const {
     return false;
 }
 
-std::vector<DirtyRange> PageTable::GrowWriteFault(std::uint64_t address) {
+std::vector<DirtyRange> PageTable::GrowWriteFault(std::uint64_t address, std::uint64_t epoch) {
     std::vector<DirtyRange> runs;
     if (hasher == nullptr) return runs;
     const auto page = firstPage(address);
@@ -339,6 +341,7 @@ std::vector<DirtyRange> PageTable::GrowWriteFault(std::uint64_t address) {
         if (region->states[at].load(std::memory_order_acquire) != PageState::CpuClean || !test(region->hashed, at) || test(region->gpuWritten, at)) continue;
         if (!beginOpening(*region, at, true)) continue;
         region->unproven[at / 64].fetch_or(bit, std::memory_order_acq_rel);
+        region->firstWriteEpoch[at].store(epoch, std::memory_order_release);
         region->faultedPages.fetch_add(1, std::memory_order_seq_cst);
         markRegionDirty(region->regionIndex);
         region->faulted[at / 64].fetch_or(bit, std::memory_order_acq_rel);
@@ -354,6 +357,31 @@ std::vector<DirtyRange> PageTable::GrowWriteFault(std::uint64_t address) {
         grownFaults.fetch_add(1, std::memory_order_relaxed);
     }
     return runs;
+}
+
+void PageTable::NoteHostWrite(std::uint64_t address, std::uint64_t size, std::uint64_t epoch) {
+    if (size == 0u) return;
+    const auto end = (endPage(address, size) + 63u) / 64u;
+    for (auto word = firstPage(address) / 64u; word < end; ++word) {
+        auto* region = tracked(word * 64u);
+        if (region == nullptr) continue;
+        auto& held = region->hostWriteEpoch[slotOf(word * 64u) / 64u];
+        for (auto prev = held.load(std::memory_order_relaxed); prev < epoch && !held.compare_exchange_weak(prev, epoch, std::memory_order_seq_cst, std::memory_order_relaxed);) {
+        }
+    }
+}
+
+bool PageTable::writtenLater(const Region& region, std::size_t slot, std::uint64_t floor) {
+    if (floor == 0u || region.firstWriteEpoch[slot].load(std::memory_order_acquire) < floor) return false;
+    const auto bit = std::uint64_t{1} << (slot % 64u);
+    return region.hostWriteEpoch[slot / 64u].load(std::memory_order_seq_cst) < floor && (region.gpuWritten[slot / 64u].load(std::memory_order_acquire) & bit) == 0u;
+}
+
+bool PageTable::anyWrittenBefore(const Region& region, std::size_t word, std::uint64_t bits, std::uint64_t floor) {
+    for (; bits != 0u; bits &= bits - 1u) {
+        if (!writtenLater(region, word * 64u + static_cast<std::size_t>(std::countr_zero(bits)), floor)) return true;
+    }
+    return false;
 }
 
 void PageTable::StoreHash(std::uint64_t page, std::uint64_t hash) {
@@ -448,6 +476,7 @@ PageState PageTable::setState(std::uint64_t page, PageState next) {
     const auto slot = slotOf(page);
     auto& cell = region->states[slot];
     region->hashed[slot / 64].fetch_and(~(std::uint64_t{1} << (slot % 64)), std::memory_order_acq_rel);
+    region->firstWriteEpoch[slot].store(0u, std::memory_order_release);
     if (next != PageState::CpuClean) {
         const auto bit = std::uint64_t{1} << (slot % 64);
         if ((region->watched[slot / 64].fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) {
@@ -843,7 +872,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
                     while (bits != 0u) {
                         const auto bit = static_cast<std::size_t>(std::countr_zero(bits));
                         const auto bitSlot = word * 64u + bit;
-                        if (region->states[bitSlot] == PageState::CpuDirty && !streamPage(*region, bitSlot)) {
+                        if (region->states[bitSlot] == PageState::CpuDirty && !streamPage(*region, bitSlot) && !writtenLater(*region, bitSlot, callbacks.busyFloor)) {
                             pages.push_back(regionBase + bitSlot);
                             regionsScratch.push_back(region);
                             slotsScratch.push_back(static_cast<std::uint16_t>(bitSlot));
@@ -1633,10 +1662,13 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                         const auto firstWord = slot / 64u;
                         const auto lastWord = (stop - 1u) / 64u;
                         bool maskedAny = false;
+                        bool laterAny = false;
                         for (auto word = firstWord; word <= lastWord; ++word) {
                             std::uint64_t bits = 0u;
+                            std::uint64_t written = 0u;
                             if (opening) bits |= region.opening[word].load(std::memory_order_acquire);
-                            if (faulted) bits |= region.faulted[word].load(std::memory_order_acquire);
+                            if (faulted) written |= region.faulted[word].load(std::memory_order_acquire);
+                            bits &= ~written;
                             if (listed) {
                                 auto dirtyBits = region.listed[word].load(std::memory_order_acquire);
                                 if (hasSkip) {
@@ -1644,16 +1676,20 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                                     if ((dirtyBits & checkedBits) != 0u) maskedAny = true;
                                     dirtyBits &= ~checkedBits;
                                 }
-                                bits |= dirtyBits;
+                                written |= dirtyBits;
                             }
                             if (watched) bits |= region.watched[word].load(std::memory_order_acquire);
-                            if (word == firstWord) bits &= ~std::uint64_t{0} << (slot % 64u);
-                            if (word == lastWord) bits &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
-                            if (bits != 0u) {
+                            auto mask = ~std::uint64_t{0};
+                            if (word == firstWord) mask &= ~std::uint64_t{0} << (slot % 64u);
+                            if (word == lastWord) mask &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
+                            written &= mask;
+                            if ((bits & mask) != 0u || anyWrittenBefore(region, word, written, busyFloor)) {
                                 regionDirty = true;
                                 break;
                             }
+                            laterAny |= written != 0u;
                         }
+                        if (!regionDirty && laterAny && skippedBusy != nullptr) *skippedBusy = true;
                         if (!regionDirty && hasSkip) {
                             std::atomic_thread_fence(std::memory_order_acquire);
                             if (region.busyCheckedEpoch.load(std::memory_order_relaxed) != checkedEpoch) {
@@ -1712,7 +1748,7 @@ bool PageTable::NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t
     return true;
 }
 
-bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor, std::uint64_t pageLimit) const {
+bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor, std::uint64_t pageLimit, bool skipsLaterWrites) const {
     std::uint64_t total = 0;
     for (const auto& [address, size] : spans) {
         if (size == 0u) continue;
@@ -1740,17 +1776,20 @@ bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::u
                 const auto lastWord = (stop - 1u) / 64u;
                 for (auto word = firstWord; word <= lastWord; ++word) {
                     std::uint64_t bits = 0u;
+                    std::uint64_t written = 0u;
                     if (opening) bits |= region.opening[word].load(std::memory_order_acquire);
-                    if (faulted) bits |= region.faulted[word].load(std::memory_order_acquire);
+                    if (faulted) written |= region.faulted[word].load(std::memory_order_acquire);
+                    bits &= ~written;
                     if (listed) {
                         auto dirty = region.listed[word].load(std::memory_order_acquire);
                         if (hasSkip) dirty &= ~region.busyChecked[word].load(std::memory_order_acquire);
-                        bits |= dirty;
+                        written |= dirty;
                     }
                     if (watched) bits |= region.watched[word].load(std::memory_order_acquire);
-                    if (word == firstWord) bits &= ~std::uint64_t{0} << (slot % 64u);
-                    if (word == lastWord) bits &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
-                    if (bits != 0u) return true;
+                    auto mask = ~std::uint64_t{0};
+                    if (word == firstWord) mask &= ~std::uint64_t{0} << (slot % 64u);
+                    if (word == lastWord) mask &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
+                    if ((bits & mask) != 0u || anyWrittenBefore(region, word, written & mask, skipsLaterWrites ? busyFloor : 0u)) return true;
                 }
                 if (hasSkip) {
                     std::atomic_thread_fence(std::memory_order_acquire);

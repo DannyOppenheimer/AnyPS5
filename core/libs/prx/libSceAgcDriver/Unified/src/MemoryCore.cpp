@@ -1180,7 +1180,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     if (!alwaysLocked && !rehashEveryDraw) {
         const auto fastEpoch = busyCheckEpoch.load(std::memory_order_acquire);
         const auto fastFloor = busyFloor != 0u ? busyFloor : fastEpoch;
-        if (fastEpoch != 0u && pages.AlreadyCheckedIn(spans, fastFloor, 262144u) && (busyFloor != 0u || busyCheckEpoch.load(std::memory_order_acquire) == fastEpoch)) {
+        if (fastEpoch != 0u && pages.AlreadyCheckedIn(spans, fastFloor, 262144u, busyFloor != 0u) && (busyFloor != 0u || busyCheckEpoch.load(std::memory_order_acquire) == fastEpoch)) {
             quietConsumes.fetch_add(1, std::memory_order_relaxed);
             return {};
         }
@@ -1662,6 +1662,14 @@ void MemoryCore::MarkGpuOwned(std::uint64_t address, std::uint64_t size) {
     }
 }
 
+std::uint64_t MemoryCore::firstWriteEpoch() const {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_RECODE_SKIP_LATER_WRITES");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled && recordingEpoch().Get() == 0u ? busyCheckEpoch.load(std::memory_order_acquire) : std::uint64_t{0};
+}
+
 bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
     return handleFault(address, write, true);
 }
@@ -1670,13 +1678,14 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
     if (probeReadDepth() != 0u) return false;
     if (CoreMutex::HeldByThisThread()) return declined(address, write, PageState::Untracked, "while this thread already holds the memory core's lock");
     const auto entered = std::chrono::steady_clock::now();
-    if (write && lockFreeFaults() && !isSharedPageFast(address & ~(PageBytes - 1u)) && pages.BeginWriteFault(address)) {
+    const auto writeEpoch = write ? firstWriteEpoch() : std::uint64_t{0};
+    if (write && lockFreeFaults() && !isSharedPageFast(address & ~(PageBytes - 1u)) && pages.BeginWriteFault(address, writeEpoch)) {
         writeFaultEpoch.fetch_add(1, std::memory_order_release);
         const auto page = address & ~(PageBytes - 1);
         Downgrades::WatchTouch("a CPU write fault", page, PageBytes);
         Events::Shared().NoteCpu(page, PageBytes, "write faults");
         faultTableNanoseconds.fetch_add(since(entered), std::memory_order_relaxed);
-        const auto grown = growsFaults() ? pages.GrowWriteFault(address) : std::vector<DirtyRange>{};
+        const auto grown = growsFaults() ? pages.GrowWriteFault(address, writeEpoch) : std::vector<DirtyRange>{};
         bool held = false;
         const auto protectStart = std::chrono::steady_clock::now();
         auto first = page;

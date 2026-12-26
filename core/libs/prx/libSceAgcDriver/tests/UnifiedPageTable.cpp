@@ -836,6 +836,52 @@ void testBusyCheckServesEarlierFloors() {
     Expect(table.ConsumeDirtyIn(first, changes, cb).size() == 1u && checks == 5, "the next submission finds the page's next change");
 }
 
+void testLaterWritesNeedNoCheck() {
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.Register(Base, 4 * PageBytes));
+    static_cast<void>(table.ConsumeDirty(changes));
+    const auto spanOf = [](std::uint64_t index) { return std::array<std::pair<std::uint64_t, std::uint64_t>, 1>{{{Base + index * PageBytes, PageBytes}}}; };
+    const auto write = [&](std::uint64_t index, std::uint64_t epoch) {
+        const bool opened = table.BeginWriteFault(Base + index * PageBytes, epoch);
+        table.EndWriteFault(Base + index * PageBytes);
+        return opened;
+    };
+    table.StoreHash(Base / PageBytes, 1);
+    table.StoreHash(Base / PageBytes + 2u, 1);
+    Expect(write(0, 20u) && write(1, 20u) && write(2, 20u), "three clean pages are written in epoch 20");
+    Expect(table.AlreadyCheckedIn(spanOf(0), 20u) && table.AlreadyCheckedIn(spanOf(0), 12u), "a page first written after a submission needs no check for it");
+    Expect(!table.AlreadyCheckedIn(spanOf(0), 21u), "a later submission needs the write");
+    Expect(!table.AlreadyCheckedIn(spanOf(0), 20u, 262144u, false), "a check without its own submission takes the write");
+    Expect(!table.AlreadyCheckedIn(spanOf(1), 20u), "a page whose last upload is not known to be done is always checked");
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> dirty;
+    std::uint64_t quiet = 0;
+    std::uint64_t locked = 0;
+    bool skipped = false;
+    table.DirtyRangesIn(spanOf(0), true, dirty, quiet, locked, 20u, &skipped);
+    Expect(dirty.empty() && skipped, "the scan passes a later write over and says so");
+    table.DirtyRangesIn(spanOf(0), true, dirty, quiet, locked, 21u, &skipped);
+    Expect(dirty.size() == 1u && !skipped, "the scan reports it for a later submission");
+    PageTable::ConsumeCallbacks cb{};
+    cb.skipBusyEpoch = 25u;
+    cb.busyFloor = 20u;
+    changes.clear();
+    Expect(table.ConsumeDirtyIn(spanOf(0), changes, cb).empty() && changes.empty() && table.StateOf(Base) == PageState::CpuDirty, "the page stays open for the submission that follows");
+    table.NoteHostWrite(Base + 2u * PageBytes + 8u, 4u, 22u);
+    Expect(!table.AlreadyCheckedIn(spanOf(2), 20u) && !table.AlreadyCheckedIn(spanOf(0), 20u), "a write of the driver itself makes the submissions before it check its pages");
+    cb.busyFloor = 21u;
+    Expect(table.ConsumeDirtyIn(spanOf(0), changes, cb).size() == 1u && table.StateOf(Base) == PageState::CpuClean, "a later submission takes the page");
+    Expect(write(0, 30u) && !table.AlreadyCheckedIn(spanOf(0), 30u), "the page is checked again until its new upload is known to be done");
+    table.NoteGpuWritten(Base + 2u * PageBytes, PageBytes);
+    Expect(!table.AlreadyCheckedIn(spanOf(2), 20u), "a page the GPU writes too is always checked");
+    table.StoreHash(Base / PageBytes + 3u, 1);
+    Expect(table.BeginWriteFault(Base + 3u * PageBytes, 40u), "a page starts to open for a write");
+    Expect(table.AlreadyCheckedIn(spanOf(3), 40u) && !table.AlreadyCheckedIn(spanOf(3), 41u), "a page that is still opening follows the same rule");
+    table.DirtyRangesIn(spanOf(3), true, dirty, quiet, locked, 40u, &skipped);
+    Expect(dirty.empty() && skipped, "so does the scan");
+    table.EndWriteFault(Base + 3u * PageBytes);
+}
+
 void testUnprovenPageMarkedBusyCheckedInSameEpoch() {
     PageTable table;
     static std::uint64_t hashCalls = 0;
@@ -942,6 +988,7 @@ int main() {
     testWholeConsumeTakesOverAWalk();
     testSlicesHashEveryBusyPage();
     testBusyCheckServesEarlierFloors();
+    testLaterWritesNeedNoCheck();
     testUnprovenPageMarkedBusyCheckedInSameEpoch();
     testAlreadyCheckedInAndLoopHooks();
     testGpuWrittenGapNotCoalescedAndNeverPromotedBusy();

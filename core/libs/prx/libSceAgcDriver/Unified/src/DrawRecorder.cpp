@@ -3346,7 +3346,7 @@ public:
         }
     }
 
-    static std::size_t ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission) {
+    static std::size_t ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool& busy) {
         struct Scratch {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> dirty;
@@ -3362,8 +3362,9 @@ public:
         const MemoryCore::RecordingSubmission recording(submission);
         auto& core = MemoryCore::Get();
         const auto floor = core.BusyCheckFloor();
-        core.Pages().DirtyRangesIn(scratch.reads, true, scratch.dirty, scratch.quiet, scratch.locked, floor, nullptr);
+        core.Pages().DirtyRangesIn(scratch.reads, true, scratch.dirty, scratch.quiet, scratch.locked, floor, &busy);
         if (scratch.dirty.empty()) return 0;
+        busy = true;
         return RouteMemory::ConsumeIn(scratch.dirty, true, nullptr, floor);
     }
 
@@ -19686,11 +19687,11 @@ bool RecordDrawPipelinePending(const Context& context, const Resolve::ResolvedDr
     return shared().DrawPipelinePending(context, draw, prioritize);
 }
 
-RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission) {
+RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool again) {
     if (!RecordActive()) return {};
     RecordAhead::Prepared prepared;
-    prepared.ranges = DrawRecorder::ConsumeReadsAhead(work, submission);
-    if (!IsDraw(work.operation.kind)) return prepared;
+    prepared.ranges = DrawRecorder::ConsumeReadsAhead(work, submission, prepared.busy);
+    if (again || !IsDraw(work.operation.kind)) return prepared;
     if (const auto device = Resolve::AttachedDevice(); device != nullptr) prepared.pipeline = shared().FindPipelineAhead(device->graphicsContextRef(), work);
     return prepared;
 }

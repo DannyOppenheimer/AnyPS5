@@ -239,7 +239,7 @@ Loop::Item workOf(std::uint64_t submission, OpKind kind, const int& slot) {
     return item;
 }
 
-void testAheadTakesWorkUpToAWait() {
+void testAheadTakesWorkUpToARenderingWait() {
     static const int slots[4] = {};
     Loop::RecordQueue queue;
     RecordAhead::Feed feed;
@@ -252,13 +252,13 @@ void testAheadTakesWorkUpToAWait() {
     auto metadata = workOf(4, OpKind::Draw, slots[2]);
     metadata.colorMetadataPass = std::shared_ptr<const AgcDriver::Graphics::ColorMetadataPass>(reinterpret_cast<const AgcDriver::Graphics::ColorMetadataPass*>(&slots[3]), [](const AgcDriver::Graphics::ColorMetadataPass*) {});
     queue.Push(std::move(metadata));
-    queue.Push(itemOf(0, OpKind::Wait));
+    queue.Push(itemOf(0, OpKind::RenderingWait));
     queue.Push(workOf(5, OpKind::Draw, slots[2]));
-    Expect(feed.Take(taken, 16) == 2 && taken.size() == 2, "resolved draws and dispatches before the wait are taken");
+    Expect(feed.Take(taken, 16) == 2 && taken.size() == 2, "resolved draws and dispatches before the rendering wait are taken");
     Expect(taken[0].index == 0 && taken[0].submission == 3 && taken[1].index == 2 && taken[1].submission == 4, "each keeps its place in the queue and its submission");
     Expect(taken[1].work.get() == reinterpret_cast<const Resolve::ResolvedDraw*>(&slots[1]), "the taken work is the queued one");
     taken.clear();
-    Expect(feed.Take(taken, 16) == 0 && feed.Stopped() == RecordAhead::Stop::Gate, "work behind a queued wait is not taken");
+    Expect(feed.Take(taken, 16) == 0 && feed.Stopped() == RecordAhead::Stop::Gate, "work behind a queued rendering wait is not taken");
     for (unsigned index = 0; index < 4u; ++index) static_cast<void>(queue.TryPop());
     Expect(feed.Take(taken, 16) == 0 && feed.Popped() == 4u, "the wait still holds while it is queued");
     static_cast<void>(queue.TryPop());
@@ -266,6 +266,42 @@ void testAheadTakesWorkUpToAWait() {
     Expect(feed.Take(taken, 16) == 0 && feed.Stopped() == RecordAhead::Stop::Held, "a parked wait holds the work behind it");
     queue.HoldAhead(false);
     Expect(feed.Take(taken, 16) == 1 && taken.front().index == 5 && taken.front().submission == 5, "the work behind a wait is taken once the wait is over");
+}
+
+void testAheadPassesLabelWaits() {
+    static const int slots[3] = {};
+    Loop::RecordQueue queue;
+    RecordAhead::Feed feed;
+    queue.FeedAhead(&feed);
+    queue.Push(workOf(3, OpKind::Draw, slots[0]));
+    queue.Push(itemOf(0, OpKind::Wait));
+    queue.Push(workOf(4, OpKind::Dispatch, slots[1]));
+    std::vector<RecordAhead::Entry> taken;
+    Expect(feed.Take(taken, 16) == 2 && taken[1].index == 2 && taken[1].submission == 4, "work behind a queued label wait is taken with its place in the queue");
+    static_cast<void>(queue.TryPop());
+    static_cast<void>(queue.TryPop());
+    queue.Push(workOf(5, OpKind::Draw, slots[2]));
+    taken.clear();
+    Expect(feed.Take(taken, 16) == 1 && taken.front().submission == 5, "work queued behind a label wait that is being waited for is taken");
+}
+
+void testKeptWorkIsLookedAtOncePerFloor() {
+    static const int slot = 0;
+    Loop::RecordQueue queue;
+    RecordAhead::Feed feed;
+    queue.FeedAhead(&feed);
+    for (std::uint64_t index = 0; index < 6u; ++index) queue.Push(workOf(index, OpKind::Draw, slot));
+    std::vector<RecordAhead::Entry> taken;
+    std::vector<RecordAhead::Entry> again;
+    Expect(feed.TakeKept(7, again) == 0 && feed.Take(taken, 16) == 6, "nothing is kept at first");
+    for (auto& entry : taken) {
+        if (entry.index % 2u == 1u) feed.Keep(std::move(entry));
+    }
+    Expect(feed.TakeKept(7, again) == 0, "kept work rests while the floor stays");
+    static_cast<void>(queue.TryPop());
+    static_cast<void>(queue.TryPop());
+    Expect(feed.TakeKept(8, again) == 2 && again[0].index == 3 && again[1].index == 5, "a raised floor brings back the kept work that is still queued, in queue order");
+    Expect(feed.TakeKept(9, again) == 0 && again.size() == 2, "work that was not kept again is gone");
 }
 
 void testAFoundPipelineStaysWithItsOperation() {
@@ -322,7 +358,7 @@ void testAheadBesideAProducerAndAConsumer() {
     std::atomic<std::uint64_t> openedWaits{0};
     std::atomic<bool> done{false};
     std::thread producer([&] {
-        for (std::uint64_t index = 0; index < Items; ++index) queue.Push(index % 97u == 96u ? itemOf(0, OpKind::Wait) : workOf(index / 97u, OpKind::Draw, slot));
+        for (std::uint64_t index = 0; index < Items; ++index) queue.Push(index % 97u == 96u ? itemOf(0, OpKind::RenderingWait) : workOf(index / 97u, OpKind::Draw, slot));
     });
     std::thread consumer([&] {
         for (std::uint64_t index = 0; index < Items;) {
@@ -331,7 +367,7 @@ void testAheadBesideAProducerAndAConsumer() {
                 std::this_thread::yield();
                 continue;
             }
-            if (item->operation.kind == OpKind::Wait) openedWaits.fetch_add(1u, std::memory_order_release);
+            if (item->operation.kind == OpKind::RenderingWait) openedWaits.fetch_add(1u, std::memory_order_release);
             ++index;
         }
         done.store(true, std::memory_order_release);
@@ -358,7 +394,7 @@ void testAheadBesideAProducerAndAConsumer() {
     taken.clear();
     while (feed.Take(taken, 16) != 0u) {}
     Expect(ordered && placed, "work comes in queue order with its own submission");
-    Expect(behindWaits, "no work is taken from behind a wait that is still queued");
+    Expect(behindWaits, "no work is taken from behind a rendering wait that is still queued");
     Expect(seen + taken.size() + feed.Late() == Items - Items / 97u, "every resolved operation is taken or passed over once");
 }
 
@@ -374,7 +410,9 @@ int main() {
     testCollectLeadingDraws();
     testExpectedSubmissionsEndInOrder();
     testEarlierWorkIsHeldForABoundedTime();
-    testAheadTakesWorkUpToAWait();
+    testAheadTakesWorkUpToARenderingWait();
+    testAheadPassesLabelWaits();
+    testKeptWorkIsLookedAtOncePerFloor();
     testAFoundPipelineStaysWithItsOperation();
     testAheadKeepsItsLead();
     testAheadBesideAProducerAndAConsumer();

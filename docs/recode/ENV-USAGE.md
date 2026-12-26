@@ -99,8 +99,10 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_TRACK_BDA_WRITES` | `off` (elision `on`) | `1` | Restores per-write device-scope `note_bda_write` atomics in Mirror-mode BDA stores/atomics (disabled by default when Mirror mode is active). |
 | `APS5_RECODE_TABLE_READ_LISTS` | `off` | `1` | Experimental opt-in for Table-Aware `ReadLists` (`Role::TableSource`) on quiet CPU tables (`APS5_RECODE_NO_TABLE_READ_LISTS` overrides off). |
 | `APS5_RECODE_TABLE_MAP_DELTA` | `off` | `1` | Experimental opt-in for persistent per-lineage GPU `TableMaps` delta patching via ring `vkCmdCopyBuffer`. |
+| `APS5_RECODE_AHEAD_PAST_WAITS` | `on` | `0` | The helper thread `rc ahead` looks past queued label waits and looks again at busy reads when older memory checks stop counting. |
 | `APS5_RECODE_ARGUMENT_CHECKS_AHEAD` | `on` | `0` | Checks the group counts of the indirect dispatches of one barrier epoch together when a run of dispatches starts (only with `APS5_RECODE_COMPUTE_EPOCH_OVERLAP=1`). |
 | `APS5_RECODE_AWAIT_PUBLISHES_ONCE` | `on` | `0` | Operations with unknown addresses wait once per submission for the memory checks of other threads instead of each time. |
+| `APS5_RECODE_SKIP_LATER_WRITES` | `on` | `0` | Operations do not read again pages that the game first wrote after their submission. |
 | `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` | `off` | `1` | Experimental opt-in: dispatches of one guest queue with no guest barrier between them run side by side on the GPU (off by default until long runs show no device loss). |
 | `APS5_RECODE_PENDING_GHOSTS` | `on` | `0` | Defers write-only/partial-overlap/cleared-shape surface write-backs into a bounded live ghost queue (`<= 48` / `<= 384 MiB`), dropping clobbered ghosts without retiling and materializing surviving intervals via `SurfaceDetiler::WriteBackRanges` only if read or touched by an unattributed BDA access. |
 | `APS5_RECODE_INTERPROC_WRITE_ONLY` | `on` | `0` | Interprocedural helper and known-anchor fallback analysis in `SpirvAnalyzeKnownBuffers` / `SpirvKnownBufferWriteOnlyMask` to detect write-only buffers and unattributed BDA stores. |

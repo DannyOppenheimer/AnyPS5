@@ -308,10 +308,12 @@ public:
     };
     void BumpStateEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
     void InvalidateBusyCheckedIn(std::uint64_t address, std::uint64_t size) {
+        pages.NoteHostWrite(address, size, BusyCheckEpoch());
         if (size != 0u && pages.HasBusyCheckedIn(address, size)) pages.ClearBusyChecked(address, size);
         BumpStateEpoch();
     }
     [[nodiscard]] std::uint64_t ConsumeEpoch() const { return consumeEpoch.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint64_t BusyFloorEpoch() const { return busyFloorEpoch.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t BusyCheckEpoch() const { return busyCheckEpoch.load(std::memory_order_acquire); }
     [[nodiscard]] static std::uint64_t RecordingEpoch() { return recordingEpoch().Get(); }
     [[nodiscard]] std::uint64_t BusyCheckFloor() const {
@@ -530,6 +532,7 @@ private:
     std::atomic<std::uint64_t> busyCheckEpoch{1};
     std::atomic<std::uint64_t> busyFloorEpoch{1};
     static FastTlsScalar& recordingEpoch();
+    [[nodiscard]] std::uint64_t firstWriteEpoch() const;
     std::array<SubmissionEpoch, SubmissionEpochSlots> submissionEpochs{};
     std::atomic<std::uint64_t> writeFaultEpoch{1};
     std::unordered_map<std::uint64_t, std::uint64_t> collectHashes;

@@ -104,7 +104,7 @@ void RecordQueue::noteTakenLocked(const Item& item) {
 
 void RecordQueue::feedAheadLocked(const Item& item) {
     const auto kind = item.operation.kind;
-    if (kind == OpKind::Wait || kind == OpKind::RenderingWait) ahead->Push({nullptr, counts.pushed, item.operation.submission, true});
+    if (kind == OpKind::RenderingWait || (kind == OpKind::Wait && !RecordAhead::PassesWaits())) ahead->Push({nullptr, counts.pushed, item.operation.submission, true});
     else if (item.resolved != nullptr && !item.ReplacesDraw() && (IsDraw(kind) || IsDispatch(kind))) ahead->Push({item.resolved, counts.pushed, item.operation.submission, false});
 }
 

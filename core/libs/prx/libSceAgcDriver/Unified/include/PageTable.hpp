@@ -183,7 +183,8 @@ public:
     void DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool quietFirst, std::vector<std::pair<std::uint64_t, std::uint64_t>>& dirty, std::uint64_t& quietCount, std::uint64_t& lockedCount, std::uint64_t busyFloor = 0u, bool* skippedBusy = nullptr) const;
     [[nodiscard]] bool GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t pageLimit) const;
-    [[nodiscard]] bool AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor, std::uint64_t pageLimit = 262144u) const;
+    [[nodiscard]] bool AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor, std::uint64_t pageLimit = 262144u, bool skipsLaterWrites = true) const;
+    void NoteHostWrite(std::uint64_t address, std::uint64_t size, std::uint64_t epoch);
     [[nodiscard]] bool NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 32768u) const;
     [[nodiscard]] bool NoFreshDirtyIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 262144u, bool includeWatched = true) const;
     [[nodiscard]] bool HasBusyIn(std::uint64_t address, std::uint64_t size) const;
@@ -201,14 +202,14 @@ public:
     [[nodiscard]] bool HasOpeningFaults() const { return openingFaults.load(std::memory_order_acquire) != 0u; }
     [[nodiscard]] bool HasPendingFaults() const { return pendingFaults.load(std::memory_order_acquire) != 0u || openingFaults.load(std::memory_order_acquire) != 0u; }
     [[nodiscard]] PageTableCounts Counts() const;
-    [[nodiscard]] bool BeginWriteFault(std::uint64_t address);
+    [[nodiscard]] bool BeginWriteFault(std::uint64_t address, std::uint64_t epoch = 0);
     void EndWriteFault(std::uint64_t address, bool opened = true);
     [[nodiscard]] bool OpeningForWrite(std::uint64_t address) const;
     [[nodiscard]] bool WaitOpening(std::uint64_t address) const;
     using Hasher = bool (*)(std::uint64_t page, std::uint64_t& hash);
     void SetHasher(Hasher next) { hasher = next; }
     void SetWindowed(bool next) { windowed = next; }
-    [[nodiscard]] std::vector<DirtyRange> GrowWriteFault(std::uint64_t address);
+    [[nodiscard]] std::vector<DirtyRange> GrowWriteFault(std::uint64_t address, std::uint64_t epoch = 0);
     void StoreHash(std::uint64_t page, std::uint64_t hash);
     void EndGrow(std::span<const DirtyRange> runs);
     void OpenWhole(std::uint64_t address, std::uint64_t size);
@@ -278,6 +279,8 @@ private:
         std::atomic<std::uint64_t> busyCheckedEpoch{0};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> busyChecked{};
         std::array<std::uint64_t, RegionPages / 64> busyChangedInEpoch{};
+        std::array<std::atomic<std::uint64_t>, RegionPages> firstWriteEpoch{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> hostWriteEpoch{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> watched{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> unchangedOpen{};
         std::array<std::uint64_t, RegionPages> watchedLastWrite{};
@@ -303,6 +306,9 @@ private:
         std::array<std::atomic<std::uint64_t>, 2> streamIdleBytes{};
         std::array<std::atomic<std::uint64_t>, 2> streamCopied{};
     };
+
+    [[nodiscard]] static bool writtenLater(const Region& region, std::size_t slot, std::uint64_t floor);
+    [[nodiscard]] static bool anyWrittenBefore(const Region& region, std::size_t word, std::uint64_t bits, std::uint64_t floor);
 
     friend struct PageTableScanTest;
 

@@ -37,6 +37,8 @@ public:
     void Hold(bool hold) noexcept;
     [[nodiscard]] std::uint64_t Popped() const noexcept { return popped.load(std::memory_order_acquire); }
     std::size_t Take(std::vector<Entry>& out, std::size_t limit);
+    void Keep(Entry entry) { kept.push_back(std::move(entry)); }
+    std::size_t TakeKept(std::uint64_t floor, std::vector<Entry>& out);
     [[nodiscard]] Stop Stopped() const noexcept { return stopped; }
     [[nodiscard]] std::uint64_t Late() const noexcept { return late; }
 
@@ -52,6 +54,8 @@ private:
     std::atomic<bool> held{false};
     alignas(64) std::vector<Entry> taking;
     std::deque<Entry> ahead;
+    std::deque<Entry> kept;
+    std::uint64_t keptFloor = 0;
     std::uint64_t resumeAt = 0;
     std::uint64_t late = 0;
     Stop stopped = Stop::None;
@@ -86,12 +90,16 @@ private:
 struct Prepared {
     std::size_t ranges = 0;
     bool pipeline = false;
+    bool busy = false;
 };
 
-using Prepare = Prepared (*)(const Resolve::ResolvedDraw& work, std::uint64_t submission);
+using Prepare = Prepared (*)(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool again);
+using Floor = std::uint64_t (*)();
 
 [[nodiscard]] bool Enabled();
-void Run(Prepare prepare);
+[[nodiscard]] bool PassesWaits();
+void Run(Prepare prepare, Floor floor);
+void FloorRaised() noexcept;
 [[nodiscard]] Feed* Attach();
 [[nodiscard]] std::uint64_t WakeSerial() noexcept;
 [[nodiscard]] std::string CensusLine();

@@ -364,12 +364,17 @@ Optimisations have broken these before, so:
   for itself (`NoteSubmissionEpoch`). Any new place where the game can hand data to work already
   submitted must call `BumpConsumeEpoch`, or draws read old bytes. Only code that records an operation
   may pass `BusyCheckFloor()` to a consume; everything else uses the current epoch. The helper thread
-  `rc ahead` (`RecordAhead`) counts as such code under two conditions: it sets
-  `MemoryCore::RecordingSubmission` to the operation's submission first, and it never looks at an
-  operation behind a wait its queue still has queued or parked. The record thread repeats every memory
-  check, so a late or disabled helper changes nothing but time. Tests:
+  `rc ahead` (`RecordAhead`) counts as such code under one condition: it sets
+  `MemoryCore::RecordingSubmission` to the operation's submission first. It may look past queued and parked
+  label waits. A wait on a label the game wrote raises the floor before anything behind it is recorded, also
+  when the order reaches another queue through GPU labels, so a check made too early no longer counts there;
+  999 of 1,000 waits are on GPU labels, which say nothing about game memory. It stops at a rendering wait,
+  which always raises the floor. After a raised floor it looks again at queued work whose reads had busy
+  pages. The record thread repeats every memory check, so a late or disabled helper changes nothing but
+  time. `APS5_RECODE_AHEAD_PAST_WAITS=0` stops it at every wait. Tests:
   `testBusyCheckServesEarlierFloors`, the submission cases in `UnifiedProtector.cpp`, and
-  `testAheadTakesWorkUpToAWait` (`UnifiedRecordQueue.cpp`).
+  `testAheadTakesWorkUpToARenderingWait`, `testAheadPassesLabelWaits` and
+  `testKeptWorkIsLookedAtOncePerFloor` (`UnifiedRecordQueue.cpp`).
 
 - **I17. Content hashes mix their lanes with multiplications, never with shifts and XOR alone.** Symptom:
   a page or descriptor block that really changed is taken as unchanged and the GPU keeps old bytes until the
@@ -578,6 +583,22 @@ Optimisations have broken these before, so:
   running remap covers, by address or by physical memory (`DirectMapChangeScope`), still waits for the map lock:
   between the removal and the new entry it would look unmapped, and an aliased buffer would be imported once and
   read stale. Guard: `guest_memory` (`CheckAliasQueriesFollowTheMapWithoutItsLock`).
+- **I32. A page first written after a submission is not read again for that submission.** No picture fault stands
+  behind it; it is I16 for pages that are written once in a while instead of all the time. The write fault that
+  opens a clean page notes the epoch (`firstWriteEpoch`). If that is not older than the floor of an operation,
+  everything the operation may read was in the mirror before the write, so the check leaves the page alone and the
+  next submission takes it. A finished wait on a label of the game raises the floor and ends this at once. It holds
+  only under these conditions:
+  (a) The upload that made the page clean is known to be done. The stored page hash says so, because it is stored
+  after the upload was queued; without one the note is 0 and the page is checked.
+  (b) The writer is the game. A driver thread that records an operation leaves no note, and every write the driver
+  makes for the game goes through `InvalidateBusyCheckedIn`, which notes its epoch for each 64 pages
+  (`hostWriteEpoch`). Submissions up to that epoch check those pages, since a later operation of the same
+  submission may need the driver's write. A new path that writes guest memory has to call it too.
+  (c) The GPU never wrote the page (`gpuWritten`), else guest and mirror have to be merged.
+  (d) The reader passes the floor of its own submission; a check with floor 0 takes every write.
+  `APS5_RECODE_SKIP_LATER_WRITES=0` turns it off. Tests: `testLaterWritesNeedNoCheck` (`UnifiedPageTable.cpp`) and
+  `testWritesAfterASubmissionWaitForTheNext` (`UnifiedProtector.cpp`).
 
 **Checking a change against these rules**
 

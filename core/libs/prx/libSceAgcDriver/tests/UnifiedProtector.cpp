@@ -869,6 +869,45 @@ void testHostWriteScopedBusyInvalidation() {
     VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
 }
 
+void testWritesAfterASubmissionWaitForTheNext() {
+    const auto page = reinterpret_cast<std::uint64_t>(VirtualAlloc(nullptr, PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Expect(page != 0u, "VirtualAlloc for testWritesAfterASubmissionWaitForTheNext");
+    if (page == 0u) return;
+    auto& core = MemoryCore::Get();
+    core.Register(page, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{page, PageBytes}}};
+    const auto needsCheck = [&](std::uint64_t submission) {
+        const MemoryCore::RecordingSubmission recording(submission);
+        return !core.Pages().AlreadyCheckedIn(span, core.BusyCheckFloor());
+    };
+    core.NoteSubmissionEpoch(81u);
+    Expect(core.Pages().StateOf(page) == PageState::CpuClean && core.HandleFault(page, true), "the game writes a page after submission 81");
+    core.NoteSubmissionEpoch(82u);
+    Expect(!needsCheck(81u) && needsCheck(82u), "only submission 82 needs that write");
+    {
+        const MemoryCore::RecordingSubmission recording(81u);
+        Expect(core.ConsumeDirtyIn(span, true, nullptr, nullptr, core.BusyCheckFloor()).empty() && core.Pages().StateOf(page) == PageState::CpuDirty, "submission 81 leaves the page to submission 82");
+    }
+    core.BumpConsumeEpoch();
+    Expect(needsCheck(81u), "a finished wait makes submission 81 take the write as well");
+    core.AdvanceFrame();
+    Expect(core.ConsumeDirtyIn(span, true).size() == 1u && core.Pages().StateOf(page) == PageState::CpuClean, "the write is taken");
+    core.NoteSubmissionEpoch(83u);
+    Expect(core.HandleFault(page, true) && !needsCheck(83u), "the game writes the page after submission 83");
+    Expect(core.TryPrepareHostWrite(page, 64u) && needsCheck(83u), "a write of the driver in that page has to reach submission 83");
+    core.AdvanceFrame();
+    static_cast<void>(core.ConsumeDirtyIn(span, true));
+    core.NoteSubmissionEpoch(84u);
+    {
+        const MemoryCore::RecordingSubmission recording(84u);
+        Expect(core.Pages().StateOf(page) != PageState::CpuClean || core.HandleFault(page, true), "a thread that records an operation writes the page");
+    }
+    Expect(needsCheck(84u), "its own submission has to see that write");
+    core.Unregister(page, PageBytes);
+    VirtualFree(reinterpret_cast<void*>(page), 0, MEM_RELEASE);
+}
+
 void testPageHashGuarded() {
     const auto base = reinterpret_cast<std::uint64_t>(VirtualAlloc(nullptr, 2u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Expect(base != 0u, "VirtualAlloc for testPageHashGuarded");
@@ -1465,6 +1504,7 @@ int main() {
     testConsumeAnnouncesWhatItReturns();
     testConsumeDirtyDoesNotPoisonConsumeDirtyIn();
     testHostWriteScopedBusyInvalidation();
+    testWritesAfterASubmissionWaitForTheNext();
 #endif
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
