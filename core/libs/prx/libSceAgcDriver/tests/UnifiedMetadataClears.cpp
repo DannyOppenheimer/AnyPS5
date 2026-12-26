@@ -209,6 +209,28 @@ void testATargetThatLostItsPlaceTakesANewOne() {
     Expect(!clears.Pending(Second, TargetBytes), "the target that lost the place has no pending clear");
 }
 
+void testADescriptorFindsTheClearOfAPictureNeverDrawnTo() {
+    constexpr std::uint64_t Picture = 0x4270580000u;
+    constexpr std::uint64_t Place = 0x4270940000u;
+    constexpr std::uint64_t Elsewhere = 0x4270a40000u;
+    constexpr std::uint64_t KeyBytes = TargetBytes / 256u;
+    const Unified::Images::MetadataShape shape{VK_FORMAT_R16G16B16A16_SFLOAT, 8u, true};
+    Unified::Images::MetadataClears clears(fakeContext());
+    Expect(!clears.NotePlace(Picture, TargetBytes, Place, shape), "a picture whose metadata nothing wrote has no clear");
+    Expect(clears.PlaceIsSettled(Picture, TargetBytes, Place), "the picture is not asked about again until something is written");
+    clears.NoteWrite(Elsewhere, KeyBytes);
+    Expect(!clears.PlaceIsSettled(Picture, TargetBytes, Place), "a new write makes the descriptor count again");
+    Expect(!clears.NotePlace(Picture, TargetBytes, Place, shape), "a write elsewhere clears nothing");
+    clears.NoteWrite(Place, KeyBytes);
+    Expect(!clears.NotePlace(Picture, TargetBytes, Place), "a picture of unknown shape is left alone");
+    clears.NoteWrite(Elsewhere, KeyBytes);
+    Expect(clears.NotePlace(Picture, TargetBytes, Place, shape), "a descriptor finds the clear of a picture never drawn to");
+    Expect(clears.Pending(Picture, TargetBytes), "the clear is pending before the shader reads the picture");
+    Expect(!clears.NotePlace(Picture, TargetBytes, Place, shape), "the same descriptor again finds nothing new");
+    clears.NoteTarget(dccTarget(Picture, Place));
+    Expect(clears.Pending(Picture, TargetBytes), "a first draw to the picture keeps the clear pending");
+}
+
 void testTheMetadataPlaceOfADescriptor() {
     using Unified::Images::MetadataPlaceOf;
     std::array<std::uint32_t, 8> descriptor{0x5168c017u, 0u, 0u, 0x1bu << 20u, 0u, 0u, (1u << 21u) | (0xb0u << 24u), 0x0570a7u};
@@ -226,6 +248,7 @@ void testTheMetadataPlaceOfADescriptor() {
 int main() {
     testAShadersDescriptorMovesTheMetadata();
     testATargetThatLostItsPlaceTakesANewOne();
+    testADescriptorFindsTheClearOfAPictureNeverDrawnTo();
     testTheMetadataPlaceOfADescriptor();
     testAClearSkipsRawComputeResults();
     testASkippedClearReachesTheNextTarget();

@@ -38,6 +38,7 @@ struct MetadataCounts {
     std::uint64_t earlyWrites = 0;
     std::uint64_t movedPlaces = 0;
     std::uint64_t movedPlaceClears = 0;
+    std::uint64_t foundPlaces = 0;
 };
 
 enum class MetadataAccess : std::uint8_t { Target, Compressed, Raw };
@@ -63,6 +64,12 @@ struct MetadataPlace {
     return {surface, metadata};
 }
 
+struct MetadataShape {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    std::uint32_t elementBytes = 0;
+    bool alphaOnMsb = false;
+};
+
 class MetadataClears {
 public:
     explicit MetadataClears(const Graphics::Context& context);
@@ -71,7 +78,8 @@ public:
     MetadataClears& operator=(const MetadataClears&) = delete;
 
     void NoteTarget(const Graphics::ColorTarget& color);
-    bool NotePlace(std::uint64_t target, std::uint64_t bytes, std::uint64_t metadata);
+    [[nodiscard]] bool PlaceIsSettled(std::uint64_t target, std::uint64_t bytes, std::uint64_t metadata) const noexcept;
+    bool NotePlace(std::uint64_t target, std::uint64_t bytes, std::uint64_t metadata, const MetadataShape& shape = {});
     void Forget(std::uint64_t target);
     void NoteWrite(std::uint64_t address, std::uint64_t size);
     void NoteWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -109,6 +117,7 @@ private:
         tag = (tag ^ (tag >> 32u)) * 0xbf58476d1ce4e5b9ull + bytes;
         return ((tag ^ (tag >> 29u)) * 0x94d049bb133111ebull) | 1u;
     }
+    static std::uint64_t waitingTag(std::uint64_t tag, std::uint64_t serial) { return ((tag ^ (serial * 0x9e3779b97f4a7c15ull)) & ~std::uint64_t{1}) | 2u; }
     static std::uint32_t pendingBit(std::uint64_t address, std::uint64_t bytes) { return static_cast<std::uint32_t>((((address >> 8u) + bytes * 0xbf58476d1ce4e5b9ull) * 0x9e3779b97f4a7c15ull) >> 50u); }
     static std::uint32_t spanBloomBit1(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0x9e3779b97f4a7c15ull) >> 50u); }
     static std::uint32_t spanBloomBit2(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0xbf58476d1ce4e5b9ull) >> 50u); }
@@ -165,7 +174,7 @@ private:
     [[nodiscard]] std::span<Span> spansNearLocked(std::uint64_t begin, std::uint64_t end);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyWrites;
     std::size_t earlyNext = 0;
-    std::uint64_t earlyWriteSerial = 0;
+    std::atomic<std::uint64_t> earlyWriteSerial{0};
     std::uint64_t batch = 0;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;

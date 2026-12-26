@@ -756,6 +756,19 @@ Optimisations have broken these before, so:
   `APS5_RECODE_STENCIL_WRITES_KEEP_DEPTH=0` turns it off.
   Tests: `agc_driver_recode_image_round_trip` (needs a GPU).
 
+- **I39. A picture that was never drawn to can still be cleared through its DCC.** Symptom (Stray, 26 Dec): the start
+  screen is plain white and the save screen grey behind the text; in some runs the opening cutscene is black.
+  Cause: the game clears its separate transparency layer to "black, alpha 1" by filling its DCC, draws nothing into
+  it when there is nothing transparent, then multiplies the scene by the layer's alpha. The driver kept DCC places only
+  for pictures that had been colour targets, so the clear was lost, alpha read 0 and the scene became black. Whether
+  a scene was hit depended on where the game had placed the layer.
+  Rule: a compressed colour descriptor of an unknown picture is checked against the early metadata writes. If one
+  covers the DCC it names, the picture becomes known with that place and the clear is applied before the shader reads
+  it. Without such a write nothing is stored, and the picture is asked about again only after a new early write.
+  Where: `MetadataClears::NotePlace`, `MetadataClears::PlaceIsSettled`, `noteMetadataPlace`;
+  `APS5_RECODE_METADATA_PLACES=known` turns it off (`0` turns off I37 too).
+  Tests: `agc_unified_metadata_clears`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

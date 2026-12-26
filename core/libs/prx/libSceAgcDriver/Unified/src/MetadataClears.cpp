@@ -344,6 +344,14 @@ bool followsPlaces() {
     return on;
 }
 
+bool findsPlaces() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_METADATA_PLACES");
+        return value == nullptr || (std::strcmp(value, "0") != 0 && std::strcmp(value, "known") != 0);
+    }();
+    return on;
+}
+
 bool sliceClears() {
     static const bool on = std::getenv("APS5_RECODE_NO_SLICE_CLEARS") == nullptr;
     return on;
@@ -651,13 +659,33 @@ void MetadataClears::publishSpansLocked(const Target& target, bool erasedSpan) {
     if (target.cmask != 0u && target.cmaskBytes != 0u) addSpanToFilterLocked(target.cmask, target.cmask + target.cmaskBytes);
 }
 
-bool MetadataClears::NotePlace(std::uint64_t address, std::uint64_t bytes, std::uint64_t metadata) {
-    if (metadata == 0u || !followsPlaces()) return false;
+bool MetadataClears::PlaceIsSettled(std::uint64_t address, std::uint64_t bytes, std::uint64_t metadata) const noexcept {
+    if (metadata == 0u || !followsPlaces()) return true;
+    const auto tag = placeTag(address, bytes, metadata);
+    const auto held = knownPlaces[placeSlot(address)].load(std::memory_order_acquire);
+    return held == tag || held == waitingTag(tag, earlyWriteSerial.load(std::memory_order_acquire));
+}
+
+bool MetadataClears::NotePlace(std::uint64_t address, std::uint64_t bytes, std::uint64_t metadata, const MetadataShape& shape) {
+    if (PlaceIsSettled(address, bytes, metadata)) return false;
     const auto slot = placeSlot(address);
     const auto tag = placeTag(address, bytes, metadata);
-    if (knownPlaces[slot].load(std::memory_order_acquire) == tag) return false;
     std::lock_guard lock(mutex);
-    const auto found = targets.find(address);
+    auto found = targets.find(address);
+    if (found == targets.end() && findsPlaces()) {
+        const auto keys = Graphics::DccKeyBytes(bytes);
+        const bool cleared = shape.format != VK_FORMAT_UNDEFINED && std::ranges::any_of(earlyWrites, [&](const auto& write) { return write.first < metadata + keys && metadata < write.second; });
+        if (!cleared) {
+            knownPlaces[slot].store(waitingTag(tag, earlyWriteSerial.load(std::memory_order_relaxed)), std::memory_order_release);
+            return false;
+        }
+        found = targets.try_emplace(address).first;
+        found->second.bytes = bytes;
+        found->second.format = shape.format;
+        found->second.elementBytes = shape.elementBytes;
+        found->second.alphaOnMsb = shape.alphaOnMsb;
+        counts.foundPlaces++;
+    }
     if (found == targets.end() || found->second.bytes != bytes || found->second.cmask != 0u || found->second.dcc == metadata) {
         knownPlaces[slot].store(tag, std::memory_order_release);
         return false;
