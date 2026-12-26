@@ -1167,9 +1167,9 @@ nearly all with images that change each time. The time is in about 290 different
 - Record-replay plans stay on: `wp-a1` (off) against `vx-c1`: recorder 22.56 to 24.36 ms, 99th percentile 33.95 to 41.06.
 
 **S3. GPU: the game's jobs and waits only.** In the measured order of the table in 2.3:
-- (a) overlap of independent compute (built, I28; stays off for now). 26 Dec: two clean 330 s runs of 007 without a device loss, Astro Bot
-  clean but only on its title screen. Timed once (`we-o1` against `we-c7`): GPU 20.31 to 19.30 ms, but recorder 24.47 to 25.45 and
-  median frame 20.61 to 21.96, worse. Why the recorder slows down is not known. Look again when the GPU is the slower side;
+- (a) overlap of independent compute (built, I28; still off by default, the user decides). Two clean 330 s runs of 007 without a device loss,
+  Astro Bot clean but only on its title screen. Switched every 32 frames inside one run (`ab-o1`): GPU -1.03 ms (error 0.11) from 75 s on,
+  -0.64 (0.17) before, recorder -0.06 (0.15). The recorder does not get slower: the +1 ms of `we-o1` against `we-c7` was the difference between two runs;
 - (b) what is left of our copies after S0: grouped before a pass or dispatch group, or on the transfer
   queue (detected at run time, fallback is the main queue);
 - (c) tiling conversions and indirect-argument checks grouped and moved ahead of the group;
@@ -1191,9 +1191,22 @@ transfer queue. Target: no frame above 33 ms in the scene, 99 % under 20 ms.
 recorder 24.47 to 22.59, cabin 34.0 to 31.1, GPU level. Against the last profiled build (`vx-a1`): p50 22.23 to 19.23, 99th percentile
 44.9 to 34.0, recorder 26.34 to 22.56, GPU 21.77 to 20.34. From 90 s on the GPU (21.1 ms) is now slower than the recorder (19.4).
 
-**Order (changed 26 Dec, after S2 was closed; user: "Don't be afraid to go a different direction").** S0 and S1 are done. Now S3 (GPU), then less work a
-frame on the record thread (what repeats is skipped or finished by the builders; each idea is first bounded with a throwaway build), then S4 and S5. Each step: unit tests, one run against the last accepted run (`scripts\onerun.sh`), clip and
-magenta check, a long run per batch that could affect stability.
+**Where it stands without filming and crash markers (26 Dec, `bare-x1`, `perf-pgo-5` with overlap).** Every timed run films the screen and writes
+GPU checkpoints; a player has neither. Median 17.9 ms. Frame / recorder / GPU by shot:
+
+| 40-50 s | 50-60 s | cabin | 70-80 s | 80-90 s | 90-100 s |
+|---|---|---|---|---|---|
+| 19.7 / 18.8 / 15.1 | 20.5 / 19.4 / 15.6 | 30.1 / 28.7 / 18.6 | 24.9 / 24.3 / 17.4 | 20.3 / 19.9 / 15.9 | 20.1 / 19.3 / 17.2 |
+
+The GPU is at its target outside the cabin, so the rest of S3 waits. The recorder is the only limit: about -3 ms in normal shots, -8 at 70 to 80 s, -12 in the cabin.
+
+**How to test (26 Dec).** Two runs of one library differ by up to 1.8 ms on the recorder (`we-c7`, `we-c8`), so single runs cannot show effects below that.
+Small changes are switched every few frames inside one run (`work/ab/ab_common.py`, read with `scripts/abread.py`): error 0.1 to 0.2 ms from one run. Count a result only
+above three times its error, and confirm one that was picked out of several. Closed ideas that were judged by single runs may be tested again this way.
+Tested so: a whole core kept free for the record thread, -0.17 ms (error 0.17), closed.
+
+**Order (changed 26 Dec; user: "Don't be afraid to go a different direction").** S0 and S1 are done, S2 is closed, the GPU is close to its target. Now less work a
+frame on the record thread, in steps proven by the switch test; then S4 and S5. Each step: unit tests, a switch test, magenta check, a long run per batch that could affect stability.
 
 **How sure.** Without S2 nothing measured yet brings the record thread (24.5 ms, 22.6 with the profile-guided build) to 16.7 ms;
 the GPU parts are measured on a frozen frame. The cabin needs all steps and has little room; if the CPU total there stays above about 175 ms it
