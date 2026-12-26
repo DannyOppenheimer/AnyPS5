@@ -4562,26 +4562,39 @@ public:
         written += flushAllPendingGhosts(context, recorder, 6u);
         if (auto* table = Resolve::Surfaces(); table != nullptr && ownsImages()) {
             for (const auto& record : table->StaleOverlapping(MirrorGuestBase(), MirrorWindow())) {
+                const std::array range{std::pair{record->key.address, record->key.bytes}};
+                static_cast<void>(RouteMemory::ConsumeIn(range, true));
                 if (record->retired || table->ChangedSinceWrite(*record)) continue;
                 std::string reason;
                 if (!surfaceDetiler->WriteBack(recorder, record, reason)) continue;
                 noteWrittenBack(recorder, record->key.address, record->key.bytes, false, "flush write-backs");
+                landWritten(record->key.address, record->key.bytes, recorder.OpenBatchSerial());
                 table->MarkWrittenBack(*record);
                 ++written;
             }
         }
         if (Images::DepthRecordsOn()) {
             for (const auto& record : Images::Depths().Overlapping(MirrorGuestBase(), MirrorWindow())) {
-                const auto unsaved = record->Initialized() ? record->TakeDrawn() : VkImageAspectFlags{0};
+                static_cast<void>(RouteMemory::ConsumeIn(planeRangesOf(*record), true));
+                const auto overwritten = record->TakePlaneWrites();
+                const auto unsaved = record->Initialized() ? record->TakeDrawn() & ~overwritten : VkImageAspectFlags{0};
                 if (unsaved == 0u) continue;
                 std::vector<std::pair<std::uint64_t, std::uint64_t>> planes;
                 std::string reason;
                 if (!surfaceDetiler->WriteBackDepth(recorder, record, planes, reason, unsaved)) continue;
-                for (const auto& [begin, size] : planes) noteWrittenBack(recorder, begin, size, false, "depth flush write-backs");
+                for (const auto& [begin, size] : planes) {
+                    noteWrittenBack(recorder, begin, size, false, "depth flush write-backs");
+                    landWritten(begin, size, recorder.OpenBatchSerial());
+                }
                 ++written;
             }
         }
         return written;
+    }
+
+    void LandWrittenBack() {
+        std::lock_guard lock(mutex);
+        landWrites();
     }
 
     void Detach(const Context& context) {
@@ -19142,6 +19155,7 @@ void DeviceReplaced(const Context& context, Graphics::Recorder& recorder) {
     const auto written = shared().WriteBackAll(context, recorder);
     recorder.Sync();
     DrainHostCopies();
+    shared().LandWrittenBack();
     auto& core = MemoryCore::Get();
     std::uint64_t landed = 0;
     for (const auto& piece : core.Written().In(MirrorGuestBase(), MirrorWindow())) {
