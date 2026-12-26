@@ -784,6 +784,17 @@ Optimisations have broken these before, so:
   `APS5_RECODE_WRITE_BACK_MARKS=0` and `APS5_RECODE_HOST_WRITE_LANDS=0` turn the two parts off.
   Tests: `agc_unified_gpu_written`.
 
+- **I41. GPU content starts only on pages already taken from the CPU.** Symptom: an image or depth buffer drawn once
+  into fresh memory loses its content one use later; log line "first record seeded again after a CPU write into its
+  planes" although the CPU wrote nothing.
+  Cause: when the GPU was the first user of some memory, its bytes were uploaded but the pages stayed marked as changed
+  by the CPU. The next consume reported a change that never happened and put the old bytes over the GPU's result, or
+  dropped the colour or depth record and filled it from memory again.
+  Rule: a full walk that serves guest memory, and the start of a colour or depth record, take the pending CPU pages of
+  their range first.
+  Where: `takeDirtyIn` and `StartGpuContent` in `RouteMemory.cpp`, `startCleared`, `startDepth`.
+  Tests: `agc_driver_unified_atomic64`, `agc_driver_unified_depth_drawn` (need a GPU).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
