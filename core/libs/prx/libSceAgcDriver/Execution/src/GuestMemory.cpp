@@ -4000,8 +4000,8 @@ struct GpuLockStats {
 };
 
 GpuLockStats& LockStats() {
-    thread_local GpuLockStats stats;
-    return stats;
+    struct LockStatsStorage;
+    return HostThreadLocal<GpuLockStats, LockStatsStorage>();
 }
 
 bool GpuLockProfiled() {

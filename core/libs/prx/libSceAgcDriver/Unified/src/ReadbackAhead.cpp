@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include <algorithm>
@@ -78,9 +79,12 @@ std::string currentThreadName() {
     return name;
 }
 
+struct ThreadNameStorage {
+    std::string name = currentThreadName();
+};
+
 const std::string& threadName() {
-    thread_local const std::string name = currentThreadName();
-    return name;
+    return HostThreadLocal<ThreadNameStorage, ThreadNameStorage>().name;
 }
 
 void reportDue(Learner& learner) {
