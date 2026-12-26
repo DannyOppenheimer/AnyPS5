@@ -16,6 +16,7 @@ namespace AgcDriver::Unified::ConsumePublishes {
 namespace {
 
 constexpr std::uint32_t SlotCount = 16u;
+constexpr std::size_t CoverCount = 64u;
 
 struct alignas(64) Slot {
     std::atomic<bool> taken{false};
@@ -32,6 +33,7 @@ std::atomic<std::uint32_t> ended{0};
 std::atomic<std::uint32_t> waiters{0};
 std::atomic<std::uint64_t> passed{0};
 std::atomic<std::uint64_t> overlapped{0};
+std::atomic<std::uint64_t> covered{0};
 FastTlsScalar localDepth;
 FastTlsScalar localUnslotted;
 
@@ -85,6 +87,31 @@ void awaitWhile(const GuestRanges* asked) noexcept {
     }
 }
 
+Cover& waitedFor(std::uint64_t submission) noexcept {
+    static FastTls<std::array<Cover, CoverCount>> waitedTls;
+    return waitedTls.Get()[submission % CoverCount];
+}
+
+bool waitsOnce() {
+    static const bool enabled = [] {
+        const char* value = RouteValue("APS5_RECODE_AWAIT_PUBLISHES_ONCE");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
+
+}
+
+bool Covered(const Cover& cover) noexcept {
+    if (cover.submission == 0u || !waitsOnce()) return false;
+    const auto& waited = waitedFor(cover.submission);
+    if (waited.submission != cover.submission || waited.floor != cover.floor) return false;
+    covered.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+void NoteCovered(const Cover& cover) noexcept {
+    if (cover.submission != 0u) waitedFor(cover.submission) = cover;
 }
 
 Scope::Scope() noexcept : slot(SlotCount) {
@@ -200,8 +227,8 @@ void AwaitOver(GuestRanges ranges) noexcept {
 }
 
 std::string CensusLine() {
-    char text[160];
-    std::snprintf(text, sizeof(text), "[recode-publishes] operations recorded beside a consume of other memory %llu, held for one of their own %llu", static_cast<unsigned long long>(passed.exchange(0u, std::memory_order_relaxed)), static_cast<unsigned long long>(overlapped.exchange(0u, std::memory_order_relaxed)));
+    char text[224];
+    std::snprintf(text, sizeof(text), "[recode-publishes] operations recorded beside a consume of other memory %llu, held for one of their own %llu, with unknown addresses but covered by an earlier wait %llu", static_cast<unsigned long long>(passed.exchange(0u, std::memory_order_relaxed)), static_cast<unsigned long long>(overlapped.exchange(0u, std::memory_order_relaxed)), static_cast<unsigned long long>(covered.exchange(0u, std::memory_order_relaxed)));
     return text;
 }
 

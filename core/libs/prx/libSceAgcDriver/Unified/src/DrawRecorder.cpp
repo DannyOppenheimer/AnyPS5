@@ -11261,8 +11261,8 @@ private:
                 touchRangesScratch.emplace_back(argAddr, argAddr + 3u * sizeof(std::uint32_t));
             }
         };
-        if (RouteMemory::PublishesInFlight()) {
-            if (dispatchUsesGpuImages || computeNeedsFullFlush()) {
+        if (!RouteMemory::PublishesSettled()) {
+            if ((dispatchUsesGpuImages || computeNeedsFullFlush()) && !RouteMemory::PublishesCovered()) {
                 RouteMemory::AwaitPublishes();
             } else {
                 collectTouches();
@@ -14375,8 +14375,8 @@ private:
             readCosts->hits += hit;
             return hit;
         };
-        if (RouteMemory::PublishesInFlight()) {
-            if (drawUsesGpuImages || drawNeedsFullFlush()) {
+        if (!RouteMemory::PublishesSettled()) {
+            if ((drawUsesGpuImages || drawNeedsFullFlush()) && !RouteMemory::PublishesCovered()) {
                 RouteMemory::AwaitPublishes();
             } else {
                 collectTouches();

@@ -245,6 +245,108 @@ void testCoveredSubmissionsSeeTheirWrites() {
     Expect(consumes.load() <= Rounds * Lanes, "no submission consumes twice");
 }
 
+void testOneWaitCoversASubmission() {
+    const ConsumePublishes::Cover first{1001u, 7u};
+    Expect(!ConsumePublishes::Covered(first), "a submission is not covered before its first wait");
+    ConsumePublishes::NoteCovered(first);
+    Expect(ConsumePublishes::Covered(first), "a wait covers the later operations of its submission");
+    Expect(!ConsumePublishes::Covered({1001u, 8u}), "a raised floor needs its own wait");
+    Expect(!ConsumePublishes::Covered({1002u, 7u}), "another submission needs its own wait");
+    bool elsewhere = true;
+    std::thread([&] { elsewhere = ConsumePublishes::Covered(first); }).join();
+    Expect(!elsewhere, "a wait covers only the thread that waited");
+    ConsumePublishes::NoteCovered({1002u, 7u});
+    Expect(ConsumePublishes::Covered(first) && ConsumePublishes::Covered({1002u, 7u}), "interleaved submissions keep their waits");
+    ConsumePublishes::NoteCovered({1001u + 64u, 7u});
+    Expect(!ConsumePublishes::Covered(first), "a submission that lost its slot waits again");
+    ConsumePublishes::NoteCovered({0u, 7u});
+    Expect(!ConsumePublishes::Covered({0u, 7u}), "an operation outside a submission always waits");
+}
+
+void testCoveredOperationsSeeTheirSubmission() {
+    constexpr std::size_t Queues = 2u;
+    constexpr std::size_t Pages = 8u;
+    constexpr std::uint64_t Rounds = 20000u;
+    constexpr std::uint64_t Operations = 6u;
+    struct Page {
+        std::atomic<std::uint64_t> written{0};
+        std::atomic<std::uint64_t> mirrored{0};
+        std::atomic<bool> dirty{false};
+    };
+    std::array<std::array<Page, Pages>, Queues> memory;
+    std::array<std::atomic<std::uint64_t>, Queues> ready{};
+    std::array<std::atomic<std::uint64_t>, Queues> recorded{};
+    ConsumeTickets tickets;
+    std::atomic<bool> stop{false};
+    const auto take = [&](Page& page, std::uint64_t pause) {
+        if (!page.dirty.exchange(false, std::memory_order_acq_rel)) return;
+        const auto value = page.written.load(std::memory_order_acquire);
+        for (std::uint64_t spin = 0; spin < pause; ++spin) Waits::Pause();
+        for (auto seen = page.mirrored.load(std::memory_order_relaxed); seen < value && !page.mirrored.compare_exchange_weak(seen, value, std::memory_order_release, std::memory_order_relaxed);) {
+        }
+    };
+    std::vector<std::thread> threads;
+    for (std::size_t queue = 0; queue < Queues; ++queue) {
+        threads.emplace_back([&, queue] {
+            for (std::uint64_t round = 1; round <= Rounds; ++round) {
+                while (recorded[queue].load(std::memory_order_acquire) + 2u < round) std::this_thread::yield();
+                for (auto& page : memory[queue]) {
+                    page.written.store(round, std::memory_order_release);
+                    page.dirty.store(true, std::memory_order_release);
+                }
+                static_cast<void>(tickets.Cover(tickets.Take(), [&] {
+                    ConsumePublishes::Scope scope;
+                    scope.AnnounceEverything();
+                    for (auto& pages : memory) {
+                        for (auto& page : pages) take(page, 0u);
+                    }
+                }));
+                ready[queue].store(round, std::memory_order_release);
+            }
+        });
+    }
+    std::thread ahead([&] {
+        std::uint64_t seed = 0x9e3779b97f4a7c15ull;
+        while (!stop.load(std::memory_order_acquire)) {
+            seed ^= seed << 13u;
+            seed ^= seed >> 7u;
+            seed ^= seed << 17u;
+            const auto queue = seed % Queues;
+            const auto page = (seed >> 8u) % Pages;
+            ConsumePublishes::Scope scope;
+            const std::array<std::uint64_t, 1> taken{Base / PageBytes + queue * Pages + page};
+            scope.AnnouncePages(taken);
+            take(memory[queue][page], (seed >> 16u) % 256u);
+        }
+    });
+    std::uint64_t stale = 0;
+    std::uint64_t skipped = 0;
+    for (std::uint64_t round = 1; round <= Rounds; ++round) {
+        for (std::size_t queue = 0; queue < Queues; ++queue) {
+            while (ready[queue].load(std::memory_order_acquire) < round) std::this_thread::yield();
+        }
+        for (std::uint64_t operation = 0; operation < Operations * Queues; ++operation) {
+            const auto queue = operation % Queues;
+            const ConsumePublishes::Cover cover{0x10000u + round * Queues + queue, 1u};
+            if (ConsumePublishes::Covered(cover)) {
+                ++skipped;
+            } else {
+                ConsumePublishes::Await();
+                ConsumePublishes::NoteCovered(cover);
+            }
+            for (const auto& page : memory[queue]) {
+                if (page.mirrored.load(std::memory_order_acquire) < round) ++stale;
+            }
+        }
+        for (auto& done : recorded) done.store(round, std::memory_order_release);
+    }
+    for (auto& thread : threads) thread.join();
+    stop.store(true, std::memory_order_release);
+    ahead.join();
+    Expect(stale == 0u, "an operation covered by its submission's first wait sees everything written before the submission");
+    Expect(skipped == Rounds * Queues * (Operations - 1u), "each submission waits once");
+}
+
 struct Notice {
     const PageTable* table = nullptr;
     std::vector<std::uint64_t> pages;
@@ -304,6 +406,8 @@ int main() {
     testCleanedPagesAreQueuedAfterTheWait();
     testTicketsShareAConsume();
     testCoveredSubmissionsSeeTheirWrites();
+    testOneWaitCoversASubmission();
+    testCoveredOperationsSeeTheirSubmission();
     testPageTableAnnouncesBeforeItCleans();
     if (failures != 0) return 1;
     std::printf("agc_unified_consume_publishes_tests passed\n");

@@ -83,6 +83,8 @@ void NoteGpuWrites(GuestRanges ranges);
 bool UploadsPending();
 bool UploadsPendingBeside(GuestRanges ranges);
 bool PublishesInFlight();
+[[nodiscard]] bool PublishesSettled();
+[[nodiscard]] bool PublishesCovered();
 void AwaitPublishes();
 void AwaitPublishesOver(GuestRanges ranges);
 bool UploadsPendingNow();

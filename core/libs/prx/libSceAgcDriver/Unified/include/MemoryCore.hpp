@@ -313,6 +313,7 @@ public:
     }
     [[nodiscard]] std::uint64_t ConsumeEpoch() const { return consumeEpoch.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t BusyCheckEpoch() const { return busyCheckEpoch.load(std::memory_order_acquire); }
+    [[nodiscard]] static std::uint64_t RecordingEpoch() { return recordingEpoch().Get(); }
     [[nodiscard]] std::uint64_t BusyCheckFloor() const {
         const auto recording = recordingEpoch().Get();
         return recording == 0u ? BusyCheckEpoch() : std::max(recording, busyFloorEpoch.load(std::memory_order_acquire));

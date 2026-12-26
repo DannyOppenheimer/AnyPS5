@@ -554,6 +554,21 @@ Optimisations have broken these before, so:
   `retry_while_held` (Windows only, about half a second at most), and a failed publish, recovery or prepare
   names its step in the log. Only "access denied" and "in use" are tried again.
   Guard: `guest_savedata_backup_recovery_held_save`.
+- **I30. One wait for every memory check covers a submission, never more.** No picture fault stands behind
+  this one; it holds the conditions under which repeated waits of the record thread were removed.
+  A draw or dispatch whose addresses are unknown, or that reads the GPU image table, waits for every memory
+  check in flight, because a check on another thread may have marked a page clean without having queued it.
+  The check of a submission ends before any of its operations is recorded (`ConsumeTickets`), so after one
+  such wait everything the game wrote before that submission is queued. Later operations of the same
+  submission may skip the wait (`ConsumePublishes::Covered`) under these conditions:
+  (a) The key is the submission and the busy floor (`recordingCover`). Another submission waits for itself, and
+  so does the same one after a wait that guest memory answered, since that wait raises the floor (I16).
+  (b) The key is read before the wait, so a floor raised during it is not covered.
+  (c) An operation that skips it still waits for checks that took a page of its own known ranges
+  (`AwaitPublishesOver`): the thread that looks ahead checks such pages at any time.
+  (d) An operation recorded outside a submission always waits, and uploads without named ranges do too.
+  `APS5_RECODE_AWAIT_PUBLISHES_ONCE=0` returns to a wait for every operation.
+  Tests: `testOneWaitCoversASubmission`, `testCoveredOperationsSeeTheirSubmission`.
 
 **Checking a change against these rules**
 

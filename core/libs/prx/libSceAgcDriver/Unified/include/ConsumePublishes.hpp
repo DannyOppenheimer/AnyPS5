@@ -27,6 +27,13 @@ private:
     std::uint32_t slot;
 };
 
+struct Cover {
+    std::uint64_t submission = 0;
+    std::uint64_t floor = 0;
+};
+
+[[nodiscard]] bool Covered(const Cover& cover) noexcept;
+void NoteCovered(const Cover& cover) noexcept;
 [[nodiscard]] bool ByRange();
 [[nodiscard]] bool InFlight() noexcept;
 void Await() noexcept;

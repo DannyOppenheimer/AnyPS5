@@ -131,6 +131,11 @@ bool publishesHeldBack() {
     return (Loop::RecordMutex().HeldByThisThread() || GuestMemory::GpuMutex().HeldByThisThread()) && !ResidencyService::Get().PreparesOffRecordMutex();
 }
 
+ConsumePublishes::Cover recordingCover() {
+    const auto submission = MemoryCore::RecordingEpoch();
+    return {submission, submission == 0u ? 0u : MemoryCore::Get().BusyCheckFloor()};
+}
+
 std::size_t consumeSlicePages() {
     static const std::size_t pages = [] {
         const char* value = RouteValue("APS5_RECODE_CONSUME_SLICE_PAGES");
@@ -770,8 +775,23 @@ bool PublishesInFlight() {
     return ServesOwned() && ConsumePublishes::InFlight() && !publishesHeldBack();
 }
 
+bool PublishesSettled() {
+    if (!ServesOwned() || publishesHeldBack()) return true;
+    const auto cover = recordingCover();
+    if (ConsumePublishes::InFlight()) return false;
+    ConsumePublishes::NoteCovered(cover);
+    return true;
+}
+
+bool PublishesCovered() {
+    return ConsumePublishes::Covered(recordingCover());
+}
+
 void AwaitPublishes() {
-    if (PublishesInFlight()) ConsumePublishes::Await();
+    if (!PublishesInFlight()) return;
+    const auto cover = recordingCover();
+    ConsumePublishes::Await();
+    ConsumePublishes::NoteCovered(cover);
 }
 
 void AwaitPublishesOver(GuestRanges ranges) {
