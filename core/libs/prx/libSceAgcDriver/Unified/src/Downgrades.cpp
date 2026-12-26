@@ -628,6 +628,31 @@ WatchState& watchState() {
     return *state;
 }
 
+struct WatchEvent {
+    std::array<char, 48> what{};
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    long long microseconds = 0;
+    std::uint32_t thread = 0;
+};
+
+struct WatchEvents {
+    static constexpr std::size_t Capacity = std::size_t{1} << 20u;
+    std::mutex mutex;
+    std::vector<WatchEvent> events = std::vector<WatchEvent>(Capacity);
+    std::uint64_t next = 0;
+};
+
+bool keepsWatchHistory() {
+    static const bool keeps = watchList() == "history";
+    return keeps;
+}
+
+WatchEvents& watchEvents() {
+    static auto* events = new WatchEvents;
+    return *events;
+}
+
 long long watchMs(const WatchState& state) {
     return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - state.start).count());
 }
@@ -696,9 +721,40 @@ void WatchProgramRead(std::uint64_t codeAddress, std::uint64_t address, std::uin
     std::fprintf(stderr, "[recode-watch] %lld ms: %016llx reads 0x%llx+0x%llx (sampling +0x%llx)\n", watchMs(state), static_cast<unsigned long long>(hash), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(state.offset));
 }
 
+std::string WatchHistory(std::uint64_t address, std::uint64_t bytes) {
+    if (!keepsWatchHistory()) return {};
+    constexpr std::size_t shownEvents = 40;
+    auto& history = watchEvents();
+    std::vector<WatchEvent> found;
+    std::lock_guard lock(history.mutex);
+    const auto count = std::min<std::uint64_t>(history.next, WatchEvents::Capacity);
+    for (std::uint64_t back = 0; back < count && found.size() < shownEvents; ++back) {
+        const auto& event = history.events[(history.next - 1u - back) % WatchEvents::Capacity];
+        if (event.address < address + bytes && address < event.address + event.bytes) found.push_back(event);
+    }
+    std::string text;
+    for (auto event = found.rbegin(); event != found.rend(); ++event) {
+        char line[192];
+        std::snprintf(line, sizeof(line), "[recode-watch-history] %lld us thread %u: %s 0x%llx+0x%llx\n", event->microseconds, event->thread, event->what.data(), static_cast<unsigned long long>(event->address), static_cast<unsigned long long>(event->bytes));
+        text += line;
+    }
+    return text;
+}
+
 void WatchTouch(const char* what, std::uint64_t address, std::uint64_t bytes) {
     if (!Watching() || bytes == 0u) return;
     auto& state = watchState();
+    if (keepsWatchHistory()) {
+        auto& history = watchEvents();
+        std::lock_guard lock(history.mutex);
+        auto& event = history.events[history.next++ % WatchEvents::Capacity];
+        std::snprintf(event.what.data(), event.what.size(), "%s", what);
+        event.address = address;
+        event.bytes = bytes;
+        event.microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - state.start).count();
+        event.thread = static_cast<std::uint32_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000u);
+        return;
+    }
     if (watchMs(state) < state.afterMs) return;
     if (std::ranges::any_of(state.skipped, [&](const std::string& part) { return std::strstr(what, part.c_str()) != nullptr; })) return;
     std::lock_guard lock(state.mutex);

@@ -172,7 +172,7 @@ void noteKnownPath(const char* path, std::uint64_t address, std::uint64_t bytes)
 struct HangMarks {
     static constexpr std::uint32_t Slots = 1u << 16u;
     static constexpr std::uint32_t Snapshots = 256u;
-    static constexpr std::uint32_t Inputs = 4u;
+    static constexpr std::uint32_t Inputs = 12u;
     static constexpr std::uint32_t InputBytes = 64u;
     struct Snapshot {
         std::array<std::uint64_t, Inputs> addresses{};
@@ -203,10 +203,12 @@ std::string hangInputs(HangMarks& marks, std::uint32_t sequence) {
     std::string line = " | known buffers:" + snapshot.known;
     marks.mirrorCopies->Invalidate();
     const auto* mirror = marks.mirrorCopies->Bytes().data() + static_cast<std::size_t>(slot) * HangMarks::Inputs * HangMarks::InputBytes;
-    char text[64];
+    char text[128];
+    std::string history = "\n";
     for (std::uint32_t input = 0; input < HangMarks::Inputs; ++input) {
         if (snapshot.sizes[input] == 0u) continue;
-        std::snprintf(text, sizeof(text), " | 0x%llx (page %u, %u written pieces, newest serial %llu of %llu done) guest", static_cast<unsigned long long>(snapshot.addresses[input]), snapshot.pageState[input], snapshot.writtenPieces[input], static_cast<unsigned long long>(snapshot.writtenSerial[input]), static_cast<unsigned long long>(snapshot.completed));
+        history += Downgrades::WatchHistory(snapshot.addresses[input], snapshot.sizes[input]);
+        std::snprintf(text, sizeof(text), "\n | 0x%llx page %u, %u pieces, serial %llu/%llu guest", static_cast<unsigned long long>(snapshot.addresses[input]), snapshot.pageState[input], snapshot.writtenPieces[input], static_cast<unsigned long long>(snapshot.writtenSerial[input]), static_cast<unsigned long long>(snapshot.completed));
         line += text;
         for (std::uint32_t at = 0; at + 8u <= snapshot.sizes[input]; at += 8u) {
             std::uint64_t value = 0;
@@ -222,7 +224,7 @@ std::string hangInputs(HangMarks& marks, std::uint32_t sequence) {
             line += text;
         }
     }
-    return line;
+    return line + history;
 }
 
 HangMarks& hangMarks() {
@@ -510,7 +512,7 @@ void noteFaultToken(const Context& context, Graphics::Recorder& recorder, VkComm
         std::uint64_t variant = 0;
         for (const auto& one : stages) {
             if (one.program.result == nullptr) continue;
-            const auto hash = one.program.result->spirv.ContentHash().low;
+            const auto hash = Downgrades::ProgramHash(one.program.codeAddress) >> 32u;
             const bool fragment = one.program.stage == ShaderRecompiler::ShaderStage::Fragment;
             hashes[fragment ? 1 : 0] = hash;
             if (variant == 0 || fragment) {
