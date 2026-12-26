@@ -228,7 +228,7 @@ Single frames of 280 to 320 ms occur at some cuts. A profile-guided build takes 
 | Frozen frame | GPU ms |
 |---|---|
 | As recorded now | 16.4 |
-| Independent compute may overlap (built, off by default) | 14.3 |
+| Independent compute may overlap (built; on by default since 26 Dec) | 14.3 |
 | ... and our copies, fills and clears away | 10.5 |
 | ... and our tiling conversions away | 9.2 |
 | ... and one plain barrier where the game waits | 8.2 |
@@ -1029,9 +1029,8 @@ are revision 4.
     state.
 28. **(Revision 5) The GPU gets the game's jobs and the game's waits.** Our own jobs are removed, grouped or
     put on another queue.
-29. **Open:** overlapping independent compute on by default (built, off; the 26 Dec timing speaks against it
-    while the recorder is the limit). **The user's decision:** a second
-    compute queue.
+29. **Decided (user, 26 Dec):** overlapping independent compute is on by default (I28). **Still open, the
+    user's decision:** a second compute queue.
 
 ## 6. Build steps
 
@@ -1170,7 +1169,8 @@ nearly all with images that change each time. The time is in about 290 different
 - Record-replay plans stay on: `wp-a1` (off) against `vx-c1`: recorder 22.56 to 24.36 ms, 99th percentile 33.95 to 41.06.
 
 **S3. GPU: the game's jobs and waits only.** In the measured order of the table in 2.3:
-- (a) overlap of independent compute (built, I28; on by default since 26 Dec, the user's decision). Two clean 330 s runs of 007 without a device loss,
+- (a) overlap of independent compute (built, I28; on by default since 26 Dec, the user's decision). Three clean 330 s runs of 007 without a device loss
+  (the last, `long-ux1`, with the new default),
   Astro Bot clean but only on its title screen. Switched every 32 frames inside one run (`ab-o1`): GPU -1.03 ms (error 0.11) from 75 s on,
   -0.64 (0.17) before, recorder -0.06 (0.15). The recorder does not get slower: the +1 ms of `we-o1` against `we-c7` was the difference between two runs;
 - (b) what is left of our copies after S0: grouped before a pass or dispatch group, or on the transfer
