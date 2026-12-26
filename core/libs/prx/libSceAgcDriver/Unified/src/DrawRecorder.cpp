@@ -68,6 +68,7 @@
 #include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Targets.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanHeap.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -4446,7 +4447,7 @@ public:
         line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; surfaces promoted to storage/mutable " + std::to_string(totals.surfacesPromoted) + " (metadata " + std::to_string(totals.surfacesPromotedBy[0]) + ", feedback " + std::to_string(totals.surfacesPromotedBy[1]) + ", target format " + std::to_string(totals.surfacesPromotedBy[2]) + ", storage " + std::to_string(totals.surfacesPromotedBy[3]) + ", sampled format " + std::to_string(totals.surfacesPromotedBy[4]) + ", display " + std::to_string(totals.surfacesPromotedBy[5]) + "); records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ", memory changes skipped for them " + std::to_string(totals.tableOverwrittenSkipped) + ", woken by a record made at their address " + std::to_string(totals.tableOverwrittenWoken) + ", kept across tables " + std::to_string(totals.overwrittenShapesKept) + ", dropped from that memory " + std::to_string(totals.overwrittenShapesDropped) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
         if (metadataClears != nullptr) {
             const auto metadata = metadataClears->TakeCounts();
-            line += "; metadata clears: DCC writes " + std::to_string(metadata.pendingDcc) + ", CMASK writes " + std::to_string(metadata.pendingCmask) + ", left to the next target " + std::to_string(totals.staleMetadataClears) + ", applied to records " + std::to_string(totals.metadataClears) + " (DCC " + std::to_string(metadata.dccApplied) + " optimal " + std::to_string(metadata.dccOptimalApplied) + ", CMASK " + std::to_string(metadata.cmaskApplied) + " optimal " + std::to_string(metadata.cmaskOptimalApplied) + "), refused " + std::to_string(metadata.refused) + ", DCC checks that found keys that disagree (not applied) " + std::to_string(metadata.dccMixed) + ", metadata set to expanded after a check " + std::to_string(metadata.expanded) + ", pending from writes before the target was seen " + std::to_string(metadata.earlyWrites);
+            line += "; metadata clears: DCC writes " + std::to_string(metadata.pendingDcc) + ", CMASK writes " + std::to_string(metadata.pendingCmask) + ", left to the next target " + std::to_string(totals.staleMetadataClears) + ", applied to records " + std::to_string(totals.metadataClears) + " (DCC " + std::to_string(metadata.dccApplied) + " optimal " + std::to_string(metadata.dccOptimalApplied) + ", CMASK " + std::to_string(metadata.cmaskApplied) + " optimal " + std::to_string(metadata.cmaskOptimalApplied) + "), refused " + std::to_string(metadata.refused) + ", DCC checks that found keys that disagree (not applied) " + std::to_string(metadata.dccMixed) + ", metadata set to expanded after a check " + std::to_string(metadata.expanded) + ", pending from writes before the target was seen " + std::to_string(metadata.earlyWrites) + ", metadata moved by a shader's descriptor " + std::to_string(metadata.movedPlaces) + " (clears found there " + std::to_string(metadata.movedPlaceClears) + ")";
         }
         if (htileClears != nullptr) {
             const auto outcomes = htileClears->TakeOutcomes();
@@ -11956,6 +11957,12 @@ private:
         noteMetadataWritesRanges(work, writes);
     }
 
+    bool noteMetadataPlace(const std::shared_ptr<Images::Surface>& record, std::span<const std::uint32_t, 8> words) {
+        if (metadataClears == nullptr || record == nullptr || Images::MetadataAccessOf(words) != Images::MetadataAccess::Compressed || ShaderRecompiler::GcnGuestShaders()) return false;
+        const auto place = Images::MetadataPlaceOf(words);
+        return place.metadata != 0u && place.surface == record->key.address && metadataClears->NotePlace(place.surface, record->key.bytes, place.metadata);
+    }
+
     void applyMetadataClear(const Context& context, const std::shared_ptr<Images::Surface>& record, std::uint64_t program, Images::MetadataAccess access = Images::MetadataAccess::Raw) {
         if (metadataClears == nullptr || !metadataClears->AnyPending() || record == nullptr || context.recorder == nullptr || !metadataClears->Pending(record->key.address, record->key.bytes)) return;
         if (Images::ClearIsStale(record->rawWritten, access)) {
@@ -15957,7 +15964,7 @@ private:
                     }
                     memoEntry->sharedStamp = currentShared;
                     const auto genBefore = held->generation;
-                    if (hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, held, program, Images::MetadataAccessOf(request.words));
+                    if (noteMetadataPlace(held, request.words) || hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, held, program, Images::MetadataAccessOf(request.words));
                     if (held->generation != genBefore) {
                         memoEntry = nullptr;
                     } else {
@@ -16089,6 +16096,7 @@ private:
         if (record != nullptr && record->device != nullptr && !record->device->SupportsStorage()) {
             promoteSurfaceToStorage(context, record, 3u);
         }
+        static_cast<void>(noteMetadataPlace(record, request.words));
         applyMetadataClear(context, record, program, Images::MetadataAccessOf(request.words));
         if (writesRaw && record != nullptr) record->rawWritten = true;
         flushPendingSurfaceClear(context, record);
@@ -16438,7 +16446,7 @@ private:
                 }
                 memoEntry->sharedStamp = currentShared;
                 const auto genBefore = record->generation;
-                if (hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, record, codeAddress, Images::MetadataAccessOf(deferred.request.words));
+                if (noteMetadataPlace(record, deferred.request.words) || hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, record, codeAddress, Images::MetadataAccessOf(deferred.request.words));
                 if (record->generation != genBefore) return false;
                 const auto* devicePtr = record->device.get();
                 if (memoEntry->cachedDevice != devicePtr) {
@@ -16650,6 +16658,7 @@ private:
             }
         }
         if (Downgrades::Watching()) Downgrades::WatchProgramRead(codeAddress, surface.address, surface.bytes);
+        static_cast<void>(noteMetadataPlace(record, deferred.request.words));
         applyMetadataClear(context, record, codeAddress, Images::MetadataAccessOf(deferred.request.words));
         flushPendingSurfaceClear(context, record);
         auto viewKey = key->view;

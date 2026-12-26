@@ -729,6 +729,20 @@ Optimisations have broken these before, so:
   Offline: `agc_unified_spill_check_tests <pipeline cache files>` prints the verdict of each file.
   Tests: `agc_unified_spill_check_tests`.
 
+- **I37. A shader's compressed descriptor also says where a picture's DCC is.** Symptom (Astro Bot, 26 Dec): in single
+  frames everything solid is black while sky, dust and menus are right, up to 113 times a minute in the desert.
+  Cause: the game clears its scene picture by filling its DCC, and moves that DCC to other memory between frames. The
+  driver learned the place only when the picture was next drawn to. The deferred lighting writes the picture from
+  compute, through a compressed descriptor that names the new place, before any draw. The clear was still unclaimed
+  then, and the first draw after the lighting (the sky) claimed it and wiped the lit picture. In a log of 1,546
+  frames the place moved in 12; in 7 of them the clear came too late, and never in the other 1,534.
+  Rule: before a shader uses a record through a compressed colour descriptor, the target's DCC follows the
+  descriptor, a clear already written there is claimed, and it is applied before the shader runs. A target whose
+  place another target took stays known, for the place a descriptor names later.
+  Where: `MetadataClears::NotePlace`, `noteMetadataPlace` in `DrawRecorder.cpp` at the four image binds;
+  `APS5_RECODE_METADATA_PLACES=0` turns it off. An address and place already seen cost one compare.
+  Tests: `agc_unified_metadata_clears`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

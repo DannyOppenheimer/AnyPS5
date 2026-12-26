@@ -168,9 +168,65 @@ void testASkippedClearReachesTheNextTarget() {
     Expect(clears.Pending(0x4270580000u, TargetBytes), "a skipped clear is pending again when the surface becomes a target");
 }
 
+void testAShadersDescriptorMovesTheMetadata() {
+    constexpr std::uint64_t Target = 0x4270580000u;
+    constexpr std::uint64_t First = 0x4270940000u;
+    constexpr std::uint64_t Second = 0x4270a40000u;
+    constexpr std::uint64_t KeyBytes = TargetBytes / 256u;
+    for (const auto& [known, place] : {std::pair{First, Second}, std::pair{Second, First}}) {
+        Unified::Images::MetadataClears clears(fakeContext());
+        Expect(!clears.NotePlace(Target, TargetBytes, known), "a surface that was never a target has no clear");
+        clears.NoteTarget(dccTarget(Target, known));
+        Expect(!clears.NotePlace(Target, TargetBytes, known), "a descriptor that names the known place changes nothing");
+        clears.NoteWrite(place, KeyBytes);
+        Expect(!clears.Pending(Target, TargetBytes), "a clear at a new place is not known to be the target's");
+        Expect(!clears.NotePlace(Target, TargetBytes * 2u, place), "a descriptor of another size leaves the target alone");
+        Expect(clears.NotePlace(Target, TargetBytes, place), "a descriptor that names the new place finds the clear written there");
+        Expect(clears.Pending(Target, TargetBytes), "the clear is pending before the shader runs");
+        Expect(!clears.NotePlace(Target, TargetBytes, place), "the same descriptor again finds nothing new");
+        clears.NoteTarget(dccTarget(Target, place));
+        Expect(clears.Pending(Target, TargetBytes), "drawing to the target at the same place keeps the clear pending");
+        clears.NoteTarget(dccTarget(Target, known));
+        Expect(!clears.Pending(Target, TargetBytes), "a draw with other metadata takes the clear off the target");
+        Expect(clears.NotePlace(Target, TargetBytes, place), "the clear is still found when a descriptor names its place again");
+    }
+}
+
+void testATargetThatLostItsPlaceTakesANewOne() {
+    constexpr std::uint64_t First = 0x4270580000u;
+    constexpr std::uint64_t Second = 0x4271000000u;
+    constexpr std::uint64_t Place = 0x4270940000u;
+    constexpr std::uint64_t Other = 0x4270a40000u;
+    Unified::Images::MetadataClears clears(fakeContext());
+    clears.NoteTarget(dccTarget(First, Place));
+    clears.NoteTarget(dccTarget(Second, Place));
+    clears.NoteWrite(Other, TargetBytes / 256u);
+    Expect(clears.NotePlace(First, TargetBytes, Other), "a target whose place another target took finds its clear at the new place");
+    Expect(clears.Pending(First, TargetBytes) && !clears.Pending(Second, TargetBytes), "only the target named by the descriptor is cleared");
+    clears.NoteWrite(Place, TargetBytes / 256u);
+    Expect(clears.Pending(Second, TargetBytes), "the other target keeps its own place");
+    Expect(clears.NotePlace(First, TargetBytes, Place), "a pending clear follows its place to the target that takes it");
+    Expect(!clears.Pending(Second, TargetBytes), "the target that lost the place has no pending clear");
+}
+
+void testTheMetadataPlaceOfADescriptor() {
+    using Unified::Images::MetadataPlaceOf;
+    std::array<std::uint32_t, 8> descriptor{0x5168c017u, 0u, 0u, 0x1bu << 20u, 0u, 0u, (1u << 21u) | (0xb0u << 24u), 0x0570a7u};
+    const auto place = MetadataPlaceOf(descriptor);
+    Expect(place.surface == 0x5168c00000u && place.metadata == 0x570a7b000u, "a compressed descriptor names its surface and its metadata");
+    descriptor[3] = 0x18u << 20u;
+    Expect(MetadataPlaceOf(descriptor).metadata == 0u, "a depth descriptor names no colour metadata");
+    descriptor[3] = 0x1bu << 20u;
+    descriptor[6] &= ~(1u << 21u);
+    Expect(MetadataPlaceOf(descriptor).metadata == 0u, "a descriptor without compression names no metadata");
+}
+
 }
 
 int main() {
+    testAShadersDescriptorMovesTheMetadata();
+    testATargetThatLostItsPlaceTakesANewOne();
+    testTheMetadataPlaceOfADescriptor();
     testAClearSkipsRawComputeResults();
     testASkippedClearReachesTheNextTarget();
     testClearBeforeTheTargetIsKnown();

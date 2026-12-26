@@ -36,6 +36,8 @@ struct MetadataCounts {
     std::uint64_t expanded = 0;
     std::uint64_t refused = 0;
     std::uint64_t earlyWrites = 0;
+    std::uint64_t movedPlaces = 0;
+    std::uint64_t movedPlaceClears = 0;
 };
 
 enum class MetadataAccess : std::uint8_t { Target, Compressed, Raw };
@@ -48,6 +50,19 @@ enum class MetadataAccess : std::uint8_t { Target, Compressed, Raw };
     return rawWritten && access == MetadataAccess::Raw;
 }
 
+struct MetadataPlace {
+    std::uint64_t surface = 0;
+    std::uint64_t metadata = 0;
+};
+
+[[nodiscard]] constexpr MetadataPlace MetadataPlaceOf(std::span<const std::uint32_t, 8> descriptor) noexcept {
+    const auto tile = (descriptor[3] >> 20u) & 0x1fu;
+    if (MetadataAccessOf(descriptor) != MetadataAccess::Compressed || tile < 0x19u || tile > 0x1bu) return {};
+    const auto surface = ((static_cast<std::uint64_t>(descriptor[1] & 0xffu) << 40u) | (static_cast<std::uint64_t>(descriptor[0]) << 8u)) & ~std::uint64_t{0xffff};
+    const auto metadata = ((static_cast<std::uint64_t>(descriptor[7]) << 8u) | (descriptor[6] >> 24u)) << 8u;
+    return {surface, metadata};
+}
+
 class MetadataClears {
 public:
     explicit MetadataClears(const Graphics::Context& context);
@@ -56,6 +71,7 @@ public:
     MetadataClears& operator=(const MetadataClears&) = delete;
 
     void NoteTarget(const Graphics::ColorTarget& color);
+    bool NotePlace(std::uint64_t target, std::uint64_t bytes, std::uint64_t metadata);
     void Forget(std::uint64_t target);
     void NoteWrite(std::uint64_t address, std::uint64_t size);
     void NoteWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -86,6 +102,13 @@ private:
 
     static constexpr std::size_t SpanBloomWords = 256u;
     static constexpr std::size_t PendingBits = 16384u;
+    static constexpr std::size_t PlaceSlots = 4096u;
+    static std::size_t placeSlot(std::uint64_t address) { return static_cast<std::size_t>(((address >> 16u) * 0x9e3779b97f4a7c15ull) >> 52u); }
+    static std::uint64_t placeTag(std::uint64_t address, std::uint64_t bytes, std::uint64_t metadata) {
+        auto tag = (address * 0x9e3779b97f4a7c15ull) ^ (metadata >> 8u);
+        tag = (tag ^ (tag >> 32u)) * 0xbf58476d1ce4e5b9ull + bytes;
+        return ((tag ^ (tag >> 29u)) * 0x94d049bb133111ebull) | 1u;
+    }
     static std::uint32_t pendingBit(std::uint64_t address, std::uint64_t bytes) { return static_cast<std::uint32_t>((((address >> 8u) + bytes * 0xbf58476d1ce4e5b9ull) * 0x9e3779b97f4a7c15ull) >> 50u); }
     static std::uint32_t spanBloomBit1(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0x9e3779b97f4a7c15ull) >> 50u); }
     static std::uint32_t spanBloomBit2(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0xbf58476d1ce4e5b9ull) >> 50u); }
@@ -105,6 +128,9 @@ private:
     bool detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes);
     void addEarlyLocked(std::uint64_t begin, std::uint64_t end);
     void carryPendingLocked(const Target& target);
+    bool consumeEarlyLocked(std::uint64_t address, Target& target);
+    void publishSpansLocked(const Target& target, bool erasedSpan);
+    void dropPlaceLocked(std::uint64_t address) noexcept { knownPlaces[placeSlot(address)].store(0u, std::memory_order_release); }
     static void addPendingWrite(Target& target, std::uint64_t begin, std::uint64_t end);
     void noteWriteLocked(std::uint64_t address, std::uint64_t size);
     bool applyDcc(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
@@ -178,6 +204,7 @@ private:
     std::uint32_t spanFilterStaleCount = 0;
     std::array<std::atomic<std::uint64_t>, SpanBloomWords> spanBloom{};
     std::array<std::atomic<std::uint64_t>, SpanBloomWords> regionBloom{};
+    std::array<std::atomic<std::uint64_t>, PlaceSlots> knownPlaces{};
     std::atomic<std::uint64_t> lastEarlySeq{0};
     std::atomic<std::uint64_t> lastEarlyBegin{0};
     std::atomic<std::uint64_t> lastEarlyEnd{0};

@@ -336,6 +336,14 @@ bool couldClearMetadata(std::uint64_t address, std::uint64_t size) {
     return (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u);
 }
 
+bool followsPlaces() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_METADATA_PLACES");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
 bool sliceClears() {
     static const bool on = std::getenv("APS5_RECODE_NO_SLICE_CLEARS") == nullptr;
     return on;
@@ -513,6 +521,7 @@ void MetadataClears::Forget(std::uint64_t target) {
 void MetadataClears::forgetLocked(std::uint64_t address) {
     const auto found = targets.find(address);
     if (found == targets.end()) return;
+    dropPlaceLocked(address);
     auto& target = found->second;
     carryPendingLocked(target);
     bool erased = false;
@@ -537,6 +546,7 @@ bool MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin
         eraseSpanLocked(key.first, key.second);
         const auto found = targets.find(key.second / 2u);
         if (found == targets.end()) continue;
+        dropPlaceLocked(found->first);
         auto& other = found->second;
         carryPendingLocked(other);
         if ((key.second & 1u) != 0u) {
@@ -548,7 +558,7 @@ bool MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin
             other.dccKeys = 0u;
             setPending(found->first, other, false, other.cmaskPending);
         }
-        if (other.dcc == 0u && other.cmask == 0u) targets.erase(found);
+        if (other.dcc == 0u && other.cmask == 0u && !followsPlaces()) targets.erase(found);
     }
     return !stale.empty();
 }
@@ -562,31 +572,6 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     const auto cmask = color.cmaskFastClear ? color.cmaskAddress : 0u;
     const auto cmaskBytes = color.cmaskFastClear ? color.cmaskBytes : 0u;
     std::lock_guard lock(mutex);
-    const auto consumeEarly = [&](Target& target) {
-        if (!keepsEarlyWrites() || earlyWrites.empty()) {
-            target.checkedEarlySerial = earlyWriteSerial;
-            return;
-        }
-        const auto covered = [&](std::uint64_t begin, std::uint64_t bytes) {
-            return begin != 0u && bytes != 0u && std::ranges::any_of(earlyWrites, [&](const auto& write) { return write.first < begin + bytes && begin < write.second; });
-        };
-        if (!target.dccPending && covered(target.dcc, target.dccKeys)) {
-            setPending(color.address, target, true, target.cmaskPending);
-            counts.pendingDcc++;
-            counts.earlyWrites++;
-        }
-        if (!target.cmaskPending && covered(target.cmask, target.cmaskBytes)) {
-            setPending(color.address, target, target.dccPending, true);
-            counts.pendingCmask++;
-            counts.earlyWrites++;
-        }
-        const auto erasedEarly = std::erase_if(earlyWrites, [&](const auto& write) {
-            return (target.dcc != 0u && write.first < target.dcc + target.dccKeys && target.dcc < write.second) || (target.cmask != 0u && write.first < target.cmask + target.cmaskBytes && target.cmask < write.second);
-        });
-        if (erasedEarly != 0u) publishLastEarlyLocked(0u, 0u);
-        earlyNext = std::min(earlyNext, earlyWrites.size());
-        target.checkedEarlySerial = earlyWriteSerial;
-    };
     if (const auto existing = targets.find(color.address); existing != targets.end()) {
         auto& current = existing->second;
         if (current.bytes == color.bytes && current.dcc == color.dccAddress && current.dccKeys == dccKeys && current.cmask == cmask && current.cmaskBytes == cmaskBytes) {
@@ -598,6 +583,7 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
             return;
         }
     }
+    dropPlaceLocked(color.address);
     bool erasedSpan = false;
     if (dropsStaleTargets()) {
         if (detachOthersLocked(color.address, color.dccAddress, dccKeys)) erasedSpan = true;
@@ -622,15 +608,75 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     target.elementBytes = color.elementBytes;
     target.alphaOnMsb = color.dccAlphaOnMsb;
     target.clearWords = color.clearWords;
-    consumeEarly(target);
+    static_cast<void>(consumeEarlyLocked(color.address, target));
     if (target.dcc != 0u) putSpanLocked(target.dcc, target.dccKeys, color.address * 2u, target);
     if (target.cmask != 0u) putSpanLocked(target.cmask, target.cmaskBytes, color.address * 2u + 1u, target);
+    publishSpansLocked(target, erasedSpan);
+}
+
+bool MetadataClears::consumeEarlyLocked(std::uint64_t address, Target& target) {
+    target.checkedEarlySerial = earlyWriteSerial;
+    if (!keepsEarlyWrites() || earlyWrites.empty()) return false;
+    const auto covers = [](const auto& write, std::uint64_t begin, std::uint64_t bytes) { return begin != 0u && bytes != 0u && write.first < begin + bytes && begin < write.second; };
+    const auto covered = [&](std::uint64_t begin, std::uint64_t bytes) { return std::ranges::any_of(earlyWrites, [&](const auto& write) { return covers(write, begin, bytes); }); };
+    bool claimed = false;
+    if (!target.dccPending && covered(target.dcc, target.dccKeys)) {
+        setPending(address, target, true, target.cmaskPending);
+        counts.pendingDcc++;
+        counts.earlyWrites++;
+        claimed = true;
+    }
+    if (!target.cmaskPending && covered(target.cmask, target.cmaskBytes)) {
+        setPending(address, target, target.dccPending, true);
+        counts.pendingCmask++;
+        counts.earlyWrites++;
+        claimed = true;
+    }
+    const auto erased = std::erase_if(earlyWrites, [&](const auto& write) {
+        if (!covers(write, target.dcc, target.dccKeys) && !covers(write, target.cmask, target.cmaskBytes)) return false;
+        addPendingWrite(target, write.first, write.second);
+        return true;
+    });
+    if (erased != 0u) publishLastEarlyLocked(0u, 0u);
+    earlyNext = std::min(earlyNext, earlyWrites.size());
+    return claimed;
+}
+
+void MetadataClears::publishSpansLocked(const Target& target, bool erasedSpan) {
     if (erasedSpan && (spans.empty() || ++spanFilterStaleCount >= 64u)) {
         rebuildSpanFilterLocked();
-    } else {
-        if (target.dcc != 0u && target.dccKeys != 0u) addSpanToFilterLocked(target.dcc, target.dcc + target.dccKeys);
-        if (target.cmask != 0u && target.cmaskBytes != 0u) addSpanToFilterLocked(target.cmask, target.cmask + target.cmaskBytes);
+        return;
     }
+    if (target.dcc != 0u && target.dccKeys != 0u) addSpanToFilterLocked(target.dcc, target.dcc + target.dccKeys);
+    if (target.cmask != 0u && target.cmaskBytes != 0u) addSpanToFilterLocked(target.cmask, target.cmask + target.cmaskBytes);
+}
+
+bool MetadataClears::NotePlace(std::uint64_t address, std::uint64_t bytes, std::uint64_t metadata) {
+    if (metadata == 0u || !followsPlaces()) return false;
+    const auto slot = placeSlot(address);
+    const auto tag = placeTag(address, bytes, metadata);
+    if (knownPlaces[slot].load(std::memory_order_acquire) == tag) return false;
+    std::lock_guard lock(mutex);
+    const auto found = targets.find(address);
+    if (found == targets.end() || found->second.bytes != bytes || found->second.cmask != 0u || found->second.dcc == metadata) {
+        knownPlaces[slot].store(tag, std::memory_order_release);
+        return false;
+    }
+    auto& target = found->second;
+    const auto keys = Graphics::DccKeyBytes(bytes);
+    bool erasedSpan = detachOthersLocked(address, metadata, keys);
+    carryPendingLocked(target);
+    if (target.dcc != 0u && eraseSpanLocked(target.dcc, address * 2u)) erasedSpan = true;
+    setPending(address, target, false, false);
+    target.dcc = metadata;
+    target.dccKeys = keys;
+    const bool claimed = consumeEarlyLocked(address, target);
+    putSpanLocked(target.dcc, target.dccKeys, address * 2u, target);
+    publishSpansLocked(target, erasedSpan);
+    counts.movedPlaces++;
+    if (claimed) counts.movedPlaceClears++;
+    knownPlaces[slot].store(tag, std::memory_order_release);
+    return claimed;
 }
 
 void MetadataClears::publishLastEarlyLocked(std::uint64_t begin, std::uint64_t end) noexcept {
