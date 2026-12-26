@@ -569,6 +569,15 @@ Optimisations have broken these before, so:
   (d) An operation recorded outside a submission always waits, and uploads without named ranges do too.
   `APS5_RECODE_AWAIT_PUBLISHES_ONCE=0` returns to a wait for every operation.
   Tests: `testOneWaitCoversASubmission`, `testCoveredOperationsSeeTheirSubmission`.
+- **I31. "Is this memory mapped twice?" never waits for the game's own mapping calls, and is never answered from
+  half a change.** No picture fault stands behind it; it is the rule of the lock-free alias answer
+  (`DirectMemoryAliased`, `libkernel/DirectMemory`). The recorder asks it for vertex and index inputs and used to
+  wait on the lock that a map or unmap call holds for its whole length, about 5 % of its time while the game streams.
+  An answer is reused only while `g_directMappingsGeneration` is unchanged, and every change of the mapping tables
+  goes through `InsertMapping` or `RemoveMapping`, which raise it under the exclusive view lock. A range that a
+  running remap covers, by address or by physical memory (`DirectMapChangeScope`), still waits for the map lock:
+  between the removal and the new entry it would look unmapped, and an aliased buffer would be imported once and
+  read stale. Guard: `guest_memory` (`CheckAliasQueriesFollowTheMapWithoutItsLock`).
 
 **Checking a change against these rules**
 

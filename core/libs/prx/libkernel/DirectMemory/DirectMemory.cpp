@@ -775,14 +775,80 @@ struct DirectMapMutateGuard {
     bool prev;
     std::unique_lock<std::shared_mutex> lock;
     DirectMapMutateGuard() : prev(t_mutatingDirectMappings) {
+        if (prev) return;
         t_mutatingDirectMappings = true;
         lock = std::unique_lock<std::shared_mutex>(g_directViewMapLock);
     }
     ~DirectMapMutateGuard() {
+        if (prev) return;
         lock.unlock();
-        t_mutatingDirectMappings = prev;
+        t_mutatingDirectMappings = false;
     }
 };
+
+struct DirectMapChange {
+    std::uintptr_t start = 0;
+    std::uintptr_t end = 0;
+    std::uint64_t first = 0;
+    std::uint64_t last = 0;
+};
+DirectMapChange g_directMapChange;
+
+class DirectMapChangeScope {
+public:
+    explicit DirectMapChangeScope(const DirectMapChange& change) { Set(change); }
+    ~DirectMapChangeScope() { Set({}); }
+
+    DirectMapChangeScope(const DirectMapChangeScope&) = delete;
+    DirectMapChangeScope& operator=(const DirectMapChangeScope&) = delete;
+
+private:
+    static void Set(const DirectMapChange& change) {
+        const DirectMapMutateGuard mutateGuard;
+        g_directMapChange = change;
+    }
+};
+
+class AliasAnswers {
+public:
+    std::optional<bool> Find(std::uintptr_t address, std::size_t bytes, std::uint64_t generation) const {
+        const auto& slot = slots[SlotOf(address, bytes)];
+        const auto sequence = slot.sequence.load(std::memory_order_acquire);
+        if ((sequence & 1u) != 0u) return std::nullopt;
+        const auto known = slot.address.load(std::memory_order_relaxed);
+        const auto packed = slot.packed.load(std::memory_order_relaxed);
+        const auto stored = slot.generation.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.sequence.load(std::memory_order_relaxed) != sequence || stored != generation || known != address || (packed >> 1u) != bytes) return std::nullopt;
+        return (packed & 1u) != 0u;
+    }
+
+    void Store(std::uintptr_t address, std::size_t bytes, std::uint64_t generation, bool aliased) {
+        auto& slot = slots[SlotOf(address, bytes)];
+        auto sequence = slot.sequence.load(std::memory_order_relaxed);
+        if ((sequence & 1u) != 0u || !slot.sequence.compare_exchange_strong(sequence, sequence + 1u, std::memory_order_acq_rel)) return;
+        std::atomic_thread_fence(std::memory_order_release);
+        slot.address.store(address, std::memory_order_relaxed);
+        slot.packed.store(std::uint64_t{bytes} << 1u | (aliased ? 1u : 0u), std::memory_order_relaxed);
+        slot.generation.store(generation, std::memory_order_relaxed);
+        slot.sequence.store(sequence + 2u, std::memory_order_release);
+    }
+
+private:
+    struct alignas(32) Slot {
+        std::atomic<std::uint64_t> sequence{0};
+        std::atomic<std::uint64_t> address{0};
+        std::atomic<std::uint64_t> packed{0};
+        std::atomic<std::uint64_t> generation{0};
+    };
+
+    static std::size_t SlotOf(std::uintptr_t address, std::size_t bytes) {
+        return static_cast<std::size_t>(((std::uint64_t{address} * 11400714819323198485ull) ^ (std::uint64_t{bytes} * 14029467366897019727ull)) >> 52u);
+    }
+
+    std::array<Slot, 4096> slots{};
+};
+AliasAnswers g_aliasAnswers;
 #if defined(_WIN32) || defined(__linux__)
 struct DirectViewCacheSlot {
     std::atomic<std::uint64_t> seq{0};
@@ -813,12 +879,8 @@ void SplitPhysicalSpan(std::uint64_t at) {
 }
 
 std::map<std::uintptr_t, DirectMapping>::iterator InsertMapping(std::uintptr_t base, DirectMapping mapping) {
-    std::map<std::uintptr_t, DirectMapping>::iterator inserted;
-    bool added = false;
-    {
-        const DirectMapMutateGuard mutateGuard;
-        std::tie(inserted, added) = g_directMappings.emplace(base, std::move(mapping));
-    }
+    const DirectMapMutateGuard mutateGuard;
+    const auto [inserted, added] = g_directMappings.emplace(base, std::move(mapping));
     if (!added) throw std::runtime_error("direct mapping inserted over a live one");
     const auto first = inserted->second.phys;
     const auto last = first + (inserted->second.end - base);
@@ -836,6 +898,7 @@ std::map<std::uintptr_t, DirectMapping>::iterator InsertMapping(std::uintptr_t b
 }
 
 std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::uintptr_t, DirectMapping>::iterator mapping) {
+    const DirectMapMutateGuard mutateGuard;
     const auto base = mapping->first;
     const auto first = mapping->second.phys;
     const auto last = first + (mapping->second.end - base);
@@ -856,7 +919,6 @@ std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::ui
         ++span;
     }
     g_directMappingsGeneration.fetch_add(1, std::memory_order_release);
-    const DirectMapMutateGuard mutateGuard;
     return g_directMappings.erase(mapping);
 }
 
@@ -869,7 +931,32 @@ std::vector<std::uintptr_t> MappingsSharingPhys(std::uint64_t first, std::uint64
     return bases;
 }
 
+bool SharedPhys(std::uint64_t first, std::uint64_t last, std::uintptr_t own) {
+    auto span = g_physicalSpans.upper_bound(first);
+    if (span != g_physicalSpans.begin()) --span;
+    for (; span != g_physicalSpans.end() && span->first < last; ++span) {
+        if (span->second.end <= first) continue;
+        if (std::any_of(span->second.bases.begin(), span->second.bases.end(), [&](std::uintptr_t base) { return base != own; })) return true;
+    }
+    return false;
+}
+
+std::optional<bool> AliasedIn(std::uintptr_t address, std::uintptr_t end, const DirectMapChange& change) {
+    if (address < change.end && change.start < end) return std::nullopt;
+    auto it = g_directMappings.upper_bound(address);
+    if (it != g_directMappings.begin()) --it;
+    for (; it != g_directMappings.end() && it->first < end; ++it) {
+        if (it->second.end <= address) continue;
+        const auto first = it->second.phys + (std::max<std::uintptr_t>(address, it->first) - it->first);
+        const auto last = it->second.phys + (std::min<std::uintptr_t>(end, it->second.end) - it->first);
+        if (first < change.last && change.first < last) return std::nullopt;
+        if (SharedPhys(first, last, it->first)) return true;
+    }
+    return false;
+}
+
 void EraseMappings(std::uintptr_t start, std::uintptr_t end) {
+    const DirectMapMutateGuard mutateGuard;
     auto it = g_directMappings.lower_bound(start);
     if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
     while (it != g_directMappings.end() && it->first < end) {
@@ -891,6 +978,7 @@ void SplitPhysicalBlock(std::uint64_t at) {
 }
 
 void ErasePhysMappings(std::uint64_t first, std::uint64_t last) {
+    const DirectMapMutateGuard mutateGuard;
     for (const auto base : MappingsSharingPhys(first, last)) {
         const auto it = g_directMappings.find(base);
         if (it == g_directMappings.end()) continue;
@@ -1238,7 +1326,11 @@ void RegisterSharedBacking() {
 void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int nativeProt, bool records = true) {
     ValidatePhysicalRange(phys, len);
     RequireNotReleasing(phys, len);
-    if (records) EraseMappings(address, address + len);
+    std::optional<DirectMapChangeScope> change;
+    if (records) {
+        change.emplace(DirectMapChange{address, address + len, phys, phys + len});
+        EraseMappings(address, address + len);
+    }
 #ifdef __EMSCRIPTEN__
     if (records && !MappingsSharingPhys(phys, phys + len).empty()) throw std::system_error(ENOTSUP, std::generic_category(), "WebAssembly memory cannot map one direct memory range at two addresses");
 #endif
@@ -2797,17 +2889,18 @@ bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint6
 
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
     const auto end = address + bytes;
-    std::lock_guard lock(g_directLock);
-    auto it = g_directMappings.upper_bound(address);
-    if (it != g_directMappings.begin()) --it;
-    for (; it != g_directMappings.end() && it->first < end; ++it) {
-        if (it->second.end <= address) continue;
-        const auto first = std::max<std::uintptr_t>(address, it->first);
-        const auto last = std::min<std::uintptr_t>(end, it->second.end);
-        const auto phys = it->second.phys + (first - it->first);
-        if (MappingsSharingPhys(phys, phys + (last - first)).size() > 1) return true;
+    if (const auto known = g_aliasAnswers.Find(address, bytes, g_directMappingsGeneration.load(std::memory_order_acquire))) return *known;
+    if (!t_mutatingDirectMappings) {
+        std::shared_lock lock(g_directViewMapLock);
+        const auto generation = g_directMappingsGeneration.load(std::memory_order_acquire);
+        if (const auto answer = AliasedIn(address, end, g_directMapChange)) {
+            lock.unlock();
+            g_aliasAnswers.Store(address, bytes, generation, *answer);
+            return *answer;
+        }
     }
-    return false;
+    std::lock_guard lock(g_directLock);
+    return *AliasedIn(address, end, {});
 }
 
 void UnmapDirectMemoryRange(int64_t start, size_t len) {

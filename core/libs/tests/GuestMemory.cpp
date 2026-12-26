@@ -871,6 +871,84 @@ static void CheckDirectMemoryFollowsPhysicalPages() {
     Require(sceKernelReleaseDirectMemory(again, page * 2) == 0);
 }
 
+struct AliasQueryDuringMapChange {
+    std::uintptr_t alone = 0;
+    std::uintptr_t shared = 0;
+    std::size_t bytes = 0;
+    int calls = 0;
+    bool right = false;
+};
+
+static AliasQueryDuringMapChange aliasQueryDuringMapChange;
+
+static void QueryAliasesDuringMapChange() {
+    auto& query = aliasQueryDuringMapChange;
+    query.right = !DirectMemoryAliased_nid_postfix(query.alone, query.bytes) && DirectMemoryAliased_nid_postfix(query.shared, query.bytes);
+    ++query.calls;
+}
+
+static void CheckAliasQueriesFollowTheMapWithoutItsLock() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t pages = 8;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * pages, 0, 0, &phys) == 0);
+    void* first = nullptr;
+    void* second = nullptr;
+    Require(sceKernelMapDirectMemory(&first, page * pages, 3, 0, phys, 0) == 0);
+    Require(sceKernelEnableDmemAliasing() == 0);
+    Require(sceKernelMapDirectMemory(&second, page * 2, 3, 0, phys + page * 2, 0) == 0);
+    const auto base = reinterpret_cast<std::uintptr_t>(first);
+    const auto alias = reinterpret_cast<std::uintptr_t>(second);
+    const auto aliased = [](std::uintptr_t address, std::size_t bytes) {
+        const bool answer = DirectMemoryAliased_nid_postfix(address, bytes);
+        Require(DirectMemoryAliased_nid_postfix(address, bytes) == answer);
+        return answer;
+    };
+    for (std::size_t index = 0; index < pages; ++index) Require(aliased(base + page * index, page) == (index == 2 || index == 3));
+    Require(aliased(base, page * pages) && !aliased(base, page * 2) && aliased(base + page, page + 1) && aliased(base + page * 4 - 1, 2) && !aliased(base + page * 4, page));
+    Require(aliased(alias, 1) && aliased(alias + page * 2 - 1, 1) && !aliased(alias, 0) && !aliased(0x1000, page));
+
+    aliasQueryDuringMapChange = {base + 16, base + page * 2 + 16, 48};
+    DirectMemoryPauseBeforeRetypeForTest(&QueryAliasesDuringMapChange);
+    const int retyped = sceKernelMtypeprotect(second, page, 3, 3);
+    DirectMemoryPauseBeforeRetypeForTest(nullptr);
+    Require(retyped == 0 && aliasQueryDuringMapChange.calls == 1 && aliasQueryDuringMapChange.right);
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> asked{0};
+    std::atomic<std::uint64_t> wrong{0};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            const auto offset = asked.load(std::memory_order_relaxed) % page;
+            if (DirectMemoryAliased_nid_postfix(base + offset, 64)) wrong.fetch_add(1);
+            if (!DirectMemoryAliased_nid_postfix(base + page * 2 + offset, 64)) wrong.fetch_add(1);
+            if (!DirectMemoryAliased_nid_postfix(alias + offset, 64)) wrong.fetch_add(1);
+            asked.fetch_add(1);
+        }
+    });
+    while (asked.load() == 0) std::this_thread::yield();
+    for (int round = 0; round < 200; ++round) {
+        void* fixed = second;
+        Require(sceKernelMapDirectMemory(&fixed, page * 2, (round & 1) != 0 ? 3 : 1, 0x10, phys + page * 2, 0) == 0 && fixed == second);
+        void* other = nullptr;
+        Require(sceKernelMapDirectMemory(&other, page * 2, 3, 0, phys + page * 5, 0) == 0);
+        Require(aliased(base + page * 5, page) && aliased(base + page * 6, page) && aliased(reinterpret_cast<std::uintptr_t>(other), page));
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(other), page * 2) == 0);
+        Require(!aliased(base + page * 5, page * 2) && !aliased(reinterpret_cast<std::uintptr_t>(other), page));
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    Require(wrong.load() == 0 && asked.load() != 0);
+
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), page) == 0);
+    Require(!aliased(base + page * 2, page) && aliased(base + page * 3, page) && !aliased(alias, page) && aliased(alias + page, page));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second) + page, page) == 0);
+    Require(!aliased(base, page * pages));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page * pages) == 0);
+    Require(!aliased(base, page * pages));
+    Require(sceKernelReleaseDirectMemory(phys, page * pages) == 0);
+}
+
 static void CheckDirectMemoryBecomesExecutable() {
     constexpr std::size_t page = 0x4000;
     std::int64_t phys = 0;
@@ -6522,6 +6600,7 @@ int main(int argc, char** argv) {
     CheckDirectMapRefusesExecute();
     CheckPosixMprotectIgnoresUndefinedBits();
     CheckDirectMemoryFollowsPhysicalPages();
+    CheckAliasQueriesFollowTheMapWithoutItsLock();
     CheckDirectMemoryBecomesExecutable();
 #ifndef _WIN32
     CheckDirectMemoryReleasesHostDescriptors();
