@@ -891,13 +891,24 @@ std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> DepthRe
 std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t bytes, const DepthRecord* keep) {
     if (bytes == 0u) return 0;
     std::lock_guard lock(mutex);
+    static const bool keepsDepth = [] {
+        const char* value = std::getenv("APS5_RECODE_STENCIL_WRITES_KEEP_DEPTH");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
     const auto end = address + bytes;
     std::size_t removed = 0;
+    bool moved = false;
     for (auto at = records.begin(); at != records.end();) {
         const auto& key = at->first;
         const auto& record = at->second;
         const bool hitsDepth = key.address < end && address < key.address + record->PlaneBytes();
         const bool hitsStencil = key.stencilAddress != 0u && key.stencilAddress < end && address < key.stencilAddress + record->StencilBytes();
+        if (keepsDepth && hitsStencil && !hitsDepth && record.get() != keep && record->Initialized() && (record->Aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) {
+            moved = record->MoveStencil() || moved;
+            counts.stencilMoves++;
+            ++at;
+            continue;
+        }
         if ((hitsDepth || hitsStencil) && record.get() != keep) {
             if (key.stencilAddress != 0u) {
                 if (const auto stencil = byStencil.find(key.stencilAddress); stencil != byStencil.end()) {
@@ -923,8 +934,8 @@ std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t
             else ++at;
         }
         hasArrays.store(!arrays.empty(), std::memory_order_release);
-        generation.fetch_add(1, std::memory_order_release);
     }
+    if (removed != 0u || moved) generation.fetch_add(1, std::memory_order_release);
     return removed;
 }
 
@@ -935,7 +946,7 @@ std::shared_ptr<DepthRecord> DepthRecords::At(std::uint64_t address, bool& stenc
         for (const auto& [key, record] : records) {
             if (key.slice == 0u && (key.address == address || (key.stencilAddress != 0u && key.stencilAddress == address))) {
                 stencil = key.address != address;
-                return record->Initialized() ? record : nullptr;
+                return record->Initialized() && !(stencil && record->StencilMoved()) ? record : nullptr;
             }
         }
         return nullptr;
@@ -958,7 +969,7 @@ std::shared_ptr<DepthRecord> DepthRecords::At(std::uint64_t address, bool& stenc
     if (first == nullptr) return nullptr;
     const auto& record = records.at(*first);
     stencil = first->address != address;
-    return record->Initialized() ? record : nullptr;
+    return record->Initialized() && !(stencil && record->StencilMoved()) ? record : nullptr;
 }
 
 void DepthRecords::SnapshotPrimary(std::vector<PrimaryEntry>& out) const {

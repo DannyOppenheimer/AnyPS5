@@ -72,6 +72,7 @@ public:
         pendingClearStencil = clearStencil;
         SetInitialized();
         writtenAspects.store(0u, std::memory_order_release);
+        stencilMoved.store(false, std::memory_order_release);
         drawSerial.fetch_add(1u, std::memory_order_acq_rel);
     }
     [[nodiscard]] bool PendingClear() const { return pendingClear; }
@@ -117,7 +118,16 @@ public:
     [[nodiscard]] bool TakeGpuHtileWrite() { return htileGpuWritten.exchange(false, std::memory_order_acq_rel); }
     void NotePlaneWrites(VkImageAspectFlags mask) { writtenAspects.fetch_or(mask & aspects, std::memory_order_release); }
     void NotePlaneWrite() { NotePlaneWrites(aspects); }
-    [[nodiscard]] VkImageAspectFlags TakePlaneWrites() { return writtenAspects.exchange(0u, std::memory_order_acq_rel); }
+    [[nodiscard]] VkImageAspectFlags TakePlaneWrites() {
+        stencilMoved.store(false, std::memory_order_release);
+        return writtenAspects.exchange(0u, std::memory_order_acq_rel);
+    }
+    bool MoveStencil() {
+        static_cast<void>(TakeDrawnIn(VK_IMAGE_ASPECT_STENCIL_BIT));
+        NotePlaneWrites(VK_IMAGE_ASPECT_STENCIL_BIT);
+        return !stencilMoved.exchange(true, std::memory_order_acq_rel);
+    }
+    [[nodiscard]] bool StencilMoved() const { return stencilMoved.load(std::memory_order_acquire); }
     [[nodiscard]] bool TakePlaneWrite() { return TakePlaneWrites() != 0u; }
     [[nodiscard]] bool HasPendingUpdates() const {
         return !initialized || htileWritten.load(std::memory_order_acquire) || htileGpuWritten.load(std::memory_order_acquire) || writtenAspects.load(std::memory_order_acquire) != 0u || htileSaysCleared;
@@ -179,6 +189,7 @@ private:
     std::atomic<bool> htileWritten{false};
     std::atomic<bool> htileGpuWritten{false};
     std::atomic<VkImageAspectFlags> writtenAspects{0};
+    std::atomic<bool> stencilMoved{false};
     std::atomic<bool> retired{false};
     bool htileSaysCleared = false;
     VkRenderPass htileRenderPass = VK_NULL_HANDLE;
@@ -244,6 +255,7 @@ struct DepthCounts {
     std::uint64_t cpuPlaneWrites = 0;
     std::uint64_t superseded = 0;
     std::uint64_t retired = 0;
+    std::uint64_t stencilMoves = 0;
 };
 
 class DepthRecords {
@@ -273,6 +285,7 @@ public:
     [[nodiscard]] bool HtileFilled(std::uint64_t htileAddress, std::uint64_t bytes) const;
     [[nodiscard]] bool ClearsToZero() const { return !clearsNonZero.load(std::memory_order_relaxed); }
     void NoteClearDepth(float depth) { if (depth != 0.0f) clearsNonZero.store(true, std::memory_order_relaxed); }
+    void NoteStencilReturned() { generation.fetch_add(1, std::memory_order_release); }
     void NoteCleared() {
         std::lock_guard lock(mutex);
         counts.cleared++;

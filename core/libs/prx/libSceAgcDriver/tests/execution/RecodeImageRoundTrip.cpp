@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/WriteBackParts.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
@@ -234,6 +235,40 @@ void testArrayStorageBaseLayer(const Context& context) {
     std::puts("array storage base layer test passed");
 }
 
+void testStencilWritesKeepDepth(const Context& context) {
+    namespace Images = AgcDriver::Unified::Images;
+    const auto require = [](bool condition, const char* what) {
+        if (!condition) throw std::runtime_error(std::string("stencil writes keep depth: ") + what);
+    };
+    constexpr VkImageAspectFlags depth = VK_IMAGE_ASPECT_DEPTH_BIT;
+    constexpr VkImageAspectFlags stencil = VK_IMAGE_ASPECT_STENCIL_BIT;
+    DepthTarget target{};
+    target.address = 0x4000000000ull;
+    target.stencilAddress = 0x4010000000ull;
+    target.extent = {256u, 256u};
+    target.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    Images::DepthRecords records;
+    std::string reason;
+    const auto record = records.Find(context, target, reason);
+    require(record != nullptr, "a record is made");
+    record->SetInitialized();
+    record->MarkDrawn();
+    bool plane = false;
+    require(records.At(target.stencilAddress, plane) == record && plane, "the stencil address finds the record");
+    const auto before = records.Generation();
+    require(records.RetireOverlapping(target.stencilAddress, record->StencilBytes()) == 0u && !record->Retired(), "a write of the stencil plane keeps the record");
+    require(records.Generation() != before, "caches keyed by the records' generation look again");
+    require(record->DrawnIn(depth | stencil) == depth, "the drawn depth is still unsaved, the overwritten stencil is dropped");
+    require(records.At(target.address, plane) == record && !plane, "the depth address still finds the record");
+    require(records.At(target.stencilAddress, plane) == nullptr, "a stencil read uses the written image");
+    const auto moved = records.Generation();
+    require(records.RetireOverlapping(target.stencilAddress, 64u) == 0u && records.Generation() == moved, "a second write of the stencil plane changes nothing more");
+    require(records.Find(context, target, reason) == record, "the next depth target is the same record");
+    require(record->TakePlaneWrites() == stencil, "the next depth target seeds only the stencil plane");
+    require(records.At(target.stencilAddress, plane) == record && plane, "after that a stencil read uses the record again");
+    require(records.RetireOverlapping(target.address, 64u) == 1u && record->Retired(), "a write of the depth plane retires the record");
+}
+
 void roundTrip(const Context& context, TextureDetiler& detiler, const Case& one) {
     GuestTextureResource resource{};
     resource.baseAddress = 0x100000000ull;
@@ -367,6 +402,12 @@ int main() {
                     std::cerr << "FAIL " << error.what() << '\n';
                     ++failed;
                 }
+            }
+            try {
+                testStencilWritesKeepDepth(context);
+            } catch (const std::exception& error) {
+                std::cerr << "FAIL " << error.what() << '\n';
+                ++failed;
             }
             try {
                 testArrayStorageBaseLayer(context);

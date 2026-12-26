@@ -743,6 +743,19 @@ Optimisations have broken these before, so:
   `APS5_RECODE_METADATA_PLACES=0` turns it off. An address and place already seen cost one compare.
   Tests: `agc_unified_metadata_clears`.
 
+- **I38. A write of only the stencil plane must not cost a depth record its depth.** Symptom (Stray, 26 Dec): in game
+  only coloured fog and button prompts are drawn; plants, pipes and cats are missing.
+  Cause: the game draws its scene depth, then clears the stencil plane of the same target from compute in the middle of
+  the frame. The driver retired the whole depth record for that write, without saving its drawn depth. Everything after
+  (lighting, reflections, fog) then read depth from old memory: zero, infinitely far. Lighting skipped the scene and
+  the fog covered it.
+  Rule: a colour or storage write that covers only a record's stencil plane keeps the record. Its unsaved stencil is
+  dropped, so an old copy cannot overwrite the new one; stencil reads use the written image; the next use as a depth
+  target seeds only the stencil plane. A write that touches the depth plane still retires the record.
+  Where: `DepthRecords::RetireOverlapping`, `DepthRecord::MoveStencil`, `DepthRecords::At`, `startDepth`;
+  `APS5_RECODE_STENCIL_WRITES_KEEP_DEPTH=0` turns it off.
+  Tests: `agc_driver_recode_image_round_trip` (needs a GPU).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
