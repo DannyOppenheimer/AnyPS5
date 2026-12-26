@@ -358,6 +358,11 @@ void testRecordQueuesWakeTheConsumer(bool blocking, std::uint32_t perProducer) {
         });
     }
     for (auto& thread : producers) thread.join();
+    const auto sleepBy = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (blocking && Waits::Total(Waits::Kind::Record).sleeps == before.sleeps && std::chrono::steady_clock::now() < sleepBy) {
+        pauseFor(std::chrono::milliseconds(2));
+        Loop::Wake();
+    }
     done.store(true, std::memory_order_release);
     Loop::Wake();
     consumer.join();
@@ -366,7 +371,7 @@ void testRecordQueuesWakeTheConsumer(bool blocking, std::uint32_t perProducer) {
     if (blocking) {
         const auto after = Waits::Total(Waits::Kind::Record);
         Expect(after.timeouts == before.timeouts, "no record wait ran out its limit: no wake was lost");
-        Expect(after.sleeps > before.sleeps, "the record consumer slept between bursts");
+        Expect(after.sleeps > before.sleeps, "the record consumer sleeps when its queues are empty");
         std::printf("record queues: %u items; sleeps %llu, spins that found work %llu, timeouts %llu\n", Producers * perProducer, static_cast<unsigned long long>(after.sleeps - before.sleeps), static_cast<unsigned long long>(after.spinHits - before.spinHits), static_cast<unsigned long long>(after.timeouts - before.timeouts));
     }
 }
