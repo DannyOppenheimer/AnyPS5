@@ -1030,7 +1030,14 @@ int main(int argc, char** argv) {
         const auto mode = argc == 2 ? std::string_view(argv[1]) : std::string_view();
         unifiedProbe = mode == "unified-reference" || mode == "unified-expand" || mode == "unified-drawn";
 #endif
-        if (!unifiedProbe && !OpenVulkanTestDevice()) return VulkanTestSkipped;
+        if (!unifiedProbe) {
+#ifdef _WIN32
+            _putenv_s("APS5_NO_IDLE_STORE", "1");
+#else
+            setenv("APS5_NO_IDLE_STORE", "1", 1);
+#endif
+            if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+        }
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
 #ifdef ANYPS5_UNIFIED
