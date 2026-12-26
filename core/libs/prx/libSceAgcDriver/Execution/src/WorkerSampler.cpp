@@ -345,6 +345,29 @@ struct ProcessSampler {
     }
 };
 
+class SamplePace {
+public:
+    explicit SamplePace(std::chrono::microseconds period) : period(period), timer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)) {}
+    ~SamplePace() {
+        if (timer != nullptr) CloseHandle(timer);
+    }
+    SamplePace(const SamplePace&) = delete;
+    SamplePace& operator=(const SamplePace&) = delete;
+
+    void Wait() const {
+        LARGE_INTEGER due{};
+        due.QuadPart = -10 * static_cast<LONGLONG>(period.count());
+        if (timer != nullptr && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) != 0 && WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0) return;
+        std::this_thread::sleep_for(period);
+    }
+
+private:
+    std::chrono::microseconds period;
+    HANDLE timer;
+};
+
+constexpr std::chrono::seconds SampleFlushPeriod{5};
+
 void StartProcessSampler() {
     static std::atomic<bool> started{false};
     const auto path = ConfiguredPath(_wgetenv(L"APS5_SAMPLE_THREADS"));
@@ -353,11 +376,12 @@ void StartProcessSampler() {
         auto sampler = std::make_unique<ProcessSampler>();
         sampler->path = path;
         sampler->self = GetCurrentThreadId();
+        const SamplePace pace(std::chrono::milliseconds(2));
         auto flushed = std::chrono::steady_clock::now();
         while (!token.stop_requested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            pace.Wait();
             sampler->sample();
-            if (std::chrono::steady_clock::now() - flushed > std::chrono::seconds(20)) {
+            if (std::chrono::steady_clock::now() - flushed > SampleFlushPeriod) {
                 sampler->write();
                 flushed = std::chrono::steady_clock::now();
             }
@@ -380,11 +404,12 @@ void StartCallingThreadSampler(const std::optional<std::string>& path, std::jthr
     }
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &sampler->target, THREAD_ALL_ACCESS, FALSE, 0)) throw std::system_error(GetLastError(), std::system_category(), "Duplicating sampler thread handle");
     slot = Libc::StartHostJThread([sampler = std::move(sampler)](std::stop_token token) {
+        const SamplePace pace(std::chrono::milliseconds(1));
         auto flushed = std::chrono::steady_clock::now();
         while (!token.stop_requested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            pace.Wait();
             sampler->sample();
-            if (std::chrono::steady_clock::now() - flushed > std::chrono::seconds(20)) {
+            if (std::chrono::steady_clock::now() - flushed > SampleFlushPeriod) {
                 sampler->write();
                 flushed = std::chrono::steady_clock::now();
             }
@@ -432,11 +457,12 @@ void StartNamedSampler() {
         sampler->path = path;
         sampler->depth = Sampler::WorkerDepth;
         sampler->keepStacks = true;
+        const SamplePace pace(std::chrono::milliseconds(1));
         auto flushed = std::chrono::steady_clock::now();
         while (!token.stop_requested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            pace.Wait();
             sampler->sample();
-            if (std::chrono::steady_clock::now() - flushed > std::chrono::seconds(20)) {
+            if (std::chrono::steady_clock::now() - flushed > SampleFlushPeriod) {
                 sampler->write();
                 flushed = std::chrono::steady_clock::now();
             }
