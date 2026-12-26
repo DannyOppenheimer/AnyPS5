@@ -525,6 +525,16 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> OwnedServedSince(std::uint6
     return spans;
 }
 
+namespace {
+
+void takeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+    auto& core = MemoryCore::Get();
+    if (core.Pages().NoDirtyIn(spans, 32768u)) return;
+    static_cast<void>(ConsumeIn(spans, true, nullptr, core.BusyCheckFloor()));
+}
+
+}
+
 bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::uint64_t size, OwnedSpan* span) {
     if (size == 0 || !ServesOwned()) return false;
     auto& service = ResidencyService::Get();
@@ -586,7 +596,13 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     auto committed = GuestMemory::CommittedRanges(from, static_cast<std::size_t>(to - from));
     auto& core = MemoryCore::Get();
     core.Reserve(from, to - from);
-    for (const auto& [begin, end] : committed) core.MakeResident(begin, end - begin);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    spans.reserve(committed.size());
+    for (const auto& [begin, end] : committed) {
+        core.MakeResident(begin, end - begin);
+        spans.emplace_back(begin, end - begin);
+    }
+    takeDirtyIn(spans);
     const auto base = service.Serve(from, to - from, committed, owner, ownerEnd - owner);
     totals.ownedWalks.fetch_add(1, std::memory_order_relaxed);
     totals.ownedWalkNanoseconds.fetch_add(nanosecondsSince(start), std::memory_order_relaxed);
@@ -788,6 +804,14 @@ std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> s
     }
     if (!deferred.changes.empty() || !deferred.notifyRanges.empty()) MemoryCore::Get().FinishConsume(deferred);
     return ranges.size();
+}
+
+void StartGpuContent(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+    if (!Active() || !Installed()) return;
+    for (const auto& [address, size] : spans) {
+        if (size != 0u) registerRange(address, address + size);
+    }
+    takeDirtyIn(spans);
 }
 
 bool PublishesInFlight() {

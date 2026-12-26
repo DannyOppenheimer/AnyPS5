@@ -82,6 +82,7 @@ void NoteDriverStore(std::uint64_t address, std::uint64_t bytes);
 void NoteGpuWrites(GuestRanges ranges);
 bool UploadsPending();
 bool UploadsPendingBeside(GuestRanges ranges);
+void StartGpuContent(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans);
 bool PublishesInFlight();
 [[nodiscard]] bool PublishesSettled();
 [[nodiscard]] bool PublishesCovered();

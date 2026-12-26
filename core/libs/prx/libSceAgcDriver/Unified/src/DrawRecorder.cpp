@@ -3944,6 +3944,7 @@ public:
             return false;
         }
         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+        if (!source->Initialized()) startPlaneContent(*source);
         if (!Images::SeedForExpand(*source, [&](VkImageAspectFlags mask) {
                 const bool fresh = !source->Initialized();
                 if (!surfaceDetiler->SeedDepth(recorder, source, reason, mask)) {
@@ -10549,6 +10550,8 @@ private:
     void startCleared(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record, bool deferAttachmentClear = false, bool clobberGhosts = true) {
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record.device.get());
         if (vulkan == nullptr || vulkan->Compressed() || record.state == Images::State::Ready) return;
+        const std::array range{std::pair{record.key.address, record.key.bytes}};
+        RouteMemory::StartGpuContent(range);
         if (deferAttachmentClear && loadOpClearEnabled() && context.graphicsPipelineLibrary && record.key.mips == 1u && vulkan->Slices(0u) == 1u) {
             vulkan->SetPendingClear(VkClearColorValue{});
         } else {
@@ -11830,8 +11833,18 @@ private:
         }
     }
 
+    static std::array<std::pair<std::uint64_t, std::uint64_t>, 2> planeRangesOf(const Images::DepthRecord& record) {
+        const auto& key = record.Key();
+        return {{{key.address, record.PlaneBytes()}, {key.stencilAddress, key.stencilAddress != 0u ? record.StencilBytes() : std::uint64_t{0}}}};
+    }
+
+    static void startPlaneContent(const Images::DepthRecord& record) {
+        RouteMemory::StartGpuContent(planeRangesOf(record));
+    }
+
     void startDepth(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record, const Graphics::DepthTarget& target, std::uint64_t program) {
         const bool fresh = !record->Initialized();
+        if (fresh) startPlaneContent(*record);
         if (fresh && seedFromPredecessors(context, recorder, record)) return;
         const bool htileWritten = record->TakeHtileWrite();
         const bool stencilReturns = record->StencilMoved();
