@@ -143,9 +143,9 @@ std::optional<Item> RecordQueue::TryPop() {
     if (!hasFront.load(std::memory_order_acquire)) return std::nullopt;
     std::lock_guard lock(mutex);
     if (items.empty()) return std::nullopt;
-    auto item = std::move(items.front());
+    std::optional<Item> item(std::in_place, std::move(items.front()));
     items.pop_front();
-    noteTakenLocked(item);
+    noteTakenLocked(*item);
     counts.popped++;
     if (ahead != nullptr) ahead->NotePopped(counts.popped);
     syncFrontLocked();
@@ -205,9 +205,9 @@ std::optional<Item> RecordQueue::Pop(std::chrono::milliseconds wait) {
         --popWaiters;
     }
     if (items.empty()) return std::nullopt;
-    auto item = std::move(items.front());
+    std::optional<Item> item(std::in_place, std::move(items.front()));
     items.pop_front();
-    noteTakenLocked(item);
+    noteTakenLocked(*item);
     counts.popped++;
     if (ahead != nullptr) ahead->NotePopped(counts.popped);
     syncFrontLocked();

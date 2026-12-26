@@ -153,6 +153,8 @@ struct Counts {
 
 [[nodiscard]] std::string Line(const Counts& now, const Counts& before);
 
+void SortReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::size_t sorted);
+
 }
 
 #endif

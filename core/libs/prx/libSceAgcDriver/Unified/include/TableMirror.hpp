@@ -91,18 +91,21 @@ private:
         std::uint64_t address = 0;
         std::uint32_t head = NoSpan;
     };
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
-    std::vector<std::uint32_t> spanStarts;
-    std::vector<std::uint32_t> spanElements;
-    std::vector<std::uint32_t> regions;
-    std::vector<std::uint32_t> regionStarts;
-    std::vector<std::uint32_t> regionSpans;
+    struct Built {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        std::vector<std::uint32_t> spanStarts;
+        std::vector<std::uint32_t> spanElements;
+        std::vector<std::uint32_t> regions;
+        std::vector<std::uint32_t> regionStarts;
+        std::vector<std::uint32_t> regionSpans;
+        std::vector<AddressBucket> addrBuckets;
+        std::vector<std::uint32_t> addrNext;
+        std::uint32_t addrMask = 0;
+    };
+    std::shared_ptr<const Built> built;
     std::vector<Heap::Span> memory;
     std::vector<std::uint32_t> moved;
     std::vector<std::uint8_t> isMoved;
-    std::vector<AddressBucket> addrBuckets;
-    std::vector<std::uint32_t> addrNext;
-    std::uint32_t addrMask = 0;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> movedAddresses;
 };
 

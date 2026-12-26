@@ -517,10 +517,10 @@ void MetadataClears::forgetLocked(std::uint64_t address) {
     carryPendingLocked(target);
     bool erased = false;
     if (target.dcc != 0u) {
-        if (spans.erase({target.dcc, address * 2u}) != 0u) erased = true;
+        if (eraseSpanLocked(target.dcc, address * 2u)) erased = true;
     }
     if (target.cmask != 0u) {
-        if (spans.erase({target.cmask, address * 2u + 1u}) != 0u) erased = true;
+        if (eraseSpanLocked(target.cmask, address * 2u + 1u)) erased = true;
     }
     setPending(address, target, false, false);
     targets.erase(found);
@@ -530,12 +530,11 @@ void MetadataClears::forgetLocked(std::uint64_t address) {
 bool MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes) {
     if (begin == 0u || bytes == 0u) return false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> stale;
-    const auto from = begin > longestSpan ? begin - longestSpan : 0u;
-    for (auto span = spans.lower_bound({from, 0u}); span != spans.end() && span->first.first < begin + bytes; ++span) {
-        if (span->second.end > begin && span->first.second / 2u != owner) stale.push_back(span->first);
+    for (const auto& span : spansNearLocked(begin, begin + bytes)) {
+        if (span.end > begin && span.owner / 2u != owner) stale.emplace_back(span.begin, span.owner);
     }
     for (const auto& key : stale) {
-        spans.erase(key);
+        eraseSpanLocked(key.first, key.second);
         const auto found = targets.find(key.second / 2u);
         if (found == targets.end()) continue;
         auto& other = found->second;
@@ -607,10 +606,10 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     auto& target = targets[color.address];
     carryPendingLocked(target);
     if (target.dcc != 0u) {
-        if (spans.erase({target.dcc, color.address * 2u}) != 0u) erasedSpan = true;
+        if (eraseSpanLocked(target.dcc, color.address * 2u)) erasedSpan = true;
     }
     if (target.cmask != 0u) {
-        if (spans.erase({target.cmask, color.address * 2u + 1u}) != 0u) erasedSpan = true;
+        if (eraseSpanLocked(target.cmask, color.address * 2u + 1u)) erasedSpan = true;
     }
     if (target.bytes != color.bytes || target.dcc != color.dccAddress) setPending(color.address, target, false, target.cmaskPending);
     if (target.bytes != color.bytes || target.cmask != cmask) setPending(color.address, target, target.dccPending, false);
@@ -624,14 +623,8 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     target.alphaOnMsb = color.dccAlphaOnMsb;
     target.clearWords = color.clearWords;
     consumeEarly(target);
-    if (target.dcc != 0u) {
-        spans[{target.dcc, color.address * 2u}] = {target.dcc + target.dccKeys, &target};
-        longestSpan = std::max(longestSpan, target.dccKeys);
-    }
-    if (target.cmask != 0u) {
-        spans[{target.cmask, color.address * 2u + 1u}] = {target.cmask + target.cmaskBytes, &target};
-        longestSpan = std::max(longestSpan, target.cmaskBytes);
-    }
+    if (target.dcc != 0u) putSpanLocked(target.dcc, target.dccKeys, color.address * 2u, target);
+    if (target.cmask != 0u) putSpanLocked(target.cmask, target.cmaskBytes, color.address * 2u + 1u, target);
     if (erasedSpan && (spans.empty() || ++spanFilterStaleCount >= 64u)) {
         rebuildSpanFilterLocked();
     } else {
@@ -694,6 +687,41 @@ void MetadataClears::addSpanToFilterLocked(std::uint64_t begin, std::uint64_t en
     if (end > curHi) spanMax.store(end, std::memory_order_release);
 }
 
+std::vector<MetadataClears::Span>::iterator MetadataClears::spanAtLocked(std::uint64_t begin, std::uint64_t owner) {
+    return std::ranges::partition_point(spans, [&](const Span& span) { return span.begin != begin ? span.begin < begin : span.owner < owner; });
+}
+
+std::span<MetadataClears::Span> MetadataClears::spansNearLocked(std::uint64_t begin, std::uint64_t end) {
+    const auto past = std::ranges::partition_point(spans, [&](const Span& span) { return span.begin < end; });
+    auto first = past;
+    while (first != spans.begin() && std::prev(first)->reach > begin) --first;
+    return {first, past};
+}
+
+void MetadataClears::refreshReachLocked(std::size_t changed) {
+    auto reach = changed != 0u ? spans[changed - 1u].reach : std::uint64_t{0};
+    for (auto index = changed; index < spans.size(); ++index) {
+        reach = std::max(reach, spans[index].end);
+        if (spans[index].reach == reach) return;
+        spans[index].reach = reach;
+    }
+}
+
+bool MetadataClears::eraseSpanLocked(std::uint64_t begin, std::uint64_t owner) {
+    const auto found = spanAtLocked(begin, owner);
+    if (found == spans.end() || found->begin != begin || found->owner != owner) return false;
+    const auto index = static_cast<std::size_t>(found - spans.begin());
+    spans.erase(found);
+    refreshReachLocked(index);
+    return true;
+}
+
+void MetadataClears::putSpanLocked(std::uint64_t begin, std::uint64_t bytes, std::uint64_t owner, Target& target) {
+    static_cast<void>(eraseSpanLocked(begin, owner));
+    const auto added = spans.insert(spanAtLocked(begin, owner), Span{begin, begin + bytes, 0u, owner, &target});
+    refreshReachLocked(static_cast<std::size_t>(added - spans.begin()));
+}
+
 void MetadataClears::noteSpanErasedLocked() {
     if (spans.empty()) {
         for (auto& word : spanBloom) word.store(0u, std::memory_order_release);
@@ -712,11 +740,11 @@ void MetadataClears::rebuildSpanFilterLocked() {
     std::uint64_t hi = 0u;
     std::array<std::uint64_t, SpanBloomWords> bloom{};
     std::array<std::uint64_t, SpanBloomWords> regBloom{};
-    for (const auto& [key, entry] : spans) {
-        const auto spanEnd = entry.end;
-        lo = std::min(lo, key.first);
+    for (const auto& span : spans) {
+        const auto spanEnd = span.end;
+        lo = std::min(lo, span.begin);
         hi = std::max(hi, spanEnd);
-        const auto firstPage = key.first >> 16u;
+        const auto firstPage = span.begin >> 16u;
         const auto lastPage = (spanEnd - 1u) >> 16u;
         if (lastPage - firstPage >= 4096u) {
             bloom.fill(~std::uint64_t{0});
@@ -728,7 +756,7 @@ void MetadataClears::rebuildSpanFilterLocked() {
                 bloom[bit2 >> 6u] |= std::uint64_t{1} << (bit2 & 63u);
             }
         }
-        const auto firstRegion = key.first >> 21u;
+        const auto firstRegion = span.begin >> 21u;
         const auto lastRegion = (spanEnd - 1u) >> 21u;
         if (lastRegion - firstRegion >= 4096u) {
             regBloom.fill(~std::uint64_t{0});
@@ -849,14 +877,13 @@ void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) 
     if (!scans) {
         bool matched = false;
         const auto end = address <= std::numeric_limits<std::uint64_t>::max() - size ? address + size : std::numeric_limits<std::uint64_t>::max();
-        const auto from = address > longestSpan ? address - longestSpan : 0u;
-        for (auto span = spans.lower_bound({from, 0u}); span != spans.end() && span->first.first < end; ++span) {
-            if (span->second.end <= address || span->second.target == nullptr) continue;
+        for (const auto& span : spansNearLocked(address, end)) {
+            if (span.end <= address || span.target == nullptr) continue;
             matched = true;
-            const auto owner = span->first.second / 2u;
-            auto& target = *span->second.target;
+            const auto owner = span.owner / 2u;
+            auto& target = *span.target;
             addPendingWrite(target, address, end);
-            if ((span->first.second & 1u) != 0u) {
+            if ((span.owner & 1u) != 0u) {
                 if (target.cmaskPending) continue;
                 counts.pendingCmask++;
                 setPending(owner, target, target.dccPending, true);

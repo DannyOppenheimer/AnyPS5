@@ -4,6 +4,9 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <random>
+#include <utility>
+#include <vector>
 
 using namespace AgcDriver;
 
@@ -100,6 +103,47 @@ void testUnclearedMemoryIsNotPending() {
     Expect(clears.Pending(0x4270520000u, TargetBytes), "a clear stays with its own target while that target holds the memory");
 }
 
+void testWritesFindExactlyTheRangesTheyTouch() {
+    constexpr std::uint64_t Slots = 96u;
+    constexpr std::uint64_t SlotBytes = 0x10000u;
+    constexpr std::uint64_t MetadataBase = 0x4300000000u;
+    std::mt19937 random(11u);
+    bool exact = true;
+    for (int round = 0; round < 40; ++round) {
+        Unified::Images::MetadataClears clears(fakeContext());
+        struct Slot {
+            std::uint64_t target = 0;
+            std::uint64_t metadata = 0;
+            bool live = false;
+            bool pending = false;
+            bool written = false;
+        };
+        std::vector<Slot> slots(Slots);
+        for (std::uint64_t index = 0; index < Slots; ++index) slots[index] = {0x4400000000u + index * 0x1000000u, MetadataBase + index * SlotBytes + (random() % 4u) * 0x1000u, false, false, false};
+        for (int step = 0; step < 60; ++step) {
+            auto& slot = slots[random() % Slots];
+            if (!slot.live && !slot.written) {
+                clears.NoteTarget(cmaskTarget(slot.target, slot.metadata));
+                slot.live = true;
+            } else if (slot.live && !slot.pending && random() % 3u == 0u) {
+                clears.Forget(slot.target);
+                slot.live = false;
+            }
+            if (step % 6 != 5) continue;
+            const auto begin = MetadataBase + (random() % (Slots * 16u)) * 0x1000u;
+            const auto end = begin + (1u + random() % 40u) * 0x1000u;
+            clears.NoteWrite(begin, end - begin);
+            for (auto& touched : slots) {
+                if (touched.metadata >= end || touched.metadata + CmaskBytes <= begin) continue;
+                touched.written = true;
+                touched.pending = touched.pending || touched.live;
+            }
+            for (const auto& each : slots) exact = exact && clears.Pending(each.target, TargetBytes) == each.pending;
+        }
+    }
+    Expect(exact, "a write leaves a clear pending on every target whose metadata it touches and on no other");
+}
+
 void testAClearSkipsRawComputeResults() {
     using Unified::Images::ClearIsStale;
     using Unified::Images::MetadataAccess;
@@ -134,6 +178,7 @@ int main() {
     testClearsUnderOneAbandonedDccSpan();
     testClearSurvivesANewLayoutOfTheSameTarget();
     testUnclearedMemoryIsNotPending();
+    testWritesFindExactlyTheRangesTheyTouch();
     if (failures != 0) return 1;
     std::puts("agc_unified_metadata_clears_tests passed");
     return 0;

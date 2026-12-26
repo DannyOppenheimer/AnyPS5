@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <memory>
@@ -64,6 +65,28 @@ struct ResolvedStage {
     std::vector<KnownBufferMemo> knownBuffers;
 };
 
+class KeptAnswer {
+public:
+    KeptAnswer() = default;
+    KeptAnswer(const KeptAnswer&) noexcept {}
+    KeptAnswer& operator=(const KeptAnswer&) noexcept {
+        held.store(0u, std::memory_order_relaxed);
+        return *this;
+    }
+
+    template <typename Ask>
+    [[nodiscard]] bool Get(Ask&& ask) const {
+        const auto known = held.load(std::memory_order_relaxed);
+        if (known != 0u) return known == 2u;
+        const bool answer = ask();
+        held.store(answer ? 2u : 1u, std::memory_order_relaxed);
+        return answer;
+    }
+
+private:
+    mutable std::atomic<std::uint8_t> held{0u};
+};
+
 struct DrawOffsets {
     std::uint32_t firstUserSgpr = 0;
     std::uint32_t userDataBase = 0;
@@ -88,6 +111,7 @@ struct ResolvedDraw {
     std::shared_ptr<const void> lanePlan;
     DrawOffsets offsets;
     RecordAhead::PipelineSlot aheadPipeline;
+    KeptAnswer nonTargetWrite;
 };
 
 [[nodiscard]] DrawOffsets OffsetsOf(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> userData, std::uint32_t firstUserSgpr, std::uint32_t userDataBase, std::uint32_t hiddenUserWords);

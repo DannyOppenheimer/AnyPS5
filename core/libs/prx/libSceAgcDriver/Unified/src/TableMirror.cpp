@@ -154,6 +154,8 @@ void ElementIndex::Update(std::span<const Heap::Span> elementMemory, std::span<c
 }
 
 void ElementIndex::Build(std::span<const Heap::Span> elementMemory) {
+    const auto made = std::make_shared<Built>();
+    auto& [spans, spanStarts, spanElements, regions, regionStarts, regionSpans, addrBuckets, addrNext, addrMask] = *made;
     memory.assign(elementMemory.begin(), elementMemory.end());
     moved.clear();
     movedAddresses.clear();
@@ -250,6 +252,7 @@ void ElementIndex::Build(std::span<const Heap::Span> elementMemory) {
         regionSpans.push_back(span);
     }
     regionStarts.push_back(static_cast<std::uint32_t>(regionSpans.size()));
+    built = made;
 }
 
 void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements) const {
@@ -258,9 +261,11 @@ void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t shared
 }
 
 void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements, std::vector<std::uint32_t>& candidates) const {
+    if (built == nullptr) return;
     const bool sharedMoved = sharedStamp != shared.Serial();
     const bool imagesMoved = imagesStamp != images.Serial();
     if (!sharedMoved && !imagesMoved) return;
+    const auto& [spans, spanStarts, spanElements, regions, regionStarts, regionSpans, addrBuckets, addrNext, addrMask] = *built;
     std::array<std::pair<std::uint64_t, std::uint64_t>, 256> recentRanges;
     std::size_t recentCount = 0;
     bool recentOk = true;
@@ -325,7 +330,10 @@ void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t shared
 }
 
 void ElementIndex::AtAddress(std::uint64_t address, std::vector<std::uint32_t>& elements) const {
-    if (address == 0u) return;
+    if (address == 0u || built == nullptr) return;
+    const auto& addrBuckets = built->addrBuckets;
+    const auto& addrNext = built->addrNext;
+    const auto addrMask = built->addrMask;
     if (!movedAddresses.empty()) {
         auto it = std::lower_bound(movedAddresses.begin(), movedAddresses.end(), address, [](const auto& entry, std::uint64_t addr) { return entry.first < addr; });
         for (; it != movedAddresses.end() && it->first == address; ++it) {

@@ -96,6 +96,9 @@ private:
     [[nodiscard]] bool mayOverlapSpans(std::uint64_t address, std::uint64_t size) const noexcept;
     void rebuildSpanFilterLocked();
     void noteSpanErasedLocked();
+    bool eraseSpanLocked(std::uint64_t begin, std::uint64_t owner);
+    void putSpanLocked(std::uint64_t begin, std::uint64_t bytes, std::uint64_t owner, Target& target);
+    void refreshReachLocked(std::size_t changed);
     void addSpanToFilterLocked(std::uint64_t begin, std::uint64_t end);
     void setPending(std::uint64_t address, Target& target, bool dcc, bool cmask);
     void forgetLocked(std::uint64_t address);
@@ -123,13 +126,17 @@ private:
     const Graphics::Context context;
     std::unique_ptr<Graphics::TextureDetiler> detiler;
     mutable SrwMutex mutex;
-    struct SpanEntry {
+    std::map<std::uint64_t, Target> targets;
+    struct Span {
+        std::uint64_t begin = 0;
         std::uint64_t end = 0;
+        std::uint64_t reach = 0;
+        std::uint64_t owner = 0;
         Target* target = nullptr;
     };
-    std::map<std::uint64_t, Target> targets;
-    std::map<std::pair<std::uint64_t, std::uint64_t>, SpanEntry> spans;
-    std::uint64_t longestSpan = 0;
+    std::vector<Span> spans;
+    [[nodiscard]] std::vector<Span>::iterator spanAtLocked(std::uint64_t begin, std::uint64_t owner);
+    [[nodiscard]] std::span<Span> spansNearLocked(std::uint64_t begin, std::uint64_t end);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyWrites;
     std::size_t earlyNext = 0;
     std::uint64_t earlyWriteSerial = 0;

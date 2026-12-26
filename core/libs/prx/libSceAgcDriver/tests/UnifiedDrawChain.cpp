@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PassHazards.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -221,6 +222,25 @@ void testHazardsHoldWrites() {
     Expect(hazards.HoldsWrites(), "an unknown write is held");
 }
 
+void testSortedReads() {
+    std::mt19937 random(7u);
+    bool same = true;
+    for (int round = 0; round < 4000; ++round) {
+        const std::size_t kept = random() % 40u;
+        const std::size_t added = random() % 24u;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
+        for (std::size_t index = 0; index < kept; ++index) reads.emplace_back(Base + (random() % 64u) * Page, 1u + random() % 3u);
+        if (round % 3 != 0) std::sort(reads.begin(), reads.end());
+        for (std::size_t index = 0; index < added; ++index) reads.emplace_back(Base + (random() % 64u) * Page, 1u + random() % 3u);
+        auto expected = reads;
+        std::sort(expected.begin(), expected.end());
+        expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+        DrawChain::SortReads(reads, round % 5 == 0 ? kept + 8u : kept);
+        same = same && reads == expected;
+    }
+    Expect(same, "reads added to a sorted list come out as a full sort leaves them");
+}
+
 void testModeAndLine() {
     using DrawChain::Mode;
     Expect(DrawChain::ModeOf(nullptr) == Mode::On && DrawChain::ModeOf("") == Mode::On && DrawChain::ModeOf("1") == Mode::On, "the chain is on by default");
@@ -247,6 +267,7 @@ int main() {
     testUnchecked();
     testRangesAgainstPages();
     testHazardsHoldWrites();
+    testSortedReads();
     testModeAndLine();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

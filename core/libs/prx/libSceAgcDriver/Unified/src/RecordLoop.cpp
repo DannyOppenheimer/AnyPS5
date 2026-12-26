@@ -910,7 +910,7 @@ public:
         if (queue == 0u && RecordTape::CensusActive()) std::fprintf(stderr, "%s\n", RecordTape::CensusLine().c_str());
     }
 
-    void Step(Item item) {
+    void Step(Item&& item) {
         if (renderingStopped) return;
         requireResidency(item.operation.submission);
         const MemoryCore::RecordingSubmission recordingSubmission(item.operation.submission);

@@ -166,6 +166,24 @@ Miss SameShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw&
     return samePassState(*opener.state, *next.state) ? Miss::None : Miss::State;
 }
 
+void SortReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::size_t sorted) {
+    constexpr std::size_t InsertLimit = 16;
+    if (reads.size() < 2u) return;
+    const auto begin = reads.begin();
+    sorted = std::max<std::size_t>(std::min(sorted, reads.size()), 1u);
+    if (reads.size() - sorted > InsertLimit || !std::is_sorted(begin, begin + static_cast<std::ptrdiff_t>(sorted))) {
+        std::sort(begin, reads.end());
+    } else {
+        for (auto at = begin + static_cast<std::ptrdiff_t>(sorted); at != reads.end(); ++at) {
+            const auto read = *at;
+            const auto place = std::upper_bound(begin, at, read);
+            std::move_backward(place, at, at + 1);
+            *place = read;
+        }
+    }
+    reads.erase(std::unique(begin, reads.end()), reads.end());
+}
+
 void CheckedRanges::Clear() {
     ++stamp;
     largeCount = 0;

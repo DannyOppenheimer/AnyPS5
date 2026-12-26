@@ -592,7 +592,7 @@ struct LineageMap {
 };
 
 struct TableImages {
-    static constexpr std::size_t OwnerBlockSize = 64u;
+    static constexpr std::size_t OwnerBlockSize = 32u;
     std::uint64_t lineage = 0;
     std::uint64_t holder = 0;
     bool taken = false;
@@ -3358,8 +3358,7 @@ public:
         const bool readsPageTable = std::ranges::any_of(work.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
         collectLargeReads(readsPageTable ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(work.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, work.stages, scratch.reads);
         if (scratch.reads.empty()) return 0;
-        std::sort(scratch.reads.begin(), scratch.reads.end());
-        scratch.reads.erase(std::unique(scratch.reads.begin(), scratch.reads.end()), scratch.reads.end());
+        DrawChain::SortReads(scratch.reads, readsPageTable ? work.decodeReads.size() : 0u);
         const MemoryCore::RecordingSubmission recording(submission);
         auto& core = MemoryCore::Get();
         const auto floor = core.BusyCheckFloor();
@@ -3419,6 +3418,10 @@ public:
     }
 
     bool DrawHasNonTargetWrite(const Resolve::ResolvedDraw& draw) {
+        return draw.nonTargetWrite.Get([&] { return findNonTargetWrite(draw); });
+    }
+
+    bool findNonTargetWrite(const Resolve::ResolvedDraw& draw) {
         if (!draw.complete || layoutUsesGds(draw.layout)) return true;
         for (std::size_t index = 0; index < draw.uses.size(); ++index) {
             if (draw.uses[index].write && draw.uses[index].size != 0u && !(index >= draw.targetBegin && index < draw.targetEnd)) return true;
@@ -12831,7 +12834,10 @@ private:
     std::uint32_t askChain(std::uint64_t address, std::uint64_t bytes, DrawChain::Level level, bool input = false, bool decode = false) {
         using DrawChain::Level;
         const auto index = static_cast<std::uint32_t>(chainAsks.size());
-        auto& ask = chainAsks.emplace_back(ChainAsk{address, bytes, level, false, {}});
+        auto& ask = chainAsks.emplace_back();
+        ask.address = address;
+        ask.bytes = bytes;
+        ask.level = level;
         ask.held = level == Level::Served ? chainRanges.Find(address, bytes, ask.at) : chainRanges.Holds(address, bytes, level);
         if (ask.held) return index;
         auto [first, size] = chainRanges.Unchecked(address, bytes, level);
@@ -12849,7 +12855,13 @@ private:
             wanted.decode |= decode;
             return index;
         }
-        chainWanted.push_back({first, size, level, input, input && bytes <= writtenCopyLimit(), decode, {}});
+        auto& wanted = chainWanted.emplace_back();
+        wanted.first = first;
+        wanted.bytes = size;
+        wanted.level = level;
+        wanted.input = input;
+        wanted.small = input && bytes <= writtenCopyLimit();
+        wanted.decode = decode;
         return index;
     }
 
@@ -17083,10 +17095,7 @@ private:
             costs->accountingNs += elapsed(start);
             collectStart = TickClock::now();
         }
-        if (largeKnownReadsScratch.size() > 1u) {
-            std::sort(largeKnownReadsScratch.begin(), largeKnownReadsScratch.end());
-            largeKnownReadsScratch.erase(std::unique(largeKnownReadsScratch.begin(), largeKnownReadsScratch.end()), largeKnownReadsScratch.end());
-        }
+        DrawChain::SortReads(largeKnownReadsScratch, decodeReads.size());
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
         static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
         auto& core = MemoryCore::Get();

@@ -328,6 +328,40 @@ void testElementIndexAtAddressAndChanged() {
     Expect(found.size() == 1u && found[0] == 1u, "6-arg Changed reports only the touched element");
 }
 
+void testElementIndexCopiesStayApart() {
+    Events::ChangeLog shared;
+    Events::ChangeLog images;
+    Tables::ElementIndex index;
+    std::vector<std::uint32_t> found;
+    index.AtAddress(0x100000000ull, found);
+    Expect(found.empty(), "an index that was never built finds nothing");
+    std::vector<Heap::Span> memory;
+    for (std::uint64_t element = 0; element < 32u; ++element) memory.push_back({0x100000000ull + element * 0x10000u, 0x1000u});
+    index.Build(memory);
+    auto moved = index;
+    const auto kept = index;
+    memory[5] = {0x180000000ull, 0x2000u};
+    const std::vector<std::size_t> positions{5u};
+    moved.Update(memory, positions);
+    moved.AtAddress(0x100050000ull, found);
+    Expect(found.empty(), "a copy follows its own moved element");
+    kept.AtAddress(0x100050000ull, found);
+    Expect(found == std::vector<std::uint32_t>{5u}, "moving an element of a copy leaves the original in place");
+    index.Build(std::vector<Heap::Span>{{0x300000000ull, 0x1000u}});
+    found.clear();
+    kept.AtAddress(0x100070000ull, found);
+    Expect(found == std::vector<std::uint32_t>{7u}, "building one index again leaves its copies in place");
+    const auto sharedStamp = shared.Serial();
+    static_cast<void>(shared.Note(0x100050000ull, 0x10u));
+    std::vector<std::uint32_t> candidates;
+    found.clear();
+    kept.Changed(shared, sharedStamp, images, images.Serial(), found, candidates);
+    Expect(found == std::vector<std::uint32_t>{5u}, "the original still reports a write to the element the copy moved");
+    found.clear();
+    moved.Changed(shared, sharedStamp, images, images.Serial(), found, candidates);
+    Expect(found.empty(), "the copy ignores a write to the place its element left");
+}
+
 void testElementIndexUpdateFollowsMovedElements() {
     Events::ChangeLog shared;
     Events::ChangeLog images;
@@ -764,6 +798,7 @@ int main() {
     testMapDeltaMatchesAFullCompare();
     testElementIndexRecentRangesFastpath();
     testElementIndexAtAddressAndChanged();
+    testElementIndexCopiesStayApart();
     testElementIndexUpdateFollowsMovedElements();
     testReleasedTablesAreDropped();
     testBoundedSpansMergeSmallestGaps();

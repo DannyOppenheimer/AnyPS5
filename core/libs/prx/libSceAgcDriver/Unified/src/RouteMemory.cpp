@@ -408,11 +408,28 @@ struct OwnedServe {
 SrwMutex ownedServesMutex;
 std::uint64_t ownedServesGen = 0;
 std::uint64_t ownedOverflowGen = 0;
+std::uint64_t ownedServesLayout = 1;
 std::vector<std::pair<std::uint64_t, std::uint64_t>> ownedChangesScratch;
 
 std::map<std::uint64_t, OwnedServe>& ownedServes() {
     static auto& value = *new std::map<std::uint64_t, OwnedServe>();
     return value;
+}
+
+struct OwnedHint {
+    std::uint64_t first = 0;
+    std::uint64_t layout = 0;
+    std::map<std::uint64_t, OwnedServe>::iterator at;
+};
+
+std::map<std::uint64_t, OwnedServe>::iterator ownedServeBefore(std::map<std::uint64_t, OwnedServe>& served, std::uint64_t first) {
+    static auto& hints = *new std::array<OwnedHint, 1024>();
+    auto& hint = hints[static_cast<std::size_t>((first * 0x9e3779b97f4a7c15ull) >> 54u)];
+    if (hint.layout == ownedServesLayout && hint.first == first) return hint.at;
+    auto found = served.upper_bound(first);
+    if (found == served.begin()) return served.end();
+    hint = {first, ownedServesLayout, --found};
+    return found;
 }
 
 void syncOwnedServesLocked(std::map<std::uint64_t, OwnedServe>& served, std::uint64_t generation) {
@@ -421,6 +438,7 @@ void syncOwnedServesLocked(std::map<std::uint64_t, OwnedServe>& served, std::uin
         ownedServesGen = generation;
         return;
     }
+    ++ownedServesLayout;
     ownedChangesScratch.clear();
     std::uint64_t current = generation;
     if (GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(ownedServesGen, ownedChangesScratch, current)) {
@@ -444,6 +462,7 @@ void syncOwnedServesLocked(std::map<std::uint64_t, OwnedServe>& served, std::uin
 }
 
 void insertOwnedServeLocked(std::map<std::uint64_t, OwnedServe>& served, std::uint64_t from, OwnedServe entry) {
+    ++ownedServesLayout;
     auto to = entry.to;
     auto it = served.lower_bound(from);
     if (it != served.begin()) {
@@ -522,8 +541,7 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     std::lock_guard lock(servedMutex);
     syncOwnedServesLocked(served, generation);
-    if (auto found = served.upper_bound(first); found != served.begin()) {
-        --found;
+    if (const auto found = ownedServeBefore(served, first); found != served.end()) {
         auto& kept = found->second;
         if (first < kept.to && kept.removals == removals) {
             bool covers = last <= kept.to;
@@ -573,6 +591,7 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     totals.ownedWalks.fetch_add(1, std::memory_order_relaxed);
     totals.ownedWalkNanoseconds.fetch_add(nanosecondsSince(start), std::memory_order_relaxed);
     if (!base) {
+        ++ownedServesLayout;
         served.erase(from);
         return false;
     }

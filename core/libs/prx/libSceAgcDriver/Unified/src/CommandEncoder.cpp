@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
@@ -109,22 +110,27 @@ struct In {
 };
 
 struct Stats {
-    std::atomic<std::uint64_t> deferred{0};
-    std::atomic<std::uint64_t> ownerDirect{0};
+    alignas(64) std::atomic<std::uint64_t> deferred{0};
+    std::atomic<std::uint64_t> bytes{0};
+    std::atomic<std::uint64_t> destroys{0};
+    alignas(64) std::atomic<std::uint64_t> ownerDirect{0};
     std::atomic<std::uint64_t> otherThread{0};
     std::atomic<std::uint64_t> drains{0};
     std::atomic<std::uint64_t> drainWaits{0};
     std::atomic<std::uint64_t> drainNanoseconds{0};
-    std::atomic<std::uint64_t> replayNanoseconds{0};
-    std::atomic<std::uint64_t> bytes{0};
     std::atomic<std::uint64_t> foreignBegins{0};
-    std::atomic<std::uint64_t> destroys{0};
     std::atomic<std::uint64_t> submitsDeferred{0};
+    alignas(64) std::atomic<std::uint64_t> replayNanoseconds{0};
 };
 
+constinit Stats counted;
+
 Stats& stats() {
-    static auto* value = new Stats();
-    return *value;
+    return counted;
+}
+
+void countOwn(std::atomic<std::uint64_t>& value, std::uint64_t amount) {
+    value.store(value.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
 }
 
 struct Ring {
@@ -151,10 +157,7 @@ std::mutex& poolMutex() {
     return *value;
 }
 
-std::atomic<std::thread::id>& owner() {
-    static auto* value = new std::atomic<std::thread::id>();
-    return *value;
-}
+alignas(64) constinit std::atomic<std::uint32_t> ownerThread{0};
 
 PFN_vkGetDeviceProcAddr innerProc = nullptr;
 VkDevice encoderDevice = VK_NULL_HANDLE;
@@ -163,7 +166,7 @@ VkCommandPool privatePool = VK_NULL_HANDLE;
 std::unordered_set<VkCommandBuffer>* privateBuffers = nullptr;
 
 bool onOwner() {
-    return std::this_thread::get_id() == owner().load(std::memory_order_relaxed);
+    return CurrentThreadIdFast() == ownerThread.load(std::memory_order_relaxed);
 }
 
 #define APS5_ENCODER_COMMANDS(VALUE, CUSTOM, LOCKED, UNLOCKED, DESTROY) \
@@ -384,8 +387,8 @@ std::byte* reserve(std::size_t payload, std::uint32_t kind) {
 void commit() {
     auto& queue = ring();
     queue.pendingHead += queue.reserved;
-    stats().deferred.fetch_add(1, std::memory_order_relaxed);
-    stats().bytes.fetch_add(queue.reserved, std::memory_order_relaxed);
+    countOwn(stats().deferred, 1u);
+    countOwn(stats().bytes, queue.reserved);
     if (syncMode()) {
         std::lock_guard lock(poolMutex());
         queue.head.store(queue.pendingHead, std::memory_order_seq_cst);
@@ -1201,7 +1204,7 @@ struct DestroyCall<void (VKAPI_PTR*)(A...)> {
             real<Pfn>(Kind)(args...);
             return;
         }
-        stats().destroys.fetch_add(1, std::memory_order_relaxed);
+        countOwn(stats().destroys, 1u);
         Out out{reserve((align16(sizeof(A)) + ... + 0u), Kind)};
         (out.value(args), ...);
         commit();
@@ -1342,7 +1345,7 @@ PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, 
 
 void AttachThisThread() {
     if (!enabledMode()) return;
-    owner().store(std::this_thread::get_id(), std::memory_order_relaxed);
+    ownerThread.store(CurrentThreadIdFast(), std::memory_order_relaxed);
     startEncoder();
 }
 
