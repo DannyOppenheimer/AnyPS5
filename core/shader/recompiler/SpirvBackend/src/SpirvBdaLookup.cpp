@@ -132,9 +132,9 @@ std::uint32_t DefineBdaStorePagePointer(SpirvEmitterState& state) {
         });
     });
     const auto page = binary(spv::OpIAdd, u64, pool, binary(spv::OpShiftLeftLogical, u64, StorePageWordOf(state, slots, slot, 1u + BdaAbi::StoreMaskWords, BdaAbi::StorePageWords), BdaConstant(state, 2u)));
-    const auto redirected = Select(state, u64, binary(spv::OpLogicalAnd, boolean, hit, flagged(BdaAbi::Spill)), binary(spv::OpIAdd, u64, page, Unary(state, spv::OpUConvert, u64, offset)), result);
+    const auto redirected = SelectAddress(state, binary(spv::OpLogicalAnd, boolean, hit, flagged(BdaAbi::Spill)), binary(spv::OpIAdd, u64, page, Unary(state, spv::OpUConvert, u64, offset)), result);
     const auto failed = Select(state, boolean, writes, Unary(state, spv::OpLogicalNot, boolean, hit), Unary(state, spv::OpLogicalNot, boolean, fits));
-    state.module.AddFunction(spv::OpReturnValue, Select(state, u64, failed, BdaConstant(state, 0u), redirected));
+    state.module.AddFunction(spv::OpReturnValue, SelectAddress(state, failed, BdaConstant(state, 0u), redirected));
     state.module.AddFunction(spv::OpFunctionEnd);
     return function;
 }
@@ -172,13 +172,12 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         const auto valid = binary(spv::OpLogicalAnd, boolean, binary(spv::OpLogicalAnd, boolean, validBase, validBytes), binary(spv::OpLogicalAnd, boolean, noWrap, inLimit));
         std::uint32_t result = 0u;
         if (rangeResult) {
-            const auto range = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, BdaConstant(state, 0u), limit, base);
-            const auto selector = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 3u), selector, valid, valid, valid);
-            result = Select(state, rangeType, selector, range, zero);
+            const auto keptLimit = SelectAddress(state, valid, limit, BdaConstant(state, 0u));
+            const auto keptBase = SelectAddress(state, valid, base, BdaConstant(state, 0u));
+            result = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, rangeType, result, BdaConstant(state, 0u), keptLimit, keptBase);
         } else {
-            result = Select(state, u64, valid, binary(spv::OpIAdd, u64, base, address), zero);
+            result = SelectAddress(state, valid, binary(spv::OpIAdd, u64, base, address), zero);
         }
         state.module.AddFunction(spv::OpReturnValue, result);
         state.module.AddFunction(spv::OpFunctionEnd);

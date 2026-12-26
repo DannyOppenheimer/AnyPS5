@@ -848,7 +848,7 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
         state.module.AddFunction(spv::OpVectorExtractDynamic, u32, value, storedValues, component);
         state.module.AddFunction(spv::OpVectorExtractDynamic, u32, width, widths, component);
         auto guest = addresses[0].guest;
-        for (std::uint32_t index = 1u; index < 4u; ++index) guest = Select(state, u64, equal(state, component, constant(index)), addresses[index].guest, guest);
+        for (std::uint32_t index = 1u; index < 4u; ++index) guest = SelectAddress(state, equal(state, component, constant(index)), addresses[index].guest, guest);
         for (const auto storeBits : {8u, 16u, 32u}) {
             EmitIfCondition(state, equal(state, width, constant(storeBits)), [&] { writeBuffer(context, instruction, resource.base, guest, value, storeBits, known); });
         }
@@ -948,7 +948,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
     const auto componentWanted = state.module.AllocateId();
     state.module.AddFunction(spv::OpVectorExtractDynamic, u32, componentWanted, wantedVector, component);
     auto guest = addresses[0].guest;
-    for (std::uint32_t index = 1u; index < 4u; ++index) guest = Select(state, addressType, equal(state, component, constant(index)), addresses[index].guest, guest);
+    for (std::uint32_t index = 1u; index < 4u; ++index) guest = memory.gpuDescriptor ? SelectAddress(state, equal(state, component, constant(index)), addresses[index].guest, guest) : Select(state, addressType, equal(state, component, constant(index)), addresses[index].guest, guest);
     const auto value = EmitValueOrZeroIfCondition(state, nonzero(state, componentWanted), [&] {
         const auto width = Select(state, u32, packed, constant(32u), componentBits);
         const auto dword = equal(state, width, constant(32u));

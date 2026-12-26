@@ -18,6 +18,17 @@
 
 namespace ShaderRecompiler {
 
+std::uint32_t SelectAddress(SpirvEmitterState& state, std::uint32_t condition, std::uint32_t whenTrue, std::uint32_t whenFalse) {
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto shift = BdaConstant(state, 32u);
+    const auto low = [&](std::uint32_t value) { return value == BdaConstant(state, 0u) ? ConstantU32(state, 0u) : Unary(state, spv::OpUConvert, u32, value); };
+    const auto high = [&](std::uint32_t value) { return value == BdaConstant(state, 0u) ? ConstantU32(state, 0u) : Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, value, shift)); };
+    const auto lowWord = Select(state, u32, condition, low(whenTrue), low(whenFalse));
+    const auto highWord = Select(state, u32, condition, high(whenTrue), high(whenFalse));
+    return Binary(state, spv::OpBitwiseOr, u64, Unary(state, spv::OpUConvert, u64, lowWord), Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, highWord), shift));
+}
+
 std::uint32_t BdaReadAddress(SpirvEmitterState& state, std::uint32_t address, std::uint32_t readable) {
     if (state.bindlessHeaderVariable == 0u) return address;
     const auto word = [&](std::uint32_t index) {
@@ -28,7 +39,7 @@ std::uint32_t BdaReadAddress(SpirvEmitterState& state, std::uint32_t address, st
     const auto low = word(DeviceImageTableAbi::HeaderTableLow);
     const auto high = word(DeviceImageTableAbi::HeaderTableHigh);
     const auto fallback = Binary(state, spv::OpBitwiseOr, TypeScalarU64(state), low, Binary(state, spv::OpShiftLeftLogical, TypeScalarU64(state), high, BdaConstant(state, 32u)));
-    return Select(state, TypeScalarU64(state), readable, address, fallback);
+    return SelectAddress(state, readable, address, fallback);
 }
 
 namespace {
@@ -150,10 +161,8 @@ std::uint32_t AddBdaSignedOffset(SpirvEmitterState& state, std::uint32_t address
     const auto u64 = TypeScalarU64(state);
     const auto boolean = TypeBool(state);
     const auto negative = Binary(state, spv::OpSLessThan, boolean, offset, ConstantU32(state, 0u));
-    const auto magnitude = Unary(state, spv::OpUConvert, u64, Select(state, u32, negative, Binary(state, spv::OpISub, u32, ConstantU32(state, 0u), offset), offset));
-    const auto sum = Binary(state, spv::OpIAdd, u64, address, magnitude);
-    const auto result = Select(state, u64, negative, Binary(state, spv::OpISub, u64, address, magnitude), sum);
-    const auto overflow = Select(state, boolean, negative, Binary(state, spv::OpUGreaterThan, boolean, magnitude, address), Binary(state, spv::OpULessThan, boolean, sum, address));
+    const auto result = Binary(state, spv::OpIAdd, u64, address, Unary(state, spv::OpSConvert, u64, offset));
+    const auto overflow = Select(state, boolean, negative, Binary(state, spv::OpUGreaterThan, boolean, result, address), Binary(state, spv::OpULessThan, boolean, result, address));
     EmitIfCondition(state, overflow, [&] { RecordBdaFault(state, address, ConstantU32(state, 0u), instruction, BdaAbi::FaultReason::Overflow); });
     StopBdaInvocationIf(state, overflow);
     return result;
@@ -1255,7 +1264,7 @@ void EmitBdaDwordWrites(SpirvValueEmitContext& ctx, const IrValue& inst, std::ui
     auto dwordValue = values[0];
     for (std::uint32_t dword = 1; dword < dwords; ++dword) {
         const auto chosen = Binary(state, spv::OpIEqual, boolean, index, ConstantU32(state, dword));
-        dwordAddress = Select(state, u64, chosen, addresses[dword], dwordAddress);
+        dwordAddress = SelectAddress(state, chosen, addresses[dword], dwordAddress);
         dwordValue = Select(state, u32, chosen, values[dword], dwordValue);
     }
     EmitBdaStore(ctx, inst, dwordAddress, dwordValue, 32u);
