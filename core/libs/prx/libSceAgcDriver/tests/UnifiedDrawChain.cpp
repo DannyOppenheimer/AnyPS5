@@ -1,0 +1,257 @@
+#include "prx/libSceAgcDriver/Graphics/include/PassHazards.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <random>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace AgcDriver;
+using namespace AgcDriver::Unified;
+using DrawChain::CheckedRanges;
+using DrawChain::Level;
+using DrawChain::Miss;
+using DrawChain::Served;
+
+namespace {
+
+int failures = 0;
+
+void Expect(bool condition, const char* what) {
+    if (condition) return;
+    std::fprintf(stderr, "FAIL: %s\n", what);
+    ++failures;
+}
+
+constexpr std::uint64_t Page = CheckedRanges::Page;
+constexpr std::uint64_t Base = 0x4000000000ull;
+
+struct DrawParts {
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> vertex = std::make_shared<ShaderRecompiler::RecompileResult>();
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> pixel = std::make_shared<ShaderRecompiler::RecompileResult>();
+    std::shared_ptr<void> pipeline = std::make_shared<int>(1);
+};
+
+Graphics::State makeState() {
+    Graphics::State state;
+    state.colors.push_back({Base, {1920, 1080}, VK_FORMAT_R8G8B8A8_UNORM, 1920u * 1080u * 4u, 0});
+    state.renderExtent = {1920, 1080};
+    state.blends.emplace_back();
+    state.blends.back().colorWriteMask = 0xfu;
+    return state;
+}
+
+std::unique_ptr<Resolve::ResolvedDraw> makeDraw(const DrawParts& parts, std::uint64_t submission = 7, const std::shared_ptr<void>& pipeline = {}) {
+    auto draw = std::make_unique<Resolve::ResolvedDraw>();
+    draw->operation.queue = 1;
+    draw->operation.submission = submission;
+    draw->state = std::make_shared<Graphics::State>(makeState());
+    for (const auto& result : {parts.vertex, parts.pixel}) {
+        auto& stage = draw->stages.emplace_back();
+        stage.program.stage = draw->stages.size() == 1u ? ShaderRecompiler::ShaderStage::Vertex : ShaderRecompiler::ShaderStage::Fragment;
+        stage.program.result = result;
+        stage.program.words.pushConstants.resize(16);
+        stage.program.words.bindings.emplace_back(0u, std::vector<std::uint32_t>(4));
+    }
+    Bindings::Binding binding;
+    binding.count = 1;
+    binding.source = Bindings::Source::Words;
+    draw->layout.bindings.push_back(binding);
+    auto found = std::make_unique<RecordAhead::FoundPipeline>();
+    found->device = 1;
+    found->hash = 2;
+    found->pipeline = pipeline != nullptr ? pipeline : parts.pipeline;
+    draw->aheadPipeline.Publish(std::move(found));
+    return draw;
+}
+
+void testSameShape() {
+    const DrawParts parts;
+    const auto opener = makeDraw(parts);
+    const auto expect = [&](Miss miss, const char* what, const auto& change) {
+        const auto next = makeDraw(parts);
+        change(*next);
+        Expect(DrawChain::SameShape(*opener, *next) == miss, what);
+    };
+    expect(Miss::None, "an equal draw continues the chain", [](auto&) {});
+    expect(Miss::None, "other constants and buffers continue the chain", [](auto& draw) {
+        draw.stages[0].program.words.pushConstants[3] = std::byte{9};
+        draw.stages[1].program.words.bindings[0].second[2] = 5u;
+        draw.uses.push_back({});
+        draw.decodeReads.emplace_back(Base, 64u);
+    });
+    expect(Miss::Submission, "another submission ends the chain", [](auto& draw) { draw.operation.submission = 8; });
+    expect(Miss::Submission, "another queue ends the chain", [](auto& draw) { draw.operation.queue = 2; });
+    expect(Miss::Stages, "a missing stage ends the chain", [](auto& draw) { draw.stages.pop_back(); });
+    expect(Miss::Stages, "an incomplete draw ends the chain", [](auto& draw) { draw.complete = false; });
+    expect(Miss::Program, "another program ends the chain", [](auto& draw) { draw.stages[1].program.result = std::make_shared<ShaderRecompiler::RecompileResult>(); });
+    expect(Miss::Program, "another push offset ends the chain", [](auto& draw) { draw.stages[1].program.pushOffset = 32; });
+    expect(Miss::Program, "another vertex input ends the chain", [](auto& draw) { draw.stages[0].program.vertexKey = 3; });
+    expect(Miss::Program, "another known buffer count ends the chain", [](auto& draw) { draw.stages[0].knownBuffers.emplace_back(); });
+    expect(Miss::Images, "another image slot ends the chain", [](auto& draw) { draw.stages[1].slots.push_back(4); });
+    expect(Miss::Images, "another image request ends the chain", [](auto& draw) { draw.stages[1].deferredImages.emplace_back(); });
+    expect(Miss::Layout, "another word size ends the chain", [](auto& draw) { draw.stages[1].program.words.bindings[0].second.resize(8); });
+    expect(Miss::Layout, "another binding ends the chain", [](auto& draw) { draw.layout.bindings[0].binding = 3; });
+    expect(Miss::Targets, "another target ends the chain", [](auto& draw) {
+        auto state = makeState();
+        state.colors[0].address += 0x10000u;
+        draw.state = std::make_shared<Graphics::State>(state);
+    });
+    expect(Miss::State, "another blend state ends the chain", [](auto& draw) {
+        auto state = makeState();
+        state.blends[0].blendEnable = VK_TRUE;
+        draw.state = std::make_shared<Graphics::State>(state);
+    });
+    expect(Miss::State, "another depth write ends the chain", [](auto& draw) {
+        auto state = makeState();
+        state.depthWrite = !state.depthWrite;
+        draw.state = std::make_shared<Graphics::State>(state);
+    });
+    const auto otherPipeline = makeDraw(parts, 7, std::make_shared<int>(2));
+    Expect(DrawChain::SameShape(*opener, *otherPipeline) == Miss::Pipeline, "another pipeline ends the chain");
+    const Resolve::ResolvedDraw copied = *makeDraw(parts);
+    Expect(DrawChain::SameShape(*opener, copied) == Miss::Pipeline, "a draw whose pipeline is not found yet ends the chain");
+}
+
+Served servedAt(std::uint64_t address, std::uint64_t handle = 5) {
+    return {address + 0x100000000ull, handle, address - Base};
+}
+
+void testRangeLevels() {
+    CheckedRanges ranges;
+    Expect(!ranges.Holds(Base, 16, Level::Ordered), "nothing is checked at first");
+    ranges.Add(Base + 100, 16, Level::Ordered);
+    Expect(ranges.Holds(Base, Page, Level::Ordered) && !ranges.Holds(Base, 16, Level::Current), "a lower level does not serve a higher one");
+    ranges.Add(Base, 16, Level::Current);
+    Expect(ranges.Holds(Base, 16, Level::Current) && ranges.Holds(Base, 16, Level::Ordered), "a higher level serves a lower one");
+    ranges.Add(Base, Page, Level::Served, servedAt(Base));
+    ranges.Add(Base, 16, Level::Ordered);
+    Served at;
+    Expect(ranges.Find(Base + 40, 8, at) && at == servedAt(Base + 40), "a lower check keeps the page's place");
+    Expect(!ranges.Holds(Base + Page - 4, 8, Level::Ordered), "a range past the checked page is not checked");
+    ranges.Clear();
+    Expect(!ranges.Holds(Base, 16, Level::Ordered) && !ranges.Find(Base, 16, at), "clearing drops every page");
+}
+
+void testServedPlaces() {
+    CheckedRanges ranges;
+    Served at;
+    ranges.Add(Base, Page, Level::Served, servedAt(Base));
+    ranges.Add(Base + Page, Page, Level::Served, servedAt(Base + Page));
+    Expect(ranges.Find(Base + Page - 8, 16, at) && at == servedAt(Base + Page - 8), "pages of one buffer serve a range across them");
+    ranges.Add(Base + 2 * Page, Page, Level::Served, servedAt(Base + 2 * Page, 6));
+    Expect(!ranges.Find(Base + 2 * Page - 8, 16, at), "pages of two buffers do not");
+    Expect(ranges.Holds(Base + 2 * Page - 8, 16, Level::Served), "they still count as checked");
+    const auto large = Base + 0x1000000;
+    ranges.Add(large + 64, 64 * Page, Level::Served, servedAt(large + 64));
+    Expect(ranges.Find(large + 9 * Page + 12, 20 * Page, at) && at == servedAt(large + 9 * Page + 12), "a large range serves its parts");
+    ranges.Add(large + 65 * Page, 64 * Page, Level::Served, servedAt(large + 65 * Page));
+    Expect(ranges.Find(large + 60 * Page, 20 * Page, at) && at == servedAt(large + 60 * Page), "touching large ranges of one buffer merge");
+    ranges.Add(large + 129 * Page, 64 * Page, Level::Served, servedAt(large + 129 * Page, 6));
+    Expect(!ranges.Find(large + 120 * Page, 20 * Page, at), "touching large ranges of two buffers do not");
+    ranges.Add(large - 64 * Page, 64 * Page, Level::Served, servedAt(large - 64 * Page));
+    Expect(ranges.Find(large - 32 * Page, 64 * Page, at) && at == servedAt(large - 32 * Page), "a large range merges towards the front");
+}
+
+void testUnchecked() {
+    CheckedRanges ranges;
+    const auto large = Base + 0x2000000;
+    ranges.Add(large, 64 * Page, Level::Current);
+    using Range = std::pair<std::uint64_t, std::uint64_t>;
+    Expect(ranges.Unchecked(large + 10, 20, Level::Current) == Range(large + Page, 0) || ranges.Unchecked(large + 10, 20, Level::Current).second == 0u, "a checked range has nothing left");
+    Expect(ranges.Unchecked(large, 80 * Page, Level::Ordered) == Range(large + 64 * Page, 16 * Page), "the checked front is cut off");
+    Expect(ranges.Unchecked(large - 16 * Page, 40 * Page, Level::Current) == Range(large - 16 * Page, 16 * Page), "the checked end is cut off");
+    Expect(ranges.Unchecked(large, 80 * Page, Level::Served) == Range(large, 80 * Page), "a lower level cuts nothing off");
+    Expect(ranges.Unchecked(large - 16 * Page + 5, 96 * Page, Level::Current) == Range(large - 16 * Page, 97 * Page), "a hole in the middle stays in the range");
+}
+
+void testRangesAgainstPages() {
+    std::mt19937 random(20261226);
+    const auto pick = [&](std::uint32_t bound) { return static_cast<std::uint64_t>(random() % bound); };
+    for (int round = 0; round < 200; ++round) {
+        CheckedRanges ranges;
+        std::set<std::uint64_t> checked;
+        for (int step = 0; step < 200; ++step) {
+            const auto address = Base + pick(400 * 4096);
+            const auto bytes = 1 + (pick(3) == 0 ? pick(60 * 4096) : pick(3 * 4096));
+            const auto first = address & ~(Page - 1);
+            const auto last = (address + bytes + Page - 1) & ~(Page - 1);
+            bool all = true;
+            for (auto page = first; page < last; page += Page) all = all && checked.contains(page);
+            Served at;
+            const bool held = ranges.Find(address, bytes, at);
+            if (held && (!all || at != servedAt(address))) {
+                Expect(false, "a found range was checked and has its own place");
+                return;
+            }
+            if (ranges.Holds(address, bytes, Level::Current) && !all) {
+                Expect(false, "a held range was checked");
+                return;
+            }
+            const auto [from, size] = ranges.Unchecked(address, bytes, Level::Served);
+            for (auto page = first; page < last; page += Page) {
+                if ((page < from || page >= from + size) && !checked.contains(page)) {
+                    Expect(false, "every page left out of the unchecked part was checked");
+                    return;
+                }
+            }
+            if (held || size == 0u) continue;
+            ranges.Add(from, size, Level::Served, servedAt(from));
+            for (auto page = from; page < from + size; page += Page) checked.insert(page);
+        }
+    }
+}
+
+void testHazardsHoldWrites() {
+    Graphics::PassHazards hazards;
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> range{{Base, Base + 16}};
+    Expect(!hazards.HoldsWrites(), "an empty pass holds no writes");
+    hazards.Add({range, {}, {}, {}});
+    Expect(!hazards.HoldsWrites(), "reads are no writes");
+    hazards.Add({{}, range, {}, {}});
+    Expect(hazards.HoldsWrites(), "a guest write is held");
+    hazards.Clear();
+    Graphics::PassAccess unknown;
+    unknown.anyWrites = true;
+    hazards.Add(unknown);
+    Expect(hazards.HoldsWrites(), "an unknown write is held");
+}
+
+void testModeAndLine() {
+    using DrawChain::Mode;
+    Expect(DrawChain::ModeOf(nullptr) == Mode::On && DrawChain::ModeOf("") == Mode::On && DrawChain::ModeOf("1") == Mode::On, "the chain is on by default");
+    Expect(DrawChain::ModeOf("0") == Mode::Off && DrawChain::ModeOf("compare") == Mode::Compare, "the switch turns it off or compares");
+    for (std::size_t index = 1; index < static_cast<std::size_t>(Miss::Count); ++index) Expect(DrawChain::MissName(static_cast<Miss>(index)) != "?", "every miss has a name");
+    for (std::size_t index = 1; index < static_cast<std::size_t>(DrawChain::Refusal::Count); ++index) Expect(DrawChain::RefusalName(static_cast<DrawChain::Refusal>(index)) != "?", "every refusal has a name");
+    DrawChain::Counts before;
+    before.chained = 10;
+    auto now = before;
+    now.chained = 14;
+    now.nanoseconds = 8000;
+    now.misses[static_cast<std::size_t>(Miss::Ghosts)] = 3;
+    const auto line = DrawChain::Line(now, before);
+    Expect(line.starts_with("[recode-draw-chain] 4 draws on a chain (2.00 us each)"), "the line counts since the last one");
+    Expect(line.find("write-back pending 3") != std::string::npos && line.find("compared") == std::string::npos, "the line lists misses and leaves out an unused comparison");
+}
+
+}
+
+int main() {
+    testSameShape();
+    testRangeLevels();
+    testServedPlaces();
+    testUnchecked();
+    testRangesAgainstPages();
+    testHazardsHoldWrites();
+    testModeAndLine();
+    if (failures != 0) {
+        std::fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("unified draw chain tests passed\n");
+    return 0;
+}

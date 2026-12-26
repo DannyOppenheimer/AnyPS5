@@ -75,6 +75,7 @@ public:
     void BeginPass() { ++pass; }
     void SealWriteOnly();
     bool HasWriteOnly() const { return !writeOnly.Empty(); }
+    bool HoldsWrites() const { return anyWrites || !writes.Empty() || !writeOnly.Empty(); }
     void Clear();
     bool Empty() const;
 

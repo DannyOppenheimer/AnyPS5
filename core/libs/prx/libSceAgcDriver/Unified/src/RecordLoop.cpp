@@ -1339,6 +1339,7 @@ private:
 
     void handle(const Item& item) {
         trace(item, "take");
+        if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker) Record::BreakDrawChain();
         if (Record::RunNotesPending()) {
             const auto kind = item.operation.kind;
             const bool operation = item.resolved != nullptr && item.guards.empty() && (kind == OpKind::Draw || kind == OpKind::DrawIndirect || kind == OpKind::Dispatch || kind == OpKind::DispatchIndirect);
@@ -1551,7 +1552,33 @@ private:
         ahead.clear();
     }
 
+    struct EncoderBatchGuard {
+        bool active;
+        explicit EncoderBatchGuard(bool enabled) : active(enabled) {
+            if (active) CommandEncoder::BeginBatch();
+        }
+        ~EncoderBatchGuard() {
+            if (active) CommandEncoder::EndBatch();
+        }
+    };
+
+    bool drawChained(VulkanDevice& device, const Item& item) {
+        const auto& context = device.graphicsContextRef();
+        if (!Record::DrawChainOpen() || context.recorder == nullptr || item.offsetRefusal || RecordTape::CensusActive() || (!context.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*item.parameters))) return false;
+        std::lock_guard lock(RecordMutex());
+        {
+            EncoderBatchGuard encoderBatch(!parkable);
+            stage("recording a chained draw");
+            if (!Record::RecordChained(context, item.resolved, *item.parameters)) return false;
+            totals().draws.fetch_add(1, std::memory_order_relaxed);
+            drawnSinceSeal = true;
+        }
+        context.recorder->BoundKeptBytes();
+        return true;
+    }
+
     void draw(VulkanDevice& device, const Item& item) {
+        if (item.colorMetadataPass || item.depthExpandPass) Record::BreakDrawChain();
         if (item.colorMetadataPass) {
             std::lock_guard lock(RecordMutex());
             stage("recording a metadata pass");
@@ -1583,6 +1610,7 @@ private:
             return;
         }
         if (RecordTape::CensusActive()) RecordTape::NoteOperation(*item.resolved, false);
+        if (drawChained(device, item)) return;
         std::string reason;
         stage("draw precheck");
         if (item.offsetRefusal) reason = item.offsetRefusal;
@@ -1609,15 +1637,7 @@ private:
         }
         std::lock_guard lock(RecordMutex());
         {
-            struct EncoderBatchGuard {
-                bool active;
-                explicit EncoderBatchGuard(bool enabled) : active(enabled) {
-                    if (active) CommandEncoder::BeginBatch();
-                }
-                ~EncoderBatchGuard() {
-                    if (active) CommandEncoder::EndBatch();
-                }
-            } encoderBatch(!parkable);
+            EncoderBatchGuard encoderBatch(!parkable);
             stage("recording a draw");
             const auto& drawContext = device.graphicsContextRef();
             const bool passOpen = drawContext.recorder != nullptr && drawContext.recorder->RenderPassOpen();
@@ -1681,7 +1701,7 @@ private:
                     if (!batch.empty() && (batch.size() >= 2u || !passOpen)) Record::PrepatchIndirectArguments(drawContext, batch);
                 }
             }
-            if (Record::RecordResolved(device.graphicsContextRef(), *item.resolved, *item.parameters, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
+            if (Record::RecordResolved(device.graphicsContextRef(), item.resolved, *item.parameters, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
             drawnSinceSeal = true;
         }
         if (auto* recorder = device.graphicsContextRef().recorder; recorder != nullptr) recorder->BoundKeptBytes();
@@ -1764,15 +1784,7 @@ private:
         }
         std::lock_guard lock(RecordMutex());
         {
-            struct EncoderBatchGuard {
-                bool active;
-                explicit EncoderBatchGuard(bool enabled) : active(enabled) {
-                    if (active) CommandEncoder::BeginBatch();
-                }
-                ~EncoderBatchGuard() {
-                    if (active) CommandEncoder::EndBatch();
-                }
-            } encoderBatch(!parkable);
+            EncoderBatchGuard encoderBatch(!parkable);
             stage("recording a dispatch");
             if (Record::RecordDispatch(device.graphicsContextRef(), *item.resolved, item.groups, reason)) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
         }

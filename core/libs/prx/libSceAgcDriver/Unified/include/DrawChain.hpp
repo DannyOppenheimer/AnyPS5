@@ -1,0 +1,158 @@
+#ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_DRAWCHAIN_HPP
+#define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_DRAWCHAIN_HPP
+
+#include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace AgcDriver::Unified::DrawChain {
+
+enum class Mode : std::uint8_t { Off, On, Compare };
+
+[[nodiscard]] Mode ModeOf(const char* value);
+[[nodiscard]] Mode Chosen();
+
+enum class Miss : std::uint8_t {
+    None,
+    NotOpen,
+    Broken,
+    Submission,
+    Stages,
+    Program,
+    Tables,
+    Images,
+    Layout,
+    Pipeline,
+    Targets,
+    State,
+    Pass,
+    Surfaces,
+    Depths,
+    Clears,
+    Residency,
+    Queued,
+    Work,
+    Input,
+    Index,
+    Indirect,
+    Known,
+    KnownCopy,
+    Written,
+    Unmapped,
+    SmallInput,
+    LiveInput,
+    Uploads,
+    Stores,
+    Ghosts,
+    Feedback,
+    Records,
+    RingFull,
+    Failed,
+    Count,
+};
+
+[[nodiscard]] std::string_view MissName(Miss miss);
+
+enum class Refusal : std::uint8_t {
+    None,
+    Pass,
+    Shape,
+    Incomplete,
+    Bindings,
+    Noted,
+    Writes,
+    Unattributed,
+    GpuImages,
+    Forced,
+    Feedback,
+    Pipeline,
+    Memos,
+    Diagnostics,
+    Count,
+};
+
+[[nodiscard]] std::string_view RefusalName(Refusal refusal);
+
+[[nodiscard]] Miss SameShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);
+
+struct Served {
+    std::uint64_t device = 0;
+    std::uint64_t handle = 0;
+    std::uint64_t offset = 0;
+    bool operator==(const Served&) const = default;
+};
+
+enum class Level : std::uint8_t { Ordered, Current, Served };
+
+class CheckedRanges {
+public:
+    static constexpr std::uint64_t Page = 4096;
+    static constexpr std::uint64_t SmallPages = 4;
+    static constexpr std::size_t Slots = 2048;
+    static constexpr std::size_t LargeSpans = 32;
+
+    CheckedRanges() : pages(Slots) {}
+
+    void Clear();
+    [[nodiscard]] bool Holds(std::uint64_t address, std::uint64_t bytes, Level level) const;
+    [[nodiscard]] bool Find(std::uint64_t address, std::uint64_t bytes, Served& out) const;
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> Unchecked(std::uint64_t address, std::uint64_t bytes, Level level) const;
+    void Add(std::uint64_t address, std::uint64_t bytes, Level level, const Served& at = {});
+
+private:
+    struct Slot {
+        std::uint64_t page = 0;
+        std::uint64_t stamp = 0;
+        Served at;
+        Level level = Level::Ordered;
+    };
+    struct Large {
+        std::uint64_t first = 0;
+        std::uint64_t last = 0;
+        Served at;
+        Level level = Level::Ordered;
+    };
+
+    [[nodiscard]] static std::size_t slotOf(std::uint64_t page) { return static_cast<std::size_t>((page * 0x9e3779b97f4a7c15ull) >> 53u); }
+    [[nodiscard]] const Slot* slotFor(std::uint64_t page) const {
+        const auto& slot = pages[slotOf(page)];
+        return slot.stamp == stamp && slot.page == page ? &slot : nullptr;
+    }
+
+    std::vector<Slot> pages;
+    std::array<Large, LargeSpans> large{};
+    std::size_t largeCount = 0;
+    std::size_t largeNext = 0;
+    std::uint64_t stamp = 1;
+};
+
+struct Counts {
+    std::uint64_t chained = 0;
+    std::uint64_t opened = 0;
+    std::uint64_t cleared = 0;
+    std::uint64_t checkedDraws = 0;
+    std::uint64_t checkedRanges = 0;
+    std::uint64_t consumed = 0;
+    std::uint64_t knownServed = 0;
+    std::uint64_t knownCopied = 0;
+    std::uint64_t compared = 0;
+    std::uint64_t compareCopies = 0;
+    std::uint64_t compareLater = 0;
+    std::uint64_t differed = 0;
+    std::uint64_t nanoseconds = 0;
+    std::uint64_t missedNanoseconds = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(Miss::Count)> misses{};
+    std::array<std::uint64_t, static_cast<std::size_t>(Refusal::Count)> refusals{};
+};
+
+[[nodiscard]] std::string Line(const Counts& now, const Counts& before);
+
+}
+
+#endif

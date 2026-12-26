@@ -78,6 +78,10 @@ void PrepatchIndirectArguments(const Graphics::Context& context, std::span<const
 bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::string& reason);
 bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason);
 bool RecordResolved(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason);
+bool RecordResolved(const Graphics::Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters, std::string& reason);
+bool RecordChained(const Graphics::Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters);
+[[nodiscard]] bool DrawChainOpen();
+void BreakDrawChain();
 bool RecordColorMetadataPass(const Graphics::Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason);
 bool RecordDepthExpandPass(const Graphics::Context& context, const Graphics::DepthExpandPass& pass, std::string& reason);
 void NoteRecordFrame();

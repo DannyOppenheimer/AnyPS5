@@ -1,0 +1,296 @@
+#include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace AgcDriver::Unified::DrawChain {
+
+namespace {
+
+bool sameBindings(const Bindings::Layout& left, const Bindings::Layout& right) {
+    if (left.split != right.split || left.bindings.size() != right.bindings.size()) return false;
+    for (std::size_t index = 0; index < left.bindings.size(); ++index) {
+        const auto& a = left.bindings[index];
+        const auto& b = right.bindings[index];
+        if (a.set != b.set || a.binding != b.binding || a.count != b.count || a.stages != b.stages || a.stage != b.stage || a.index != b.index || a.source != b.source) return false;
+    }
+    return true;
+}
+
+bool sameImages(const std::vector<Heap::DeferredImage>& left, const std::vector<Heap::DeferredImage>& right) {
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        const auto& a = left[index];
+        const auto& b = right[index];
+        if (a.index != b.index || a.request.kind != b.request.kind || a.request.flags != b.request.flags || a.request.resource != b.request.resource || a.request.words != b.request.words) return false;
+    }
+    return true;
+}
+
+bool sameWordShape(const ShaderRecompiler::TemplateWords& left, const ShaderRecompiler::TemplateWords& right) {
+    if (left.pushConstants.size() != right.pushConstants.size() || left.bindings.size() != right.bindings.size()) return false;
+    for (std::size_t index = 0; index < left.bindings.size(); ++index) {
+        if (left.bindings[index].first != right.bindings[index].first || left.bindings[index].second.size() != right.bindings[index].second.size()) return false;
+    }
+    return true;
+}
+
+bool sameFace(const VkStencilOpState& left, const VkStencilOpState& right) {
+    return left.failOp == right.failOp && left.passOp == right.passOp && left.depthFailOp == right.depthFailOp && left.compareOp == right.compareOp && left.writeMask == right.writeMask;
+}
+
+bool sameBlend(const VkPipelineColorBlendAttachmentState& left, const VkPipelineColorBlendAttachmentState& right) {
+    return left.blendEnable == right.blendEnable && left.srcColorBlendFactor == right.srcColorBlendFactor && left.dstColorBlendFactor == right.dstColorBlendFactor && left.colorBlendOp == right.colorBlendOp && left.srcAlphaBlendFactor == right.srcAlphaBlendFactor && left.dstAlphaBlendFactor == right.dstAlphaBlendFactor && left.alphaBlendOp == right.alphaBlendOp && left.colorWriteMask == right.colorWriteMask;
+}
+
+bool sameTargets(const Graphics::State& left, const Graphics::State& right) {
+    return left.colors.size() == right.colors.size() && left.depth.has_value() == right.depth.has_value() && (!left.depth.has_value() || *left.depth == *right.depth) && std::equal(left.colors.begin(), left.colors.end(), right.colors.begin());
+}
+
+bool samePassState(const Graphics::State& left, const Graphics::State& right) {
+    return left.renderExtent.width == right.renderExtent.width && left.renderExtent.height == right.renderExtent.height && left.renderLayers == right.renderLayers &&
+        left.depthWrite == right.depthWrite && left.stencilTest == right.stencilTest && sameFace(left.stencilFront, right.stencilFront) && sameFace(left.stencilBack, right.stencilBack) &&
+        left.samples == right.samples && left.mergedCoverage == right.mergedCoverage && left.truncatedCoverage == right.truncatedCoverage &&
+        left.customSampleLocations == right.customSampleLocations && left.sampleLocationGrid == right.sampleLocationGrid && left.sampleLocations == right.sampleLocations &&
+        left.provokingVertexMode == right.provokingVertexMode && left.rasterizerDiscard == right.rasterizerDiscard && left.primitiveRestart == right.primitiveRestart &&
+        std::equal(left.blends.begin(), left.blends.end(), right.blends.begin(), right.blends.end(), sameBlend);
+}
+
+bool plainStages(const Graphics::State& state) {
+    return !state.stages.mesh.has_value() && !state.stages.tessellation.has_value() && !state.stages.tessellationGeometry.has_value() && state.tessellationCapture == nullptr;
+}
+
+Miss samePipeline(const RecordAhead::PipelineSlot& left, const RecordAhead::PipelineSlot& right) {
+    const auto* a = left.Get();
+    const auto* b = right.Get();
+    if (a == nullptr || b == nullptr) return Miss::Pipeline;
+    if (a->device != b->device || a->heap != b->heap || a->hash != b->hash || a->mainLayout != b->mainLayout || a->fragmentLayout != b->fragmentLayout) return Miss::Pipeline;
+    return a->pipeline.owner_before(b->pipeline) || b->pipeline.owner_before(a->pipeline) ? Miss::Pipeline : Miss::None;
+}
+
+}
+
+Mode ModeOf(const char* value) {
+    if (value == nullptr || *value == '\0') return Mode::On;
+    if (std::strcmp(value, "0") == 0) return Mode::Off;
+    return std::strcmp(value, "compare") == 0 ? Mode::Compare : Mode::On;
+}
+
+Mode Chosen() {
+    static const Mode mode = ModeOf(std::getenv("APS5_RECODE_DRAW_CHAIN"));
+    return mode;
+}
+
+std::string_view MissName(Miss miss) {
+    switch (miss) {
+        case Miss::None: return "none";
+        case Miss::NotOpen: return "not open";
+        case Miss::Broken: return "other work between";
+        case Miss::Submission: return "submission";
+        case Miss::Stages: return "stages";
+        case Miss::Program: return "program";
+        case Miss::Tables: return "image table";
+        case Miss::Images: return "images";
+        case Miss::Layout: return "layout";
+        case Miss::Pipeline: return "pipeline";
+        case Miss::Targets: return "targets";
+        case Miss::State: return "pass state";
+        case Miss::Pass: return "pass ended";
+        case Miss::Surfaces: return "surface records";
+        case Miss::Depths: return "depth records";
+        case Miss::Clears: return "metadata clears";
+        case Miss::Residency: return "residency";
+        case Miss::Queued: return "queued table work";
+        case Miss::Work: return "surface work";
+        case Miss::Input: return "vertex input";
+        case Miss::Index: return "index input";
+        case Miss::Indirect: return "indirect";
+        case Miss::Known: return "known buffer";
+        case Miss::KnownCopy: return "known buffer copy";
+        case Miss::Written: return "write";
+        case Miss::Unmapped: return "unmapped memory";
+        case Miss::SmallInput: return "changed small input";
+        case Miss::LiveInput: return "changed input with GPU writes";
+        case Miss::Uploads: return "upload pending";
+        case Miss::Stores: return "store pending";
+        case Miss::Ghosts: return "write-back pending";
+        case Miss::Feedback: return "reads a pass target";
+        case Miss::Records: return "read under a record";
+        case Miss::RingFull: return "ring full";
+        case Miss::Failed: return "failed";
+        case Miss::Count: break;
+    }
+    return "?";
+}
+
+std::string_view RefusalName(Refusal refusal) {
+    switch (refusal) {
+        case Refusal::None: return "none";
+        case Refusal::Pass: return "pass";
+        case Refusal::Shape: return "shape";
+        case Refusal::Incomplete: return "incomplete";
+        case Refusal::Bindings: return "bindings";
+        case Refusal::Noted: return "memory noted";
+        case Refusal::Writes: return "writes";
+        case Refusal::Unattributed: return "unattributed reads";
+        case Refusal::GpuImages: return "GPU images";
+        case Refusal::Forced: return "own pass";
+        case Refusal::Feedback: return "feedback";
+        case Refusal::Pipeline: return "pipeline";
+        case Refusal::Memos: return "target memo";
+        case Refusal::Diagnostics: return "diagnostics";
+        case Refusal::Count: break;
+    }
+    return "?";
+}
+
+Miss SameShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next) {
+    if (opener.operation.queue != next.operation.queue || opener.operation.submission != next.operation.submission) return Miss::Submission;
+    if (!next.complete || next.state == nullptr || opener.state == nullptr || next.stages.empty() || next.stages.size() != opener.stages.size()) return Miss::Stages;
+    for (std::size_t index = 0; index < next.stages.size(); ++index) {
+        const auto& was = opener.stages[index];
+        const auto& now = next.stages[index];
+        if (was.program.stage != now.program.stage || was.program.result != now.program.result || was.program.variant != now.program.variant || was.program.pushOffset != now.program.pushOffset) return Miss::Program;
+        if (was.program.vertexKey != now.program.vertexKey || was.program.vertexAttributes.size() != now.program.vertexAttributes.size() || was.knownBuffers.size() != now.knownBuffers.size()) return Miss::Program;
+        if (was.tableMap != now.tableMap) return Miss::Tables;
+        if (was.slots != now.slots || !sameImages(was.deferredImages, now.deferredImages)) return Miss::Images;
+        if (!sameWordShape(was.program.words, now.program.words)) return Miss::Layout;
+    }
+    if (!sameBindings(opener.layout, next.layout)) return Miss::Layout;
+    if (const auto miss = samePipeline(opener.aheadPipeline, next.aheadPipeline); miss != Miss::None) return miss;
+    if (opener.state == next.state) return plainStages(*next.state) ? Miss::None : Miss::State;
+    if (!plainStages(*next.state) || !plainStages(*opener.state)) return Miss::State;
+    if (!sameTargets(*opener.state, *next.state)) return Miss::Targets;
+    return samePassState(*opener.state, *next.state) ? Miss::None : Miss::State;
+}
+
+void CheckedRanges::Clear() {
+    ++stamp;
+    largeCount = 0;
+    largeNext = 0;
+}
+
+bool CheckedRanges::Holds(std::uint64_t address, std::uint64_t bytes, Level level) const {
+    if (bytes == 0u) return true;
+    const auto first = address & ~(Page - 1u);
+    const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
+    if (last - first <= SmallPages * Page) {
+        bool all = true;
+        for (auto page = first; page < last && all; page += Page) {
+            const auto* slot = slotFor(page);
+            all = slot != nullptr && slot->level >= level;
+        }
+        if (all) return true;
+    }
+    for (std::size_t index = 0; index < largeCount; ++index) {
+        if (large[index].level >= level && large[index].first <= first && last <= large[index].last) return true;
+    }
+    return false;
+}
+
+bool CheckedRanges::Find(std::uint64_t address, std::uint64_t bytes, Served& out) const {
+    if (bytes == 0u) return false;
+    const auto first = address & ~(Page - 1u);
+    const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
+    if (last - first <= SmallPages * Page) {
+        const auto* slot = slotFor(first);
+        bool all = slot != nullptr && slot->level == Level::Served;
+        for (auto page = first + Page; page < last && all; page += Page) {
+            const auto* next = slotFor(page);
+            const auto step = page - first;
+            all = next != nullptr && next->level == Level::Served && next->at == Served{slot->at.device + step, slot->at.handle, slot->at.offset + step};
+        }
+        if (all) {
+            out = {slot->at.device + (address - first), slot->at.handle, slot->at.offset + (address - first)};
+            return true;
+        }
+    }
+    for (std::size_t index = 0; index < largeCount; ++index) {
+        const auto& span = large[index];
+        if (span.level != Level::Served || first < span.first || last > span.last) continue;
+        out = {span.at.device + (address - span.first), span.at.handle, span.at.offset + (address - span.first)};
+        return true;
+    }
+    return false;
+}
+
+std::pair<std::uint64_t, std::uint64_t> CheckedRanges::Unchecked(std::uint64_t address, std::uint64_t bytes, Level level) const {
+    auto first = address & ~(Page - 1u);
+    auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
+    for (bool moved = true; moved && first < last;) {
+        moved = false;
+        for (std::size_t index = 0; index < largeCount && first < last; ++index) {
+            const auto& span = large[index];
+            if (span.level < level) continue;
+            if (span.first <= first && first < span.last) {
+                first = std::min(span.last, last);
+                moved = true;
+            } else if (span.first < last && last <= span.last) {
+                last = std::max(span.first, first);
+                moved = true;
+            }
+        }
+    }
+    return {first, last - first};
+}
+
+void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level, const Served& at) {
+    if (bytes == 0u) return;
+    const auto first = address & ~(Page - 1u);
+    const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
+    const auto head = address - first;
+    const bool served = level == Level::Served;
+    const Served base = served ? Served{at.device - head, at.handle, at.offset - head} : Served{};
+    if (last - first <= SmallPages * Page) {
+        for (auto page = first; page < last; page += Page) {
+            auto& slot = pages[slotOf(page)];
+            if (!served && slot.stamp == stamp && slot.page == page && slot.level >= level) continue;
+            slot = {page, stamp, served ? Served{base.device + (page - first), base.handle, base.offset + (page - first)} : Served{}, level};
+        }
+        return;
+    }
+    for (std::size_t index = 0; index < largeCount; ++index) {
+        auto& span = large[index];
+        if (span.level != level || first > span.last || last < span.first) continue;
+        if (served && (span.at.handle != base.handle || span.at.device - span.first != base.device - first || span.at.offset - span.first != base.offset - first)) continue;
+        const auto from = std::min(span.first, first);
+        if (served) span.at = {base.device - (first - from), base.handle, base.offset - (first - from)};
+        span.first = from;
+        span.last = std::max(span.last, last);
+        return;
+    }
+    auto& span = large[largeCount < LargeSpans ? largeCount++ : largeNext++ % LargeSpans];
+    span = {first, last, base, level};
+}
+
+std::string Line(const Counts& now, const Counts& before) {
+    const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
+    char text[384];
+    const auto chained = of(&Counts::chained);
+    const auto missed = of(&Counts::missedNanoseconds);
+    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu consumed, known buffers %llu in place %llu copied; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), static_cast<double>(missed) / 1e6);
+    std::string line = text;
+    const auto list = [&](const char* title, const auto& counts, const auto& earlier, const auto& name) {
+        bool any = false;
+        for (std::size_t index = 1; index < counts.size(); ++index) {
+            const auto count = counts[index] - earlier[index];
+            if (count == 0u) continue;
+            line += any ? ", " : title;
+            line += name(index);
+            line += ' ';
+            line += std::to_string(count);
+            any = true;
+        }
+    };
+    list("; normal path because ", now.misses, before.misses, [](std::size_t index) { return MissName(static_cast<Miss>(index)); });
+    list("; not opened because ", now.refusals, before.refusals, [](std::size_t index) { return RefusalName(static_cast<Refusal>(index)); });
+    if (now.compared != before.compared || now.differed != before.differed) {
+        std::snprintf(text, sizeof(text), "; compared %llu, known buffers the normal path copied %llu, passes ended for memory written later %llu, differed %llu", of(&Counts::compared), of(&Counts::compareCopies), of(&Counts::compareLater), of(&Counts::differed));
+        line += text;
+    }
+    return line;
+}
+
+}

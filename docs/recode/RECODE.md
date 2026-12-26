@@ -472,6 +472,32 @@ Optimisations have broken these before, so:
   Tests: `testWaitOnAFreshStoreNeedsNoCheck`, `testSlicesTakeEveryPageOnce`,
   `testWholeConsumeTakesOverAWalk`, `testSlicesHashEveryBusyPage`.
 
+- **I25. A draw may skip the checks of the draw before it only while nothing stands between them.** No
+  picture fault stands behind this one; it holds the conditions of the short draw path
+  (`APS5_RECODE_DRAW_CHAIN`, `Unified/src/DrawChain.cpp`, `recordChained`).
+  (a) Draws of one submission in one open pass, with no wait, store, copy, dispatch, metadata pass or
+  writing draw between them, read memory the guest finished writing before it submitted. Memory the first
+  of them checked needs no second check; a range no draw of the pass checked is checked in full first
+  (render targets of the pass, waiting write-backs, image and depth records, processor writes, uploads,
+  queued stores). Every other kind of operation raises `BreakDrawChain`.
+  (b) What was checked is dropped as soon as the recorder, pass, batch, submission, queue, pass targets,
+  guest allocations, residency, or the image or depth records change (`ChainScope`). A retired image
+  record can leave a write-back over checked memory, so retirements count too.
+  (c) Images are not looked at again, so the draws must ask for the same tables, requests and slots
+  (`SameShape`), and no image or depth record may have been made or retired since.
+  (d) Any doubt sends the draw down the normal path before a command is written. After the first command
+  a failure drops the draw and reports it.
+  (e) The first draw opens a chain only if it noted no written memory itself after it checked its images,
+  and a chained draw that takes over newly written memory is the last of its chain (`chainQuiet`,
+  `Refusal::Noted`): an image record made before that note has not seen it.
+  (f) Stream memory is guarded as on the normal path (`guardChainStream`). A region demoted by that, or a
+  new range inside a stream region or a candidate for one, sends the draw down the normal path, and any
+  change of the stream regions drops what was checked.
+  (g) `APS5_RECODE_DRAW_CHAIN=compare` must report next to no difference after any change to either path
+  (at most 0.1 % of compared draws). Passes the normal path ended for an upload or an image refresh that
+  arrived after the first draw belong to a later submission; they are listed as memory written later.
+  Tests: `agc_unified_draw_chain_tests`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

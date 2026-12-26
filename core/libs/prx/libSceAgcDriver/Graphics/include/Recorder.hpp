@@ -208,6 +208,7 @@ public:
     };
     DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
+    VkCommandBuffer ContinueDrawPass(std::uint64_t key, bool fenced, const PassAccess& access);
     void AfterRenderPass(std::function<void(Recorder&)> work);
     void SealPassWriteOnly();
     static bool HasWriteOnlyHazards();

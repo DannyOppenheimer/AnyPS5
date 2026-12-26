@@ -2514,6 +2514,17 @@ void Recorder::LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool
     if (open->passHazards.HasWriteOnly()) setWriteOnlyHazards(true);
 }
 
+VkCommandBuffer Recorder::ContinueDrawPass(std::uint64_t key, bool fenced, const PassAccess& access) {
+    if (open == nullptr || open->deferredDispatchQueue != 0 || open->deferredGraphicsBarrier) return VK_NULL_HANDLE;
+    auto& pass = open->renderPass;
+    if (!pass.open || pass.key != key || pass.secondaryContents || pass.fenced != fenced || open->passHazards.HoldsWrites()) return VK_NULL_HANDLE;
+    if (countingSamples && segmentMode() && !segmentSlotReady(*open)) return VK_NULL_HANDLE;
+    if (access.anyWrites || !access.writes.empty() || !access.writeOnly.empty() || !access.images.empty() || !access.attachments.empty()) return VK_NULL_HANDLE;
+    open->passHazards.Add(access);
+    PerformanceTrace::Amount("Graphics.RenderPass.Continued", 1);
+    return open->commands;
+}
+
 void Recorder::AfterRenderPass(std::function<void(Recorder&)> work) {
     Require(RenderPassOpen(), "work after a render pass without an open render pass");
     open->renderPass.afterEnd.push_back(std::move(work));
