@@ -1127,7 +1127,7 @@ What was found (`wl-r1`, `wl-t1`):
 Steps:
 - (a) done (`5eea445e1b`; `wm-p1`: reading columns 17.8 -> about 5 ms of builder work a frame, all builders about 61 -> 50): stamp exactly the range that is read (I34); builders that meet the same new version wait for the one building it, at most 2 ms;
   reads inside a shared table block are served from it instead of copying the block out;
-- (b) built (I35): `PatchImageTables` (about 16 patches a frame at 0.45 ms, 29 changed entries of 12,700). Two versions are compared once
+- (b) done (`c4bb87bd43`, I35): `PatchImageTables` (about 16 patches a frame at 0.45 ms, 29 changed entries of 12,700). Two versions are compared once
   for all shaders (`TableDiff`), known images are found by a mark instead of a search through all elements, freed records are used again,
   a second compare that only fed a counter is gone. The copy of the resolved table (about 1 MB) stays;
 - (c) `FindPrepared`: no thread waits for another table's patch; content compares become pointer compares;
@@ -1135,6 +1135,10 @@ Steps:
   (3.6 ms, largest caller 0.6).
 
 Resolved tables are 92 % distinct between shaders, so sharing those gains nothing.
+
+Result, one run (`we-c6`, 26 Dec, accepted) against `we-a1`, for S0, (a), (b) and the allocator together: p50 23.47 -> 21.22 ms,
+frame 28.20 -> 26.77, recorder 26.48 -> 25.08, GPU 21.50 -> 20.16, cabin 36.4 -> 33.1; 99th percentile 40.2 -> 38.3 is inside the spread.
+How much each part gives was not measured. (c) is open: threads still wait for each other's patches.
 
 **S2. The recorder in two stages.** After S1. Expected gain, judged again 26 Dec with the start of draw chains in the model: 2 to
 3 ms, not the 4 to 6 first written (22.9 to 20.8 ms late, 29.9 to 26.8 in the cabin, all kinds of operation on B). The first chained draw of
