@@ -1140,6 +1140,12 @@ Result, one run (`we-c6`, 26 Dec, accepted) against `we-a1`, for S0, (a), (b) an
 frame 28.20 -> 26.77, recorder 26.48 -> 25.08, GPU 21.50 -> 20.16, cabin 36.4 -> 33.1; 99th percentile 40.2 -> 38.3 is inside the spread.
 How much each part gives was not measured. (c) is open: threads still wait for each other's patches.
 
+Record thread after S1 (profile `wn-p1`, 23.5 ms of work a frame, late): whole draws 9.3, dispatches 7.9, chained draws 2.9; no function
+above 0.9 ms by itself. Two findings of 26 Dec: vertex inputs looked their allocation up behind a process-wide lock after every map or
+unmap (0.66 ms; now `AllocationRanges`, accepted run `we-c7`: p50 21.22 to 20.61, frame 26.31 to 25.27, recorder within the spread);
+and a short path for repeated dispatches is not worth building: 75 direct repeats a frame cost 0.5 ms and 150 indirect ones about 1.3,
+nearly all with images that change each time. The time is in about 290 different dispatches a frame, 6.4 ms.
+
 **S2. The recorder in two stages.** After S1. Expected gain, judged again 26 Dec with the start of draw chains in the model: 2 to
 3 ms, not the 4 to 6 first written (22.9 to 20.8 ms late, 29.9 to 26.8 in the cabin, all kinds of operation on B). The first chained draw of
 a run needs the finished second half of the draw that opens it, and write notes must stay on A.
