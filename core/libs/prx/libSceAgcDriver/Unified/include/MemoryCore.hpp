@@ -59,6 +59,8 @@ void WriteFaultMessage(const char* format, ...);
 struct MemoryCoreCounts {
     std::uint64_t writesOpened = 0;
     std::uint64_t hostWritesOpened = 0;
+    std::uint64_t hostWritesLanded = 0;
+    std::uint64_t mirrorAheadUploads = 0;
     std::uint64_t gpuOwnedFaults = 0;
     std::uint64_t foreignFaults = 0;
     std::uint64_t staleFaults = 0;
@@ -363,6 +365,7 @@ public:
     std::uint64_t NoteStoredBytes(std::uint64_t address, std::span<const std::byte> before, std::uint64_t serial);
     void ReleaseStoredBytes(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);
     void TrackGpuShared(std::uint64_t address, std::uint64_t size);
+    void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
     void LandDiff(std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, bool pipelined = false);
     void FlushGpuWrites(std::uint64_t address, std::uint64_t size);
     bool SettleGpuWrites(std::uint64_t address, std::uint64_t size);
@@ -440,6 +443,7 @@ private:
     static bool tryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes);
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
     static bool checksResidentFirst();
+    static bool landsBeforeHostWrites();
     bool pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd);
     void storeHashes(std::span<const ProtectionChange> changes);
     void reopenRacedDirty(std::span<const ProtectionChange> changes);
@@ -628,6 +632,8 @@ private:
     std::thread::id resolverThread;
     std::atomic<std::uint64_t> writesOpened{0};
     std::atomic<std::uint64_t> hostWritesOpened{0};
+    std::atomic<std::uint64_t> hostWritesLanded{0};
+    std::atomic<std::uint64_t> mirrorAheadUploads{0};
     std::atomic<std::uint64_t> gpuOwnedFaults{0};
     std::atomic<std::uint64_t> foreignFaults{0};
     std::atomic<std::uint64_t> staleFaults{0};

@@ -769,6 +769,21 @@ Optimisations have broken these before, so:
   `APS5_RECODE_METADATA_PLACES=known` turns it off (`0` turns off I37 too).
   Tests: `agc_unified_metadata_clears`.
 
+- **I40. A load must never be compared with guest contents that are older than the GPU copy.** Symptom (Stray,
+  26 Dec): the start and save screens are a photographic negative (white background, dark logo).
+  Cause: a render target is written back into the GPU copy of guest memory only; guest memory keeps the bytes from
+  before. The game then freed the target and loaded its colour table there. On pages shared with GPU writes the upload
+  sends only bytes that differ from the old guest contents, so the table's zeros were taken for unchanged and the
+  target's white (0xff) stayed in their place: every 0 in the table read 255. Metadata set to 0xff after a clear has the
+  same effect. A file load over a page with finished GPU writes that had not landed did too, and the landing could
+  even put the GPU's old byte over the loaded one.
+  Rule: whole pages changed by a write-back or a metadata fill are marked, and the next CPU change to a marked page
+  sends the whole page. A host write into a GPU-owned page lands that page's finished GPU writes first. Pages that are
+  only partly covered keep the byte comparison, because their other bytes may still be live.
+  Where: `noteWrittenBack`, `PageTable::NoteMirrorAhead`, `MemoryCore::narrowShared`, `MemoryCore::PrepareHostWrite`;
+  `APS5_RECODE_WRITE_BACK_MARKS=0` and `APS5_RECODE_HOST_WRITE_LANDS=0` turn the two parts off.
+  Tests: `agc_unified_gpu_written`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

@@ -1379,6 +1379,34 @@ void PageTable::NoteGpuWritten(std::uint64_t address, std::uint64_t size) {
     }
 }
 
+void PageTable::NoteMirrorAhead(std::uint64_t address, std::uint64_t size) {
+    const auto end = (address + size) / PageBytes;
+    for (auto page = (address + PageBytes - 1u) / PageBytes; page < end;) {
+        const auto slot = slotOf(page);
+        const auto span = std::min<std::uint64_t>(end - page, 64u - slot % 64u);
+        const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (slot % 64u);
+        page += span;
+        auto* region = tracked(page - span);
+        if (region == nullptr) {
+            std::lock_guard lock(mutex);
+            region = regionOf(page - span, true);
+        }
+        auto& word = region->mirrorAhead[slot / 64u];
+        if ((word.load(std::memory_order_acquire) & mask) != mask) word.fetch_or(mask, std::memory_order_acq_rel);
+    }
+}
+
+bool PageTable::TakeMirrorAhead(std::uint64_t address) {
+    const auto page = firstPage(address);
+    auto* region = tracked(page);
+    if (region == nullptr) return false;
+    const auto slot = slotOf(page);
+    const auto bit = std::uint64_t{1} << (slot % 64u);
+    auto& word = region->mirrorAhead[slot / 64u];
+    if ((word.load(std::memory_order_acquire) & bit) == 0u) return false;
+    return (word.fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u;
+}
+
 bool PageTable::GpuWrittenIn(std::uint64_t address, std::uint64_t size) const {
     static const bool lockFree = std::getenv("APS5_RECODE_LOCKED_GPU_WRITTEN") == nullptr;
     if (lockFree && !anyGpuWritten.load(std::memory_order_acquire)) return false;

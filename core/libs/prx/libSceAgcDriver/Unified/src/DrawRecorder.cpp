@@ -1683,6 +1683,14 @@ bool bindsGds() {
     return binds;
 }
 
+bool marksWriteBacks() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_RECODE_WRITE_BACK_MARKS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+
 bool notesRecordRanges() {
     static const bool notes = std::getenv("APS5_RECODE_NOTE_RECORD_RANGES") != nullptr;
     return notes;
@@ -15824,6 +15832,7 @@ private:
 
     void noteWrittenBack(Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, bool beneathLive = false, const char* source = "record write-backs") {
         if (!Mirror::WritesEnabled()) return;
+        if (marksWriteBacks()) MemoryCore::Get().NoteMirrorAhead(address, bytes);
         if (notesRecordRanges()) {
             UploadClash::NoteTracked(address, bytes);
             const auto mark = MemoryCore::Get().NoteGpuWrite(address, bytes, recorder.OpenBatchSerial());

@@ -172,6 +172,8 @@ public:
     [[nodiscard]] bool CleanIn(std::uint64_t address, std::uint64_t size) const;
     void NoteGpuWritten(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool GpuWrittenIn(std::uint64_t address, std::uint64_t size) const;
+    void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] bool TakeMirrorAhead(std::uint64_t page);
     [[nodiscard]] std::uint64_t GpuWrittenEpoch() const { return gpuWrittenEpoch.load(std::memory_order_acquire); }
     std::vector<ProtectionChange> Reclaim(std::uint64_t address, std::uint64_t size, bool forWrite);
     [[nodiscard]] PageState StateOf(std::uint64_t address) const;
@@ -288,6 +290,7 @@ private:
         std::array<std::uint64_t, RegionPages / 64> written{};
         std::array<std::uint64_t, RegionPages / 64> device{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> gpuWritten{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> mirrorAhead{};
         std::uint32_t trackedPages = 0;
         std::uint32_t writablePages = 0;
         std::atomic<std::uint32_t> untrackedPages{RegionPages};

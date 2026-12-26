@@ -294,6 +294,44 @@ void testWholePlaneOwnership() {
            pages.StateOf(base + PageBytes) == PageState::GpuOwned, "both eligible planes move to GPU ownership");
 }
 
+void testHostLoadOverGpuBytes(bool noted) {
+    PlaneHost host;
+    auto core = std::make_unique<MemoryCore>();
+    core->Protection().Track([](std::uintptr_t, std::size_t, std::uint32_t, bool* held) {
+        *held = false;
+        return true;
+    });
+    core->SetHost(&host);
+    core->Register(host.base, PageBytes);
+    static_cast<void>(core->ConsumeDirty());
+    core->TrackGpuShared(host.base, PageBytes);
+    constexpr std::uint64_t Offset = 256;
+    constexpr std::uint64_t Bytes = 64;
+    if (noted) {
+        const auto mark = core->NoteGpuWrite(host.base, PageBytes, 7);
+        Expect(mark.upload.empty() && core->Pages().StateOf(host.base) == PageState::GpuOwned, "the filled page belongs to the GPU");
+    } else {
+        core->NoteMirrorAhead(host.base, PageBytes);
+    }
+    host.mirror.fill(std::byte{0xff});
+    host.completed = 7;
+    Expect(core->PrepareHostWrite(host.base + Offset, Bytes), "the load may store");
+    for (std::uint64_t at = 0; at < Bytes; ++at) host.guest[Offset + at] = std::byte{static_cast<unsigned char>(at % 4 == 0 ? 0x33 : 0)};
+    const auto loaded = host.guest;
+    for (const auto& range : core->ConsumeDirty()) std::copy_n(host.guest.data() + (range.address - host.base), range.size, host.mirror.data() + (range.address - host.base));
+    core->FlushGpuWrites(host.base, PageBytes);
+    Expect(std::equal(loaded.begin() + Offset, loaded.begin() + Offset + Bytes, host.mirror.begin() + Offset), "zeros loaded over bytes only the GPU had written reach the GPU");
+    Expect(host.guest == host.mirror && host.guest[0] == (noted ? std::byte{0xff} : std::byte{}), "the load keeps its zeros and its neighbours keep the GPU's bytes");
+    if (!noted) {
+        core->NoteMirrorAhead(host.base + Offset, PageBytes);
+        static_cast<void>(core->PrepareHostWrite(host.base + Offset, 1));
+        host.guest[Offset] = std::byte{0x44};
+        Expect(core->ConsumeDirty() == std::vector<DirtyRange>{{host.base + Offset, 1}}, "a write-back over part of a page leaves its other bytes alone");
+    }
+    core->Unregister(host.base, PageBytes);
+    core->SetHost(nullptr);
+}
+
 void testHostSettleScope() {
     GpuWritten written;
     written.Note(0x1000, 0x100, 5, WritePolicy::SettleBeforeHostWrite);
@@ -508,6 +546,8 @@ int main() {
     testHostGateRefusal();
     testWholePlaneOwnership();
     testHostSettleScope();
+    testHostLoadOverGpuBytes(true);
+    testHostLoadOverGpuBytes(false);
     testPlaneReplacement();
     testNotedBytesArePending();
     testTakeWaitsForTheWritingBatch();

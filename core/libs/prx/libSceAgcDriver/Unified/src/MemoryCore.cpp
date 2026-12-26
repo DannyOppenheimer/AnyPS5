@@ -1449,6 +1449,10 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                 continue;
             }
             const auto* now = pageCopy.data();
+            if (pages.TakeMirrorAhead(page)) {
+                for (std::size_t offset = 0; offset < PageBytes; ++offset) found->second[offset] = ~now[offset];
+                mirrorAheadUploads.fetch_add(1, std::memory_order_relaxed);
+            }
             if (landed != landedInShared.end()) {
                 for (const auto& [first, last] : landed->second) {
                     for (auto offset = first; offset < last; ++offset) found->second[offset] = ~now[offset];
@@ -1499,6 +1503,10 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
         }
     }
     return narrowed;
+}
+
+void MemoryCore::NoteMirrorAhead(std::uint64_t address, std::uint64_t size) {
+    if (size != 0u && address + size > address) pages.NoteMirrorAhead(address, size);
 }
 
 void MemoryCore::TrackGpuShared(std::uint64_t address, std::uint64_t size) {
@@ -1780,6 +1788,14 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
     return !held || declined(address, write, state, "opened, but a mapped view holds the page read-only");
 }
 
+bool MemoryCore::landsBeforeHostWrites() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_RECODE_HOST_WRITE_LANDS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+
 bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return true;
 #ifdef __linux__
@@ -1793,6 +1809,12 @@ bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
         auto* current = host.load(std::memory_order_acquire);
         if (current == nullptr || current->Bypass() || CoreMutex::HeldByThisThread() ||
             std::this_thread::get_id() == resolverThread || !SettleGpuWrites(firstPage, span)) return false;
+    } else if (landsBeforeHostWrites() && !pages.NoGpuOwnedIn(address, size) && written.Any(firstPage, span)) {
+        auto* current = host.load(std::memory_order_acquire);
+        if (current != nullptr && !current->Bypass() && !CoreMutex::HeldByThisThread() && std::this_thread::get_id() != resolverThread) {
+            FlushGpuWrites(firstPage, span);
+            hostWritesLanded.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     InvalidateBusyCheckedIn(firstPage, span);
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
@@ -2162,6 +2184,8 @@ MemoryCoreCounts MemoryCore::Counts() const {
     MemoryCoreCounts counts;
     counts.writesOpened = writesOpened.load(std::memory_order_relaxed);
     counts.hostWritesOpened = hostWritesOpened.load(std::memory_order_relaxed);
+    counts.mirrorAheadUploads = mirrorAheadUploads.load(std::memory_order_relaxed);
+    counts.hostWritesLanded = hostWritesLanded.load(std::memory_order_relaxed);
     counts.gpuOwnedFaults = gpuOwnedFaults.load(std::memory_order_relaxed);
     counts.foreignFaults = foreignFaults.load(std::memory_order_relaxed);
     counts.staleFaults = staleFaults.load(std::memory_order_relaxed);
