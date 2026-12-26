@@ -120,6 +120,7 @@ struct Operation {
     std::uint64_t sequence = 0;
     std::uint64_t submission = 0;
     std::uint32_t packetOffset = 0;
+    std::uint32_t barrierEpoch = 0;
     SnapshotIds snapshots;
     WaitEdge after;
     std::uint64_t address = 0;

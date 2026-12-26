@@ -2346,20 +2346,10 @@ bool Recorder::runConflict(std::span<const RunAccess> accesses, RunImageReader i
     return false;
 }
 
-void Recorder::NoteComputeBarrier(std::uint32_t queueKey) {
-    ++queueBarrierEpochs[queueKey];
-}
-
-bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader) const {
-    if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue != queueKey || open->renderPass.open || open->run.open) return false;
+bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader, std::uint64_t barrierEpoch) const {
+    if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue != queueKey || open->deferredDispatchEpoch != barrierEpoch || open->renderPass.open || open->run.open) return false;
     const auto taken = [&](const void* owner) { return std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); };
-    static const bool epochOverlap = [] {
-        const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
-        return value != nullptr && std::strcmp(value, "1") == 0;
-    }();
-    const auto foundEpoch = queueBarrierEpochs.find(queueKey);
-    const bool sameEpoch = epochOverlap && foundEpoch != queueBarrierEpochs.end() && foundEpoch->second == open->deferredDispatchEpoch;
-    return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses, imageReader, sameEpoch);
+    return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses, imageReader, barrierEpoch != 0);
 }
 
 VkCommandBuffer Recorder::RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess, PassBreak closedBy) {
@@ -2382,9 +2372,9 @@ bool Recorder::CloseRunOwing(const void* owner) {
     return true;
 }
 
-VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy, RunImageReader imageReader) {
+VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy, RunImageReader imageReader, std::uint64_t barrierEpoch) {
     GuestMemory::AssertGpuLockHeld("Recorder::OverlapCommands");
-    overlapped = joinsRun(queueKey, owners, accesses, imageReader);
+    overlapped = joinsRun(queueKey, owners, accesses, imageReader, barrierEpoch);
     if (!overlapped) {
         if (queueKey != 0 && open != nullptr && open->deferredDispatchQueue == queueKey && !open->renderPass.open && !open->run.open && open->afterRun.empty()) {
             flushDeferredDispatchComputeOnly();
@@ -2398,14 +2388,13 @@ VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<cons
     return open->commands;
 }
 
-void Recorder::DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader) {
+void Recorder::DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader, std::uint64_t barrierEpoch) {
     Require(open != nullptr && queueKey != 0, "a deferred dispatch barrier has no batch");
     if (open->deferredDispatchQueue == 0) {
         open->deferredRun.clear();
         open->runAccess.clear();
         open->runImageReader = {};
-        const auto foundEpoch = queueBarrierEpochs.find(queueKey);
-        open->deferredDispatchEpoch = foundEpoch != queueBarrierEpochs.end() ? foundEpoch->second : 0u;
+        open->deferredDispatchEpoch = barrierEpoch;
     } else {
         overlapJoined.fetch_add(1, std::memory_order_relaxed);
     }
@@ -3507,7 +3496,7 @@ bool Recorder::DispatchArgumentsReady() {
     return dispatchArgumentState > 0;
 }
 
-bool Recorder::RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup, const IndirectSite* site, std::uint32_t maxTotal, bool leadingBarrier) {
+bool Recorder::RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup, const IndirectSite* site, std::uint32_t maxTotal, bool leadingBarrier, bool trailingBarrier) {
     constexpr std::uint32_t PushBytes = DispatchArgumentPushBytes;
     if (!DispatchArgumentsReady()) return false;
     if (leadingBarrier) {
@@ -3540,6 +3529,7 @@ bool Recorder::RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress
     static_assert(sizeof(parameters) == PushBytes);
     function(cmdPushConstants, "vkCmdPushConstants")(commands, dispatchArgumentLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PushBytes, &parameters);
     function(cmdDispatch, "vkCmdDispatch")(commands, 1, 1, 1);
+    if (!trailingBarrier && fault == 0) return true;
     const VkPipelineStageFlags readers = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | (fault != 0 ? VK_PIPELINE_STAGE_HOST_BIT : 0u);
     const VkAccessFlags reads = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | (fault != 0 ? VK_ACCESS_HOST_READ_BIT : 0u);
     recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, readers, VK_ACCESS_SHADER_WRITE_BIT, reads);

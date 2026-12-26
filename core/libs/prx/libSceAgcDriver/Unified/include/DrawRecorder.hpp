@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ArgumentChecks.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include <array>
@@ -92,7 +93,9 @@ bool RecordDispatchPrecheck(const Graphics::Context& context, VulkanDevice& owne
 bool RecordDispatchPipelinePending(const Graphics::Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch);
 void BeginDispatchPipelineWait();
 void EndDispatchPipelineWait();
-bool RecordDispatch(const Graphics::Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason);
+using DispatchVisitor = std::function<bool(const Resolve::ResolvedDraw&)>;
+using DispatchesAhead = std::function<void(const DispatchVisitor&)>;
+bool RecordDispatch(const Graphics::Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason, const DispatchesAhead& ahead = {});
 void PrebuildDraw(const Graphics::Context& context, const Resolve::ResolvedDraw& draw);
 bool RecordDrawPipelinePending(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, bool prioritize = false);
 [[nodiscard]] RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission);

@@ -117,6 +117,38 @@ void testDispatchGroupsEnterTheShaderSnapshot() {
     Expect(shader != nullptr && shader->at(0x212) == 0x55 && shader->at(0x201) == 4, "the shader snapshot holds user data and the last group counts");
 }
 
+void testBarrierEpochsSplitDispatches() {
+    Stream stream;
+    stream.Dispatch(1, 1, 1);
+    stream.SetShader(0x212, 0x55);
+    stream.Dispatch(2, 1, 1);
+    stream.Add({type3(0x46, 2), 0x407});
+    stream.Dispatch(3, 1, 1);
+    stream.Add({type3(0x58, 8), 0, 0xffffffffu, 0, 0, 0, 0xa, 0});
+    stream.Dispatch(4, 1, 1);
+    stream.Add({type3(0x49, 8), 0x2f, 0x40000000u, 0x2000, 0, 7, 0, 0});
+    stream.Dispatch(5, 1, 1);
+    stream.Add({type3(0x42, 2), 0});
+    stream.Dispatch(6, 1, 1);
+    DecodeState state(0x20);
+    const auto operations = decode(stream, state);
+    std::vector<std::uint32_t> epochs;
+    for (const auto& operation : operations) {
+        if (IsDispatch(operation.kind)) epochs.push_back(operation.barrierEpoch);
+    }
+    Expect(epochs.size() == 6, "every dispatch is emitted");
+    if (epochs.size() != 6) return;
+    Expect(epochs[0] != 0 && epochs[0] == epochs[1], "register writes leave two dispatches in one barrier epoch");
+    Expect(epochs[2] > epochs[1], "a partial flush starts a new barrier epoch");
+    Expect(epochs[3] > epochs[2], "a cache acquire starts a new barrier epoch");
+    Expect(epochs[4] > epochs[3], "a label store starts a new barrier epoch");
+    Expect(epochs[5] > epochs[4], "a packet the decoder does not know to be harmless starts a new barrier epoch");
+    Stream next;
+    next.Dispatch(7, 1, 1);
+    const auto later = decode(next, state);
+    Expect(later.size() == 1 && later.front().barrierEpoch > epochs[5], "a submission starts a new barrier epoch");
+}
+
 void testTimestampStores() {
     Stream stream;
     stream.Add({type3(0x49, 8), 0x528, 3u << 29u, 0x2000, 0x3, 0, 0, 0});
@@ -537,6 +569,7 @@ void testFullRingAsksForRoom() {
 int main() {
     testDrawsShareSnapshotsUntilWrite();
     testDispatchGroupsEnterTheShaderSnapshot();
+    testBarrierEpochsSplitDispatches();
     testTimestampStores();
     testWaitsLabelsAndStores();
     testConditionalRangesArePredicated();

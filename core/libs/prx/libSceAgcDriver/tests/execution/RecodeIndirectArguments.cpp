@@ -154,6 +154,19 @@ void testDispatchArgumentsMaxTotal(const Context& context, Recorder& recorder) {
     destination.Invalidate();
     std::memcpy(out.data(), destination.Bytes().data(), sizeof(out));
     Require(out == std::array<std::uint32_t, 3>{0u, 0u, 0u}, "RecordDispatchArguments accepted an over-limit dispatch");
+
+    std::memcpy(destination.Bytes().data(), exceeds.data(), sizeof(exceeds));
+    std::memcpy(destination.Bytes().data() + 16u, exceeds.data(), sizeof(exceeds));
+    recorder.OpenBatch();
+    const auto commands = recorder.Commands();
+    Require(recorder.RecordDispatchArguments(commands, source.DeviceAddress(), destination.DeviceAddress(), nullptr, 512u, true, false), "the first of two grouped argument checks failed");
+    Require(recorder.RecordDispatchArguments(commands, source.DeviceAddress(), destination.DeviceAddress() + 16u, nullptr, 1024u, false, true), "the second of two grouped argument checks failed");
+    recorder.Sync();
+    destination.Invalidate();
+    std::memcpy(out.data(), destination.Bytes().data(), sizeof(out));
+    Require(out == std::array<std::uint32_t, 3>{0u, 0u, 0u}, "a grouped argument check accepted an over-limit dispatch");
+    std::memcpy(out.data(), destination.Bytes().data() + 16u, sizeof(out));
+    Require(out == exceeds, "a grouped argument check zeroed an in-range dispatch");
 }
 
 std::vector<std::uint32_t> buildWorkgroupBufferComputeShader(std::uint32_t strideDwords) {

@@ -125,6 +125,7 @@ private:
     std::unique_ptr<StructKeys> structure;
     std::uint64_t targetContext = ~std::uint64_t{0};
     std::uint64_t sequence = 0;
+    std::uint32_t barrierEpoch = 1;
     DecodeCounts counts;
 };
 

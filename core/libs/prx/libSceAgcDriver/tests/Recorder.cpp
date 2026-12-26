@@ -21609,6 +21609,24 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     overlapped = false;
     static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), narrowRead, nullptr, overlapped, PassBreak::Dispatch));
     Require(overlapped, "two read-only dispatches failed to overlap when one had unattributed BDA reads");
+    const std::array<std::array<std::uint64_t, 3>, 1> argumentRead{{{0x20800u, 0x2080cu, Recorder::RunAccessBuffer | Recorder::RunAccessIndirect}}};
+    const std::array<std::array<std::uint64_t, 3>, 1> imageWrite{{{0x30000u, 0x40000u, Recorder::RunAccessImage | Recorder::RunAccessWritten}}};
+    const std::array<std::array<std::uint64_t, 3>, 1> imageRead{{{0x38000u, 0x39000u, Recorder::RunAccessImage}}};
+    const auto joinsWithin = [&](std::span<const Recorder::RunAccess> before, std::span<const Recorder::RunAccess> after, std::uint32_t queue, std::uint64_t epoch) {
+        static_cast<void>(recorder.Commands());
+        recorder.DeferDispatchBarrier(1, {}, before, {nullptr, nullptr}, 7);
+        Require(recorder.RunOpenIn(1, 7) && !recorder.RunOpenIn(1, 8) && !recorder.RunOpenIn(2, 7), "a run does not know its queue and barrier epoch");
+        bool joined = false;
+        static_cast<void>(recorder.OverlapCommands(queue, {}, after, nullptr, joined, PassBreak::Dispatch, {nullptr, nullptr}, epoch));
+        return joined;
+    };
+    Require(joinsWithin(narrowWrite, narrowWrite, 1, 7), "two buffer writers of one guest barrier epoch did not overlap");
+    Require(!joinsWithin(narrowWrite, narrowWrite, 1, 8), "a dispatch behind a guest barrier joined the run before it");
+    Require(!joinsWithin(narrowRead, narrowRead, 1, 8), "a reader behind a guest barrier joined the run before it");
+    Require(!joinsWithin(narrowWrite, narrowWrite, 2, 7), "a dispatch of another queue joined the run");
+    Require(!joinsWithin(narrowWrite, narrowWrite, 1, 0), "a dispatch without a barrier epoch joined a run of one epoch");
+    Require(!joinsWithin(narrowWrite, argumentRead, 1, 7), "a dispatch read its arguments while the run may still write them");
+    Require(!joinsWithin(imageWrite, imageRead, 1, 7), "a dispatch read an image while the run may still write it");
     recorder.Submit();
     recorder.Sync();
     std::cout << "data run accesses checked\n";

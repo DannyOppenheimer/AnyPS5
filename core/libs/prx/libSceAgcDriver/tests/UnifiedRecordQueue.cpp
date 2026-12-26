@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/ArgumentChecks.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthExpand.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
@@ -88,6 +89,25 @@ void testFailedExpandSeed() {
     Expect(Images::SeedForExpand(source, [](unsigned mask) { return mask == 1u; }), "a fresh retry permits expansion");
     source.usable = false;
     Expect(!Images::SeedForExpand(source, fail) && calls == 4, "a prior failed owner transfer blocks reuse");
+}
+
+void testArgumentChecksEndWithTheirRun() {
+    Record::ArgumentChecks checks;
+    checks.Enter(4, false);
+    Expect(checks.Add({0x1000, 0x9000, 512, 1, 64, true}), "a check is kept for its run");
+    checks.Enter(4, true);
+    const auto* found = checks.Find(0x1000, 0x9000, 512);
+    Expect(found != nullptr && found->buffer == 1 && found->offset == 64 && found->ahead, "a dispatch that joins the run finds the check recorded ahead of it");
+    Expect(checks.Find(0x1000, 0x9100, 512) == nullptr, "arguments that moved in the mirror are checked again");
+    Expect(checks.Find(0x1000, 0x9000, 256) == nullptr, "another limit is checked again");
+    checks.Enter(5, true);
+    Expect(checks.Find(0x1000, 0x9000, 512) == nullptr, "a new batch drops the checks");
+    checks.Add({0x1000, 0x9000, 512, 1, 64, false});
+    checks.Enter(5, false);
+    Expect(checks.Find(0x1000, 0x9000, 512) == nullptr, "a dispatch that starts a run finds no check of the run before");
+    Expect(!checks.Add({0x1000, 0, 512, 1, 64, false}) && checks.Find(0x1000, 0, 512) == nullptr, "arguments without a device address are never kept");
+    for (std::size_t index = 0; index < Record::ArgumentChecks::Limit; ++index) checks.Add({index, 0x9000, 512, 1, 64, false});
+    Expect(checks.Full() && !checks.Add({0x2000, 0x9000, 512, 1, 64, false}), "a run keeps a bounded number of checks");
 }
 
 void testItemsComeOutInOrder() {
@@ -347,6 +367,7 @@ void testAheadBesideAProducerAndAConsumer() {
 int main() {
     testDepthBackingAliases();
     testFailedExpandSeed();
+    testArgumentChecksEndWithTheirRun();
     testItemsComeOutInOrder();
     testPopWaitsForAPush();
     testCloseEndsAWait();

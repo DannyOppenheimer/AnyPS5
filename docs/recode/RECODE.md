@@ -241,8 +241,9 @@ Optimisations have broken these before, so:
   Symptom: device loss in 007 and Astro Bot. History: `5ba83f696f` (`r1855`) turned overlap off and
   widened the barrier at the start of a run; `ee7168550a` (20 Dec) turned it back on together with a
   stricter check for shader pointers no known range covers; it is off again since the shadow fixes
-  of 24 Dec, as a safety measure. The separate `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` caused a GPU
-  time-out (`r1824`) and stays off too.
+  of 24 Dec, as a safety measure. The separate `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` was on in
+  a run with a GPU time-out (`r1824`), but so was `PENDING_GHOSTS` for the first time, which timed out
+  again on its own in `r1825`. It was rebuilt on 26 Dec (I28) and stays off too.
   Rule: `overlapsDispatches()` is true only for `APS5_RECODE_NO_DISPATCH_OVERLAP=0`. Turning it on
   by default is the user's decision and needs repeated long runs of 007 and Astro Bot without a
   device loss. A shader with an access that cannot be attributed takes the full barrier even then.
@@ -523,6 +524,27 @@ Optimisations have broken these before, so:
   once (`EmitStraightBdaRead`, `SpirvBdaRead.cpp`); the misaligned tail word does the same. A new raw read keeps
   to that form.
   Tests: `agc_shader_memory` (`CountSelectedAddressLoads`, the raw vector loads compiled both ways).
+
+- **I28. Dispatches run side by side only inside one barrier group of the game, and an argument check made ahead
+  holds only for its own run.** No picture fault stands behind this one; it holds the conditions of
+  `APS5_RECODE_COMPUTE_EPOCH_OVERLAP=1` (off by default, see I3).
+  (a) The decoder numbers barrier epochs per queue (`Operation::barrierEpoch`, `leavesDispatchesUnordered`).
+  Every packet that is not known to be harmless starts a new epoch, and so does every submission, label, wait,
+  copy and flip. A new packet goes on the harmless list only if it changes registers and nothing else.
+  (b) A run takes only dispatches of one queue and one epoch (`Recorder::joinsRun`). Buffers are not compared
+  within it, because the game left them unordered itself. Images, indirect arguments and layout changes keep
+  their waits.
+  (c) A dispatch stays apart if its reads or writes cannot be attributed, if its resources are incomplete, or
+  if it uses GDS or workgroup memory (`sharesRun`).
+  (d) Any other command ends the run with the full barrier first (`Recorder::Commands`). Nothing may write to
+  the open command buffer past it while a run is open.
+  (e) When a run starts, the group counts of the indirect dispatches that follow in the same epoch are checked
+  with it (`checkArgumentsAhead`). A dispatch uses such a check only if it joins that same run, in the same
+  batch, with its arguments still at the same place in the mirror (`ArgumentChecks`); otherwise it is checked
+  again where it stands. No indirect dispatch loses its check.
+  (f) The look at the queue never waits for its lock, because the recorder's lock is held.
+  Tests: `testBarrierEpochsSplitDispatches` (`UnifiedDecoder.cpp`), `testArgumentChecksEndWithTheirRun`
+  (`UnifiedRecordQueue.cpp`), `dataRunAccessTests` (`Recorder.cpp`), `agc_driver_recode_indirect_arguments`.
 
 **Checking a change against these rules**
 

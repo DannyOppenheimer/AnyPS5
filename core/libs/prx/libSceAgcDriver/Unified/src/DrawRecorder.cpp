@@ -1083,6 +1083,12 @@ struct Totals {
     std::uint64_t dispatchesOverlapped = 0;
     std::uint64_t dispatchesAfterOther = 0;
     std::uint64_t dispatchesInConflict = 0;
+    std::uint64_t dispatchesClashing = 0;
+    std::uint64_t dispatchesApart = 0;
+    std::uint64_t dispatchesApartReads = 0;
+    std::uint64_t dispatchesApartStores = 0;
+    std::uint64_t argumentChecksAhead = 0;
+    std::uint64_t argumentChecksReused = 0;
     std::uint64_t gdsBindings = 0;
     std::uint64_t knownGpuWritten = 0;
     std::uint64_t knownPendingOverlays = 0;
@@ -1207,6 +1213,22 @@ bool overlapsDispatches() {
         return value != nullptr && std::strcmp(value, "0") == 0;
     }();
     return overlaps;
+}
+
+bool overlapsWithinEpoch() {
+    static const bool overlaps = [] {
+        const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return overlaps;
+}
+
+bool checksArgumentsAhead() {
+    static const bool ahead = [] {
+        const char* value = std::getenv("APS5_RECODE_ARGUMENT_CHECKS_AHEAD");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return ahead;
 }
 
 constexpr std::uint32_t DispatchRunKey = 1u;
@@ -4023,7 +4045,7 @@ public:
         return false;
     }
 
-    bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
+    bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason, const DispatchesAhead& ahead) {
         ensureMemoryReliefHook();
         std::lock_guard lock(mutex);
         const auto started = TickClock::now();
@@ -4034,7 +4056,9 @@ public:
         try {
             if (Resolve::StorageHeapPressure()) reclaimStorageSlots(context, nullptr, true);
             beginPlanned(dispatch, true);
+            dispatchesAhead = ahead ? &ahead : nullptr;
             recorded = recordDispatch(context, dispatch, groups, reason);
+            dispatchesAhead = nullptr;
             if (recorded && context.recorder != nullptr && !dispatch.stages.empty() && watchesBatchPrograms()) {
                 char kind[160];
                 if (dispatch.operation.dispatch.indirect) std::snprintf(kind, sizeof(kind), "indirect@%llx[record %08x %08x %08x %08x %08x %08x %08x %08x%s]", static_cast<unsigned long long>(lastArgumentsAddress), lastArgumentsCpu[0], lastArgumentsCpu[1], lastArgumentsCpu[2], lastArgumentsCpu[3], lastArgumentsCpu[4], lastArgumentsCpu[5], lastArgumentsCpu[6], lastArgumentsCpu[7], lastArgumentsGpu ? " gpu" : "");
@@ -4404,6 +4428,10 @@ public:
         line += text;
         std::snprintf(text, sizeof(text), "; dispatches %llu recorded (%llu indirect, %llu storage images written, %llu overlapped with the one before, %llu after other commands, %llu in conflict with the run), %llu to the existing path, %.1f us per dispatch; compute pipelines %zu held, %llu queued (%llu ahead of recording), %llu built in %.1f ms, %zu building, %zu failed", static_cast<unsigned long long>(totals.dispatches), static_cast<unsigned long long>(totals.indirectDispatches), static_cast<unsigned long long>(totals.storageWrites), static_cast<unsigned long long>(totals.dispatchesOverlapped), static_cast<unsigned long long>(totals.dispatchesAfterOther), static_cast<unsigned long long>(totals.dispatchesInConflict), static_cast<unsigned long long>(totals.dispatchExisting), totals.dispatches == 0 ? 0.0 : static_cast<double>(totals.dispatchNanoseconds) / 1000.0 / static_cast<double>(totals.dispatches), pipelineCounts.held, static_cast<unsigned long long>(pipelinesQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pipelinesPrebuilt.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pipelineCounts.built), static_cast<double>(pipelineCounts.nanoseconds) / 1e6, pipelineCounts.building, pipelineCounts.failed);
         line += text;
+        if (overlapsWithinEpoch()) {
+            std::snprintf(text, sizeof(text), "; overlap within a barrier epoch: %llu clash with an image or an argument, %llu kept apart (%llu for reads and %llu for writes at unknown addresses), %llu argument checks recorded ahead, %llu used", static_cast<unsigned long long>(totals.dispatchesClashing), static_cast<unsigned long long>(totals.dispatchesApart), static_cast<unsigned long long>(totals.dispatchesApartReads), static_cast<unsigned long long>(totals.dispatchesApartStores), static_cast<unsigned long long>(totals.argumentChecksAhead), static_cast<unsigned long long>(totals.argumentChecksReused));
+            line += text;
+        }
         line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list; helper merges " + std::to_string(helperMergesAtOnce.load(std::memory_order_relaxed)) + " at once, " + std::to_string(helperMergesBuilt.load(std::memory_order_relaxed)) + " built behind, " + std::to_string(helperMergesSkipped.load(std::memory_order_relaxed)) + " skipped, " + std::to_string(helperMerges.Waiting()) + " waiting";
         std::snprintf(text, sizeof(text), "; table maps %llu hits, %llu uploads (%.1f MiB), %llu retired, %zu held (%.1f MiB); table images %llu reused, %llu bound (%llu whole), %llu elements bound, %llu checked for a refresh, %llu depth kept, %llu retired, %zu held, %llu rebased (%llu elements kept, %llu changed), elements stale %llu touched and %llu unbound; compressed records beside another format %llu; consumes for CPU-written mirror inputs %llu",static_cast<unsigned long long>(totals.mapHits), static_cast<unsigned long long>(totals.mapUploads), static_cast<double>(totals.mapUploadBytes) / 1048576.0, static_cast<unsigned long long>(totals.mapRetired), maps.size(), static_cast<double>(mapBytes) / 1048576.0, static_cast<unsigned long long>(totals.tableImageHits), static_cast<unsigned long long>(totals.tableImageBuilds), static_cast<unsigned long long>(totals.tableImageWhole), static_cast<unsigned long long>(totals.tableImageBinds), static_cast<unsigned long long>(totals.tableImageRefreshes), static_cast<unsigned long long>(totals.tableImageDepthKept), static_cast<unsigned long long>(totals.tableImageRetired), tableImages.size(), static_cast<unsigned long long>(totals.tableImageRebased), static_cast<unsigned long long>(totals.tableImageRebasedKept), static_cast<unsigned long long>(totals.tableImageRebasedChanged), static_cast<unsigned long long>(totals.tableImageStaleTouched), static_cast<unsigned long long>(totals.tableImageStaleUnbound), static_cast<unsigned long long>(totals.compressedAliases), static_cast<unsigned long long>(inputConsumes().load(std::memory_order_relaxed)));
         line += text;
@@ -10845,15 +10873,59 @@ private:
     }
 
 
-    bool checkDispatchArguments(Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t serial, std::uint64_t completed, VkDeviceAddress source, VkBuffer& buffer, VkDeviceSize& offset, std::uint32_t maxTotal = 0u, bool leadingBarrier = false) {
+    bool checkDispatchArguments(Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t serial, std::uint64_t completed, VkDeviceAddress source, VkBuffer& buffer, VkDeviceSize& offset, std::uint32_t maxTotal = 0u, bool leadingBarrier = false, bool trailingBarrier = true) {
         static const bool unchecked = std::getenv("APS5_RECODE_UNCHECKED_DISPATCH_ARGUMENTS") != nullptr;
         if (unchecked || ringAddress == 0u || source == 0u) return false;
         constexpr std::array<std::byte, 3u * sizeof(std::uint32_t)> cleared{};
         const auto placed = ringWrite(std::span<const std::byte>(cleared), serial, completed);
-        if (!placed.has_value() || !recorder.RecordDispatchArguments(commands, source, ringAddress + *placed, nullptr, maxTotal, leadingBarrier)) return false;
+        if (!placed.has_value() || !recorder.RecordDispatchArguments(commands, source, ringAddress + *placed, nullptr, maxTotal, leadingBarrier, trailingBarrier)) return false;
         buffer = ring->Handle();
         offset = *placed;
         return true;
+    }
+
+    bool sharesRun(const Resolve::ResolvedDraw& dispatch, bool counts) {
+        if (dispatch.operation.barrierEpoch == 0u || !dispatch.complete || dispatch.stages.size() != 1u || layoutUsesGds(dispatch.layout)) return false;
+        const auto& stage = dispatch.stages.front();
+        if (stage.program.result == nullptr || stage.program.result->workgroupMemoryDwords != 0u) return false;
+        const auto access = shaderUnattributedBdaAccess(stage);
+        if (!access.stores && !access.reads && !access.bindlessRead) return true;
+        if (counts) (access.stores ? totals.dispatchesApartStores : totals.dispatchesApartReads)++;
+        return false;
+    }
+
+    void checkArgumentsAhead(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t serial, std::uint64_t completed, const ArgumentCheck& own) {
+        if (dispatchesAhead == nullptr || !checksArgumentsAhead() || !mirrorPart("args") || !argumentsFromMirror()) return;
+        constexpr std::size_t bytes = 3u * sizeof(std::uint32_t);
+        auto& wanted = argumentsAheadScratch;
+        wanted.clear();
+        (*dispatchesAhead)([&](const Resolve::ResolvedDraw& next) {
+            if (!sharesRun(next, false)) return false;
+            if (next.operation.dispatch.indirect) wanted.push_back(next.operation.dispatch.indirectAddress);
+            return true;
+        });
+        if (wanted.empty()) return;
+        std::size_t recorded = 0;
+        const auto check = [&](ArgumentCheck entry) {
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VkDeviceSize offset = 0;
+            if (argumentChecks.Full() || !checkDispatchArguments(recorder, commands, serial, completed, entry.source, buffer, offset, entry.maxTotal, false, false)) return false;
+            entry.buffer = handleBits(buffer);
+            entry.offset = offset;
+            argumentChecks.Add(entry);
+            ++recorded;
+            return true;
+        };
+        if (own.source != 0u && !check(own)) return;
+        for (const auto address : wanted) {
+            if (streamServes() && MemoryCore::Get().Pages().StreamIn(address, bytes)) continue;
+            if (!prepatchPagesSafe(address, bytes)) continue;
+            const auto span = ResidencyService::Get().MirrorSpan(address, bytes);
+            if (!span || argumentChecks.Find(address, span->address, RefusedIndirectDispatchGroups) != nullptr) continue;
+            if (!check({address, span->address, RefusedIndirectDispatchGroups, 0u, 0u, true})) break;
+            totals.argumentChecksAhead++;
+        }
+        if (recorded != 0u) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
     }
 
     bool placeDispatchArguments(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t serial, std::uint64_t completed, VkBuffer& buffer, VkDeviceSize& offset, VkDeviceAddress& device, std::uint32_t maxTotal, bool& cpuChecked, std::string& reason) {
@@ -11221,19 +11293,22 @@ private:
             totals.dispatchSplit[3] += elapsed(dMark);
             dMark = TickClock::now();
         }
-        const bool runs = overlapsDispatches() && workgroupDwords == 0u;
+        const bool epochRuns = overlapsWithinEpoch();
+        const bool runs = workgroupDwords == 0u && (epochRuns ? sharesRun(dispatch, true) : overlapsDispatches());
+        if (epochRuns && !runs) totals.dispatchesApart++;
+        const std::uint64_t barrierEpoch = epochRuns ? dispatch.operation.barrierEpoch : 0u;
         bool joined = false;
         Graphics::Recorder::RunImageReader imageReader{};
         if (runs) {
             runAccessScratch.clear();
             for (std::size_t index = 0; index < dispatch.uses.size(); ++index) {
                 const auto& use = dispatch.uses[index];
-                if (use.size == 0u) continue;
+                if (use.size == 0u || (epochRuns && !use.write && index < dispatch.imageBegin)) continue;
                 const auto domain = index >= dispatch.imageBegin ? Graphics::Recorder::RunAccessImage : Graphics::Recorder::RunAccessBuffer;
                 runAccessScratch.push_back({use.address, use.address + use.size, domain | (use.write ? Graphics::Recorder::RunAccessWritten : 0u)});
             }
             for (const auto& [address, bytes] : dispatch.decodeReads) {
-                if (bytes != 0u) runAccessScratch.push_back({address, address + bytes, Graphics::Recorder::RunAccessBuffer});
+                if (bytes != 0u && !epochRuns) runAccessScratch.push_back({address, address + bytes, Graphics::Recorder::RunAccessBuffer});
             }
             if (indirect) runAccessScratch.push_back({dispatch.operation.dispatch.indirectAddress, dispatch.operation.dispatch.indirectAddress + 3u * sizeof(std::uint32_t), Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessIndirect});
             for (const auto& texture : written) {
@@ -11263,7 +11338,7 @@ private:
                 runAccessScratch.push_back({gds, gds + Pm4::GdsBytes, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
             }
             forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool isWritten) {
-                if (address != 0u && bytes != 0u) {
+                if (address != 0u && bytes != 0u && (isWritten || !epochRuns)) {
                     runAccessScratch.push_back({address, address + bytes, Graphics::Recorder::RunAccessBuffer | (isWritten ? Graphics::Recorder::RunAccessWritten : 0u)});
                 }
             });
@@ -11277,18 +11352,16 @@ private:
             }
             mergeRunAccesses(runAccessScratch);
         }
-        static const bool computeEpochOverlap = [] {
-            const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
-            return value != nullptr && std::strcmp(value, "1") == 0;
-        }();
         const bool runWasOpen = runs && recorder->RunOpen();
-        const std::uint32_t dispatchQueueKey = computeEpochOverlap ? (static_cast<std::uint32_t>(dispatch.operation.queue) + 1u) : DispatchRunKey;
+        const std::uint32_t dispatchQueueKey = epochRuns ? static_cast<std::uint32_t>(dispatch.operation.queue) + 1u : DispatchRunKey;
+        const bool epochWasOpen = epochRuns && runs && recorder->RunOpenIn(dispatchQueueKey, barrierEpoch);
         VkAccessFlags covered = 0u;
-        const auto commands = runs ? recorder->OverlapCommands(dispatchQueueKey, {}, runAccessScratch, &covered, joined, Graphics::PassBreak::Dispatch, imageReader) : recorder->Commands(&covered);
+        const auto commands = runs ? recorder->OverlapCommands(dispatchQueueKey, {}, runAccessScratch, &covered, joined, Graphics::PassBreak::Dispatch, imageReader, barrierEpoch) : recorder->Commands(&covered);
         if (joined) {
             totals.dispatchesOverlapped++;
         } else if (runWasOpen) {
             totals.dispatchesInConflict++;
+            if (epochWasOpen) totals.dispatchesClashing++;
             const VkAccessFlags needed = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | (indirect ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u);
             if ((covered & needed) != needed) {
                 Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, needed);
@@ -11302,28 +11375,17 @@ private:
                 Graphics::RecordMemoryBarrier(context, commands, computeSrcStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirectStage ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, needed);
             }
         }
-        if (!joined || checkedDispatchRunSerial != serial) {
-            runCheckedDispatchArgs.clear();
-            checkedDispatchRunSerial = serial;
-        }
+        argumentChecks.Enter(serial, joined);
+        if (epochRuns && runs && !joined) checkArgumentsAhead(context, *recorder, commands, serial, completed, {indirect ? dispatch.operation.dispatch.indirectAddress : 0u, indirect && !argumentCpuChecked ? argumentDevice : 0u, dispatchMaxTotal, 0u, 0u, false});
         if (indirect && !argumentCpuChecked) {
             const auto argAddr = dispatch.operation.dispatch.indirectAddress;
             const VkDeviceAddress sourceDevice = argumentDevice;
-            bool reusedChecked = false;
-            if (joined && sourceDevice != 0u) {
-                for (const auto& cached : runCheckedDispatchArgs) {
-                    if (cached.address == argAddr && cached.source == sourceDevice && cached.maxTotal == dispatchMaxTotal) {
-                        argumentBuffer = cached.buffer;
-                        argumentOffset = cached.offset;
-                        reusedChecked = true;
-                        break;
-                    }
-                }
-            }
-            if (!reusedChecked && checkDispatchArguments(*recorder, commands, serial, completed, sourceDevice, argumentBuffer, argumentOffset, dispatchMaxTotal, false)) {
-                if (runs && sourceDevice != 0u && runCheckedDispatchArgs.size() < 64u) {
-                    runCheckedDispatchArgs.push_back({argAddr, sourceDevice, dispatchMaxTotal, argumentBuffer, argumentOffset});
-                }
+            if (const auto* checked = argumentChecks.Find(argAddr, sourceDevice, dispatchMaxTotal); checked != nullptr) {
+                argumentBuffer = handleFrom<VkBuffer>(checked->buffer);
+                argumentOffset = checked->offset;
+                if (checked->ahead) totals.argumentChecksReused++;
+            } else if (checkDispatchArguments(*recorder, commands, serial, completed, sourceDevice, argumentBuffer, argumentOffset, dispatchMaxTotal, false) && runs) {
+                argumentChecks.Add({argAddr, sourceDevice, dispatchMaxTotal, handleBits(argumentBuffer), argumentOffset, false});
             }
         }
         markHang(context, *recorder, commands, Downgrades::ProgramHash(stage.program.codeAddress), groups[0] * groups[1] * groups[2], dispatch);
@@ -11431,7 +11493,7 @@ private:
             }
         }
         watchOnGpu(context, *recorder, commands, Downgrades::ProgramHash(stage.program.codeAddress), dispatch.operation.queue, dispatch.operation.submission);
-        if (runs) recorder->DeferDispatchBarrier(dispatchQueueKey, {}, runAccessScratch, imageReader);
+        if (runs) recorder->DeferDispatchBarrier(dispatchQueueKey, {}, runAccessScratch, imageReader, barrierEpoch);
         else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_HOST_READ_BIT);
         finishHangMark(context, commands);
         if (hangMarking()) {
@@ -18228,15 +18290,9 @@ private:
     std::vector<const Images::Surface*> matchedRetiredScratch;
     std::uint64_t createdCursor = 0;
     std::vector<Graphics::Recorder::RunAccess> runAccessScratch;
-    struct CheckedDispatchArg {
-        std::uint64_t address = 0;
-        VkDeviceAddress source = 0;
-        std::uint32_t maxTotal = 0;
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VkDeviceSize offset = 0;
-    };
-    std::uint64_t checkedDispatchRunSerial = 0;
-    std::vector<CheckedDispatchArg> runCheckedDispatchArgs;
+    ArgumentChecks argumentChecks;
+    const DispatchesAhead* dispatchesAhead = nullptr;
+    std::vector<std::uint64_t> argumentsAheadScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> touchRangesScratch;
     std::vector<std::uint64_t> createdScratch;
     struct WaitingElement {
@@ -19646,10 +19702,10 @@ void EndDispatchPipelineWait() {
     shared().EndDispatchPipelineWait();
 }
 
-bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
+bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason, const DispatchesAhead& ahead) {
     const auto started = TickClock::now();
     const auto costStarted = Downgrades::CostStart();
-    const bool recorded = shared().RecordDispatch(context, dispatch, groups, reason);
+    const bool recorded = shared().RecordDispatch(context, dispatch, groups, reason, ahead);
     if (recorded && StoryEnabled_nid_no_patch()) {
         bool counts = true;
         for (const auto& use : dispatch.uses) {

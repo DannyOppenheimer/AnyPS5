@@ -1378,24 +1378,21 @@ private:
             case OpKind::LabelStore:
             case OpKind::Copy:
             case OpKind::Fill:
-                noteComputeBarrier(*device);
                 stage("storing");
                 store(*device, item);
                 if (item.operation.kind == OpKind::Copy || item.operation.kind == OpKind::Fill) MemoryCore::Get().BumpStateEpoch();
                 return;
             case OpKind::Wait:
-                noteComputeBarrier(*device);
                 stage("waiting on memory");
                 wait(*device, item);
                 return;
             case OpKind::Flip:
             case OpKind::SubmissionEnd:
-                noteComputeBarrier(*device);
                 return;
             case OpKind::RenderingWait: return;
             case OpKind::Marker:
                 stage("sealing pass writes");
-                sealPassWrites(*device, item.operation.value != 0u);
+                sealPassWrites(*device);
                 return;
         }
     }
@@ -1707,33 +1704,11 @@ private:
         if (auto* recorder = device.graphicsContextRef().recorder; recorder != nullptr) recorder->BoundKeptBytes();
     }
 
-    static bool computeEpochOverlapEnabled() {
-        static const bool on = [] {
-            const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
-            return value != nullptr && std::strcmp(value, "1") == 0;
-        }();
-        return on;
-    }
-
-    void noteComputeBarrier(VulkanDevice& device) {
-        if (!computeEpochOverlapEnabled()) return;
-        if (auto* recorder = device.graphicsContextRef().recorder; recorder != nullptr) {
-            std::lock_guard lock(RecordMutex());
-            recorder->NoteComputeBarrier(queue + 1u);
-        }
-    }
-
-    void sealPassWrites(VulkanDevice& device, bool sealsPass = true) {
-        const bool seal = sealsPass && queue == 0u && std::exchange(drawnSinceSeal, false);
-        const bool trackEpoch = computeEpochOverlapEnabled();
-        auto* recorder = trackEpoch ? device.graphicsContextRef().recorder : nullptr;
-        if (!seal && recorder == nullptr) return;
+    void sealPassWrites(VulkanDevice& device) {
+        if (queue != 0u || !std::exchange(drawnSinceSeal, false)) return;
         std::lock_guard lock(RecordMutex());
-        if (recorder != nullptr) recorder->NoteComputeBarrier(queue + 1u);
-        if (seal) {
-            device.SealPassWriteOnly();
-            totals().seals.fetch_add(1, std::memory_order_relaxed);
-        }
+        device.SealPassWriteOnly();
+        totals().seals.fetch_add(1, std::memory_order_relaxed);
     }
 
     void parkForBuild(VulkanDevice& device) {
@@ -1786,7 +1761,15 @@ private:
         {
             EncoderBatchGuard encoderBatch(!parkable);
             stage("recording a dispatch");
-            if (Record::RecordDispatch(device.graphicsContextRef(), *item.resolved, item.groups, reason)) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
+            const Record::DispatchesAhead ahead = [this, &item](const Record::DispatchVisitor& visit) {
+                std::size_t scanned = 0;
+                static_cast<void>(QueueFor(queue).TryForEachLeading([&](const Item& next) {
+                    if (++scanned > Record::ArgumentChecks::Limit || !IsDispatch(next.operation.kind) || !next.guards.empty() || next.resolved == nullptr) return false;
+                    if (next.operation.submission != item.operation.submission || next.operation.barrierEpoch != item.operation.barrierEpoch) return false;
+                    return visit(*next.resolved);
+                }));
+            };
+            if (Record::RecordDispatch(device.graphicsContextRef(), *item.resolved, item.groups, reason, ahead)) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
         }
         if (auto* recorder = device.graphicsContextRef().recorder; recorder != nullptr) recorder->BoundKeptBytes();
     }

@@ -48,19 +48,10 @@ std::uint8_t touchedBanks(std::span<const std::uint32_t> packet, std::uint32_t o
     }
 }
 
-bool computeEpochOverlapEnabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
-        return value != nullptr && std::strcmp(value, "1") == 0;
-    }();
-    return on;
-}
-
 bool sealsPassWrites(std::span<const std::uint32_t> packet) {
     if (packet.size() < 2) return false;
     switch (packet[1] & 0x3fu) {
         case 0x07: case 0x0f: case 0x10: case 0x16: case 0x2a: case 0x2c: case 0x2e: case 0x31: return true;
-        case 0x14: case 0x28: return computeEpochOverlapEnabled();
         default: return false;
     }
 }
@@ -76,6 +67,17 @@ bool executesWithoutMemory(std::span<const std::uint32_t> packet, std::uint32_t 
             return true;
         case 0x37: return packet.size() > 4 && Pm4::CopyDataToRegister(packet);
         case 0x46: return Pm4::SampleControl(packet);
+        default: return false;
+    }
+}
+
+bool leavesDispatchesUnordered(std::span<const std::uint32_t> packet, std::uint32_t opcode) {
+    if (Pm4::DrawOpcode(opcode)) return true;
+    switch (opcode) {
+        case 0x10: return executesWithoutMemory(packet, opcode);
+        case 0x11: case 0x12: case 0x13: case 0x15: case 0x16: case 0x26: case 0x28: case 0x2a: case 0x2f: case 0x3f: case 0x51:
+        case 0x63: case 0x64: case 0x69: case 0x76: case 0x79: case 0x7a: case 0x81: case 0x9f:
+            return true;
         default: return false;
     }
 }
@@ -100,6 +102,7 @@ public:
 
     void Run() {
         const auto& commands = submission.commands;
+        startBarrierEpoch();
         for (std::size_t cursor = 0; cursor < commands.size();) {
             const auto header = commands[cursor];
             if (Pm4::FillerPacket(header)) {
@@ -126,6 +129,7 @@ private:
         if (!ranges.empty()) std::erase_if(ranges, [cursor](const OperationGuard& guard) { return guard.end <= cursor; });
         state.guards.assign(ranges.begin(), ranges.end());
         if (predicatedPacket) state.guards.push_back(predicationGuard(cursor, cursor + packet.size()));
+        if (!leavesDispatchesUnordered(packet, opcode)) startBarrierEpoch();
 
         if (opcode == 0x3f || opcode == 0x22) {
             const auto end = submission.conditionalEnds.find(cursor);
@@ -188,14 +192,10 @@ private:
                     store(packet, opcode);
                     return;
                 }
-                if (sealsPassWrites(packet)) emit(OpKind::Marker, 0, 0, 1u);
-                else if (computeEpochOverlapEnabled()) emit(OpKind::Marker, 0, 0, 0u);
-                break;
-            case 0x42: case 0x43: case 0x47: case 0x4d:
-                if (computeEpochOverlapEnabled()) emit(OpKind::Marker, 0, 0, 0u);
+                if (sealsPassWrites(packet)) emit(OpKind::Marker, 0, 0, 0);
                 break;
             case 0x58:
-                emit(OpKind::Marker, 0, 0, 1u);
+                emit(OpKind::Marker, 0, 0, 0);
                 return;
             default: break;
         }
@@ -246,6 +246,10 @@ private:
         return ids;
     }
 
+    void startBarrierEpoch() {
+        if (++state.barrierEpoch == 0u) state.barrierEpoch = 1u;
+    }
+
     void emit(OpKind kind, std::uint64_t address, std::uint64_t size, std::uint64_t value, const SnapshotIds& snapshots = {}, std::uint64_t mask = ~std::uint64_t{0}, std::uint8_t function = 0) {
         Operation operation;
         operation.kind = kind;
@@ -255,6 +259,8 @@ private:
         operation.sequence = ++state.sequence;
         operation.submission = submission.serial;
         operation.packetOffset = static_cast<std::uint32_t>(current.cursor);
+        if (!IsDraw(kind) && !IsDispatch(kind)) startBarrierEpoch();
+        operation.barrierEpoch = state.barrierEpoch;
         operation.snapshots = snapshots;
         operation.address = address;
         operation.size = size;
@@ -444,7 +450,6 @@ private:
         if (!label.has_value()) {
             const bool interrupts = !carriesFlip && ((packet[0] >> 8u) & 0xffu) == 0x49u && packet.size() >= 8u && ((packet[2] >> 24u) & 7u) != 0u && ((packet[2] >> 24u) & 7u) != 3u;
             if (interrupts) emit(OpKind::LabelStore, 0, 0, 0);
-            else if (computeEpochOverlapEnabled() && ((packet[0] >> 8u) & 0xffu) == 0x49u) emit(OpKind::Marker, 0, 0, 0u);
             return;
         }
         const auto bytes = label->Bytes();

@@ -188,12 +188,12 @@ public:
         void* context;
     };
     static std::uint32_t PeekUnorderedDispatch();
-    VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy, RunImageReader imageReader = {nullptr, nullptr});
-    void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr});
-    void NoteComputeBarrier(std::uint32_t queueKey);
+    VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy, RunImageReader imageReader = {nullptr, nullptr}, std::uint64_t barrierEpoch = 0);
+    void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr}, std::uint64_t barrierEpoch = 0);
     VkCommandBuffer RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess, PassBreak closedBy);
     void OpenBatch() { ensureOpen(); }
     bool RunOpen() const { return open != nullptr && open->deferredDispatchQueue != 0; }
+    bool RunOpenIn(std::uint32_t queueKey, std::uint64_t barrierEpoch) const { return RunOpen() && open->deferredDispatchQueue == queueKey && open->deferredDispatchEpoch == barrierEpoch; }
     void AfterRun(std::function<void(Recorder&)> work);
     bool CloseRunOwing(const void* owner);
     struct OverlapStatistics {
@@ -463,8 +463,8 @@ public:
     static std::string IndirectFault();
     static std::string TakeIndirectFault();
     bool DispatchArgumentsReady();
-    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr, const IndirectSite* site = nullptr, std::uint32_t maxTotal = 0u, bool leadingBarrier = true);
-    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup, std::uint32_t maxTotal, bool leadingBarrier = true) { return RecordDispatchArguments(commands, source, arguments, threadGroup, nullptr, maxTotal, leadingBarrier); }
+    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr, const IndirectSite* site = nullptr, std::uint32_t maxTotal = 0u, bool leadingBarrier = true, bool trailingBarrier = true);
+    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup, std::uint32_t maxTotal, bool leadingBarrier = true, bool trailingBarrier = true) { return RecordDispatchArguments(commands, source, arguments, threadGroup, nullptr, maxTotal, leadingBarrier, trailingBarrier); }
     struct StorePageGather {
         VkDeviceAddress fault = 0;
         VkDeviceAddress pages = 0;
@@ -1179,7 +1179,7 @@ private:
     void flushDeferredDispatch();
     void flushDeferredDispatchComputeOnly();
     bool runConflict(std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr}, bool sameBarrierEpoch = false) const;
-    bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr}) const;
+    bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr}, std::uint64_t barrierEpoch = 0) const;
     void dropStaleHoldKept();
     // Records the run's pending store (vkCmdUpdateBuffer), if any.
     void flushPendingStore();
@@ -1362,7 +1362,6 @@ private:
     mutable bool publishedWriteRangesValid = false;
     void setWriteOnlyHazards(bool present);
     bool hasWriteOnlyHazards = false;
-    std::unordered_map<std::uint32_t, std::uint64_t> queueBarrierEpochs;
 };
 
 inline void EmitNvCheckpointToken(VkCommandBuffer commands, AgcDriver::FaultToken token, PFN_vkCmdSetCheckpointNV setCheckpoint) noexcept {
