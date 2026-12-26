@@ -17,7 +17,9 @@
 #include <utility>
 #include <vector>
 #ifdef _WIN32
+#include <chrono>
 #include <process.h>
+#include <thread>
 #include <windows.h>
 #else
 #include <spawn.h>
@@ -37,9 +39,12 @@ const std::filesystem::path Staged = "_sd_backup_tmp/kept";
 const char* stopStep = nullptr;
 int stopCall = 1;
 int calls = 0;
-enum class StepMode { Stop, Fail, Obstruct };
+enum class StepMode { Stop, Fail, Obstruct, Hold };
 StepMode stepMode = StepMode::Stop;
 int planted = 0;
+#ifdef _WIN32
+std::jthread holder;
+#endif
 int rollbackCall = 0;
 int rollbackCalls = 0;
 
@@ -89,6 +94,18 @@ bool Step(const char* step, const char* path) {
         ++planted;
         return true;
     }
+#ifdef _WIN32
+    if (stepMode == StepMode::Hold) {
+        const HANDLE held = CreateFileW(L"_sd/slotA/state", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Require(held != INVALID_HANDLE_VALUE);
+        Require(MoveFileExW(L"_sd/slotA", L"_sd/moved", 0) == 0);
+        holder = std::jthread([held] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            CloseHandle(held);
+        });
+        return true;
+    }
+#endif
     std::_Exit(Interrupted);
 }
 
@@ -99,6 +116,7 @@ void SetStep(const char* step, const char* mode = nullptr, int call = 1) {
     if (mode == nullptr || std::strcmp(mode, "stop") == 0) stepMode = StepMode::Stop;
     else if (std::strcmp(mode, "fail") == 0) stepMode = StepMode::Fail;
     else if (std::strcmp(mode, "obstruct") == 0) stepMode = StepMode::Obstruct;
+    else if (std::strcmp(mode, "hold") == 0) stepMode = StepMode::Hold;
     else throw std::runtime_error("unknown step mode");
     SaveDataSetFileStepHook_nid_no_patch(Step);
 }
@@ -287,6 +305,19 @@ void CheckTransactionRestart(const std::filesystem::path& executable) {
     check("unmount", "late-0", "late-1");
     std::filesystem::current_path(root);
 }
+
+#ifdef _WIN32
+void HeldSave(const std::filesystem::path& executable) {
+    const auto root = std::filesystem::current_path();
+    const auto work = root / "held";
+    Require(std::filesystem::create_directory(work));
+    std::filesystem::current_path(work);
+    Require(Run(executable, {"write-transaction", "commit-a", "transaction.aside", "hold"}) == 0);
+    Require(Read("_sd/slotA/state") == "first-0");
+    Require(Read("_sd/slotB/state") == "old-1");
+    std::filesystem::current_path(root);
+}
+#endif
 
 void Clean() {
     for (const char* root : {"_sd", "_sd_backup", "_sd_backup_old", "_sd_backup_tmp", "_sd_restore_tmp", "_sd_restore_old"}) {
@@ -671,6 +702,8 @@ int main(int argc, char** argv) {
             else DeleteFailure(executable);
         }
         else if (operation == "looped") Looped(executable);
+#else
+        else if (operation == "held_save") HeldSave(executable);
 #endif
         else if (operation == "rollback") Rollback(executable);
         else if (operation == "delete_sidecar_failure") DeleteSidecarFailure(executable);

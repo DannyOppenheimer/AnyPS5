@@ -545,6 +545,15 @@ Optimisations have broken these before, so:
   (f) The look at the queue never waits for its lock, because the recorder's lock is held.
   Tests: `testBarrierEpochsSplitDispatches` (`UnifiedDecoder.cpp`), `testArgumentChecksEndWithTheirRun`
   (`UnifiedRecordQueue.cpp`), `dataRunAccessTests` (`Recorder.cpp`), `agc_driver_recode_indirect_arguments`.
+- **I29. A save is not given up because another program holds one of its files for a moment.**
+  Symptom: "SAVE FAILED - Failed to save the game" in 007, in 2 of about 1,080 saves (`vr-p1`, `vt-b1`); the
+  save on disk stayed intact. Likely cause (the failing step was not logged then; the test reproduces the same
+  error code): Windows refuses to rename a folder while anything inside it is open, as a virus scanner does with
+  files just written, and the publish step stopped at the first refusal.
+  Rule: in `libSceSaveData.native/Export.cpp` every rename, flush and lock of a save goes through
+  `retry_while_held` (Windows only, about half a second at most), and a failed publish, recovery or prepare
+  names its step in the log. Only "access denied" and "in use" are tried again.
+  Guard: `guest_savedata_backup_recovery_held_save`.
 
 **Checking a change against these rules**
 

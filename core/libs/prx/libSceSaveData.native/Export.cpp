@@ -208,14 +208,44 @@ static bool dir_name_match(const char* str, const char* pattern) {
     return *str == '\0' && *pattern == '\0';
 }
 
+#ifdef _WIN32
+static bool held_elsewhere(const std::error_code& error) {
+    if (error.category() == std::system_category()) return error.value() == ERROR_ACCESS_DENIED || error.value() == ERROR_SHARING_VIOLATION;
+    return error == std::errc::permission_denied || error == std::errc::io_error;
+}
+
+template <typename TAction>
+static void retry_while_held(std::error_code& error, const TAction& action) {
+    constexpr int attempts = 50;
+    constexpr DWORD pauseMs = 10;
+    for (int attempt = 0; attempt < attempts && held_elsewhere(error); ++attempt) {
+        Sleep(pauseMs);
+        error.clear();
+        action(error);
+    }
+}
+
+static HANDLE open_while_held(const std::filesystem::path& path, DWORD share, DWORD disposition, DWORD flags, std::error_code& error) {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    const auto open = [&](std::error_code& failure) {
+        handle = CreateFileW(path.c_str(), GENERIC_WRITE, share, nullptr, disposition, flags, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) failure = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    };
+    open(error);
+    retry_while_held(error, open);
+    return handle;
+}
+#endif
+
 static void flush_path(const std::string& path, bool directory) {
 #ifdef _WIN32
     if (directory) {
         return;
     }
-    const HANDLE handle = CreateFileW(std::filesystem::path(path).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    std::error_code held;
+    const HANDLE handle = open_while_held(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, held);
     if (handle == INVALID_HANDLE_VALUE) {
-        throw std::filesystem::filesystem_error("SaveData: cannot open to flush", path, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+        throw std::filesystem::filesystem_error("SaveData: cannot open to flush", path, held);
     }
     const bool flushed = FlushFileBuffers(handle) != 0;
     const DWORD error = GetLastError();
@@ -261,6 +291,9 @@ static void make_directories(const std::filesystem::path& path) {
 static void rename_path(const std::filesystem::path& from, const std::filesystem::path& to) {
     std::error_code error;
     std::filesystem::rename(from, to, error);
+#ifdef _WIN32
+    retry_while_held(error, [&](std::error_code& failure) { std::filesystem::rename(from, to, failure); });
+#endif
     require_no_error(error, "SaveData: cannot rename", from, to);
 }
 
@@ -813,9 +846,10 @@ public:
         ensure_transaction_directory();
         static_cast<void>(plain_type(PUBLICATION_LOCK));
 #ifdef _WIN32
-        handle = CreateFileW(std::filesystem::path(PUBLICATION_LOCK).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        std::error_code held;
+        handle = open_while_held(PUBLICATION_LOCK, 0, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, held);
         if (handle == INVALID_HANDLE_VALUE) {
-            throw std::filesystem::filesystem_error("SaveData: cannot lock transaction publication", PUBLICATION_LOCK, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+            throw std::filesystem::filesystem_error("SaveData: cannot lock transaction publication", PUBLICATION_LOCK, held);
         }
 #else
         descriptor = ::open(PUBLICATION_LOCK, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -970,7 +1004,8 @@ static int recover_publication_if_needed() {
             (root == std::filesystem::file_type::directory && plain_type(PUBLICATION_DIR) == std::filesystem::file_type::not_found)) return SAVE_DATA_OK;
         const PublicationLock lock;
         recover_publication();
-    } catch (const std::filesystem::filesystem_error&) {
+    } catch (const std::filesystem::filesystem_error& error) {
+        SAVEDATA_TRACE("recovery failed: %s", error.what());
         return SAVE_DATA_ERROR_INTERNAL;
     }
     return SAVE_DATA_OK;
@@ -1009,7 +1044,8 @@ static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
             recover_publication();
             throw;
         }
-    } catch (const std::filesystem::filesystem_error&) {
+    } catch (const std::filesystem::filesystem_error& error) {
+        SAVEDATA_TRACE("publish failed: %s", error.what());
         return SAVE_DATA_ERROR_INTERNAL;
     }
     return SAVE_DATA_OK;
@@ -1892,7 +1928,8 @@ int APS5_VABI sceSaveDataPrepare(const SaveDataMountPoint* mount_point, const Sa
         AddPathAlias_nid_no_patch(mount.mount_point.c_str(), absolute.c_str());
         mount.transaction_dir.swap(working.path);
         mount.resource = resource;
-    } catch (const std::filesystem::filesystem_error&) {
+    } catch (const std::filesystem::filesystem_error& error) {
+        SAVEDATA_TRACE("prepare failed: %s", error.what());
         return SAVE_DATA_ERROR_INTERNAL;
     }
     SAVEDATA_TRACE("prepare point=%s resource=%d mode=0x%x -> 0", point.data, resource, local.prepare_mode);
