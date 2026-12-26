@@ -1026,7 +1026,8 @@ are revision 4.
     state.
 28. **(Revision 5) The GPU gets the game's jobs and the game's waits.** Our own jobs are removed, grouped or
     put on another queue.
-29. **Open, the user's decision:** overlapping independent compute on by default (built, off), and a second
+29. **Open:** overlapping independent compute on by default (built, off; the 26 Dec timing speaks against it
+    while the recorder is the limit). **The user's decision:** a second
     compute queue.
 
 ## 6. Build steps
@@ -1178,7 +1179,9 @@ copying, so a stage that only writes would take over 1 to 2 ms. The cut is there
   three kinds, each with its own switch. Off switch, and off by itself below eight hardware threads.
 
 **S3. GPU: the game's jobs and waits only.** In the measured order of the table in 2.3:
-- (a) overlap of independent compute (built, I28; on by default is the user's decision);
+- (a) overlap of independent compute (built, I28; stays off for now). 26 Dec: two clean 330 s runs of 007 without a device loss, Astro Bot
+  clean but only on its title screen. Timed once (`we-o1` against `we-c7`): GPU 20.31 to 19.30 ms, but recorder 24.47 to 25.45 and
+  median frame 20.61 to 21.96, worse. Why the recorder slows down is not known. Look again when the GPU is the slower side;
 - (b) what is left of our copies after S0: grouped before a pass or dispatch group, or on the transfer
   queue (detected at run time, fallback is the main queue);
 - (c) tiling conversions and indirect-argument checks grouped and moved ahead of the group;
