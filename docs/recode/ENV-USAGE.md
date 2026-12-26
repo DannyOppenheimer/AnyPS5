@@ -105,6 +105,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_SKIP_LATER_WRITES` | `on` | `0` | Operations do not read again pages that the game first wrote after their submission. |
 | `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` | `off` | `1` | Experimental opt-in: dispatches of one guest queue with no guest barrier between them run side by side on the GPU (off by default until long runs show no device loss). |
 | `APS5_RECODE_PENDING_GHOSTS` | `on` | `0` | Defers write-only/partial-overlap/cleared-shape surface write-backs into a bounded live ghost queue (`<= 48` / `<= 384 MiB`), dropping clobbered ghosts without retiling and materializing surviving intervals via `SurfaceDetiler::WriteBackRanges` only if read or touched by an unattributed BDA access. |
+| `APS5_RECODE_GHOST_BLOCKS` | `on` | `0` | Writes back only the 64 KiB blocks of a replaced image that something touches; the rest stays owed and is dropped when overwritten. |
+| `APS5_RECODE_WRITEBACK_IN_PLACE` | `on` | `0` | Writes part of an image back straight into the GPU mirror instead of through a copy of the whole image. |
 | `APS5_RECODE_INTERPROC_WRITE_ONLY` | `on` | `0` | Interprocedural helper and known-anchor fallback analysis in `SpirvAnalyzeKnownBuffers` / `SpirvKnownBufferWriteOnlyMask` to detect write-only buffers and unattributed BDA stores. |
 | `APS5_RECODE_LAND_STAGED_AFTER_BATCH` | `off` | `1` | Experimental opt-in for eager `LandStagedPages` callbacks on the batch-reap thread. |
 | `APS5_RECODE_DEPTH_OPTIMAL_LAYOUT` | `on` | `0` | Transitions `DepthRecord` images between `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` / `DEPTH_STENCIL_READ_ONLY_OPTIMAL` / `TRANSFER_*_OPTIMAL` under dynamic rendering so hardware HTILE stays active. |

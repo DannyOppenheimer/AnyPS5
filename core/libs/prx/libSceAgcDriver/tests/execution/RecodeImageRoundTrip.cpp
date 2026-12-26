@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
+#include "prx/libSceAgcDriver/Unified/include/WriteBackParts.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -258,12 +259,14 @@ void roundTrip(const Context& context, TextureDetiler& detiler, const Case& one)
     Buffer original(context, bytes, usage);
     Buffer kept(context, bytes, usage);
     Buffer flipped(context, bytes, usage);
+    Buffer partial(context, bytes, usage);
     std::uint32_t state = 0x9e3779b9u;
     for (std::size_t at = 0; at < bytes; ++at) {
         state = state * 1664525u + 1013904223u;
         original.Bytes()[at] = static_cast<std::byte>(state >> 24u);
         kept.Bytes()[at] = original.Bytes()[at];
         flipped.Bytes()[at] = ~original.Bytes()[at];
+        partial.Bytes()[at] = flipped.Bytes()[at];
     }
     const auto layers = std::min(geometry.layers, std::max(geometry.imageLayers, 1u));
     DetileWindow window;
@@ -289,6 +292,23 @@ void roundTrip(const Context& context, TextureDetiler& detiler, const Case& one)
             }
         }
     }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    constexpr std::uint64_t cut = 0x1000;
+    for (std::uint64_t at = 0; at < bytes;) {
+        state = state * 1664525u + 1013904223u;
+        const auto skip = static_cast<std::uint64_t>((state >> 8u) % 24u) * cut;
+        const auto take = static_cast<std::uint64_t>((state >> 16u) % 40u + 1u) * cut;
+        const auto begin = at + skip;
+        const auto end = std::min<std::uint64_t>(begin + take, bytes);
+        if (begin < end) spans.emplace_back(begin, end);
+        at = begin + take;
+    }
+    std::vector<AgcDriver::Unified::Images::WriteBackPart> parts;
+    Require(AgcDriver::Unified::Images::SplitWriteBack(geometry, one.mode, elementBytes, layers, 0u, spans, parts), std::string(one.name) + ": the spans are not split");
+    for (const auto& part : parts) {
+        const auto& mip = geometry.mips[part.level];
+        detiler.DispatchImage(batch.Handle(), one.mode, elementBytes, partial.Handle(), geometry.GuestOffset(part.layer, mip), surface.StorageView(part.level, part.layer, elementBytes), mip, true, part.layer, part.window);
+    }
     const VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
     batch.SubmitAndWait();
@@ -302,6 +322,15 @@ void roundTrip(const Context& context, TextureDetiler& detiler, const Case& one)
         ++wrong;
         first = std::min(first, at);
     }
+    std::uint64_t misplaced = 0;
+    std::size_t span = 0;
+    for (std::size_t at = 0; at < bytes; ++at) {
+        while (span < spans.size() && spans[span].second <= at) ++span;
+        const bool asked = span < spans.size() && spans[span].first <= at;
+        const auto wanted = asked ? flipped.Bytes()[at] : ~original.Bytes()[at];
+        if (partial.Bytes()[at] != wanted) ++misplaced;
+    }
+    Require(misplaced == 0u, std::string(one.name) + ": a write-back of " + std::to_string(spans.size()) + " spans differs from the whole one in " + std::to_string(misplaced) + " bytes");
     const auto expected = elements * elementBytes;
     std::cout << one.name << ": " << geometry.mips.size() << " levels, " << layers << " layers, " << touched << " of " << bytes << " bytes written back (" << expected << " expected), " << wrong << " wrong" << '\n';
     Require(wrong == 0u, std::string(one.name) + ": " + std::to_string(wrong) + " bytes come back different, the first at 0x" + [&] { char text[24]; std::snprintf(text, sizeof(text), "%zx", first); return std::string(text); }());
@@ -325,6 +354,9 @@ int main() {
                 {"R64KBX cube 256x256 6 faces 9 levels, format 36", 36u, kR64KBX, kCube, 256u, 256u, 6u, 9u},
                 {"R64KBX 2D array 256x256 4 layers 9 levels, format 71", 71u, kR64KBX, k2DArray, 256u, 256u, 4u, 9u},
                 {"R64KBX 2D 2048x2048 12 levels, format 36", 36u, kR64KBX, k2D, 2048u, 2048u, 1u, 12u},
+                {"R64KBX 2D 512x300 1 level, format 1", 1u, kR64KBX, k2D, 512u, 300u, 1u, 1u},
+                {"S4KB 2D 640x360 1 level, format 71", 71u, kStandard4KB, k2D, 640u, 360u, 1u, 1u},
+                {"linear 2D 640x360 1 level, format 36", 36u, kLinear, k2D, 640u, 360u, 1u, 1u},
                 {"D64KBX 2D 1024x1024 11 levels, format 22", 22u, kD64KBX, k2D, 1024u, 1024u, 1u, 11u},
             };
             int failed = 0;

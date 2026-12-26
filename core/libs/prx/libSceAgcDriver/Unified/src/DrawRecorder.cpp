@@ -939,6 +939,8 @@ struct Totals {
     std::uint64_t pendingGhostsFlushed = 0;
     std::uint64_t pendingGhostsSavedBytes = 0;
     std::uint64_t pendingGhostsFlushedBytes = 0;
+    std::uint64_t pendingGhostsKept = 0;
+    std::uint64_t pendingGhostsKeptBytes = 0;
     std::array<std::uint64_t, 7> pendingGhostsFlushCount{};
     std::array<std::uint64_t, 7> pendingGhostsFlushBytes{};
     std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> pendingGhostsUnattributedPrograms;
@@ -4344,7 +4346,7 @@ public:
             }
             if (pendingGhostsEnabled() && (totals.pendingGhostsDeferred != 0u || !pendingGhosts.empty())) {
                 const auto mib = [](std::uint64_t bytes) { return static_cast<double>(bytes) / 1048576.0; };
-                std::fprintf(stderr, "[recode-ghosts] deferred %llu, dropped %llu (%.1f MiB saved), flushed %llu (%.1f MiB: unattributed %llu/%.1f, reader %llu/%.1f, writer %llu/%.1f, seed %llu/%.1f, cap %llu/%.1f, age %llu/%.1f, other %llu/%.1f), held %zu (%.1f MiB)",
+                std::fprintf(stderr, "[recode-ghosts] deferred %llu, dropped %llu (%.1f MiB saved), flushed %llu (%.1f MiB: unattributed %llu/%.1f, reader %llu/%.1f, writer %llu/%.1f, seed %llu/%.1f, cap %llu/%.1f, age %llu/%.1f, other %llu/%.1f), rest kept %llu (%.1f MiB), held %zu (%.1f MiB)",
                              static_cast<unsigned long long>(totals.pendingGhostsDeferred), static_cast<unsigned long long>(totals.pendingGhostsDropped), mib(totals.pendingGhostsSavedBytes),
                              static_cast<unsigned long long>(totals.pendingGhostsFlushed), mib(totals.pendingGhostsFlushedBytes),
                              static_cast<unsigned long long>(totals.pendingGhostsFlushCount[0]), mib(totals.pendingGhostsFlushBytes[0]),
@@ -4354,6 +4356,7 @@ public:
                              static_cast<unsigned long long>(totals.pendingGhostsFlushCount[4]), mib(totals.pendingGhostsFlushBytes[4]),
                              static_cast<unsigned long long>(totals.pendingGhostsFlushCount[5]), mib(totals.pendingGhostsFlushBytes[5]),
                              static_cast<unsigned long long>(totals.pendingGhostsFlushCount[6]), mib(totals.pendingGhostsFlushBytes[6]),
+                             static_cast<unsigned long long>(totals.pendingGhostsKept), mib(totals.pendingGhostsKeptBytes),
                              pendingGhosts.size(), mib(pendingGhostBytes));
                 if (!totals.pendingGhostsUnattributedPrograms.empty()) {
                     std::vector<std::pair<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>>> culprits(totals.pendingGhostsUnattributedPrograms.begin(), totals.pendingGhostsUnattributedPrograms.end());
@@ -4399,7 +4402,7 @@ public:
         std::fprintf(stderr, "[recode-sub-split] ms: serve(write %.1f, pages %.1f, owned %.1f, mapped %.1f); rebind(setup %.1f, hit %.1f, miss %.1f, storage %.1f); dpre(guard %.1f, tape %.1f, wb %.1f, ho %.1f)\n", totals.serveSub[0] / 1e6, totals.serveSub[1] / 1e6, totals.serveSub[2] / 1e6, totals.serveSub[3] / 1e6, totals.rebindSub[0] / 1e6, totals.rebindSub[1] / 1e6, totals.rebindSub[2] / 1e6, totals.rebindSub[3] / 1e6, totals.dispatchPreSplit[0] / 1e6, totals.dispatchPreSplit[1] / 1e6, totals.dispatchPreSplit[2] / 1e6, totals.dispatchPreSplit[3] / 1e6);
         if (surfaceDetiler != nullptr) {
             const auto detile = surfaceDetiler->TakeCounts();
-            std::fprintf(stderr, "[recode-drain-split] calls %llu, surfaces %llu (%.1f MiB), disp %llu; ms: serve %.1f, upload %.1f, direct %.1f, throughBuf %.1f; scratch %llu hits / %llu misses\n", static_cast<unsigned long long>(detile.recordCalls), static_cast<unsigned long long>(detile.surfaces), static_cast<double>(detile.bytes) / 1048576.0, static_cast<unsigned long long>(detile.dispatches), static_cast<double>(detile.serveNs) / 1e6, static_cast<double>(detile.uploadNs) / 1e6, static_cast<double>(detile.directNs) / 1e6, static_cast<double>(detile.throughBufNs) / 1e6, static_cast<unsigned long long>(detile.scratchHits), static_cast<unsigned long long>(detile.scratchMisses));
+            std::fprintf(stderr, "[recode-drain-split] calls %llu, surfaces %llu (%.1f MiB), disp %llu; ms: serve %.1f, upload %.1f, direct %.1f, throughBuf %.1f; scratch %llu hits / %llu misses; partial write-backs in place %llu, through a copy %llu\n", static_cast<unsigned long long>(detile.recordCalls), static_cast<unsigned long long>(detile.surfaces), static_cast<double>(detile.bytes) / 1048576.0, static_cast<unsigned long long>(detile.dispatches), static_cast<double>(detile.serveNs) / 1e6, static_cast<double>(detile.uploadNs) / 1e6, static_cast<double>(detile.directNs) / 1e6, static_cast<double>(detile.throughBufNs) / 1e6, static_cast<unsigned long long>(detile.scratchHits), static_cast<unsigned long long>(detile.scratchMisses), static_cast<unsigned long long>(detile.writeBacksInPlace), static_cast<unsigned long long>(detile.writeBacksStaged));
         }
         const auto pipelineCounts = takePipelineCounts();
         char text[768];
@@ -17558,8 +17561,12 @@ private:
         std::uint64_t stamp = 0;
         std::uint64_t frame = 0;
         bool writesBackAnyway = false;
+        std::uint64_t checked = 0;
+        std::uint64_t checkedNext = 0;
+        std::uint64_t written = 0;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> live;
     };
+    static constexpr std::size_t PendingGhostMaxPieces = 32;
     static constexpr std::size_t PendingGhostMaxEntries = 48;
     static constexpr std::uint64_t PendingGhostMaxBytes = std::uint64_t{384} << 20u;
     std::vector<PendingGhost> pendingGhosts;
@@ -17575,6 +17582,25 @@ private:
         return enabled;
     }
 
+    static bool ghostBlocksEnabled() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("APS5_RECODE_GHOST_BLOCKS");
+            return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+        }();
+        return enabled;
+    }
+
+    void dropPendingGhost(const PendingGhost& ghost) {
+        totals.pendingGhostsDropped++;
+        totals.pendingGhostsSavedBytes += ghost.bytes - std::min(ghost.bytes, ghost.written);
+    }
+
+    void holdPendingGhost(PendingGhost&& ghost) {
+        pendingGhostBytes += ghost.bytes;
+        pendingGhosts.push_back(std::move(ghost));
+        pendingGhostCount.store(pendingGhosts.size(), std::memory_order_release);
+    }
+
     bool pendingGhostsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> a, std::span<const std::pair<std::uint64_t, std::uint64_t>> b = {}) const {
         if (pendingGhosts.empty()) return false;
         const auto hits = [&](std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
@@ -17582,7 +17608,11 @@ private:
                 if (size == 0u) continue;
                 const auto end = address + size;
                 for (const auto& ghost : pendingGhosts) {
-                    if (address < ghost.begin + ghost.bytes && ghost.begin < end) return true;
+                    if (address >= ghost.begin + ghost.bytes || ghost.begin >= end) continue;
+                    if (!ghostBlocksEnabled()) return true;
+                    for (const auto& [liveBegin, liveEnd] : ghost.live) {
+                        if (address < liveEnd && liveBegin < end) return true;
+                    }
                 }
             }
             return false;
@@ -17609,8 +17639,7 @@ private:
                 }
             }
             if (ghost.live.empty()) {
-                totals.pendingGhostsDropped++;
-                totals.pendingGhostsSavedBytes += ghost.bytes;
+                dropPendingGhost(ghost);
                 static_cast<void>(takePendingGhostAt(index));
                 continue;
             }
@@ -17641,8 +17670,7 @@ private:
                 }
             }
             if (ghost.live.empty()) {
-                totals.pendingGhostsDropped++;
-                totals.pendingGhostsSavedBytes += ghost.bytes;
+                dropPendingGhost(ghost);
                 static_cast<void>(takePendingGhostAt(index));
                 continue;
             }
@@ -17650,34 +17678,23 @@ private:
         }
     }
 
-    bool flushPendingGhostAt(const Context& context, Graphics::Recorder& recorder, std::size_t index, std::uint32_t cause = 6u) {
-        if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Fallback);
-        PendingGhost ghost = takePendingGhostAt(index);
-        if (ghost.record == nullptr || ghost.live.empty()) return false;
-        if (Events::Shared().ChangedSince(ghost.begin, ghost.bytes, ghost.stamp)) {
+    bool trimPendingGhost(PendingGhost& ghost) {
+        const auto now = Events::Shared().Serial();
+        const auto since = ghost.checked;
+        ghost.checked = ghost.checkedNext;
+        ghost.checkedNext = now;
+        if (Events::Shared().ChangedSince(ghost.begin, ghost.bytes, since)) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
-            if (!Events::Shared().ChangedRangesSince(ghost.begin, ghost.bytes, ghost.stamp, 0u, changed)) {
-                totals.pendingGhostsDropped++;
-                totals.pendingGhostsSavedBytes += ghost.bytes;
-                return false;
-            }
+            if (!Events::Shared().ChangedRangesSince(ghost.begin, ghost.bytes, since, 0u, changed)) return false;
             for (const auto& [cBegin, cEnd] : changed) subtractRange(ghost.live, cBegin, cEnd);
-            if (ghost.live.empty()) {
-                totals.pendingGhostsDropped++;
-                totals.pendingGhostsSavedBytes += ghost.bytes;
-                return false;
-            }
+            if (ghost.live.empty()) return false;
         }
         if (auto* table = Resolve::Surfaces(); table != nullptr) {
             for (const auto& other : table->Overlapping(ghost.begin, ghost.bytes)) {
                 if (other == nullptr || other->retired || !other->gpuNewer || other->stamp <= ghost.stamp) continue;
                 subtractRange(ghost.live, other->key.address, other->key.address + other->key.bytes);
             }
-            if (ghost.live.empty()) {
-                totals.pendingGhostsDropped++;
-                totals.pendingGhostsSavedBytes += ghost.bytes;
-                return false;
-            }
+            if (ghost.live.empty()) return false;
         }
         if (Images::DepthRecordsOn()) {
             std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{ghost.begin, ghost.bytes}}};
@@ -17686,9 +17703,30 @@ private:
                 if (depth->PlaneBytes() != 0u) subtractRange(ghost.live, depth->Key().address, depth->Key().address + depth->PlaneBytes());
                 if (depth->Key().stencilAddress != 0u && depth->StencilBytes() != 0u) subtractRange(ghost.live, depth->Key().stencilAddress, depth->Key().stencilAddress + depth->StencilBytes());
             }
+            if (ghost.live.empty()) return false;
+        }
+        return true;
+    }
+
+    bool flushPendingGhostAt(const Context& context, Graphics::Recorder& recorder, std::size_t index, std::uint32_t cause = 6u, std::span<const std::pair<std::uint64_t, std::uint64_t>> asked = {}) {
+        if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Fallback);
+        PendingGhost ghost = takePendingGhostAt(index);
+        if (ghost.record == nullptr || ghost.live.empty()) return false;
+        if (!trimPendingGhost(ghost)) {
+            dropPendingGhost(ghost);
+            return false;
+        }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> rest;
+        if (!asked.empty() && ghostBlocksEnabled()) {
+            auto left = ghost.live;
+            auto taken = Images::TakeAskedBlocks(left, asked);
+            if (left.size() <= PendingGhostMaxPieces) {
+                rest = std::move(left);
+                ghost.live = std::move(taken);
+            }
             if (ghost.live.empty()) {
-                totals.pendingGhostsDropped++;
-                totals.pendingGhostsSavedBytes += ghost.bytes;
+                ghost.live = std::move(rest);
+                holdPendingGhost(std::move(ghost));
                 return false;
             }
         }
@@ -17721,6 +17759,13 @@ private:
         }
         totals.writeBacks++;
         totals.writeBackBytes += liveBytes;
+        if (!rest.empty()) {
+            ghost.written += liveBytes;
+            ghost.live = std::move(rest);
+            totals.pendingGhostsKept++;
+            for (const auto& [restBegin, restEnd] : ghost.live) totals.pendingGhostsKeptBytes += restEnd - restBegin;
+            holdPendingGhost(std::move(ghost));
+        }
         return true;
     }
 
@@ -17755,7 +17800,7 @@ private:
                 if (hit) break;
             }
             if (hit) {
-                static_cast<void>(flushPendingGhostAt(context, recorder, index, cause));
+                static_cast<void>(flushPendingGhostAt(context, recorder, index, cause, ranges));
                 continue;
             }
             ++index;
@@ -17840,6 +17885,8 @@ private:
         ghost.begin = record->key.address;
         ghost.bytes = record->key.bytes;
         ghost.stamp = writtenStamp;
+        ghost.checked = writtenStamp;
+        ghost.checkedNext = writtenStamp;
         ghost.frame = ResidencyService::Get().Frame();
         ghost.writesBackAnyway = writesBackAnyway;
         ghost.live.emplace_back(ghost.begin, ghost.begin + ghost.bytes);
@@ -17848,16 +17895,13 @@ private:
         }
         totals.pendingGhostsDeferred++;
         if (ghost.live.empty()) {
-            totals.pendingGhostsDropped++;
-            totals.pendingGhostsSavedBytes += ghost.bytes;
+            dropPendingGhost(ghost);
             return true;
         }
         while (!pendingGhosts.empty() && (pendingGhosts.size() >= PendingGhostMaxEntries || pendingGhostBytes + ghost.bytes > PendingGhostMaxBytes)) {
             static_cast<void>(flushPendingGhostAt(context, *context.recorder, 0u, 4u));
         }
-        pendingGhostBytes += ghost.bytes;
-        pendingGhosts.push_back(std::move(ghost));
-        pendingGhostCount.store(pendingGhosts.size(), std::memory_order_release);
+        holdPendingGhost(std::move(ghost));
         return true;
     }
 
@@ -17913,22 +17957,21 @@ private:
         ghost.begin = record->key.address;
         ghost.bytes = record->key.bytes;
         ghost.stamp = writtenStamp;
+        ghost.checked = writtenStamp;
+        ghost.checkedNext = writtenStamp;
         ghost.frame = ResidencyService::Get().Frame();
         ghost.writesBackAnyway = writesBackAnyway;
         ghost.live.emplace_back(ghost.begin, ghost.begin + ghost.bytes);
         for (const auto& [lo, hi] : overlapIntervals) subtractRange(ghost.live, lo, hi);
         totals.pendingGhostsDeferred++;
         if (ghost.live.empty()) {
-            totals.pendingGhostsDropped++;
-            totals.pendingGhostsSavedBytes += ghost.bytes;
+            dropPendingGhost(ghost);
             return true;
         }
         while (!pendingGhosts.empty() && (pendingGhosts.size() >= PendingGhostMaxEntries || pendingGhostBytes + ghost.bytes > PendingGhostMaxBytes)) {
             static_cast<void>(flushPendingGhostAt(context, *context.recorder, 0u, 4u));
         }
-        pendingGhostBytes += ghost.bytes;
-        pendingGhosts.push_back(std::move(ghost));
-        pendingGhostCount.store(pendingGhosts.size(), std::memory_order_release);
+        holdPendingGhost(std::move(ghost));
         return true;
     }
 

@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
+#include "prx/libSceAgcDriver/Unified/include/WriteBackParts.hpp"
 #include <functional>
 #include <memory>
 #include <span>
@@ -32,6 +33,8 @@ struct DetileCounts {
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
     std::uint64_t writeBackDispatches = 0;
+    std::uint64_t writeBacksInPlace = 0;
+    std::uint64_t writeBacksStaged = 0;
     std::uint64_t depthWriteBacks = 0;
     std::uint64_t depthWriteBackBytes = 0;
     std::uint64_t depthSeeds = 0;
@@ -97,6 +100,7 @@ private:
     void recordOne(Graphics::Recorder& recorder, VkCommandBuffer commands, SurfaceTable& table, Surface& surface, VulkanSurface& vulkan, VkBuffer buffer, std::uint64_t base, std::uint64_t stamp, std::uint64_t imageStamp);
     bool recordThroughBuffer(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer source, std::uint64_t base, std::uint32_t layers, std::string& reason);
     void writeBackThroughBuffer(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer destination, std::uint64_t base, std::uint32_t layers);
+    bool writeBackInPlace(Graphics::Recorder& recorder, const std::shared_ptr<Surface>& surface, VulkanSurface& vulkan, VkBuffer buffer, std::uint64_t base, std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, const std::vector<WriteBackPart>* parts, std::string& reason);
     bool batchOverlaps(std::uint64_t begin, std::uint64_t end) const noexcept;
     void noteBatchRange(std::uint64_t begin, std::uint64_t end);
     void emitWriteBackSync(VkCommandBuffer commands, VkPipelineStageFlags2 srcStage, VkPipelineStageFlags2 dstStage, VkAccessFlags2 srcAccess, VkAccessFlags2 dstAccess, const VkImageMemoryBarrier2* imgBarrier = nullptr) const;

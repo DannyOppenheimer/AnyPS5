@@ -1,4 +1,4 @@
-# Unified GPU core (the recode): build guide, revision 4
+# Unified GPU core (the recode): build guide, revision 5
 
 Written 2026-12-09 for an agent that picks up the recode of AnyPS5's GPU driver with no memory of
 earlier sessions, and for the user. It says what the finished core looks like, why, and what to
@@ -10,6 +10,15 @@ Everything written before 2026-12-09 is in `archive\` and is read only to check 
 was tried: revision 3 (`archive\notes\RECODE-rev3.md`), the cost breakdown and the ledger of every
 finding and rejected idea (`archive\notes\core-review\00-cost-breakdown.md` to `04`), the design
 notes cited below, the old handoff and the picture-fault log.
+
+**What revision 5 changes (2026-12-26), in one paragraph.** The scene that decides is now the 007
+opening cutscene and the goal is a *constant* 60 fps in it, the heavy cabin shot and the cuts included.
+Replay (revision 4) took most of the per-operation resolve work away; what is left scales with the size of
+the game's data instead of with what changed. Measured on 26 Dec (2.3): one thread, the recorder, sets the
+frame time; three quarters of the builders' time is walking the same texture tables again; images that are
+about to be overwritten are saved to memory first; and half of the GPU's frame is waits and jobs of our
+own. Section 6.1 is the plan: tables by version, images saved only for a reader, a recorder in two stages,
+and a GPU that gets only the game's jobs and waits.
 
 **What revision 4 changes, in one paragraph.** Revision 3 built a correct core in which every
 operation of every frame is resolved, captured and recorded from scratch, with memory checked page
@@ -108,12 +117,15 @@ One GPU backend for AnyPS5 that runs the test titles at 60 fps (16.7 ms) or the 
 3840x2160) at native resolution. Titles: Ghost of Yōtei (`yotei`), 007 First Light (`007`), Age
 of Mythology: Retold (`aom`), LEGO Builder's Journey (`lego`), FF Resonance (`ff`).
 
-- **Current priority: 007 First Light at the in-game beach save** (user, 2026-12-06: fps and
+- **Current priority: constant 60 fps in the 007 First Light opening cutscene** (user, 2026-12-26), at
+  the save made for it on 22 Dec. Budgets per stage: 6.1. The beach follows with the same build.
+- Before that: 007 First Light at the in-game beach save (user, 2026-12-06: fps and
   picture; reference picture `runs\007\beach-ref.png`). It is 57 ms a frame today.
 - Memory: at most 16 GiB of commit plus VRAM per title (decision 12).
 - Upscaling and frame generation do not count toward a target.
 
-Budget for one 16.7 ms frame at the 007 beach (1,900 operations), the targets of section 6.4:
+Budget for one 16.7 ms frame at the 007 beach (1,900 operations), from revision 4 (the current budgets are
+in 6.1):
 
 | Where | Budget a frame | Today (r1719) |
 |---|---|---|
@@ -185,6 +197,73 @@ What failed, and why it shapes this design (details in `archive\notes\core-revie
   consume doubles record (r1684).
 - Capture shortcuts that kept the capture's own machinery did not pay (r1646-r1649 position memo,
   single-source tape path, binding-keyed memo).
+
+### 2.3 The 007 opening cutscene (26 Dec, normal build `perf-later-2`, run `we-a1`)
+
+The scene that decides since 22 Dec. Tools and raw data: `work\plan60\`, `work\storm\storm-39.*`.
+
+| Shot (seconds of the run) | Frame ms | Recorder ms | GPU ms |
+|---|---|---|---|
+| 40-50 | 25.5 | 24.3 | 20.0 |
+| 50-60 | 26.4 | 24.8 | 20.4 |
+| 60-70 (cabin, the heaviest) | 36.4 | 33.4 | 23.2 |
+| 70-80 | 28.8 | 27.7 | 21.7 |
+| 80-90 | 24.3 | 23.6 | 20.5 |
+| 90-100 | 25.9 | 23.4 | 22.1 |
+| Whole scene | 28.2 (median 23.5, 99 % 40.2) | 26.5 | 21.5 |
+
+Single frames of 280 to 320 ms occur at some cuts. A profile-guided build takes about 2 ms off.
+
+- **The game itself can do 60.** Menus and loading run locked at 16.68 ms. Its render thread has
+  about 9 ms of real work a frame (the rest spins on a fence), all its threads together 42 to 47 ms.
+- **The recorder alone sets the frame time.** It waits for input 1.0 ms a frame (cabin 1.4). Lane 0
+  is about 700 operations ahead of it, its own work is 13.7 ms a frame.
+- **Latency is not the limit.** The game starts frame N 5.5 to 7 ms after the release of flip N-2
+  and hands the whole frame over within about 7 ms; the flip is released when it is recorded, not
+  when the GPU is done. So the frame time is the time of the slowest stage, and a stage has about
+  11 ms of lead to absorb a short spike.
+- **The GPU is limited by how it is fed, not by the game's work.** One late frame frozen and
+  replayed (`storm-39`), ms:
+
+| Frozen frame | GPU ms |
+|---|---|
+| As recorded now | 16.4 |
+| Independent compute may overlap (built, off by default) | 14.3 |
+| ... and our copies, fills and clears away | 10.5 |
+| ... and our tiling conversions away | 9.2 |
+| ... and one plain barrier where the game waits | 8.2 |
+| Only the game's compute / only its passes | 3.7 / 2.8 |
+
+- **Three quarters of the builders' time is one job.** They walk the shared texture tables again for
+  every stage that uses them (54 of 71 ms a frame, 43 stages at 1.25 ms). Of about 12,800 entries, 32
+  change per update, and the game hands the driver the list of the changed ones.
+- **Images are saved for nobody.** About 30 times a frame the driver writes an image that another
+  one replaced back into guest memory: 75 to 120 MiB a frame (`wh-l1`). Each save copies the range
+  into a scratch buffer, converts the image over it and copies it back, with waits around each part.
+- **Long single operations.** 2 to 5 ms of the recorder's frame are operations above 0.25 ms. About 30 %
+  of that time is waiting for a memory-check lock another thread holds, 23 to 34 % are texture tables.
+- **CPU of all threads, ms a frame.** It must stay near 130 at 60 fps (8 cores, 16.7 ms).
+
+| Thread | Late shots | Cabin |
+|---|---|---|
+| Builders (8 together) | 71 | 100 |
+| Game's render thread (mostly spinning) | 26 | 39 |
+| Recorder | 24 | 34 |
+| Game's job threads | 19 | 25 |
+| Lane 0 | 16 | 24 |
+| Encoder | 10.7 | 14.5 |
+| Commit | 9.3 | 13.4 |
+| `rc ahead` | 8 | 13.6 |
+| Other lanes, host copy, unnamed | 15 | 20 |
+| All | 183 to 223 | 293 |
+
+- **The game lowers its render size** (1920x1080 down to 1472x828, then its own upscale to 4K) from the
+  GPU time it measures. GPU time saved partly comes back as a sharper picture; the same control keeps
+  the GPU near its target once our own share is small.
+
+Corrected on 26 Dec: "60 fps on the heaviest frames is out of reach, the GPU is the hard limit" was
+wrong (table above), and "the record thread cannot be split" was an estimate for splitting single
+draws, not for splitting it into two stages.
 
 ## 3. Principles
 
@@ -599,6 +678,22 @@ Optimisations have broken these before, so:
   (d) The reader passes the floor of its own submission; a check with floor 0 takes every write.
   `APS5_RECODE_SKIP_LATER_WRITES=0` turns it off. Tests: `testLaterWritesNeedNoCheck` (`UnifiedPageTable.cpp`) and
   `testWritesAfterASubmissionWaitForTheNext` (`UnifiedProtector.cpp`).
+- **I33. A replaced image pays its memory back block by block, and each byte once.** No picture fault stands behind
+  it; it keeps partial write-backs exact. When another image takes over the memory of an image (a "pending ghost"),
+  the bytes not yet in the GPU mirror are listed in `live`. A reader, a writer or a new image takes only the 64 KiB
+  blocks it touches out of that list (`TakeAskedBlocks`); the rest stays owed. It holds only under these conditions:
+  (a) Every byte of `live` leaves the list exactly once: written back, or overwritten by something newer. Newer
+  writes come from the change log, newer images and depth records; all three are looked at before each partial
+  write-back (`trimPendingGhost`), not only at the last one.
+  (b) After a partial write-back the change log is read from the serial noted one look earlier (`checked`), not from
+  the image's own stamp, so the note of our own write-back cannot make the log look overrun and drop the rest.
+  (c) The write-back goes straight into the mirror (`WriteBackRanges`, `SplitWriteBack`) only for thin images with
+  storage support and cuts between elements. An element cut by a range goes through the copy, because writing it
+  whole would overwrite newer bytes beside it.
+  (d) The rectangle of a part must hold every element whose bytes lie in the range. For tail levels and PS4 tilings
+  it is the whole level, and the byte window in the shader does the cutting.
+  `APS5_RECODE_GHOST_BLOCKS=0` and `APS5_RECODE_WRITEBACK_IN_PLACE=0` turn the two halves off. Tests:
+  `agc_unified_write_back_parts`, `agc_driver_recode_image_round_trip` (random spans against the whole write-back).
 
 **Checking a change against these rules**
 
@@ -613,6 +708,9 @@ Optimisations have broken these before, so:
 ## 4. Architecture: the finished core
 
 ### 4.1 Threads and stages
+
+Revision 5 splits record into a deciding stage and writing workers (6.1 S2, decision 25); the rest of this
+section still holds.
 
 ```
 game threads --submit (copy only)--> lane, one per queue
@@ -904,6 +1002,19 @@ are revision 4.
     `[recode-cpu-cache]`, and falls back cleanly on older hardware; each keeps an
     `APS5_RECODE_*=0` opt-out switch.
 
+25. **(Revision 5) The recorder has two stages.** Stage A decides in guest order on one thread, stage B writes
+    chunks on several workers and makes the Vulkan calls. Replaces "record is one thread" (4.1) and the verdict
+    on parallel record in 2.2, which was an estimate for splitting single draws.
+26. **(Revision 5) Shared texture tables are versioned by the game's own update lists**, not found by
+    comparing contents.
+27. **(Revision 5) An image is written back only for a reader, only the blocks it needs, and in place.**
+    A target that is overwritten completely is neither loaded nor saved for, with a proof from shader and
+    state.
+28. **(Revision 5) The GPU gets the game's jobs and the game's waits.** Our own jobs are removed, grouped or
+    put on another queue.
+29. **Open, the user's decision:** overlapping independent compute on by default (built, off), and a second
+    compute queue.
+
 ## 6. Build steps
 
 ### 6.0 Where the build stands (2026-12-10)
@@ -928,7 +1039,124 @@ in `docs\dev\ENVIRONMENT.md`, commits in the Cycle 1 log of `CLAUDE.md`), and al
 Best frames (`notes\progress.json`): 007 beach 56.2 ms (r1719), Age of Mythology 16.7 ms (menu,
 r1363), LEGO 47.1 ms (r1181), Ghost of Yōtei 148.6 ms (r1145), FF Resonance crashes at scene entry.
 
-### 6.1 Cycle 2: make the replay core hit
+### 6.1 Constant 60 fps in the 007 cutscene (current plan, 26 Dec)
+
+User, 26 Dec: "Examine the architecture of both CPU/GPU in the core and come up with a plan to soundly
+reach constant 60fps even it parts need a rewrite." Constant means the cabin shot and the cuts too.
+Work on `experimental` only, local; stability first (3.1 stays in force, every step has an off switch).
+
+**What changes in the design**
+
+1. *Push, do not ask.* Whoever changes shared state hands on the list of changes; nobody walks a
+   table, a page range or an image list to find out that nothing changed.
+2. *No work per draw that is larger than what changed.*
+3. *Stages only feed forward.* A stage never waits for a later one except on a full queue, and never
+   for a lock another stage holds for longer than a few writes.
+4. *The GPU gets the game's jobs and the game's waits.* Our own jobs are removed, grouped, or moved
+   to another queue.
+
+```
+lane (decode, plans, table versions) -> record A (decides, in order)
+   -> record B (several workers, each takes the next chunk and writes it into its own command buffer)
+   -> submit in chunk order -> GPU
+```
+
+**Budgets.** The design point is the cabin; every row must fit into 16.7 ms with room.
+
+| Stage | Late now | Cabin now | Target | Step |
+|---|---|---|---|---|
+| Lane 0, own work | 13.7 | about 20 | 12 | S1, S4 |
+| Builders, all together | 71 | 100 | 25 | S1 |
+| Recorder, one thread | 23.5 | 33.4 | A 12, each B worker 12 | S0, S1, S2 |
+| Encoder (Vulkan calls) | 10.7 | 14.5 | part of the B workers | S2 |
+| GPU | 20.5 to 22 | 23.2 | 13 | S0, S3 |
+| CPU of all threads | 183 to 223 | 293 | 130, cabin 160 | S1, S2, S4 |
+| Worst frame at a cut | 280 to 320 | | 33 | S5 |
+
+Numbers below that are not in a table of 2.3 are estimates from the measured share of the part.
+
+**S0. Images are saved only when something reads them, and in place.**
+- (a) Only the 64 KiB blocks a reader, writer or new image overlaps are written back; the rest of the
+  old image stays pending and is usually dropped later (`flushPendingGhostAt` writes all of it today).
+- (b) No round trip: `SurfaceDetiler::WriteBackRanges` converts straight into the mirror and touches
+  only the live blocks, as `WriteBack` does for whole images (rule I33).
+- (c) Shaders whose memory reads cannot be named (`shaderUnattributedBdaAccess`) save every pending
+  image, a third of the volume. Name the reads, or show that they cannot reach image memory.
+- (d) A target or storage image that its first use overwrites completely is neither loaded nor saved
+  for: clears by draw, HTILE and DCC clears, dispatches that write every texel.
+- Expect GPU -2 to -4 ms and recorder -1 to -2 ms. Proof: `[recode-ghosts]` MiB a frame, a test per rule,
+  the clip checks of 3.1. Risk: a picture fault where a skipped save was needed, so (d) needs a proof
+  from the shader and the state, never a guess from earlier frames.
+
+Result of S0 (26 Dec, `we-b1` and `we-b2` against `we-a1`): the block-wise write-back in place gives GPU -1.0 ms;
+frame and recorder time are unchanged. The part for shaders with unknown reads is not built: a throwaway build that
+skipped those saves altogether gave only another -0.6 ms of GPU time and nothing on the recorder. What those shaders
+read, should it matter later: the two hull shaders a 512-byte descriptor table at the address in user-data words 16
+and 17; `2ccecbee6b7cb4fd` and its kin buffers named by descriptors in a small known buffer; `0dd3eb546779cc97`
+buffers named by the table at `0x3f00000000`, which the GPU writes. Targets that are fully overwritten were already
+started cleared.
+
+**S1. Shared texture tables by version.**
+- Every scatter dispatch into a table makes a new version with its list of changed slots. The place of a
+  reader in the stream picks the version (I12 stays: readers see the updates before them only).
+- What a reader needs from a table column (codes and distinct words) is derived once per version from
+  the version before by patching the changed slots; new words are appended, never renumbered. Readers
+  share it by pointer, so `TableResolutions::FindPrepared` compares a pointer, not 12,800 entries.
+- `PatchImageTables`, `TableMirror` and the recorder's `bindTableImages` take the same change list.
+- Any other write into the table (CPU, unknown shader) drops to the full walk, as today.
+- Code: `TableUpdates.cpp`, `TableUpdateHistory.cpp`, `TableResolutions.cpp`, `TableMirror.cpp`, `Resolve.cpp`
+  (`prepareTables`), `Programs.cpp` (capture memo). Stay out of `core/shader/` where possible: any edit
+  there moves the shader cache.
+- Expect builders 71 -> 17 ms (cabin 100 -> 25), lane 0 -2 to -3, recorder -3.5 (cabin -4.8). Proof: a verify
+  mode that also does the full walk and compares; a test with random updates against a full rebuild.
+
+**S2. The recorder in two stages.**
+- *A decides, in order, one thread:* memory notes, image records and hand-overs, table and known-buffer
+  choices, pass and batch limits, barriers, draw chains. It writes one small record per operation and
+  closes a chunk at a pass or barrier limit. After S0 and S1 this is about 9 ms late and 11 to 13 in the cabin.
+- *B writes, several workers:* each takes the next free chunk (work on request), copies the known
+  buffers and shader words into its own ring memory, looks up sets and pipelines, and makes the Vulkan
+  calls into its own command buffer. Submit puts the chunks together in order. No image or page state
+  is read in B; what it needs is in the record. This takes over the encoder thread's work.
+- *Release rule (new):* a label or flip is released only when every chunk before it is written, because
+  B copies guest bytes the game may overwrite after the release.
+- Build order: (i) split decide and write inside the one thread, compare the command stream with the
+  old one; (ii) B on one worker; (iii) several workers and command buffers; long passes split with
+  suspend and resume of dynamic rendering.
+- Expect A about 10 ms and each of two or three workers 6 to 8 ms late, both under 13 in the cabin.
+  Risk: races. Records are immutable after A, B shares nothing but ring allocators, off switch = one thread.
+
+**S3. GPU: the game's jobs and waits only.** In the measured order of the table in 2.3:
+- (a) overlap of independent compute (built, I28; on by default is the user's decision);
+- (b) what is left of our copies after S0: grouped before a pass or dispatch group, or on the transfer
+  queue (detected at run time, fallback is the main queue);
+- (c) tiling conversions and indirect-argument checks grouped and moved ahead of the group;
+- (d) one plain barrier per wait of the game instead of a list per resource;
+- (e) shader constants through uniform buffers (measure on a frozen frame first);
+- (f) a second compute queue, last, only if still needed (the user's decision).
+
+**S4. Lane 0 and the CPU total.** `commitJob` and `finishBuiltDraw` (26 % of lane 0) to the commit thread,
+pooled memory instead of allocation, `rc ahead` without repeated looks, the encoder thread gone with S2.
+The cabin decides here: 293 ms of CPU a frame today against about 160 that eight cores can give
+(estimate: 60 % of 16 hardware threads for 16.7 ms).
+
+**S5. Cuts and first use.** First pipeline builds, first texture uploads and first table builds leave the
+recorder: pipelines from a stored list at load time, textures from the lane's 24 ms of lead on the
+transfer queue. Target: no frame above 33 ms in the scene, 99 % under 20 ms.
+
+**S6.** Profile-guided build again (about -10 % CPU), second long run, the other titles.
+
+**Order.** S0, S1, S2, with the parts of S3 pulled forward whenever the GPU is the slower side, then S4
+and S5. Each step: unit tests, one run against the last accepted run (`scripts\onerun.sh`), clip and
+magenta check, a long run per batch that could affect stability.
+
+**How sure.** The late shots reach 60 with S0 to S3: each part of that sum is measured on a frozen frame or in a
+profile. The cabin needs all steps and has little room; if the CPU total there stays above about 175 ms it
+lands at 45 to 55 fps, and the plan is revised then.
+
+**Not part of the plan:** a lower output resolution, generated frames, skipped work, per-title patches.
+
+### 6.1.1 Cycle 2: make the replay core hit (done, kept for its numbers)
 
 **Cycle 1 outcome** (parts F0 to F9, built 9-10 Dec, tested and retimed 10 Dec at libs `r1729`;
 the part texts are in `archive\notes\RECODE-rev4-cycle1.md` 6.1, the commits in the Cycle 1 log of
