@@ -322,7 +322,7 @@ Optimisations have broken these before, so:
   stricter check for shader pointers no known range covers; it is off again since the shadow fixes
   of 24 Dec, as a safety measure. The separate `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` was on in
   a run with a GPU time-out (`r1824`), but so was `PENDING_GHOSTS` for the first time, which timed out
-  again on its own in `r1825`. It was rebuilt on 26 Dec (I28) and stays off too.
+  again on its own in `r1825`. It was rebuilt on 26 Dec with stricter rules (I28) and is on since then.
   Rule: `overlapsDispatches()` is true only for `APS5_RECODE_NO_DISPATCH_OVERLAP=0`. Turning it on
   by default is the user's decision and needs repeated long runs of 007 and Astro Bot without a
   device loss. A shader with an access that cannot be attributed takes the full barrier even then.
@@ -611,7 +611,10 @@ Optimisations have broken these before, so:
 
 - **I28. Dispatches run side by side only inside one barrier group of the game, and an argument check made ahead
   holds only for its own run.** No picture fault stands behind this one; it holds the conditions of
-  `APS5_RECODE_COMPUTE_EPOCH_OVERLAP=1` (off by default, see I3).
+  `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` (on by default since 26 Dec by the user's decision, `0` turns it off).
+  Evidence: two 330 s runs of 007 without a device loss, one of Astro Bot's title screen only. The earlier suspicion (I3) fell
+  into the time of other, intermittent races that are fixed since; it was never shown to be the cause. If a device is lost again, turn this off
+  first and see whether the loss stays.
   (a) The decoder numbers barrier epochs per queue (`Operation::barrierEpoch`, `leavesDispatchesUnordered`).
   Every packet that is not known to be harmless starts a new epoch, and so does every submission, label, wait,
   copy and flip. A new packet goes on the harmless list only if it changes registers and nothing else.
@@ -1167,7 +1170,7 @@ nearly all with images that change each time. The time is in about 290 different
 - Record-replay plans stay on: `wp-a1` (off) against `vx-c1`: recorder 22.56 to 24.36 ms, 99th percentile 33.95 to 41.06.
 
 **S3. GPU: the game's jobs and waits only.** In the measured order of the table in 2.3:
-- (a) overlap of independent compute (built, I28; still off by default, the user decides). Two clean 330 s runs of 007 without a device loss,
+- (a) overlap of independent compute (built, I28; on by default since 26 Dec, the user's decision). Two clean 330 s runs of 007 without a device loss,
   Astro Bot clean but only on its title screen. Switched every 32 frames inside one run (`ab-o1`): GPU -1.03 ms (error 0.11) from 75 s on,
   -0.64 (0.17) before, recorder -0.06 (0.15). The recorder does not get slower: the +1 ms of `we-o1` against `we-c7` was the difference between two runs;
 - (b) what is left of our copies after S0: grouped before a pass or dispatch group, or on the transfer

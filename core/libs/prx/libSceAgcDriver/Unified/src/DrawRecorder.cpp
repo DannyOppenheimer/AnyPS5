@@ -1221,7 +1221,7 @@ bool overlapsDispatches() {
 bool overlapsWithinEpoch() {
     static const bool overlaps = [] {
         const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
-        return value != nullptr && std::strcmp(value, "1") == 0;
+        return value == nullptr || std::strcmp(value, "0") != 0;
     }();
     return overlaps;
 }
