@@ -5882,6 +5882,10 @@ std::uint32_t VulkanDevice::VendorId() const {
     return state->properties.vendorID;
 }
 
+std::uint32_t VulkanDevice::DriverVersion() const {
+    return state->properties.driverVersion;
+}
+
 bool VulkanDevice::SupportsImageFormat(VkFormat format, VkImageUsageFlags usage) const {
     VkImageFormatProperties properties{};
     const auto query = state->InstanceFunction<PFN_vkGetPhysicalDeviceImageFormatProperties>("vkGetPhysicalDeviceImageFormatProperties");

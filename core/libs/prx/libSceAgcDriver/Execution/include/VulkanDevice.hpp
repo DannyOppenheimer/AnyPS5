@@ -136,6 +136,7 @@ public:
     std::uint64_t StorageBufferRangeLimit() const;
     std::uint64_t DeviceLocalBytes() const;
     std::uint32_t VendorId() const;
+    std::uint32_t DriverVersion() const;
     ShaderRecompiler::SpirvTarget ComputeTarget(std::uint32_t waveSize) const;
     bool ComputeFullSubgroups() const;
     // Distinguishes this device from every earlier one in the process (a memo keyed by the device

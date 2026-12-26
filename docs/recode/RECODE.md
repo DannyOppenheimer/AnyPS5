@@ -498,6 +498,23 @@ Optimisations have broken these before, so:
   arrived after the first draw belong to a later submission; they are listed as memory written later.
   Tests: `agc_unified_draw_chain_tests`.
 
+- **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
+  other is in use.** No picture fault stands behind this one; it holds the conditions of the helper merges
+  (`APS5_RECODE_HELPER_MERGES`, `Unified/src/HelperMerges.cpp`, `mergeHelpersOf`).
+  (a) The only change to a module is that all its functions lose the `DontInline` flag. Descriptors, layout,
+  specialization, push constants and subgroup size stay those of the first build, so either pipeline may be
+  bound at any dispatch. Merging is on by default only for NVIDIA 617 and newer: drivers 591.86 to 610.74 hung
+  on raw reads merged into their caller (`8c04efcfbc`), and 617.42 needs I27.
+  (b) The merged pipeline is published once, by one atomic store after it is complete, and both live as long
+  as the object that holds them. A dispatch reads the handle once and binds what it read.
+  (c) The merged binary has its own file (`-merged<revision>.bin`), so a run with the switch off never loads it.
+  (d) A large module is never built merged while a dispatch waits for it, unless the merged binary is
+  already on disk: the driver needs up to a minute for the largest. If a merged build fails, the plain
+  one is used.
+  (e) Background builds run at the lowest priority, stop before the device goes away (`Queue::Drop`) and are
+  skipped while memory is short.
+  Tests: `agc_unified_helper_merges_tests`.
+
 - **I27. The address of a raw memory read is never the result of a 64-bit choice.** Symptom: the device is lost
   at an address equal to a buffer's address with its upper 32 bits missing (buffer `0x47f15a0a30`, fault page
   `0xf15a1000`). Cause: a bounded raw read chose between `base + offset` and `base` with 64-bit `OpSelect`s, and

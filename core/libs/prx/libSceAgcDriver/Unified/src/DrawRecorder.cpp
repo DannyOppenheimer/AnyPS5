@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawReadCosts.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
+#include "prx/libSceAgcDriver/Unified/include/HelperMerges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/KnownReads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
@@ -2751,10 +2752,20 @@ struct ComputePipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineCreationFeedbackFlags feedback = 0;
     std::uint64_t lockNanoseconds = 0;
+    std::shared_ptr<const ComputePipeline> mergedOwner;
+    std::atomic<VkPipeline> merged{VK_NULL_HANDLE};
 
     ComputePipeline() = default;
     ComputePipeline(const ComputePipeline&) = delete;
     ComputePipeline& operator=(const ComputePipeline&) = delete;
+    [[nodiscard]] VkPipeline Bound() const {
+        const auto published = merged.load(std::memory_order_acquire);
+        return published != VK_NULL_HANDLE ? published : pipeline;
+    }
+    void PublishMerged(std::shared_ptr<const ComputePipeline> built) {
+        mergedOwner = std::move(built);
+        merged.store(mergedOwner->pipeline, std::memory_order_release);
+    }
     ~ComputePipeline() {
         if (pipeline != VK_NULL_HANDLE) destroyPipeline(device, pipeline, nullptr);
         if (layout != VK_NULL_HANDLE) destroyLayout(device, layout, nullptr);
@@ -2923,6 +2934,7 @@ struct PipelineJob {
     std::uint32_t heapSamplerSlots = 0;
     std::uint32_t heapStorageSlots = 0;
     bool listed = false;
+    bool merged = false;
 };
 
 constexpr std::uint64_t UnsavedBuildNanoseconds = 1'000'000'000u;
@@ -4392,7 +4404,7 @@ public:
         line += text;
         std::snprintf(text, sizeof(text), "; dispatches %llu recorded (%llu indirect, %llu storage images written, %llu overlapped with the one before, %llu after other commands, %llu in conflict with the run), %llu to the existing path, %.1f us per dispatch; compute pipelines %zu held, %llu queued (%llu ahead of recording), %llu built in %.1f ms, %zu building, %zu failed", static_cast<unsigned long long>(totals.dispatches), static_cast<unsigned long long>(totals.indirectDispatches), static_cast<unsigned long long>(totals.storageWrites), static_cast<unsigned long long>(totals.dispatchesOverlapped), static_cast<unsigned long long>(totals.dispatchesAfterOther), static_cast<unsigned long long>(totals.dispatchesInConflict), static_cast<unsigned long long>(totals.dispatchExisting), totals.dispatches == 0 ? 0.0 : static_cast<double>(totals.dispatchNanoseconds) / 1000.0 / static_cast<double>(totals.dispatches), pipelineCounts.held, static_cast<unsigned long long>(pipelinesQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pipelinesPrebuilt.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pipelineCounts.built), static_cast<double>(pipelineCounts.nanoseconds) / 1e6, pipelineCounts.building, pipelineCounts.failed);
         line += text;
-        line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list";
+        line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list; helper merges " + std::to_string(helperMergesAtOnce.load(std::memory_order_relaxed)) + " at once, " + std::to_string(helperMergesBuilt.load(std::memory_order_relaxed)) + " built behind, " + std::to_string(helperMergesSkipped.load(std::memory_order_relaxed)) + " skipped, " + std::to_string(helperMerges.Waiting()) + " waiting";
         std::snprintf(text, sizeof(text), "; table maps %llu hits, %llu uploads (%.1f MiB), %llu retired, %zu held (%.1f MiB); table images %llu reused, %llu bound (%llu whole), %llu elements bound, %llu checked for a refresh, %llu depth kept, %llu retired, %zu held, %llu rebased (%llu elements kept, %llu changed), elements stale %llu touched and %llu unbound; compressed records beside another format %llu; consumes for CPU-written mirror inputs %llu",static_cast<unsigned long long>(totals.mapHits), static_cast<unsigned long long>(totals.mapUploads), static_cast<double>(totals.mapUploadBytes) / 1048576.0, static_cast<unsigned long long>(totals.mapRetired), maps.size(), static_cast<double>(mapBytes) / 1048576.0, static_cast<unsigned long long>(totals.tableImageHits), static_cast<unsigned long long>(totals.tableImageBuilds), static_cast<unsigned long long>(totals.tableImageWhole), static_cast<unsigned long long>(totals.tableImageBinds), static_cast<unsigned long long>(totals.tableImageRefreshes), static_cast<unsigned long long>(totals.tableImageDepthKept), static_cast<unsigned long long>(totals.tableImageRetired), tableImages.size(), static_cast<unsigned long long>(totals.tableImageRebased), static_cast<unsigned long long>(totals.tableImageRebasedKept), static_cast<unsigned long long>(totals.tableImageRebasedChanged), static_cast<unsigned long long>(totals.tableImageStaleTouched), static_cast<unsigned long long>(totals.tableImageStaleUnbound), static_cast<unsigned long long>(totals.compressedAliases), static_cast<unsigned long long>(inputConsumes().load(std::memory_order_relaxed)));
         line += text;
         line += "; table maps written ahead " + std::to_string(totals.mapsPrepared) + " (large ones copied when recorded " + std::to_string(totals.mapsCopiedLarge) + "), tables taken over while still referenced " + std::to_string(totals.tablesTakenOver) + ", changed back to an older version " + std::to_string(totals.tablesReturned) + ", followed the version they were built from " + std::to_string(totals.tablesFromPrevious) + ", changes listed by the mirror " + std::to_string(totals.tableChangesListed);
@@ -4551,6 +4563,7 @@ public:
             pipelinesDone.wait(jobs, [&] { return pipelineJobs.empty() && buildingPipelines.empty(); });
             --framesWaiting;
         }
+        helperMerges.Drop();
         std::lock_guard lock(mutex);
         if (device != replaced && device != VK_NULL_HANDLE) return;
         const bool destroyHandles = device == replaced && device != VK_NULL_HANDLE;
@@ -8099,6 +8112,70 @@ private:
         return key;
     }
 
+    static std::filesystem::path computeCachePath(const PipelineJob& job) {
+        const auto directory = job.owner != nullptr ? job.owner->ComputePipelineCacheDirectory() : std::filesystem::path{};
+        if (directory.empty()) return {};
+        std::uint64_t variantHash = 14695981039346656037ULL;
+        const auto mix = [&](std::uint64_t value) {
+            variantHash ^= value;
+            variantHash *= 1099511628211ULL;
+        };
+        for (const auto word : job.key) mix(word);
+        mix(job.flags);
+        mix(job.stageFlags);
+        mix(job.subgroupSize);
+        if ((job.heapSampledSlots != 0u && job.heapSampledSlots != Heap::SampledSlots) ||
+            (job.heapSamplerSlots != 0u && job.heapSamplerSlots != Heap::SamplerSlots) ||
+            (job.heapStorageSlots != 0u && job.heapStorageSlots != Heap::StorageSlots)) {
+            mix(job.heapSampledSlots);
+            mix(job.heapSamplerSlots);
+            mix(job.heapStorageSlots);
+        }
+        for (const auto& constant : job.result->specialization) {
+            mix(constant.id);
+            mix(constant.value);
+        }
+        char fileName[64];
+        const auto low = static_cast<unsigned long long>(job.result->spirv.ContentHash().low);
+        if (job.merged) std::snprintf(fileName, sizeof(fileName), "%016llx-%016llx-merged%u.bin", low, static_cast<unsigned long long>(variantHash), HelperMerges::RuleRevision);
+        else std::snprintf(fileName, sizeof(fileName), "%016llx-%016llx.bin", low, static_cast<unsigned long long>(variantHash));
+        return directory / fileName;
+    }
+
+    static bool mergesHelpers(const PipelineJob& job) {
+        return job.owner != nullptr && job.result != nullptr && HelperMerges::Threads(job.owner->VendorId(), job.owner->DriverVersion()) != 0u && HelperMerges::Separate(job.result->spirv.Words()) && !computeCachePath(job).empty();
+    }
+
+    static bool mergedAtOnce(const PipelineJob& job) {
+        if (job.spirvBytes <= HelperMerges::AtOnceBytes) return true;
+        auto merged = job;
+        merged.merged = true;
+        std::error_code error;
+        const auto bytes = std::filesystem::file_size(computeCachePath(merged), error);
+        return !error && bytes != 0u;
+    }
+
+    void mergeHelpersOf(PipelineJob job, const std::shared_ptr<ComputePipeline>& target) {
+        job.merged = true;
+        const auto cost = job.spirvBytes;
+        const auto threads = HelperMerges::Threads(job.owner->VendorId(), job.owner->DriverVersion());
+        helperMerges.Push(cost, threads, [this, job = std::move(job), weak = std::weak_ptr<ComputePipeline>(target)] {
+            const auto live = weak.lock();
+            if (live == nullptr) return;
+            const auto freeBytes = BuildBudget::Host().freeMemoryBytes;
+            if (freeBytes != 0u && BuildBudget::MemoryBytes(job.spirvBytes * 2u) > freeBytes / 2u) {
+                helperMergesSkipped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            try {
+                live->PublishMerged(buildComputePipeline(job));
+                helperMergesBuilt.fetch_add(1, std::memory_order_relaxed);
+            } catch (const std::exception& error) {
+                if (helperMergesSkipped.fetch_add(1, std::memory_order_relaxed) == 0u) std::fprintf(stderr, "[recode-record] first helper merge failure: %s\n", error.what());
+            }
+        });
+    }
+
     static std::shared_ptr<ComputePipeline> buildComputePipeline(const PipelineJob& job) {
         const auto& context = job.context;
         const auto& result = *job.result;
@@ -8115,7 +8192,9 @@ private:
         layoutInfo.pPushConstantRanges = &push;
         Graphics::Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &layoutInfo, nullptr, &made->layout), "vkCreatePipelineLayout recode dispatch");
         const Graphics::PipelineSpecialization specialization(result, context.atomicLockTable);
-        const auto module = Graphics::CreateShaderModule(context, result.spirv.data(), result.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule recode dispatch");
+        const auto mergedWords = job.merged ? HelperMerges::Merged(result.spirv.Words()) : std::vector<std::uint32_t>{};
+        const auto words = job.merged ? std::span<const std::uint32_t>(mergedWords) : result.spirv.Words();
+        const auto module = Graphics::CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule recode dispatch");
         VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         info.flags = job.flags;
         info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -8138,31 +8217,8 @@ private:
         if (useFeedback) info.pNext = &feedback;
         VkResult created = VK_SUCCESS;
         const auto lockStarted = TickClock::now();
-        const auto cacheDir = job.owner != nullptr ? job.owner->ComputePipelineCacheDirectory() : std::filesystem::path{};
-        if (!cacheDir.empty()) {
-            std::uint64_t variantHash = 14695981039346656037ULL;
-            const auto mix = [&](std::uint64_t value) {
-                variantHash ^= value;
-                variantHash *= 1099511628211ULL;
-            };
-            for (const auto word : job.key) mix(word);
-            mix(job.flags);
-            mix(job.stageFlags);
-            mix(job.subgroupSize);
-            if ((job.heapSampledSlots != 0u && job.heapSampledSlots != Heap::SampledSlots) ||
-                (job.heapSamplerSlots != 0u && job.heapSamplerSlots != Heap::SamplerSlots) ||
-                (job.heapStorageSlots != 0u && job.heapStorageSlots != Heap::StorageSlots)) {
-                mix(job.heapSampledSlots);
-                mix(job.heapSamplerSlots);
-                mix(job.heapStorageSlots);
-            }
-            for (const auto& constant : result.specialization) {
-                mix(constant.id);
-                mix(constant.value);
-            }
-            char fileName[48];
-            std::snprintf(fileName, sizeof(fileName), "%016llx-%016llx.bin", static_cast<unsigned long long>(result.spirv.ContentHash().low), static_cast<unsigned long long>(variantHash));
-            const auto filePath = cacheDir / fileName;
+        const auto filePath = computeCachePath(job);
+        if (!filePath.empty()) {
             std::vector<std::byte> diskBytes;
             const bool hadDisk = ShaderRecompiler::ReadWholeFile(filePath, diskBytes) && !diskBytes.empty();
             if (hadDisk && Graphics::StripNvidiaPipelineCacheDict(diskBytes)) {
@@ -8196,7 +8252,7 @@ private:
                         out.resize(outBytes);
                         static_cast<void>(Graphics::StripNvidiaPipelineCacheDict(out));
                         std::error_code ec;
-                        std::filesystem::create_directories(cacheDir, ec);
+                        std::filesystem::create_directories(filePath.parent_path(), ec);
                         ShaderRecompiler::WriteFileAtomically(filePath, out);
                     }
                 }
@@ -8436,11 +8492,25 @@ private:
             const auto started = TickClock::now();
             std::shared_ptr<ComputePipeline> made;
             std::string failure;
+            const bool merges = mergesHelpers(*job);
+            job->merged = merges && mergedAtOnce(*job);
+            bool mergeFailed = false;
+            if (job->merged) {
+                try {
+                    made = buildComputePipeline(*job);
+                } catch (const std::exception& error) {
+                    if (helperMergesSkipped.fetch_add(1, std::memory_order_relaxed) == 0u) std::fprintf(stderr, "[recode-record] first helper merge failure: %s\n", error.what());
+                    job->merged = false;
+                    mergeFailed = true;
+                }
+            }
             try {
-                made = buildComputePipeline(*job);
+                if (made == nullptr) made = buildComputePipeline(*job);
             } catch (const std::exception& error) {
                 failure = error.what();
             }
+            if (job->merged && made != nullptr) helperMergesAtOnce.fetch_add(1, std::memory_order_relaxed);
+            if (merges && !job->merged && !mergeFailed && made != nullptr) mergeHelpersOf(*job, made);
             const auto built = elapsed(started);
             StoryPipelineCompiled_nid_no_patch(static_cast<double>(built) / 1e6);
             if (made != nullptr && Downgrades::Active() && job->result != nullptr) std::fprintf(stderr, "[recode-build] %016llx module %016llx %s %.0f ms (cache lock %.0f ms)\n", static_cast<unsigned long long>(Downgrades::ProgramHash(job->codeAddress)), static_cast<unsigned long long>(job->result->spirv.ContentHash().low), (made->feedback & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) == 0u ? "no-feedback" : (made->feedback & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0u ? "cache-hit" : "cache-miss", static_cast<double>(built) / 1e6, static_cast<double>(made->lockNanoseconds) / 1e6);
@@ -11265,11 +11335,13 @@ private:
         const auto issueDispatch = [&](const RecordPlans::Issued& command) -> bool {
             const auto values = command.values;
             switch (command.op) {
-                case RecordPlans::Op::Pipeline:
+                case RecordPlans::Op::Pipeline: {
                     if (values.size() != 1u) return false;
-                    context.BindComputePipeline(commands, handleFrom<VkPipeline>(values[0]));
-                    Downgrades::NotePipeline(values[0], stage.program.codeAddress, stage.program.result != nullptr ? stage.program.result->spirv.ContentHash().low : 0u);
+                    const auto bound = pipeline->Bound();
+                    context.BindComputePipeline(commands, bound);
+                    Downgrades::NotePipeline(handleBits(bound), stage.program.codeAddress, stage.program.result != nullptr ? stage.program.result->spirv.ContentHash().low : 0u);
                     return true;
+                }
                 case RecordPlans::Op::Sets: return bindSets(bind, commands, serial, false, values);
                 case RecordPlans::Op::Push:
                     if (values.size() != 4u || command.bytes.size() < values[3]) return false;
@@ -18333,6 +18405,10 @@ private:
     SrwCondVar jobsReady;
     SrwCondVar pipelinesDone;
     std::vector<std::thread> builders;
+    HelperMerges::Queue helperMerges;
+    std::atomic<std::uint64_t> helperMergesAtOnce{0};
+    std::atomic<std::uint64_t> helperMergesBuilt{0};
+    std::atomic<std::uint64_t> helperMergesSkipped{0};
     VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout workgroupLayout = VK_NULL_HANDLE;
     std::shared_ptr<WorkgroupMemoryBuffer> workgroupMemory;
