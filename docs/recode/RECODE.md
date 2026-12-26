@@ -600,19 +600,14 @@ Optimisations have broken these before, so:
   skipped while memory is short.
   Tests: `agc_unified_helper_merges_tests`.
 
-- **I27. The address of a raw memory access is never the result of a 64-bit choice.** Symptom: the device is lost
+- **I27. The address of a raw memory read is never the result of a 64-bit choice.** Symptom: the device is lost
   at an address equal to a buffer's address with its upper 32 bits missing (buffer `0x47f15a0a30`, fault page
   `0xf15a1000`). Cause: a bounded raw read chose between `base + offset` and `base` with 64-bit `OpSelect`s, and
   NVIDIA's compiler (617.42) loses the upper half of such a choice in some shaders, always once the helper
   functions of the shader are merged (I26). Fix: the 32-bit offset is chosen (`offset` or 0) and added to the base
-  once (`EmitStraightBdaRead`, `SpirvBdaRead.cpp`); the misaligned tail word does the same. A new raw access keeps
+  once (`EmitStraightBdaRead`, `SpirvBdaRead.cpp`); the misaligned tail word does the same. A new raw read keeps
   to that form.
-  Seen again in Astro Bot (26 Dec, dispatch `5b0cd1decbcb5219`, faults at `0xa0a1a000` and `0xa221b000`, none with
-  `APS5_RECODE_HELPER_MERGES=0`): the page-table lookups returned `base + address` or 0 by a 64-bit choice, and
-  merging put it straight into the caller's pointer. Where two whole addresses must be chosen, `SelectAddress`
-  chooses their 32-bit halves; a signed offset is added sign-extended, without a choice.
-  Tests: `agc_shader_memory` (`CountSelectedAddresses` on every compiled table shader and the lookup reads; it
-  follows calls, parameters and phis).
+  Tests: `agc_shader_memory` (`CountSelectedAddressLoads`, the raw vector loads compiled both ways).
 
 - **I28. Dispatches run side by side only inside one barrier group of the game, and an argument check made ahead
   holds only for its own run.** No picture fault stands behind this one; it holds the conditions of

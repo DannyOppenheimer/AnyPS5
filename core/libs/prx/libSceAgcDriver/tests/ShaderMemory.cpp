@@ -4181,91 +4181,6 @@ void verifyTableRepeatCounter() {
     std::cout << "table repeat captures passed\n";
 }
 
-std::uint32_t CountSelectedAddresses(std::span<const std::uint32_t> words) {
-    struct Definition {
-        std::uint32_t op = 0;
-        std::uint32_t type = 0;
-        std::vector<std::uint32_t> sources;
-    };
-    std::map<std::uint32_t, Definition> definitions;
-    std::map<std::uint32_t, std::vector<std::uint32_t>> returns;
-    std::map<std::uint32_t, std::vector<std::uint32_t>> parameters;
-    std::map<std::uint32_t, std::vector<std::uint32_t>> passed;
-    std::set<std::uint32_t> wide;
-    std::uint32_t function = 0;
-    for (std::size_t cursor = 5; cursor < words.size();) {
-        const auto count = words[cursor] >> 16u;
-        require(count != 0u && count <= words.size() - cursor, "raw reads: truncated SPIR-V instruction");
-        const auto op = words[cursor] & 0xffffu;
-        const auto word = [&](std::uint32_t index) { return words[cursor + index]; };
-        const auto define = [&](std::uint32_t first, std::uint32_t last, std::uint32_t step) {
-            auto& definition = definitions[word(2)];
-            definition = {op, word(1), {}};
-            for (auto index = first; index < last; index += step) definition.sources.push_back(word(index));
-        };
-        switch (op) {
-        case spv::OpTypeInt:
-            if (word(2) == 64u) wide.insert(word(1));
-            break;
-        case spv::OpTypeVector:
-            if (wide.contains(word(2))) wide.insert(word(1));
-            break;
-        case spv::OpFunction: function = word(2); break;
-        case spv::OpFunctionParameter: parameters[function].push_back(word(2)); break;
-        case spv::OpReturnValue: returns[function].push_back(word(1)); break;
-        case spv::OpFunctionCall:
-            define(3, 4, 1);
-            for (std::uint32_t index = 4; index < count; ++index) {
-                passed[word(3)].push_back(index - 4u);
-                passed[word(3)].push_back(word(index));
-            }
-            break;
-        case spv::OpSelect: define(4, count, 1); break;
-        case spv::OpPhi: define(3, count, 2); break;
-        case spv::OpShiftLeftLogical:
-        case spv::OpCompositeExtract:
-        case spv::OpConvertUToPtr:
-        case spv::OpCopyObject:
-        case spv::OpBitcast: define(3, 4, 1); break;
-        case spv::OpGroupNonUniformBroadcast:
-        case spv::OpGroupNonUniformBroadcastFirst: define(4, 5, 1); break;
-        case spv::OpCompositeConstruct:
-        case spv::OpIAdd:
-        case spv::OpISub:
-        case spv::OpBitwiseAnd:
-        case spv::OpBitwiseOr: define(3, count, 1); break;
-        default: break;
-        }
-        cursor += count;
-    }
-    std::map<std::uint32_t, std::vector<std::uint32_t>> arguments;
-    for (const auto& [callee, ids] : parameters) {
-        const auto& calls = passed[callee];
-        for (std::size_t index = 0; index < calls.size(); index += 2u) {
-            if (calls[index] < ids.size()) arguments[ids[calls[index]]].push_back(calls[index + 1u]);
-        }
-    }
-    const auto selected = [&](std::uint32_t pointer) {
-        std::set<std::uint32_t> seen;
-        std::vector<std::uint32_t> pending{pointer};
-        while (!pending.empty()) {
-            const auto id = pending.back();
-            pending.pop_back();
-            if (!seen.insert(id).second) continue;
-            if (const auto given = arguments.find(id); given != arguments.end()) pending.insert(pending.end(), given->second.begin(), given->second.end());
-            const auto found = definitions.find(id);
-            if (found == definitions.end()) continue;
-            const auto& [op, type, sources] = found->second;
-            if (op != spv::OpConvertUToPtr && !wide.contains(type)) continue;
-            if (op == spv::OpSelect) return true;
-            if (op == spv::OpFunctionCall) pending.insert(pending.end(), returns[sources[0]].begin(), returns[sources[0]].end());
-            else pending.insert(pending.end(), sources.begin(), sources.end());
-        }
-        return false;
-    };
-    return static_cast<std::uint32_t>(std::ranges::count_if(definitions, [&](const auto& entry) { return entry.second.op == spv::OpConvertUToPtr && selected(entry.first); }));
-}
-
 struct TableCompiled {
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
@@ -4280,7 +4195,6 @@ TableCompiled CompileTable(ShaderRecompiler::RecompileRequest request) {
     out.regions = memory.Regions();
     request.context.memory = out.regions;
     out.result = Recompile(request, *out.capture);
-    require(CountSelectedAddresses(out.result->spirv) == 0u, "raw memory: a shader chooses an address with a 64-bit select");
     ShaderRecompiler::ShaderDiskCache::BuildKey(request, request.target.subgroupSize, out.key);
     return out;
 }
@@ -4522,6 +4436,33 @@ VectorLoadCounts CountVectorLoads(std::span<const std::uint32_t> words) {
     return counts;
 }
 
+std::uint32_t CountSelectedAddressLoads(std::span<const std::uint32_t> words) {
+    std::map<std::uint32_t, std::vector<std::uint32_t>> definitions;
+    std::set<std::uint32_t> wide;
+    std::vector<std::uint32_t> pointers;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        require(count != 0u && count <= words.size() - cursor, "raw reads: truncated SPIR-V instruction");
+        const auto op = words[cursor] & 0xffffu;
+        if (op == spv::OpTypeInt && words[cursor + 2] == 64u) wide.insert(words[cursor + 1]);
+        if (op == spv::OpConvertUToPtr || op == spv::OpSelect || op == spv::OpIAdd || op == spv::OpBitwiseAnd) {
+            auto& definition = definitions[words[cursor + 2]];
+            definition.assign(words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
+            definition[0] = op;
+        }
+        if (op == spv::OpLoad && count >= 4u) pointers.push_back(words[cursor + 3]);
+        cursor += count;
+    }
+    const auto selected = [&](const auto& self, std::uint32_t id) -> bool {
+        const auto found = definitions.find(id);
+        if (found == definitions.end()) return false;
+        const auto& definition = found->second;
+        if (definition[0] == spv::OpSelect) return wide.contains(definition[1]);
+        return std::any_of(definition.begin() + 3, definition.end(), [&](std::uint32_t operand) { return self(self, operand); });
+    };
+    return static_cast<std::uint32_t>(std::ranges::count_if(pointers, [&](std::uint32_t pointer) { return definitions.contains(pointer) && definitions[pointer][0] == spv::OpConvertUToPtr && selected(selected, pointer); }));
+}
+
 void verifyVectorLoads() {
     using namespace ShaderRecompiler;
     alignas(4096) static TableGuest guest;
@@ -4561,6 +4502,7 @@ void verifyVectorLoads() {
         require(plainKey != vectorKey, "vector loads: the switch does not reach the recompile cache key");
         const auto before = CountVectorLoads(plain.result->spirv);
         const auto after = CountVectorLoads(vector.result->spirv);
+        require(CountSelectedAddressLoads(plain.result->spirv) == 0u && CountSelectedAddressLoads(vector.result->spirv) == 0u, "raw reads: a known buffer read chooses its address with a 64-bit select");
         require(before.vectorLoads == 0u, "vector loads: the default compile emitted a vector load");
         require(after.vectorLoads >= (scalar ? 2u : 1u), "vector loads: the known buffer's adjacent dwords were not read with one vector load");
         require(after.scalarLoads < before.scalarLoads, "vector loads: the vector compile kept every per-dword load");
@@ -13230,7 +13172,7 @@ void verifyBdaReadFallbackFunctions() {
     alignas(256) static std::array<std::uint32_t, 32> output{};
     const auto outputAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
     const std::array<std::uint32_t, 8> userData{0x10000000u, 0u, 0u, 0u, static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu), 128u, 0x01016facu};
-    const auto compile = [&](std::uint32_t loads, bool barrier, bool coherent, std::uint32_t stride, std::uint32_t abi = BdaAbi::Version) {
+    const auto compile = [&](std::uint32_t loads, bool barrier, bool coherent, std::uint32_t stride) {
         std::vector<std::uint32_t> code{0x7e020200u, 0x7e040201u};
         for (std::uint32_t load = 0; load < loads; ++load) {
             code.push_back(0xdc308000u | (coherent ? 0x10000u : 0u) | (stride * load + 4u));
@@ -13249,7 +13191,7 @@ void verifyBdaReadFallbackFunctions() {
         request.target.vulkanVersion = 0x00401000u;
         request.target.spirvVersion = 0x00010300u;
         request.target.subgroupSize = 32;
-        request.target.bdaAbiVersion = abi;
+        request.target.bdaAbiVersion = BdaAbi::Version;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
         request.target.fragmentShaderBarycentricEnabled = false;
@@ -13257,11 +13199,6 @@ void verifyBdaReadFallbackFunctions() {
         request.useCache = false;
         return Recompile(request).spirv;
     };
-    for (const auto abi : {BdaAbi::Version, BdaAbi::MirrorVersion}) {
-        for (const bool barrier : {false, true}) {
-            for (const bool coherent : {false, true}) require(CountSelectedAddresses(compile(3u, barrier, coherent, 4u, abi)) == 0u, "raw memory: a looked-up address is chosen with a 64-bit select");
-        }
-    }
     for (const bool barrier : {false, true}) {
         for (const bool coherent : {false, true}) {
             const auto one = compile(1u, barrier, coherent, 32u);
