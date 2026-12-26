@@ -694,6 +694,12 @@ Optimisations have broken these before, so:
   it is the whole level, and the byte window in the shader does the cutting.
   `APS5_RECODE_GHOST_BLOCKS=0` and `APS5_RECODE_WRITEBACK_IN_PLACE=0` turn the two halves off. Tests:
   `agc_unified_write_back_parts`, `agc_driver_recode_image_round_trip` (random spans against the whole write-back).
+- **I34. A version stamp covers exactly the bytes the kept words were read from.** No picture fault stands behind this one; it is the
+  rule that lets an unchanged image table be used without reading it. A stamp over a wider range never matches for tables the GPU
+  scatters into (their stamp is a sum over the blocks of the range), a narrower one would miss writes. `ResourceMaterializer.cpp`
+  stores a stamp only when its range holds the whole range read (`KeepStamp`). Builders meeting the same new version wait at most
+  2 ms for the one building it, and only with a valid stamp, when no GPU write is pending on the table. Guard:
+  `verifyOffsetTableStamp` (`agc_shader_table_snapshot_reuse`).
 
 **Checking a change against these rules**
 
@@ -1096,35 +1102,59 @@ and 17; `2ccecbee6b7cb4fd` and its kin buffers named by descriptors in a small k
 buffers named by the table at `0x3f00000000`, which the GPU writes. Targets that are fully overwritten were already
 started cleared.
 
-**S1. Shared texture tables by version.**
-- Every scatter dispatch into a table makes a new version with its list of changed slots. The place of a
-  reader in the stream picks the version (I12 stays: readers see the updates before them only).
-- What a reader needs from a table column (codes and distinct words) is derived once per version from
-  the version before by patching the changed slots; new words are appended, never renumbered. Readers
-  share it by pointer, so `TableResolutions::FindPrepared` compares a pointer, not 12,800 entries.
-- `PatchImageTables`, `TableMirror` and the recorder's `bindTableImages` take the same change list.
-- Any other write into the table (CPU, unknown shader) drops to the full walk, as today.
-- Code: `TableUpdates.cpp`, `TableUpdateHistory.cpp`, `TableResolutions.cpp`, `TableMirror.cpp`, `Resolve.cpp`
-  (`prepareTables`), `Programs.cpp` (capture memo). Stay out of `core/shader/` where possible: any edit
-  there moves the shader cache.
-- Expect builders 71 -> 17 ms (cabin 100 -> 25), lane 0 -2 to -3, recorder -3.5 (cabin -4.8). Proof: a verify
-  mode that also does the full walk and compares; a test with random updates against a full rebuild.
+**S1. Texture tables once per version.** In work, and before S2 again. Reason, measured 26 Dec with `wk-a1` (1.9 cores of extra
+load beside the game, never a timing): each ms of other CPU work costs the recorder about 0.05 ms, so taking most of the
+builders' 71 ms away should give it about 2 ms, without a new race.
 
-**S2. The recorder in two stages.**
-- *A decides, in order, one thread:* memory notes, image records and hand-overs, table and known-buffer
-  choices, pass and batch limits, barriers, draw chains. It writes one small record per operation and
-  closes a chunk at a pass or barrier limit. After S0 and S1 this is about 9 ms late and 11 to 13 in the cabin.
-- *B writes, several workers:* each takes the next free chunk (work on request), copies the known
-  buffers and shader words into its own ring memory, looks up sets and pipelines, and makes the Vulkan
-  calls into its own command buffer. Submit puts the chunks together in order. No image or page state
-  is read in B; what it needs is in the record. This takes over the encoder thread's work.
-- *Release rule (new):* a label or flip is released only when every chunk before it is written, because
-  B copies guest bytes the game may overwrite after the release.
-- Build order: (i) split decide and write inside the one thread, compare the command stream with the
-  old one; (ii) B on one worker; (iii) several workers and command buffers; long passes split with
-  suspend and resume of dynamic rendering.
-- Expect A about 10 ms and each of two or three workers 6 to 8 ms late, both under 13 in the cabin.
-  Risk: races. Records are immutable after A, B shares nothing but ring allocators, off switch = one thread.
+What the builders do (71 ms a frame late): image table snapshots 17.8, `TableResolutions::FindPrepared` 23.5 (9.9 of it waiting for a
+lock, not work), the rest of the shader captures about 25, kernel time 6.
+
+What was found (`wl-r1`, `wl-t1`):
+- One table, 592 KiB at `0x3f00000000`, read by two kinds of column (records from offset 0 and from offset 0x200). It is read in
+  full 30 to 50 times a frame, though only 1.5 to 2 versions a frame are new and each changes 11 to 26 records.
+- The version check could never succeed for the second kind: its stamp was taken over the whole buffer and compared over the part
+  the records use. So an unchanged table was read and compared every time (I34).
+- A new version was rebuilt by several builders at once.
+
+Steps:
+- (a) stamp exactly the range that is read (I34); builders that meet the same new version wait for the one building it, at most 2 ms;
+  reads inside a shared table block are served from it instead of copying the block out;
+- (b) `PatchImageTables` (about 16 patches a frame at 0.45 ms): no copy of the whole resolved table, no recount of element uses;
+- (c) `FindPrepared`: no thread waits for another table's patch; content compares become pointer compares;
+- (d) kernel time of the builders (likely blocks above 1 MiB, new pages each time; not proven yet).
+
+Resolved tables are 92 % distinct between shaders, so sharing those gains nothing.
+
+**S2. The recorder in two stages.** After S1. Expected gain, judged again 26 Dec with the start of draw chains in the model: 2 to
+3 ms, not the 4 to 6 first written (22.9 to 20.8 ms late, 29.9 to 26.8 in the cabin, all kinds of operation on B). The first chained draw of
+a run needs the finished second half of the draw that opens it, and write notes must stay on A.
+
+Recorder time by the state a part uses (profile `we-p1`, ms a frame, late / cabin): memory checks and uploads 1.8 / 2.9, known
+buffers and shader words 2.7 / 3.9, write notes 0.8 / 1.0, inputs and arguments 0.7 / 1.0, image tables 2.7 / 3.5, deferred images
+1.8 / 2.4, hand-overs and write-backs 2.4 / 3.6, targets and passes 0.9 / 1.6, sets, pipelines and commands 1.2 / 1.9, bodies
+2.5 / 4.4, chained draws 1.8 / 4.3, loop 2.2 / 3.6, batch end 1.1 / 1.6, waits 1.9 / 0.6. Of the 2.4 ms in known buffers only 0.4 is
+copying, so a stage that only writes would take over 1 to 2 ms. The cut is therefore between the two halves of an operation:
+
+- *A, the record thread, in order:* the loop, labels and waits, everything about images (tables, deferred images, hand-overs,
+  write-backs, targets), all write notes, pass and batch limits. It hands each operation on as one record.
+- *B, one more thread, in the same order:* read checks, known-buffer choices and copies, shader words, sets, inputs, pipelines and the
+  commands of the operation, while A works on the next one.
+- *B owns its state.* Its caches, ring and recorder are reached from A only through an accessor that waits until B is empty.
+  Whatever is not yet split, or is rare (a write-back, a new image, a submit, a diagnostic), takes that way and runs as before.
+- *Rules:* B runs only while A holds the record lock, and A empties B before giving the lock up, before a submit, before a label or
+  flip is released, and before any store to guest memory. Notes of an operation are made in A, so the image checks of the
+  next operation see them. Batch numbers are given out by A; B never submits.
+- *Construction.* One draw recorder object. Only easy operations go to B: draws on the targets of the draw before, without storage images,
+  mesh stage or diagnostics; dispatches without pending image layouts. Everything else waits until B is empty and runs as before.
+  B never looks at image tables.
+- **Measured before building** (trace of one run, 1,300 whole and 700 to 2,900 chained operations a frame, replayed on two threads with
+  the real conflicts; decisions kept on A are 60 % of a chained draw, 25 to 40 % of a draw's second half, 15 to 25 % of a
+  dispatch's): recorder 23.8 to 18.8-19.5 ms late, 29.1 to 21.8-22.7 in the cabin (too good: see the corrected gain above). Dispatches alone give 0.9 ms, chained draws alone
+  0.8, draws alone 1.3: the gain comes only when B need not be empty between kinds. A queue of 4 keeps most of it.
+- *Conflicts.* A write that touches what an earlier waiting operation still reads: almost never (0.05 ms). 200 of 530 dispatches write
+  what they read themselves (2 ms if A waits): their notes go to B's end, and A waits only before an operation that touches them.
+- Build order: (i) divide the bodies with a record between them, one thread, same command stream; (ii) B on its thread for all
+  three kinds, each with its own switch. Off switch, and off by itself below eight hardware threads.
 
 **S3. GPU: the game's jobs and waits only.** In the measured order of the table in 2.3:
 - (a) overlap of independent compute (built, I28; on by default is the user's decision);

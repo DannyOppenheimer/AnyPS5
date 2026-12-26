@@ -1012,7 +1012,10 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
         }
         if (next != self.initial.end() && next->first - address < sizeof(*value)) throw std::runtime_error("AGC driver: shader memory read overlaps a snapshot boundary");
     }
-    if (!self.supplied.empty()) self.spillTouching(address, address + sizeof(*value));
+    if (!self.supplied.empty()) {
+        if (self.readSupplied(address, value, 1u)) return true;
+        self.spillTouching(address, address + sizeof(*value));
+    }
     auto& page = self.page(address & ~static_cast<std::uint64_t>(PageBytes - 1));
     const auto index = static_cast<std::size_t>((address % PageBytes) / sizeof(*value));
     if (!page.valid.Test(index) && page.lazy && !self.fillBlock(page, address & ~static_cast<std::uint64_t>(PageBytes - 1), index)) return false;
@@ -1238,6 +1241,7 @@ bool ShaderMemory::overlapsInitial(std::uint64_t begin, std::uint64_t end) const
 
 bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t* values, std::uint64_t count) {
     auto& self = *static_cast<ShaderMemory*>(context);
+    if (!self.supplied.empty() && self.readSupplied(address, values, count)) return true;
     if (!self.supplied.empty() && count != 0) self.spillTouching(address, count > (std::numeric_limits<std::uint64_t>::max() - address) / sizeof(std::uint32_t) ? std::numeric_limits<std::uint64_t>::max() : address + count * sizeof(std::uint32_t));
     const auto startAddress = address;
     auto* const startValues = values;
@@ -1478,6 +1482,17 @@ bool ShaderMemory::place(std::uint64_t address, const std::uint32_t* values, std
         count -= words;
     }
     return true;
+}
+
+bool ShaderMemory::readSupplied(std::uint64_t address, std::uint32_t* values, std::uint64_t count) const {
+    for (const auto& entry : supplied) {
+        const auto& block = *entry.words;
+        if (!entry.recent || !block.ordered || address < entry.begin || address >= entry.end || count == 0 || count > (entry.end - address) / sizeof(std::uint32_t)) continue;
+        if (address % sizeof(std::uint32_t) != 0 || block.runs.size() != 1u) continue;
+        std::memcpy(values, block.words.data() + (address - entry.begin) / sizeof(std::uint32_t), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+        return true;
+    }
+    return false;
 }
 
 void ShaderMemory::spill(std::size_t index) {

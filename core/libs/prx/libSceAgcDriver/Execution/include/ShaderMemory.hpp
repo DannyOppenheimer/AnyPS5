@@ -179,6 +179,7 @@ private:
         bool recent = true;
     };
 
+    bool readSupplied(std::uint64_t address, std::uint32_t* values, std::uint64_t count) const;
     static bool read(void* context, std::uint64_t address, std::uint32_t* value);
     static bool readWords(void* context, std::uint64_t address, std::uint32_t* values, std::uint64_t count);
     static bool accessible(void* context, std::uint64_t address, std::uint64_t bytes);

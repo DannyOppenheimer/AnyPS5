@@ -5352,6 +5352,96 @@ void verifyTableSnapshotReuse() {
     std::cout << "table snapshot reuse " << (watched ? "with" : "without") << " write watching passed\n";
 }
 
+void verifyOffsetTableStamp() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t Records = 512;
+    constexpr std::uint32_t Skipped = 16;
+    struct Memory {
+        std::vector<std::array<std::uint32_t, 8>> table;
+        std::uint64_t version = 1;
+        std::atomic<std::uint32_t> reads{0};
+        std::atomic<std::uint32_t> supplies{0};
+
+        std::uint64_t Stamp(std::uint64_t address, std::uint64_t bytes) const { return ((address * 31u + bytes) * 31u + version) * 2u + 1u; }
+    } memory;
+    memory.table.resize(Records + Skipped);
+    for (std::uint32_t record = 0; record < memory.table.size(); ++record) memory.table[record] = TableT(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x100000000ull + record * 256ull)), TableFormat8888UNorm, TableType2D, 1u);
+    std::vector<std::unique_ptr<IrValue>> values;
+    IrResourcePlan plan;
+    plan.srtPlanComplete = true;
+    plan.resourceTrackingComplete = true;
+    plan.userDataCount = 0u;
+    plan.descriptorSources.emplace_back();
+    const auto heap = TableV(memory.table.data(), 32u, Records + Skipped);
+    for (std::uint32_t word = 0; word < 4u; ++word) {
+        auto value = std::make_unique<IrValue>(IrOpcode::Void, IrType::U32, word);
+        value->SetImmediateU32(heap[word]);
+        plan.descriptorSources[0].dwords[word] = value.get();
+        values.push_back(std::move(value));
+    }
+    plan.descriptorSources[0].dwordCount = 4u;
+    TableColumn column;
+    column.stride = 32u;
+    column.offset = Skipped * 32u;
+    column.dwordCount = 8u;
+    plan.descriptorSources.emplace_back().tableColumn = column;
+    ImageResource image;
+    image.source = 1u;
+    image.table = 0u;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.read = true;
+    plan.info.images.push_back(image);
+    plan.info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+    plan.materializationSources.push_back(image.source);
+    SrtRuntime runtime{};
+    runtime.userContext = &memory;
+    runtime.readMemory = +[](void*, std::uint64_t address, std::uint32_t* value) {
+        std::memcpy(value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), sizeof(*value));
+        return true;
+    };
+    runtime.readWords = +[](void* context, std::uint64_t address, std::uint32_t* words, std::uint64_t count) {
+        static_cast<Memory*>(context)->reads.fetch_add(1u);
+        std::memcpy(words, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(count) * sizeof(*words));
+        return true;
+    };
+    runtime.stampWrites = +[](void* context, std::uint64_t address, std::uint64_t bytes) { return SrtWriteStamp{static_cast<Memory*>(context)->Stamp(address, bytes), 1u}; };
+    runtime.unchangedSince = +[](void* context, std::uint64_t address, std::uint64_t bytes, const SrtWriteStamp& stamp) { return static_cast<Memory*>(context)->Stamp(address, bytes) == stamp.generation; };
+    runtime.supplyWords = +[](void* context, const std::shared_ptr<const SrtGuestWords>&) {
+        static_cast<Memory*>(context)->supplies.fetch_add(1u);
+        return true;
+    };
+    const auto materialize = [&] {
+        ResourceSnapshot snapshot;
+        ResourceMaterializer{}.Materialize(plan, runtime, snapshot);
+        return snapshot.tables;
+    };
+    const auto holds = [&](const ImageTableSnapshot& snapshot) {
+        const auto& table = snapshot.tables.at(0);
+        for (std::uint32_t record = 0; record < Records; ++record) {
+            if (table.words.at(table.codes.at(record)).dwords != memory.table[record + Skipped]) return false;
+        }
+        return table.keys == Records;
+    };
+    const auto first = materialize();
+    require(holds(first) && memory.reads.load() == 1u, "offset table stamp: the first snapshot did not read the table once");
+    const auto again = materialize();
+    require(holds(again) && memory.reads.load() == 1u && memory.supplies.load() == 1u, "offset table stamp: an unchanged table whose records start behind its base was read again");
+    require(again.tables.at(0).codes.Shares(first.tables.at(0).codes), "offset table stamp: an unchanged table was not shared");
+    memory.version++;
+    require(holds(materialize()) && memory.reads.load() == 2u, "offset table stamp: a new version with the same words was not compared once");
+    require(holds(materialize()) && memory.reads.load() == 2u, "offset table stamp: a compared table did not take the new version's stamp");
+    memory.version++;
+    memory.table[Skipped + 7u] = memory.table[Skipped + 9u];
+    std::vector<ImageTableSnapshot> together(8);
+    std::vector<std::thread> threads;
+    for (auto& result : together) threads.emplace_back([&] { result = materialize(); });
+    for (auto& thread : threads) thread.join();
+    for (const auto& result : together) require(holds(result), "offset table stamp: a thread took an older version of the table");
+    require(memory.reads.load() >= 3u, "offset table stamp: a changed table was not read again");
+    std::cout << "offset table stamp passed, " << memory.reads.load() - 2u << " of 8 threads read the changed table\n";
+}
+
 std::atomic<int> tableRacePhase{0};
 std::uint64_t tableRaceBegin = 0;
 std::uint64_t tableRaceBytes = 0;
@@ -16231,6 +16321,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-snapshot-reuse") {
             verifyTableSnapshotReuse();
+            verifyOffsetTableStamp();
             verifyTableStampRace();
             verifyTableVouch();
             verifyTableSpanQuery();

@@ -704,6 +704,7 @@ struct SharedColumnMemoTable {
     static constexpr std::size_t Sets = 256;
     static constexpr std::size_t Ways = 4;
     static constexpr std::size_t MaxTotalWords = std::size_t{1} << 24u;
+    static constexpr std::chrono::milliseconds BuildWait{2};
 
     struct Slot {
         std::uint64_t used = 0;
@@ -712,6 +713,7 @@ struct SharedColumnMemoTable {
     };
 
     std::array<std::mutex, Stripes> stripes;
+    std::array<std::timed_mutex, Stripes> builds;
     std::array<std::array<Slot, Ways>, Sets> sets{};
     std::atomic<std::uint64_t> clock{0};
     std::atomic<std::size_t> totalWords{0};
@@ -727,6 +729,10 @@ struct SharedColumnMemoTable {
             }
         }
         return nullptr;
+    }
+
+    std::unique_lock<std::timed_mutex> AwaitBuild(const ColumnKey& key) {
+        return {builds[static_cast<std::size_t>(hashColumnKey(key) & (Stripes - 1u))], BuildWait};
     }
 
     void evict(std::size_t targetWords) {
@@ -1564,19 +1570,20 @@ private:
         const auto key = KeyOf(column, records);
         if (memoized && Reuse(key, column, records, false)) return;
         std::shared_ptr<const ColumnMemo> stamped;
-        if (memoized && !column.address && records.size != 0u && runtime.stampWrites != nullptr) {
-            const auto span = std::min<std::uint64_t>(records.size, static_cast<std::uint64_t>(column.addend) + column.offset + static_cast<std::uint64_t>(records.keys) * column.stride + column.dwordCount * 4u);
-            stamp = runtime.stampWrites(runtime.userContext, records.base, span);
-        } else if (memoized && column.address && runtime.stampWrites != nullptr) {
+        std::unique_lock<std::timed_mutex> build;
+        if (memoized && runtime.stampWrites != nullptr) {
             if (sharedColumnMemoEnabled()) {
-                if (auto found = sharedColumnMemos().find(key); found != nullptr && found->read->low < found->read->high) {
-                    stamp = runtime.stampWrites(runtime.userContext, found->read->low, found->read->high - found->read->low);
-                    stamped = std::move(found);
+                stamped = sharedColumnMemos().find(key);
+                if (!StampRead(stamped != nullptr ? stamped->read.get() : nullptr) && !column.address) StampWalk(column, records);
+                if (stamp.generation != 0u) {
+                    build = sharedColumnMemos().AwaitBuild(key);
+                    if (Reuse(key, column, records, false)) return;
+                    if (stamped != nullptr) stamped = sharedColumnMemos().find(key);
                 }
             } else {
                 const auto& memos = ColumnMemos();
                 const auto found = std::find_if(memos.begin(), memos.end(), [&](const ColumnMemo& entry) { return entry.key == key; });
-                if (found != memos.end() && found->read->low < found->read->high) stamp = runtime.stampWrites(runtime.userContext, found->read->low, found->read->high - found->read->low);
+                if (!StampRead(found != memos.end() ? found->read.get() : nullptr) && !column.address) StampWalk(column, records);
             }
         }
         if (memoized && Reuse(key, column, records, true, stamped)) return;
@@ -1595,6 +1602,28 @@ private:
         MergeReadRanges(records);
         Seal(records);
         if (memoized) Remember(key, records, std::move(walk.runs), std::move(read), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
+    }
+
+    void StampRange(std::uint64_t low, std::uint64_t high) {
+        stamp = runtime.stampWrites(runtime.userContext, low, high - low);
+        stampLow = low;
+        stampHigh = high;
+    }
+
+    bool StampRead(const SrtGuestWords* read) {
+        if (read == nullptr || read->low >= read->high) return false;
+        StampRange(read->low, read->high);
+        return true;
+    }
+
+    void StampWalk(const TableColumn& column, const ColumnRecords& records) {
+        const auto first = (static_cast<std::uint64_t>(column.addend) + column.offset) & ~std::uint64_t{3};
+        const auto past = std::min<std::uint64_t>(records.size, first + static_cast<std::uint64_t>(records.keys - 1u) * column.stride + column.dwordCount * sizeof(std::uint32_t));
+        if (first < past) StampRange(records.base + first, records.base + past);
+    }
+
+    void KeepStamp(const SrtGuestWords& read) const {
+        if (read.low < read.high && stampLow <= read.low && read.high <= stampHigh) StoreStamp(read, stamp);
     }
 
     static constexpr auto Untaken = std::numeric_limits<std::uint32_t>::max();
@@ -1863,7 +1892,7 @@ private:
             comparedWords = std::move(read);
             return false;
         }
-        StoreStamp(*memo.read, stamp);
+        KeepStamp(*memo.read);
         return true;
     }
 
@@ -1927,7 +1956,7 @@ private:
         }
         ordered = ordered && total == words.size();
         auto read = std::make_shared<const SrtGuestWords>(SrtGuestWords{std::move(runs), std::move(words), std::make_shared<SrtStampCell>(), first < past ? first : 0u, first < past ? past : 0u, ordered});
-        StoreStamp(*read, stamp);
+        KeepStamp(*read);
         if (sharedColumnMemoEnabled()) {
             auto memo = std::make_shared<ColumnMemo>();
             memo->key = key;
@@ -2070,6 +2099,8 @@ private:
     std::unordered_map<std::uint64_t, bool> pages;
     std::unordered_map<std::uint64_t, bool> wholePages;
     SrtWriteStamp stamp;
+    std::uint64_t stampLow = 0;
+    std::uint64_t stampHigh = 0;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> comparedRuns;
     std::vector<std::uint32_t> comparedWords;
     std::vector<std::uint32_t> keyWords;
