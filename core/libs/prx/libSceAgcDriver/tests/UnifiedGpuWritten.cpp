@@ -393,6 +393,56 @@ void testNoteReportsEarlierWrite() {
     Expect(!earlier, "write after take reports no earlier write");
 }
 
+void testLookupsAgreeWithTheNotedRanges() {
+    constexpr std::uint64_t Granule = 0x1000u;
+    constexpr std::uint64_t Wrap = 8ull << 30u;
+    GpuWritten written;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
+    const auto drop = [&](std::uint64_t begin, std::uint64_t end) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+        for (const auto& [first, last] : held) {
+            if (first < std::min(last, begin)) kept.emplace_back(first, std::min(last, begin));
+            if (std::max(first, end) < last) kept.emplace_back(std::max(first, end), last);
+        }
+        held = std::move(kept);
+    };
+    const auto overlaps = [&](std::uint64_t begin, std::uint64_t end) {
+        return std::ranges::any_of(held, [&](const auto& range) { return range.first < end && begin < range.second; });
+    };
+    std::uint64_t seed = 0xbf58476d1ce4e5b9ull;
+    const auto next = [&] {
+        seed ^= seed << 13u;
+        seed ^= seed >> 7u;
+        seed ^= seed << 17u;
+        return seed;
+    };
+    unsigned differences = 0;
+    for (unsigned round = 0; round < 4000u; ++round) {
+        const auto base = 0x100000000ull + (next() % 3u) * Wrap + (next() % 512u) * Granule;
+        const auto size = (next() % 24u == 0u ? 64ull << 20u : (next() % 40u + 1u) * 0x400u);
+        const auto kind = next() % 5u;
+        if (kind < 3u) {
+            static_cast<void>(written.Note(base, size, round + 1u));
+            drop(base, base + size);
+            held.emplace_back(base, base + size);
+        } else if (kind == 3u) {
+            static_cast<void>(written.Take(base, size, ~std::uint64_t{0}));
+            drop(base, base + size);
+        } else {
+            static_cast<void>(written.Discard(base, size));
+            drop(base, base + size);
+        }
+        for (unsigned probe = 0; probe < 16u; ++probe) {
+            const auto at = 0x100000000ull + (next() % 3u) * Wrap + (next() % 640u) * Granule;
+            const auto bytes = probe % 8u == 7u ? (next() % 160u + 1u) * (64ull << 20u) + next() % 0x20000u : (next() % 32u + 1u) * 0x200u;
+            if (written.Any(at, bytes) != overlaps(at, at + bytes)) ++differences;
+        }
+    }
+    Expect(differences == 0u, "a lookup never misses a noted range and never finds one that is gone");
+    static_cast<void>(written.Discard(0u, ~std::uint64_t{0}));
+    Expect(!written.Any(0x100000000ull, 3u * Wrap), "nothing is found after every range is dropped");
+}
+
 void testLockFreePieceWriteFastPath() {
     struct SplitHost final : MemoryHost {
         alignas(PageBytes) std::array<std::byte, PageBytes * 3> guest{};
@@ -467,6 +517,7 @@ int main() {
     testDiscardDropsBytesTheCpuOverwrote();
     testNoteReportsEarlierWrite();
     testLockFreePieceWriteFastPath();
+    testLookupsAgreeWithTheNotedRanges();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

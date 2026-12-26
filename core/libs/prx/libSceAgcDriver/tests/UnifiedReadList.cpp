@@ -12,6 +12,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -47,7 +48,20 @@ void ExpectOutcome(Outcome got, Outcome wanted, const std::string& what) {
     Expect(got == wanted, what + ": got " + OutcomeName(got) + ", wanted " + OutcomeName(wanted));
 }
 
-struct alignas(4096) Page {
+struct OneSideOfFourGib {
+    static void* operator new(std::size_t bytes, std::align_val_t) {
+        constexpr std::size_t PageSize = 4096u;
+        alignas(4096) static std::array<std::byte, 1024u * PageSize> memory;
+        static std::size_t used = 0;
+        const auto start = used;
+        used += (bytes + PageSize - 1u) & ~(PageSize - 1u);
+        if (used > memory.size()) throw std::bad_alloc();
+        return memory.data() + start;
+    }
+    static void operator delete(void*, std::align_val_t) {}
+};
+
+struct alignas(4096) Page : OneSideOfFourGib {
     std::array<std::uint32_t, 1024> words{};
 };
 
@@ -146,7 +160,7 @@ Outcome RunGuest(const ReadList& list, std::span<const std::uint32_t> userData, 
     return Run(list, userData, GuestReader(&cache), state);
 }
 
-struct ChaseLayout {
+struct ChaseLayout : OneSideOfFourGib {
     Page first;
     Page second;
     Page third;
@@ -395,7 +409,7 @@ std::vector<Layout> Layouts() {
     };
 }
 
-struct CaptureMemory {
+struct CaptureMemory : OneSideOfFourGib {
     Page root;
     Page middle;
     Page leaf;
@@ -504,7 +518,7 @@ void testEquivalenceWithCapture() {
     }
 }
 
-struct BranchLayout {
+struct BranchLayout : OneSideOfFourGib {
     Page table;
     Page taken;
     Page untaken;
@@ -692,7 +706,7 @@ void testGuardNotEvaluable() {
     ExpectOutcome(RunGuest(*list, layout->userData, state), Outcome::Hit, "not evaluable: same memory");
 }
 
-struct GuardedCapture {
+struct GuardedCapture : OneSideOfFourGib {
     Page srt;
     Page spare;
     Page output;
