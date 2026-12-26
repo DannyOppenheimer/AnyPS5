@@ -1155,7 +1155,6 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         }
     } invalidateFailedRecord{takenUploadsScratch};
     const auto& taken = takenUploadsScratch;
-    const auto* takenData = takenBytesScratch.Data();
     refreshPendingLocked();
     if (taken.empty()) return 0;
     std::vector<GuestSpan> spans;
@@ -1171,7 +1170,7 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
     if (Downgrades::Watching()) {
         for (const auto& upload : taken) {
             Downgrades::WatchTouch("an upload recorded into the mirror", upload.guest, upload.dataSize);
-            Downgrades::WatchWords("that upload", upload.guest, std::span<const std::byte>(takenData + upload.dataOffset, upload.dataSize));
+            Downgrades::WatchWords("that upload", upload.guest, std::span<const std::byte>(upload.data, upload.dataSize));
         }
     }
     Graphics::RecordMemoryBarrier(*context, commands, ResidentStages, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -1207,7 +1206,7 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         std::size_t at = baseOffset;
         for (std::size_t idx = chunkStart; idx < chunkEnd; ++idx) {
             const auto& upload = taken[idx];
-            if (upload.dataSize != 0u) CpuCacheProfile::CopyNonTemporal(bytes.data() + at, takenData + upload.dataOffset, upload.dataSize);
+            if (upload.dataSize != 0u) CpuCacheProfile::CopyNonTemporal(bytes.data() + at, upload.data, upload.dataSize);
             at += upload.dataSize;
         }
         at = baseOffset;

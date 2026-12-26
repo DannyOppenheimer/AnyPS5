@@ -385,14 +385,13 @@ void testSupersededUpload(bool retry) {
     bool exact = true;
     for (const auto& upload : flat) {
         const auto offset = upload.guest - base;
-        if (offset >= ChunkBytes || upload.dataSize > ChunkBytes - offset || upload.offset != views.original.Mirror(offset) ||
-            upload.dataOffset > bytes.Size() || upload.dataSize > bytes.Size() - upload.dataOffset) {
+        if (offset >= ChunkBytes || upload.dataSize > ChunkBytes - offset || upload.offset != views.original.Mirror(offset) || upload.data == nullptr) {
             exact = false;
             continue;
         }
         for (std::size_t i = 0; i < upload.dataSize; ++i) {
             ++visits[offset + i];
-            if (bytes.Data()[upload.dataOffset + i] != *views.replacement.At(offset + i)) exact = false;
+            if (upload.data[i] != *views.replacement.At(offset + i)) exact = false;
         }
     }
     for (std::size_t i = 0; i < visits.size(); ++i) {
@@ -446,7 +445,7 @@ void testChangingUploadView(bool full) {
     UploadByteSlab bytes;
     uploads.TakeFlat(flat, bytes);
     Expect(flat.size() == 1 && flat[0].guest == missing && flat[0].offset == views.original.Mirror(PageBytes) && flat[0].dataSize == PageBytes &&
-               std::memcmp(bytes.Data() + flat[0].dataOffset, views.replacement.At(PageBytes), PageBytes) == 0,
+               std::memcmp(flat[0].data, views.replacement.At(PageBytes), PageBytes) == 0,
            "the replacement page reaches staging without another dirty note");
     uploads.Evict(4);
     Expect(!uploads.Pending() && uploads.Take().empty(), "recovered bytes are consumed once");
@@ -856,8 +855,8 @@ void testRunsOfOnePageUploadLikeSingleRanges() {
             const auto& left = single.flat[i];
             const auto& right = grouped.flat[i];
             same = left.guest == right.guest && left.offset == right.offset && left.dataSize == right.dataSize &&
-                   std::memcmp(single.bytes.Data() + left.dataOffset, grouped.bytes.Data() + right.dataOffset, left.dataSize) == 0 &&
-                   std::memcmp(guest.At(left.guest - base), grouped.bytes.Data() + right.dataOffset, left.dataSize) == 0;
+                   std::memcmp(left.data, right.data, left.dataSize) == 0 &&
+                   std::memcmp(guest.At(left.guest - base), right.data, left.dataSize) == 0;
         }
         Expect(same, "runs of one page queue the same uploads together as one at a time");
     }
@@ -869,6 +868,47 @@ void testRunsOfOnePageUploadLikeSingleRanges() {
     core.Written().Discard(base, 2 * ChunkBytes);
     Expect(std::ranges::equal(single, grouped, [](const DirtyRange& left, const DirtyRange& right) { return left.address == right.address && left.size == right.size; }),
            "runs of one page lose the same GPU-written bytes together as one at a time");
+}
+
+void testUploadBytesStayWhereTheyWereWritten() {
+    UploadByteSlab slab;
+    std::vector<std::pair<std::byte*, std::size_t>> parts;
+    constexpr std::array<std::size_t, 6> sizes{5u, PageBytes, 3u * ChunkBytes, 7u, UploadByteSlab::BlockBytes + ChunkBytes, UploadByteSlab::BlockBytes - 100u};
+    for (std::size_t round = 0; round < 3u; ++round) {
+        parts.clear();
+        for (std::size_t i = 0; i < 24u; ++i) {
+            const auto bytes = sizes[(i * 5u + round) % sizes.size()];
+            auto* at = slab.Allocate(bytes);
+            std::memset(at, static_cast<int>(i + 1u), bytes);
+            parts.emplace_back(at, bytes);
+        }
+        bool intact = true;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const auto [at, bytes] = parts[i];
+            intact = intact && std::all_of(at, at + bytes, [&](std::byte value) { return value == static_cast<std::byte>(i + 1u); });
+        }
+        Expect(intact, "later upload bytes neither move nor overwrite earlier ones");
+        const auto [last, lastBytes] = parts[10];
+        slab.TruncateAfter(last + lastBytes);
+        auto* next = slab.Allocate(sizes[1]);
+        std::memset(next, 0x77, sizes[1]);
+        for (std::size_t i = 0; i <= 10u; ++i) {
+            const auto [at, bytes] = parts[i];
+            intact = intact && std::all_of(at, at + bytes, [&](std::byte value) { return value == static_cast<std::byte>(i + 1u); });
+        }
+        Expect(intact, "bytes added after a truncation leave the kept ones alone");
+        slab.Clear();
+        Expect(slab.Held() != 0u && slab.Held() <= UploadByteSlab::RetainedBytes, "cleared blocks are kept up to the limit");
+    }
+    const auto held = slab.Held();
+    static_cast<void>(slab.Allocate(PageBytes));
+    slab.Clear();
+    Expect(slab.Held() == held, "a small use keeps the blocks of the busy frames");
+    for (std::uint32_t i = 0; i < 2u * UploadByteSlab::RetainedClears; ++i) slab.Clear();
+    Expect(slab.Held() == 0u, "blocks nothing used for a long time are given back");
+    static_cast<void>(slab.Allocate(PageBytes));
+    slab.Clear(0);
+    Expect(slab.Held() == 0u, "a clear that keeps nothing gives every block back");
 }
 
 void testUnrelatedAllocationDoesNotDeferUpload() {
@@ -894,7 +934,7 @@ void testUnrelatedAllocationDoesNotDeferUpload() {
     UploadByteSlab bytes;
     uploads.TakeFlat(flat, bytes);
     Expect(flat.size() == 1u && flat[0].guest == base && flat[0].dataSize == PageBytes &&
-               bytes.Data()[flat[0].dataOffset] == std::byte{0x6a},
+               flat[0].data[0] == std::byte{0x6a},
            "unrelated allocation or mapping bump does not defer a dirty page upload");
 }
 
@@ -921,12 +961,13 @@ void testPromoteDeferredWithoutEvict() {
     UploadByteSlab bytes;
     uploads.TakeFlat(flat, bytes);
     Expect(flat.size() == 1u && flat[0].guest == missing && flat[0].dataSize == PageBytes &&
-               bytes.Data()[flat[0].dataOffset] == std::byte{0x74},
+               flat[0].data[0] == std::byte{0x74},
            "PromoteDeferred uploads the deferred page on the next TakeFlat");
     UploadViews::current = nullptr;
 }
 
 int main() {
+    testUploadBytesStayWhereTheyWereWritten();
     testUnrelatedAllocationDoesNotDeferUpload();
     testPromoteDeferredWithoutEvict();
     testRejectedEvictionKeepsBytesAndSlot();

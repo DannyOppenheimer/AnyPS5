@@ -29,46 +29,35 @@ struct FlatUpload {
     std::uint64_t handle = 0;
     std::uint64_t offset = 0;
     std::uint64_t guest = 0;
-    std::size_t dataOffset = 0;
+    const std::byte* data = nullptr;
     std::size_t dataSize = 0;
 };
 
 class UploadByteSlab {
 public:
-    std::byte* Allocate(std::size_t bytes) {
-        const std::size_t start = used;
-        const std::size_t needed = start + bytes;
-        if (needed > cap) {
-            std::size_t nextCap = cap == 0u ? std::size_t{65536} : cap;
-            while (nextCap < needed) nextCap *= 2u;
-            auto next = std::make_unique_for_overwrite<std::byte[]>(nextCap);
-            if (used != 0u) std::memcpy(next.get(), storage.get(), used);
-            storage = std::move(next);
-            cap = nextCap;
-        }
-        used = needed;
-        return storage.get() + start;
-    }
+    static constexpr std::size_t BlockBytes = std::size_t{4} << 20u;
+    static constexpr std::size_t RetainedBytes = std::size_t{64} << 20u;
+    static constexpr std::uint32_t RetainedClears = 1u << 16u;
 
-    void Truncate(std::size_t size) {
-        if (size < used) used = size;
-    }
-
-    void Clear(std::size_t maxRetain = std::size_t{16} << 20u) {
-        used = 0;
-        if (cap > maxRetain) {
-            storage.reset();
-            cap = 0;
-        }
-    }
-
-    [[nodiscard]] const std::byte* Data() const { return storage.get(); }
-    [[nodiscard]] std::size_t Size() const { return used; }
+    std::byte* Allocate(std::size_t bytes);
+    void TruncateAfter(const std::byte* end);
+    void Clear(std::size_t maxRetain = RetainedBytes);
+    [[nodiscard]] std::size_t Held() const;
 
 private:
-    std::unique_ptr<std::byte[]> storage;
-    std::size_t used = 0;
-    std::size_t cap = 0;
+    struct Block {
+        std::unique_ptr<std::byte[]> bytes;
+        std::size_t size = 0;
+        std::size_t used = 0;
+    };
+
+    void open(std::size_t bytes);
+    void retain(std::size_t bytes);
+
+    std::vector<Block> blocks;
+    std::size_t current = 0;
+    std::size_t peak = 0;
+    std::uint32_t clears = 0;
 };
 
 struct UploadCounts {
