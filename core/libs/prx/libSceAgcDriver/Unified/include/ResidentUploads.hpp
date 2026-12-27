@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PendingFilter.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -82,6 +83,7 @@ public:
     explicit ResidentUploads(Residency& residency, Committed committed = nullptr, const GpuWritten* written = nullptr);
 
     void TrackBusy(MemoryCore& core) { busy = &core; }
+    void TrackPending(PendingFilter& next);
     void SetView(View next);
     void SetAccessible(Accessible next);
     void NoteDirty(std::span<const DirtyRange> ranges);
@@ -101,6 +103,8 @@ public:
 private:
     void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false);
     [[nodiscard]] bool snapshotRuns(std::span<const DirtyRange> runs);
+    void announce(std::span<const DirtyRange> ranges);
+    void clearFilterLocked();
     void retryDue();
     void promoteDeferredLocked();
     void trim(const std::vector<GuestSpan>& released);
@@ -110,6 +114,7 @@ private:
     [[nodiscard]] bool pendingOverlapsRangesLocked(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) const;
 
     MemoryCore* busy = nullptr;
+    PendingFilter* filter = nullptr;
     Residency& residency;
     Committed committed;
     View view = nullptr;

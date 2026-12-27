@@ -156,6 +156,8 @@ private:
     std::atomic<bool> bindBlocked{false};
     std::atomic<VkResult> bindFailure{VK_SUCCESS};
     std::atomic<bool> pendingWork{false};
+    std::atomic<bool> bindsQueued{false};
+    PendingFilter pendingFilter;
     std::atomic<bool> refused{false};
     std::atomic<std::uint64_t> detaches{0};
     std::uint64_t recordedUploads = 0;

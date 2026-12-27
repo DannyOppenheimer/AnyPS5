@@ -506,6 +506,12 @@ Optimisations have broken these before, so:
   addresses for prefetching; nothing is read through it, so a stale address is harmless. Only the thread that pops a queue may
   ask for `Upcoming`: the named draws stay in the queue until that thread takes them. In-run switch in Astro Bot: 1.95 ms a frame less (error 0.12).
   Tests: `agc_unified_draw_chain_tests`.
+  (r) "Is an upload pending over my memory?" is answered without a lock when the answer is no (`PendingFilter`, one bit per
+  16 KiB, `APS5_RECODE_PENDING_FILTER`). Another thread holds that lock while it copies pages, and the recorder stood still behind it
+  2.8 % of its time. The bits of a range are set as soon as the upload lock is held, before anything is copied, and are only cleared
+  when all pending uploads are taken; a set bit asks under the lock as before. Whoever adds a way to queue an upload has to add it to
+  the filter first. In-run switch in Astro Bot: 0.40 ms a frame less (error 0.09).
+  Test: `agc_unified_residency_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
   other is in use.** No picture fault stands behind this one; it holds the conditions of the helper merges

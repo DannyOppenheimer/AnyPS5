@@ -97,6 +97,23 @@ void ResidentUploads::SetView(View next) {
     view = next;
 }
 
+void ResidentUploads::TrackPending(PendingFilter& next) {
+    std::lock_guard lock(mutex);
+    filter = &next;
+    filter->Clear();
+    for (const auto& [first, last] : due) filter->Add(first, last);
+    for (const auto& item : pending) filter->Add(item.guest, item.guest + item.dataSize);
+}
+
+void ResidentUploads::announce(std::span<const DirtyRange> ranges) {
+    if (filter == nullptr) return;
+    for (const auto& range : ranges) filter->Add(range.address, range.address + range.size);
+}
+
+void ResidentUploads::clearFilterLocked() {
+    if (filter != nullptr && pending.empty() && due.empty()) filter->Clear();
+}
+
 void ResidentUploads::SetAccessible(Accessible next) {
     std::lock_guard lock(mutex);
     accessible = next;
@@ -206,6 +223,7 @@ bool ResidentUploads::copy(std::byte* destination, std::uint64_t address, std::s
 }
 
 void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry) {
+    if (filter != nullptr) filter->Add(address, address + size);
     std::uint64_t covered = 0;
     bool failed = false;
     for (const auto& piece : residency.ResidentPieces(address, size)) {
@@ -345,6 +363,7 @@ void ResidentUploads::retryDue() {
 
 void ResidentUploads::NoteDirty(std::span<const DirtyRange> ranges) {
     std::lock_guard lock(mutex);
+    announce(ranges);
     for (std::size_t at = 0; at < ranges.size();) {
         const auto runs = ranges.subspan(at, SamePageRuns(ranges.subspan(at)));
         at += runs.size();
@@ -357,6 +376,7 @@ void ResidentUploads::NoteDirty(std::span<const DirtyRange> ranges) {
 
 void ResidentUploads::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ranges, std::uint64_t writtenSeq) {
     std::lock_guard lock(mutex);
+    announce(ranges);
     std::size_t single = 0;
     for (std::size_t at = 0; at < ranges.size(); ++at) {
         if (at >= single) {
@@ -423,6 +443,7 @@ std::vector<PendingUpload> ResidentUploads::Take() {
     pending.clear();
     pendingBytes.Clear();
     invalidateIntervalsLocked();
+    clearFilterLocked();
     return taken;
 }
 
@@ -434,6 +455,7 @@ void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSl
     outUploads.swap(pending);
     std::swap(outBytes, pendingBytes);
     invalidateIntervalsLocked();
+    clearFilterLocked();
 }
 
 void ResidentUploads::invalidateIntervalsLocked() const {
@@ -548,6 +570,9 @@ void ResidentUploads::trim(const std::vector<GuestSpan>& released) {
 
 void ResidentUploads::promoteDeferredLocked() {
     if (deferred.empty()) return;
+    if (filter != nullptr) {
+        for (const auto& [first, last] : deferred) filter->Add(first, last);
+    }
     if (due.empty()) {
         due.swap(deferred);
     } else {

@@ -142,6 +142,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     clearMappedCache();
     MemoryCore::Get().SetStagedHashes(true);
     uploads->TrackBusy(MemoryCore::Get());
+    uploads->TrackPending(pendingFilter);
     preparesOffRecordMutex.store(batchedBinds || (context->sparseQueue != VK_NULL_HANDLE && context->sparseQueueMutex != nullptr), std::memory_order_release);
     attached.store(true, std::memory_order_release);
     return true;
@@ -1101,7 +1102,9 @@ void ResidencyService::refreshPendingLocked() {
         bindBlocked.store(true, std::memory_order_release);
         if (const auto failure = device->Failure(); failure != VK_SUCCESS) bindFailure.store(failure, std::memory_order_release);
     }
-    pendingWork.store((uploads != nullptr && uploads->Pending()) || (device != nullptr && device->Queued()), std::memory_order_release);
+    const bool queuedBinds = device != nullptr && device->Queued();
+    bindsQueued.store(queuedBinds, std::memory_order_release);
+    pendingWork.store((uploads != nullptr && uploads->Pending()) || queuedBinds, std::memory_order_release);
 }
 
 bool ResidencyService::Pending() const {
@@ -1117,6 +1120,7 @@ bool ResidencyService::PendingOverlaps(const std::function<bool(std::uint64_t, s
 
 bool ResidencyService::PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) const {
     if (!Pending()) return false;
+    if (!extra && PendingFilter::Enabled() && !bindsQueued.load(std::memory_order_acquire) && !pendingFilter.MayOverlap(ranges)) return false;
     std::shared_lock lock(mutex);
     if (device != nullptr && device->Queued()) return true;
     return uploads != nullptr && uploads->PendingOverlapsRanges(ranges, extra, probes);

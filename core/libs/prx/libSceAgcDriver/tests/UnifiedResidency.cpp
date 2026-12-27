@@ -5,6 +5,9 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <random>
+#include <thread>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -966,7 +969,108 @@ void testPromoteDeferredWithoutEvict() {
     UploadViews::current = nullptr;
 }
 
+namespace {
+
+using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+void testPendingFilterNeverMissesAnOverlap() {
+    PendingFilter filter;
+    std::mt19937_64 random(7);
+    constexpr std::uint64_t Base = 0x100000000ull;
+    constexpr std::uint64_t Reach = std::uint64_t{6} << 30u;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
+    std::size_t missed = 0;
+    std::size_t refused = 0;
+    std::size_t asked = 0;
+    for (int round = 0; round < 40; ++round) {
+        for (int add = 0; add < 30; ++add) {
+            const auto begin = Base + random() % Reach;
+            const auto bytes = 1u + random() % (add == 0 ? std::uint64_t{8} << 20u : 0x9000u);
+            filter.Add(begin, begin + bytes);
+            held.emplace_back(begin, begin + bytes);
+        }
+        for (int ask = 0; ask < 400; ++ask) {
+            const auto& other = held[random() % held.size()];
+            const auto begin = ask % 2 == 0 ? Base + random() % Reach : other.first - std::min<std::uint64_t>(random() % 0x20000u, other.first - Base);
+            const auto end = begin + 1u + random() % 0x20000u;
+            const bool overlaps = std::ranges::any_of(held, [&](const auto& range) { return range.first < end && begin < range.second; });
+            const bool may = filter.MayOverlap(begin, end);
+            missed += overlaps && !may ? 1u : 0u;
+            refused += may ? 0u : 1u;
+            ++asked;
+        }
+        if (round % 10 == 9) {
+            filter.Clear();
+            held.clear();
+            Expect(!filter.MayOverlap(Base, Base + Reach), "a cleared filter names nothing");
+            filter.Add(Base, Base + 1u);
+            held.emplace_back(Base, Base + 1u);
+        }
+    }
+    Expect(missed == 0u, "the filter names every range that overlaps a pending one");
+    Expect(refused * 4u > asked, "the filter answers most other questions");
+    Expect(!filter.MayOverlap(Base, Base) && !filter.MayOverlap(Ranges{}), "an empty range overlaps nothing");
+    filter.Clear();
+    filter.Add(Base, Base + (PendingFilter::Granules << PendingFilter::GranuleShift) * 3u);
+    Expect(filter.MayOverlap(Base - 1u, Base) && filter.MayOverlap(Base + (std::uint64_t{40} << 30u), Base + (std::uint64_t{40} << 30u) + 1u), "a range longer than the filter fills it");
+}
+
+void testPendingFilterFollowsUploads() {
+    constexpr std::uint64_t PageSize = 0x4000u;
+    static std::array<std::byte, 0x90000> room{};
+    const auto base = (reinterpret_cast<std::uintptr_t>(room.data()) + 0xffffu) & ~std::uintptr_t{0xffffu};
+    const std::span guest(reinterpret_cast<std::byte*>(base), std::size_t{0x80000});
+    FakeDevice device;
+    Residency residency(device, 0);
+    residency.Add(base, guest.size());
+    ResidentUploads uploads(residency);
+    Expect(uploads.Prepare(base, 0x20000u, 1), "memory is prepared before the filter is attached");
+    PendingFilter filter;
+    uploads.TrackPending(filter);
+    const auto agrees = [&](const char* what) {
+        for (std::uint64_t at = 0; at < guest.size(); at += PageSize) {
+            const Ranges range{{base + at, base + at + PageSize}};
+            if (uploads.PendingOverlapsRanges(range)) Expect(filter.MayOverlap(range), what);
+        }
+    };
+    agrees("the filter knows what was pending when it was attached");
+    std::vector<FlatUpload> taken;
+    UploadByteSlab bytes;
+    uploads.TakeFlat(taken, bytes);
+    Expect(!taken.empty() && !filter.MayOverlap(base, base + guest.size()), "taking the uploads empties the filter");
+    const std::array<DirtyRange, 1> dirty{{{base + PageSize, 0x100u}}};
+    uploads.NoteDirty(dirty);
+    Expect(filter.MayOverlap(base + PageSize, base + PageSize + 1u) && !filter.MayOverlap(base + 4u * PageSize, base + 5u * PageSize), "a dirty range is named and its neighbours are not");
+    agrees("the filter follows a dirty range");
+    Expect(uploads.Prepare(base + 0x40000u, 0x10000u, 2), "more memory is prepared");
+    agrees("the filter follows memory made resident");
+    static_cast<void>(uploads.Take());
+    Expect(!filter.MayOverlap(base, base + guest.size()), "taking copies empties the filter too");
+}
+
+void testPendingFilterKeepsARangeWhileOthersCome() {
+    PendingFilter filter;
+    constexpr std::uint64_t Kept = 0x200000000ull;
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> lost{0};
+    filter.Add(Kept, Kept + 0x4000u);
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            if (!filter.MayOverlap(Kept + 0x1000u, Kept + 0x2000u)) lost.fetch_add(1u);
+        }
+    });
+    for (std::uint64_t at = 0; at < 200000u; ++at) filter.Add(Kept + (at % 64u) * 0x4000u, Kept + (at % 64u) * 0x4000u + 0x8000u);
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    Expect(lost.load() == 0u, "a pending range stays named while other ranges are added");
+}
+
+}
+
 int main() {
+    testPendingFilterNeverMissesAnOverlap();
+    testPendingFilterFollowsUploads();
+    testPendingFilterKeepsARangeWhileOthersCome();
     testUploadBytesStayWhereTheyWereWritten();
     testUnrelatedAllocationDoesNotDeferUpload();
     testPromoteDeferredWithoutEvict();
