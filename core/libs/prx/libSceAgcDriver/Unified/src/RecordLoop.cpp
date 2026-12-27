@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Unified/include/GdsMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PendingRanges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
@@ -390,19 +391,8 @@ bool reached(const Progress& progress, std::uint64_t submission, std::uint32_t o
     return doneSub > submission || (doneSub == submission && progress.offset.load(std::memory_order_acquire) >= offset);
 }
 
-struct PendingLabels {
-    std::mutex mutex;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    std::atomic<std::size_t> count{0};
-    std::array<std::atomic<std::uint64_t>, 4> bloom{};
-};
-
-std::uint32_t pendingLabelBloomBit(std::uint64_t page) noexcept {
-    return static_cast<std::uint32_t>((page * 0x9e3779b97f4a7c15ull) >> 56u);
-}
-
-PendingLabels& pendingLabels() {
-    static PendingLabels held;
+Labels::PendingRanges& pendingLabels() {
+    static auto& held = *new Labels::PendingRanges();
     return held;
 }
 
@@ -441,83 +431,16 @@ void awaitLabelChange(std::uint64_t seen, std::chrono::microseconds longest) {
 }
 
 void notePendingLabel(std::uint64_t address, std::uint64_t bytes) {
-    auto& shared = pendingLabels();
-    std::lock_guard lock(shared.mutex);
-    const auto end = address + bytes;
-    shared.ranges.emplace_back(address, end);
-    if (bytes != 0u) {
-        const auto firstPage = address >> 12u;
-        const auto lastPage = (end - 1u) >> 12u;
-        if (lastPage - firstPage >= 64u) {
-            for (auto& word : shared.bloom) word.store(~std::uint64_t{0}, std::memory_order_release);
-        } else {
-            for (auto page = firstPage; page <= lastPage; ++page) {
-                const auto bit = pendingLabelBloomBit(page);
-                auto& word = shared.bloom[bit >> 6u];
-                const auto updated = word.load(std::memory_order_relaxed) | (std::uint64_t{1} << (bit & 63u));
-                word.store(updated, std::memory_order_release);
-            }
-        }
-    }
-    shared.count.store(shared.ranges.size(), std::memory_order_release);
+    pendingLabels().Note(address, bytes);
 }
 
 void dropPendingLabel(std::uint64_t address, std::uint64_t bytes) {
-    {
-        auto& shared = pendingLabels();
-        std::lock_guard lock(shared.mutex);
-        const auto end = address + bytes;
-        for (std::size_t index = 0; index < shared.ranges.size(); ++index) {
-            if (shared.ranges[index].first != address || shared.ranges[index].second != end) continue;
-            shared.ranges[index] = shared.ranges.back();
-            shared.ranges.pop_back();
-            break;
-        }
-        std::array<std::uint64_t, 4> nextBloom{};
-        for (const auto& [begin, rangeEnd] : shared.ranges) {
-            if (rangeEnd <= begin) continue;
-            const auto firstPage = begin >> 12u;
-            const auto lastPage = (rangeEnd - 1u) >> 12u;
-            if (lastPage - firstPage >= 64u) {
-                nextBloom.fill(~std::uint64_t{0});
-                break;
-            }
-            for (auto page = firstPage; page <= lastPage; ++page) {
-                const auto bit = pendingLabelBloomBit(page);
-                nextBloom[bit >> 6u] |= std::uint64_t{1} << (bit & 63u);
-            }
-        }
-        for (std::size_t word = 0; word < nextBloom.size(); ++word) {
-            shared.bloom[word].store(nextBloom[word], std::memory_order_release);
-        }
-        shared.count.store(shared.ranges.size(), std::memory_order_release);
-    }
+    pendingLabels().Drop(address, bytes);
     noteLabelChange();
 }
 
 bool LabelsPending(std::uint64_t address, std::uint64_t bytes) {
-    if (bytes == 0u) return false;
-    auto& shared = pendingLabels();
-    if (shared.count.load(std::memory_order_acquire) == 0u) return false;
-    const auto end = address + bytes;
-    const auto firstPage = address >> 12u;
-    const auto lastPage = (end - 1u) >> 12u;
-    if (lastPage - firstPage < 64u) {
-        bool hit = false;
-        for (auto page = firstPage; page <= lastPage; ++page) {
-            const auto bit = pendingLabelBloomBit(page);
-            if ((shared.bloom[bit >> 6u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit & 63u))) != 0u) {
-                hit = true;
-                break;
-            }
-        }
-        if (!hit) return false;
-    }
-    std::lock_guard lock(shared.mutex);
-    for (const auto& [begin, rangeEnd] : shared.ranges) {
-        if (begin < end && rangeEnd > address) return true;
-    }
-    return false;
+    return pendingLabels().Overlaps(address, bytes);
 }
 
 using FlipKey = std::tuple<std::uint32_t, std::uint64_t, std::uint32_t>;
@@ -2245,44 +2168,42 @@ private:
     };
 
     void stage(const char* name) {
+        if (name == stageName) return;
+        settleStage();
+        stageName = name;
         if (busy != nullptr) busy->stage.store(name, std::memory_order_relaxed);
+    }
+
+    void settleStage() {
         const auto now = TickClock::now();
         const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - stageSince).count());
         stageSince = now;
         if (longFrameNanoseconds() != 0u) noteGapStage(stageName, spent);
-        if (stageName == name && stageCount != 0u && stageTimes[lastStageSlot].first == stageName) {
-            stageTimes[lastStageSlot].second += spent;
+        for (std::size_t probe = 0, slot = stageSlot(stageName); probe < stageTimes.size(); ++probe, slot = (slot + 1u) % stageTimes.size()) {
+            if (stageTimes[slot].first == nullptr) stageTimes[slot].first = stageName;
+            if (stageTimes[slot].first != stageName) continue;
+            stageTimes[slot].second += spent;
             return;
         }
-        for (std::size_t index = 0; index < stageCount; ++index) {
-            if (stageTimes[index].first == stageName) {
-                stageTimes[index].second += spent;
-                lastStageSlot = index;
-                stageName = name;
-                return;
-            }
-        }
-        if (stageCount < stageTimes.size()) {
-            lastStageSlot = stageCount;
-            stageTimes[stageCount++] = {stageName, spent};
-        }
-        stageName = name;
+    }
+
+    static std::size_t stageSlot(const char* name) {
+        return static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(name) * 0x9e3779b97f4a7c15ull) >> 58u);
     }
 
     std::string stageLine() {
-        stage(stageName);
+        settleStage();
+        std::ranges::sort(stageTimes, std::ranges::greater{}, &std::pair<const char*, std::uint64_t>::second);
         std::uint64_t total = 0;
-        for (std::size_t index = 0; index < stageCount; ++index) total += stageTimes[index].second;
+        for (const auto& [name, spent] : stageTimes) total += spent;
         std::string line;
         char text[128];
-        for (std::size_t index = 0; index < stageCount; ++index) {
-            const auto& [name, spent] = stageTimes[index];
-            if (spent * 1000u < total) continue;
+        for (const auto& [name, spent] : stageTimes) {
+            if (name == nullptr || spent * 1000u < total) continue;
             std::snprintf(text, sizeof(text), "%s%s %.0f ms", line.empty() ? "" : ", ", name, static_cast<double>(spent) / 1e6);
             line += text;
         }
-        stageCount = 0;
-        lastStageSlot = 0;
+        stageTimes = {};
         return line;
     }
 
@@ -2295,9 +2216,7 @@ private:
     std::uint64_t lastSubmission = 0;
     const char* stageName = "idle";
     TickClock::time_point stageSince = TickClock::now();
-    std::array<std::pair<const char*, std::uint64_t>, 32> stageTimes{};
-    std::size_t stageCount = 0;
-    std::size_t lastStageSlot = 0;
+    std::array<std::pair<const char*, std::uint64_t>, 64> stageTimes{};
     std::array<Decided, 8> decided{};
     std::size_t decidedNext = 0;
     Labels::WaitSources waitSources;

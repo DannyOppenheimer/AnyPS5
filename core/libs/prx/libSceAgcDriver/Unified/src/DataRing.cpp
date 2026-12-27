@@ -1,11 +1,13 @@
 #include "prx/libSceAgcDriver/Unified/include/DataRing.hpp"
 #include <algorithm>
+#include <bit>
 
 namespace AgcDriver::Unified {
 
-RingSpace::RingSpace(std::uint64_t capacity, std::uint64_t alignment) : capacity(capacity), alignment(std::max<std::uint64_t>(alignment, 1u)) {}
+RingSpace::RingSpace(std::uint64_t capacity, std::uint64_t alignment) : capacity(capacity), alignment(std::max<std::uint64_t>(alignment, 1u)), alignmentMask(std::has_single_bit(this->alignment) ? this->alignment - 1u : 0u) {}
 
 std::uint64_t RingSpace::aligned(std::uint64_t offset) const {
+    if (alignmentMask != 0u) return (offset + alignmentMask) & ~alignmentMask;
     return (offset + alignment - 1u) / alignment * alignment;
 }
 

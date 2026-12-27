@@ -1,0 +1,95 @@
+#include "prx/libSceAgcDriver/Unified/include/PendingRanges.hpp"
+#include <algorithm>
+#include <mutex>
+
+namespace AgcDriver::Unified::Labels {
+
+void PendingRanges::hold(std::uint32_t bucket, const Range& range) {
+    auto index = spare;
+    if (index != None) {
+        spare = nodes[index].next;
+    } else {
+        index = static_cast<std::uint32_t>(nodes.size());
+        nodes.emplace_back();
+    }
+    nodes[index] = {range, heads[bucket]};
+    if (heads[bucket] == None) {
+        auto& word = filter[bucket >> 6u];
+        word.store(word.load(std::memory_order_relaxed) | std::uint64_t{1} << (bucket & 63u), std::memory_order_release);
+    }
+    heads[bucket] = index;
+}
+
+bool PendingRanges::release(std::uint32_t bucket, const Range& range) {
+    for (auto* link = &heads[bucket]; *link != None; link = &nodes[*link].next) {
+        const auto index = *link;
+        if (nodes[index].range != range) continue;
+        *link = nodes[index].next;
+        nodes[index] = {{}, spare};
+        spare = index;
+        if (heads[bucket] == None) {
+            auto& word = filter[bucket >> 6u];
+            word.store(word.load(std::memory_order_relaxed) & ~(std::uint64_t{1} << (bucket & 63u)), std::memory_order_release);
+        }
+        return true;
+    }
+    return false;
+}
+
+void PendingRanges::Note(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return;
+    const Range range{address, address + bytes};
+    std::lock_guard lock(mutex);
+    if (isWide(range)) {
+        wide.push_back(range);
+        wideCount.store(wide.size(), std::memory_order_release);
+    } else {
+        const auto last = (range.end - 1u) / UnitBytes;
+        for (auto unit = range.begin / UnitBytes; unit <= last; ++unit) hold(bucketOf(unit), range);
+    }
+    count.store(count.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
+}
+
+bool PendingRanges::Drop(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return false;
+    const Range range{address, address + bytes};
+    std::lock_guard lock(mutex);
+    if (isWide(range)) {
+        const auto found = std::ranges::find(wide, range);
+        if (found == wide.end()) return false;
+        *found = wide.back();
+        wide.pop_back();
+        wideCount.store(wide.size(), std::memory_order_release);
+    } else {
+        const auto last = (range.end - 1u) / UnitBytes;
+        for (auto unit = range.begin / UnitBytes; unit <= last; ++unit) {
+            if (!release(bucketOf(unit), range)) return false;
+        }
+    }
+    count.store(count.load(std::memory_order_relaxed) - 1u, std::memory_order_release);
+    return true;
+}
+
+bool PendingRanges::Overlaps(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0u || count.load(std::memory_order_acquire) == 0u) return false;
+    const Range asked{address, address + bytes};
+    const auto first = asked.begin / UnitBytes;
+    const auto last = (asked.end - 1u) / UnitBytes;
+    const bool everywhere = isWide(asked);
+    if (!everywhere && wideCount.load(std::memory_order_acquire) == 0u) {
+        bool held = false;
+        for (auto unit = first; unit <= last && !held; ++unit) held = marked(bucketOf(unit));
+        if (!held) return false;
+    }
+    std::lock_guard lock(mutex);
+    if (std::ranges::any_of(wide, [&](const Range& range) { return range.Meets(asked); })) return true;
+    if (everywhere) return std::ranges::any_of(nodes, [&](const Node& node) { return node.range.Meets(asked); });
+    for (auto unit = first; unit <= last; ++unit) {
+        for (auto index = heads[bucketOf(unit)]; index != None; index = nodes[index].next) {
+            if (nodes[index].range.Meets(asked)) return true;
+        }
+    }
+    return false;
+}
+
+}

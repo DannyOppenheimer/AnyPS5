@@ -40,6 +40,7 @@ private:
 
     std::uint64_t capacity = 0;
     std::uint64_t alignment = 1;
+    std::uint64_t alignmentMask = 0;
     std::deque<Region> regions;
     RingCounts counts;
 };
