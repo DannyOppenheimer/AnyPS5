@@ -92,7 +92,7 @@ The scene that decides since 22 Dec. Tools and raw data: `work\plan60\`, `work\s
 | 90-100 | 25.9 | 23.4 | 22.1 |
 | Whole scene | 28.2 (median 23.5, 99 % 40.2) | 26.5 | 21.5 |
 
-Single frames of 280 to 320 ms occur at some cuts. A profile-guided build takes about 2 ms off.
+Single frames of 280 to 320 ms occur at some cuts.
 
 - **The game itself can do 60.** Menus and loading run locked at 16.68 ms. Its render thread has
   about 9 ms of real work a frame (the rest spins on a fence), all its threads together 42 to 47 ms.
@@ -1135,13 +1135,11 @@ The cabin decides here: 293 ms of CPU a frame today against about 160 that eight
 recorder: pipelines from a stored list at load time, textures from the lane's 24 ms of lead on the
 transfer queue. Target: no frame above 33 ms in the scene, 99 % under 20 ms.
 
-**S6.** Profile-guided build again (about -10 % CPU), second long run, the other titles. Built 26 Dec on `2d4cd217a9` (training run
-`pgo-train-7`, accepted run `vx-c1`). Against the same source without a profile (`we-c7`): p50 20.61 to 19.23 ms, frame 25.32 to 23.70,
-recorder 24.47 to 22.59, cabin 34.0 to 31.1, GPU level. Against the last profiled build (`vx-a1`): p50 22.23 to 19.23, 99th percentile
-44.9 to 34.0, recorder 26.34 to 22.56, GPU 21.77 to 20.34. From 90 s on the GPU (21.1 ms) is now slower than the recorder (19.4).
+**S6.** Second long run, the other titles.
 
-**Where it stands without filming and crash markers (26 Dec, `bare-x1`, `perf-pgo-5` with overlap).** Every timed run films the screen and writes
-GPU checkpoints; a player has neither. Median 17.9 ms. Frame / recorder / GPU by shot:
+**Where it stands without filming and crash markers (26 Dec, `bare-x1`, compute overlap on).** Every timed run films the screen and writes
+GPU checkpoints; a player has neither. The run used a profile-guided build, which is closed since (section 7): a normal build's recorder takes
+about 2 ms more. Median 17.9 ms. Frame / recorder / GPU by shot:
 
 | 40-50 s | 50-60 s | cabin | 70-80 s | 80-90 s | 90-100 s |
 |---|---|---|---|---|---|
@@ -1157,7 +1155,7 @@ Tested so: a whole core kept free for the record thread, -0.17 ms (error 0.17), 
 **Order (changed 26 Dec; user: "Don't be afraid to go a different direction").** S0 and S1 are done, S2 is closed, the GPU is close to its target. Now less work a
 frame on the record thread, in steps proven by the switch test; then S4 and S5. Each step: unit tests, a switch test, magenta check, a long run per batch that could affect stability.
 
-**How sure.** Without S2 nothing measured yet brings the record thread (24.5 ms, 22.6 with the profile-guided build) to 16.7 ms;
+**How sure.** Without S2 nothing measured yet brings the record thread (24.5 ms) to 16.7 ms;
 the GPU parts are measured on a frozen frame. The cabin needs all steps and has little room; if the CPU total there stays above about 175 ms it
 lands at 45 to 55 fps, and the plan is revised then.
 
@@ -1232,7 +1230,7 @@ switch, a compare mode that checks the marks against the old questions, unit tes
 
 | Item | State |
 |---|---|
-| Profile-guided build | gave 8 to 10 % in 007 (2.5 ms), missing from today's libraries. Back in as the last step of each batch |
+| Rarely used code out of the busy paths, by hand | the profile runs of 27 Dec say which lines never run there (`work/pack/linemap.py`); 11 % of the recorder's cycles wait for code |
 | A whole core for the recorder (its second hardware thread kept free) | in since 27 Dec (`APS5_RECODE_RESERVE_CORE`): Astro Bot -0.9 ms a frame (two runs, errors 0.26 and 0.31), 007 and Age of Mythology nothing either way. Only with 8 cores or more; processors in a second cache domain stay open to the other threads |
 | `rc ahead` on that second hardware thread, to share the L2 cache | closed: +3.8 ms, with a shorter lead +5.8 ms. A lead of 32 operations instead of 192 on any core: +0.3 ms |
 | Fetching ahead (prefetch) | in (1.95 ms in Astro Bot). Each step above adds its own addresses to it |
@@ -1273,6 +1271,9 @@ host queues.
 - GPU: image clears, grouped clears, merged or narrowed barriers, direct image copies, skipped image unpacks, constants
   for fog and reflections, uniform control flow, merged vertex and pixel helpers.
 - Builds: linker order, `-O2`, x86-64-v3, link-time optimisation, `spirv-opt -O`.
+- Profile-guided builds (user, 27 Dec: "It's too system dependant and we're still heavily in development to maintain. This would also be
+  build by many people on different systems so it's not a real gain."). They gave 8 to 10 % in 007. A gain has to be in the source, so that every
+  build has it.
 - Unsafe: skipping the core lock for GPU writes smaller than a page; skipping the hash of pages the CPU can still write
   in the same period (stale reads in 007, device losses in Astro Bot).
 
