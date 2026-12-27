@@ -136,4 +136,4 @@ Branches: `recode/main` is the recode branch of this fork. A fix for upstream go
 
 Status (2026-11-25): the front end, memory core, mirror, draw and dispatch path, image records, flip and packets run on the recode route. Open: the stage threads (C12), the full route with draw inputs from the mirror (C13, including a GPU hang on Ghost of Yōtei), and picture faults on LEGO, FF Resonance, Ghost of Yōtei and Age of Mythology. Best frame so far is 48 to 246 ms per title, against targets of 10 ms (100 fps) for LEGO, Age of Mythology and FF Resonance and 16.7 ms (60 fps) for 007 and Ghost of Yōtei.
 
-The design guide is [docs/recode/RECODE.md](docs/recode/RECODE.md) (design, build cycles, measurements). It is a snapshot of the maintainer's local copy from 2026-12-09, so check the date before relying on it.
+The design guide is [docs/recode/RECODE.md](docs/recode/RECODE.md) (design, the rules behind fixed faults, the current plan). It is a snapshot of the maintainer's local copy from 2026-12-27, so check the date before relying on it.
