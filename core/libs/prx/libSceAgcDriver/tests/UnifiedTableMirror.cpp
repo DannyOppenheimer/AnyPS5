@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/TableChanges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
 #include "ImageTableAbi.hpp"
 #include <algorithm>
@@ -299,188 +300,217 @@ void testReleasedTablesAreDropped() {
     Expect(fixture.mirror.Build(held, reason) == first && fixture.mirror.Counts().unchanged != 0u, "live tables keep their entry");
 }
 
-void testElementIndexAtAddressAndChanged() {
-    Events::ChangeLog shared;
-    Events::ChangeLog images;
-    Tables::ElementIndex index;
-    const std::vector<Heap::Span> memory{
-        {0x100000000ull, 0x2000u},
-        {0x200000000ull, 0x4000u},
-        {0x100000000ull, 0x1000u},
-        {0u, 0u},
-    };
-    index.Build(memory);
+std::vector<std::uint32_t> ElementsAt(const Tables::ElementIndex& index, std::uint64_t address) {
     std::vector<std::uint32_t> found;
-    index.AtAddress(0x100000000ull, found);
-    Expect(found.size() == 2u && found[0] == 0u && found[1] == 2u, "AtAddress returns every element at that exact base address");
-    found.clear();
-    index.AtAddress(0x200000000ull, found);
-    Expect(found.size() == 1u && found[0] == 1u, "AtAddress finds the second span");
-    found.clear();
-    index.AtAddress(0x100001000ull, found);
-    Expect(found.empty(), "AtAddress ignores interior addresses that are not an element base");
-    found.clear();
-    index.AtAddress(0x500000000ull, found);
-    Expect(found.empty(), "AtAddress returns empty for unindexed addresses");
-    const auto sharedStamp = shared.Serial();
-    const auto imagesStamp = images.Serial();
-    static_cast<void>(images.Note(0x200001000ull, 0x100u));
-    std::vector<std::uint32_t> candidates;
-    index.Changed(shared, sharedStamp, images, imagesStamp, found, candidates);
-    Expect(found.size() == 1u && found[0] == 1u, "6-arg Changed reports only the touched element");
+    index.AtAddress(address, found);
+    std::ranges::sort(found);
+    return found;
+}
+
+std::vector<std::uint32_t> ElementsIn(const Tables::ElementIndex& index, std::uint64_t begin, std::uint64_t end) {
+    std::vector<std::uint32_t> found;
+    index.In(begin, end, [&](std::uint32_t element) { found.push_back(element); });
+    std::ranges::sort(found);
+    return found;
+}
+
+using Elements = std::vector<std::uint32_t>;
+
+void testElementIndexFindsElements() {
+    Tables::ElementIndex index;
+    Expect(ElementsAt(index, 0x100000000ull).empty() && ElementsIn(index, 0u, ~std::uint64_t{0}).empty(), "an index that was never built finds nothing");
+    index.Build(std::vector<Heap::Span>{{0x100000000ull, 0x2000u}, {0x200000000ull, 0x4000u}, {0x100000000ull, 0x1000u}, {0u, 0u}});
+    Expect(ElementsAt(index, 0x100000000ull) == Elements{0u, 2u}, "every element at an address is found");
+    Expect(ElementsAt(index, 0x200000000ull) == Elements{1u}, "an element behind the first span is found");
+    Expect(ElementsAt(index, 0x100001000ull).empty(), "an address inside an element is not its address");
+    Expect(ElementsIn(index, 0x100001000ull, 0x100001001ull) == Elements{0u}, "a range finds the elements it overlaps and no others");
+    Expect(ElementsIn(index, 0x100002000ull, 0x200000000ull).empty(), "a range between two elements finds none");
+    Expect(ElementsIn(index, 0u, ~std::uint64_t{0}) == Elements{0u, 1u, 2u}, "the whole memory finds every element with memory");
 }
 
 void testElementIndexCopiesStayApart() {
-    Events::ChangeLog shared;
-    Events::ChangeLog images;
-    Tables::ElementIndex index;
-    std::vector<std::uint32_t> found;
-    index.AtAddress(0x100000000ull, found);
-    Expect(found.empty(), "an index that was never built finds nothing");
+    std::vector<std::shared_ptr<const void>> retired;
     std::vector<Heap::Span> memory;
-    for (std::uint64_t element = 0; element < 32u; ++element) memory.push_back({0x100000000ull + element * 0x10000u, 0x1000u});
+    for (std::uint64_t element = 0; element < 200u; ++element) memory.push_back({0x100000000ull + element * 0x10000u, 0x1000u});
+    Tables::ElementIndex index;
     index.Build(memory);
-    auto moved = index;
-    const auto kept = index;
-    memory[5] = {0x180000000ull, 0x2000u};
-    const std::vector<std::size_t> positions{5u};
-    moved.Update(memory, positions);
-    moved.AtAddress(0x100050000ull, found);
-    Expect(found.empty(), "a copy follows its own moved element");
-    kept.AtAddress(0x100050000ull, found);
-    Expect(found == std::vector<std::uint32_t>{5u}, "moving an element of a copy leaves the original in place");
+    Tables::ElementIndex moved;
+    moved.Follow(index, retired);
+    Tables::ElementIndex kept;
+    kept.Follow(index, retired);
+    moved.Move(5u, {0x180000000ull, 0x2000u});
+    Expect(ElementsAt(moved, 0x100050000ull).empty() && ElementsAt(moved, 0x180000000ull) == Elements{5u}, "a moved element is found at its new place before the index settles");
+    moved.Settle();
+    Expect(ElementsAt(moved, 0x100050000ull).empty() && ElementsAt(moved, 0x180000000ull) == Elements{5u}, "a moved element is found at its new place after the index settles");
+    Expect(ElementsAt(kept, 0x100050000ull) == Elements{5u} && ElementsAt(kept, 0x180000000ull).empty(), "moving an element of one version leaves the other in place");
     index.Build(std::vector<Heap::Span>{{0x300000000ull, 0x1000u}});
-    found.clear();
-    kept.AtAddress(0x100070000ull, found);
-    Expect(found == std::vector<std::uint32_t>{7u}, "building one index again leaves its copies in place");
-    const auto sharedStamp = shared.Serial();
-    static_cast<void>(shared.Note(0x100050000ull, 0x10u));
-    std::vector<std::uint32_t> candidates;
-    found.clear();
-    kept.Changed(shared, sharedStamp, images, images.Serial(), found, candidates);
-    Expect(found == std::vector<std::uint32_t>{5u}, "the original still reports a write to the element the copy moved");
-    found.clear();
-    moved.Changed(shared, sharedStamp, images, images.Serial(), found, candidates);
-    Expect(found.empty(), "the copy ignores a write to the place its element left");
+    Expect(ElementsAt(kept, 0x100070000ull) == Elements{7u}, "building one version again leaves the others in place");
+    moved.Move(5u, memory[5]);
+    Expect(ElementsAt(moved, 0x100050000ull).size() >= 1u, "an element that moves back is found again");
+    moved.Settle();
+    Expect(ElementsAt(moved, 0x100050000ull) == Elements{5u} && ElementsAt(moved, 0x180000000ull).empty(), "an element that moved back is found once");
 }
 
-void testElementIndexUpdateFollowsMovedElements() {
-    Events::ChangeLog shared;
-    Events::ChangeLog images;
-    Tables::ElementIndex index;
-    std::vector<Heap::Span> memory;
-    for (std::uint64_t element = 0; element < 32u; ++element) memory.push_back({0x100000000ull + element * 0x10000u, 0x1000u});
-    index.Build(memory);
-    memory[5] = {0x180000000ull, 0x2000u};
-    const std::vector<std::size_t> positions{5u};
-    index.Update(memory, positions);
-    std::vector<std::uint32_t> found;
-    index.AtAddress(0x180000000ull, found);
-    Expect(found.size() == 1u && found[0] == 5u, "AtAddress finds a moved element at its new address");
-    found.clear();
-    index.AtAddress(0x100050000ull, found);
-    Expect(found.empty(), "AtAddress no longer finds a moved element at its old address");
-    memory[5] = {0x190000000ull, 0x2000u};
-    index.Update(memory, positions);
-    found.clear();
-    index.AtAddress(0x180000000ull, found);
-    Expect(found.empty(), "AtAddress removes an element's prior moved address after a second move");
-    found.clear();
-    index.AtAddress(0x190000000ull, found);
-    Expect(found.size() == 1u && found[0] == 5u, "AtAddress tracks an element across repeated moves");
-    memory[5] = {0x180000000ull, 0x2000u};
-    index.Update(memory, positions);
-    const auto sharedStamp = shared.Serial();
-    const auto imagesStamp = images.Serial();
-    static_cast<void>(shared.Note(0x180001000ull, 0x10u));
-    std::vector<std::uint32_t> candidates;
-    found.clear();
-    index.Changed(shared, sharedStamp, images, imagesStamp, found, candidates);
-    Expect(found.size() == 1u && found[0] == 5u, "Changed reports a moved element written at its new address");
-    const auto secondStamp = shared.Serial();
-    static_cast<void>(shared.Note(0x100050000ull, 0x10u));
-    found.clear();
-    index.Changed(shared, secondStamp, images, imagesStamp, found, candidates);
-    Expect(found.empty(), "Changed ignores a write to a moved element's old address");
-    static_cast<void>(shared.Note(0x100060000ull, 0x10u));
-    const auto thirdStamp = secondStamp;
-    found.clear();
-    index.Changed(shared, thirdStamp, images, imagesStamp, found, candidates);
-    Expect(found.size() == 1u && found[0] == 6u, "Changed still reports unmoved elements");
-}
-
-void testElementIndexFollowMatchesBuild() {
-    std::mt19937 random(7u);
-    std::uint64_t nextAddress = 0x100000000ull;
-    const auto fresh = [&]() -> Heap::Span {
-        nextAddress += 0x3000u;
-        if (random() % 16u == 0u) return {};
-        return {nextAddress, 0x800u + (random() % 4u) * 0x1000u};
+void testElementIndexMatchesAFullSearch() {
+    struct Version {
+        Tables::ElementIndex index;
+        std::vector<Heap::Span> plain;
     };
-    std::vector<Heap::Span> memory;
-    for (std::size_t element = 0; element < 600u; ++element) memory.push_back(fresh());
-    memory[40] = memory[41];
-    Tables::ElementIndex index;
-    index.Build(memory);
-    for (std::size_t round = 0; round < 200u; ++round) {
-        std::vector<Heap::Span> next;
-        std::vector<std::uint32_t> previous;
-        const auto skipped = random() % memory.size();
-        const auto inserted = random() % memory.size();
-        const auto repeated = random() % memory.size();
-        for (std::size_t element = 0; element < memory.size(); ++element) {
-            if (element == inserted) {
-                next.push_back(fresh());
-                previous.push_back(Tables::NoSpan);
+    std::mt19937 random(27u);
+    std::array<Version, 3> versions;
+    std::vector<std::shared_ptr<const void>> retired;
+    const auto fresh = [&]() -> Heap::Span {
+        if (random() % 16u == 0u) return {};
+        const auto bytes = random() % 64u == 0u ? 0x4000000u : 0x800u + (random() % 40u) * 0x1000u;
+        return {0x100000000ull + (random() % 0x40000u) * 0x1000ull, bytes};
+    };
+    bool good = true;
+    for (int step = 0; step < 4000 && good; ++step) {
+        auto& version = versions[random() % versions.size()];
+        const auto count = version.plain.size();
+        switch (random() % 12u) {
+        case 0u: {
+            const auto& from = versions[random() % versions.size()];
+            if (&from == &version) break;
+            version.index.Follow(from.index, retired);
+            version.plain = from.plain;
+            break;
+        }
+        case 1u: {
+            const auto next = 1500u + random() % 1500u;
+            version.index.Resize(next);
+            version.plain.resize(next);
+            break;
+        }
+        case 2u:
+            if (random() % 8u != 0u) break;
+            for (auto& span : version.plain) span = fresh();
+            version.index.Build(version.plain);
+            break;
+        default: {
+            const auto moves = random() % 40u == 0u ? 1800u : random() % 20u;
+            for (std::uint32_t move = 0; move < moves && count != 0u; ++move) {
+                const auto position = random() % count;
+                version.plain[position] = fresh();
+                version.index.Move(position, version.plain[position]);
             }
-            if (element == skipped && round % 3u != 0u) continue;
-            next.push_back(memory[element]);
-            previous.push_back(static_cast<std::uint32_t>(element));
-            if (element == repeated && round % 5u == 0u) {
-                next.push_back(memory[element]);
-                previous.push_back(static_cast<std::uint32_t>(element));
+            if (random() % 4u != 0u) version.index.Settle();
+            break;
+        }
+        }
+        good = version.index.Size() == version.plain.size();
+        for (int probe = 0; probe < 4 && good; ++probe) {
+            const auto begin = 0x100000000ull + (random() % 0x40000u) * 0x1000ull;
+            const auto end = begin + 1u + random() % 0x100000u;
+            Elements wanted;
+            for (std::uint32_t element = 0; element < version.plain.size(); ++element) {
+                const auto& span = version.plain[element];
+                if (span.bytes != 0u && span.address < end && begin < span.address + span.bytes) wanted.push_back(element);
             }
-        }
-        if (round % 4u == 0u) {
-            const auto half = static_cast<std::ptrdiff_t>(next.size() / 2u);
-            std::rotate(next.begin(), next.begin() + half, next.end());
-            std::rotate(previous.begin(), previous.begin() + half, previous.end());
-        }
-        next[random() % next.size()] = fresh();
-        memory = next;
-        index.Follow(memory, previous);
-        if (round % 2u == 0u) {
-            const std::vector<std::size_t> position{random() % memory.size()};
-            memory[position[0]] = fresh();
-            index.Update(memory, position);
-        }
-        Tables::ElementIndex built;
-        built.Build(memory);
-        for (const auto writes : {1u, 200u}) {
-            Events::ChangeLog shared;
-            Events::ChangeLog images;
-            const auto sharedStamp = shared.Serial();
-            const auto imagesStamp = images.Serial();
-            for (std::uint32_t write = 0; write < writes; ++write) static_cast<void>(shared.Note(0x100000000ull + (random() % ((nextAddress - 0x100000000ull) / 0x100u)) * 0x100u, 0x100u));
-            std::vector<std::uint32_t> followedChanges;
-            std::vector<std::uint32_t> builtChanges;
-            index.Changed(shared, sharedStamp, images, imagesStamp, followedChanges);
-            built.Changed(shared, sharedStamp, images, imagesStamp, builtChanges);
-            std::ranges::sort(followedChanges);
-            std::ranges::sort(builtChanges);
-            Expect(followedChanges == builtChanges, "a followed index reports the same changed elements as a new one");
-        }
-        for (std::size_t probe = 0; probe < 40u; ++probe) {
-            const auto address = memory[random() % memory.size()].address;
-            std::vector<std::uint32_t> followedAt;
-            std::vector<std::uint32_t> builtAt;
-            index.AtAddress(address, followedAt);
-            built.AtAddress(address, builtAt);
-            std::ranges::sort(followedAt);
-            std::ranges::sort(builtAt);
-            Expect(followedAt == builtAt, "a followed index finds the same elements at an address as a new one");
+            auto found = ElementsIn(version.index, begin, end);
+            found.erase(std::unique(found.begin(), found.end()), found.end());
+            good = found == wanted;
+            if (version.plain.empty()) continue;
+            const auto address = version.plain[random() % version.plain.size()].address;
+            wanted.clear();
+            for (std::uint32_t element = 0; element < version.plain.size(); ++element) {
+                if (address != 0u && version.plain[element].address == address) wanted.push_back(element);
+            }
+            auto at = ElementsAt(version.index, address);
+            at.erase(std::unique(at.begin(), at.end()), at.end());
+            good = good && at == wanted;
         }
     }
+    Expect(good, "an index with moved, resized and followed elements finds what a full search finds");
+}
+
+void testElementIndexReportsChanges() {
+    Events::ChangeLog log;
+    Tables::ElementIndex index;
+    index.Build(std::vector<Heap::Span>{{0x100000000ull, 0x1000u}, {0x100100000ull, 0x1000u}, {}});
+    const auto stamp = log.Serial();
+    Elements found;
+    index.Changed(log, stamp, found);
+    Expect(found.empty(), "a quiet log changes no element");
+    static_cast<void>(log.Note(0x100100800ull, 0x10u));
+    index.Changed(log, stamp, found);
+    Expect(found == Elements{1u}, "a note over an element is reported by the full check");
+}
+
+void testChangeFeedReportsEveryNoteOverATable() {
+    std::mt19937 random(41u);
+    Events::ChangeLog log;
+    static_cast<void>(log.Note(0x100000000ull, 0x100u));
+    Tables::ChangeFeed feed(log);
+    Expect(!feed.Knows(0u), "notes from before the feed are not known");
+    struct Note {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t position = 0;
+    };
+    struct Place {
+        Heap::Span memory;
+        std::uint64_t watchedAt = 0;
+    };
+    std::vector<Note> notes;
+    std::vector<Place> places;
+    std::vector<std::uint64_t> stamps{feed.Pull()};
+    std::size_t asked = 0;
+    const auto addressOf = [&] { return 0x100000000ull + (random() % 0x8000u) * 0x8000ull; };
+    bool complete = true;
+    bool exact = true;
+    for (int round = 0; round < 400; ++round) {
+        if (round % 7 == 0) {
+            places.push_back({{addressOf(), 0x1000u + random() % 0x80000u}, stamps.back()});
+            feed.Watch(places.back().memory.address, places.back().memory.bytes);
+        }
+        for (auto count = random() % 60u; count != 0u; --count) {
+            const auto begin = addressOf() + random() % 0x1000u;
+            const auto bytes = random() % 50u == 0u ? 0x2000000u : 1u + random() % 0x20000u;
+            notes.push_back({begin, begin + bytes, log.NotesTaken()});
+            static_cast<void>(log.Note(begin, bytes));
+        }
+        stamps.push_back(feed.Pull());
+        const auto since = stamps[random() % 4u == 0u ? random() % stamps.size() : stamps.size() - 1u - random() % std::min<std::size_t>(stamps.size(), 6u)];
+        if (!feed.Knows(since)) continue;
+        for (const auto& place : places) {
+            if (since < place.watchedAt) continue;
+            ++asked;
+            const auto touches = [&](std::uint64_t begin, std::uint64_t end) { return begin < place.memory.address + place.memory.bytes && place.memory.address < end; };
+            std::uint64_t reported = 0;
+            feed.Since(since, [&](std::uint64_t begin, std::uint64_t end, std::uint64_t position) {
+                exact = exact && position >= since;
+                if (touches(begin, end)) reported = std::max(reported, position + 1u);
+            });
+            std::uint64_t wanted = 0;
+            for (const auto& note : notes) {
+                if (note.position >= since && touches(note.begin, note.end)) wanted = std::max(wanted, note.position + 1u);
+            }
+            complete = complete && reported >= wanted;
+        }
+    }
+    Expect(complete && asked > 1000u, "every note made after a place was watched is reported with its latest position");
+    Expect(exact, "no note from before the asked position is reported");
+    Expect(feed.Counts().kept < feed.Counts().notes, "notes beside all watched places are dropped");
+}
+
+void testChangeFeedForgetsHonestly() {
+    Events::ChangeLog log;
+    Tables::ChangeFeed feed(log);
+    feed.Watch(0x100000000ull, std::uint64_t{Tables::ChangeFeed::Capacity + 100u} * Tables::ChangeFeed::BlockBytes);
+    const auto start = feed.Pull();
+    for (std::uint64_t block = 0; block < Tables::ChangeFeed::Capacity; ++block) static_cast<void>(log.Note(0x100000000ull + block * Tables::ChangeFeed::BlockBytes, 0x10u));
+    const auto full = feed.Pull();
+    Expect(feed.Knows(start) && feed.Ranges() == Tables::ChangeFeed::Capacity, "the feed keeps as many places as it has room for");
+    static_cast<void>(log.Note(0x100000000ull, 0x10u));
+    static_cast<void>(feed.Pull());
+    Expect(feed.Knows(start) && feed.Ranges() == Tables::ChangeFeed::Capacity, "a place noted again takes no new room");
+    static_cast<void>(log.Note(0x100000000ull + std::uint64_t{Tables::ChangeFeed::Capacity} * Tables::ChangeFeed::BlockBytes, 0x10u));
+    static_cast<void>(feed.Pull());
+    Expect(!feed.Knows(start) && feed.Knows(full), "a dropped place makes everything before it unknown");
+    for (std::uint64_t note = 0; note < Events::ChangeLog::NotesKept; ++note) static_cast<void>(log.Note(0x900000000ull, 0x10u));
+    const auto late = feed.Pull();
+    Expect(!feed.Knows(full) && feed.Knows(late) && feed.Counts().lost != 0u, "a feed that fell far behind starts over");
 }
 
 void testInheritedTablesMatchShiftedAndAlternating() {
@@ -548,43 +578,6 @@ void testStableDeferredElementsSkipChangeRefills() {
     static_cast<void>(imageLog.Note(0x300000000ull + 5u * Events::RegionBytes, 0x100u));
     static_cast<void>(mirror.Build(writtenStorage, reason));
     Expect(lookups == beforeStorageWrite + 1u, "written deferred storage elements still watch changes");
-}
-
-void testElementIndexRecentRangesFastpath() {
-    Events::ChangeLog shared;
-    Events::ChangeLog imageLog;
-    Tables::ElementIndex index;
-    const std::vector<Heap::Span> spans{
-        {0x400000000ull, 0x1000u},
-        {0x400004000ull, 0x1000u},
-        {0x400400000ull, 0x2000u},
-    };
-    index.Build(spans);
-    const auto s0 = shared.Serial();
-    const auto i0 = imageLog.Serial();
-    static_cast<void>(shared.Note(0x400002000ull, 0x1000u));
-    std::vector<std::uint32_t> hit;
-    index.Changed(shared, s0, imageLog, i0, hit);
-    Expect(hit.empty(), "recent-range fastpath skips non-overlapping writes in the same bucket");
-    const auto s1 = shared.Serial();
-    static_cast<void>(shared.Note(0x400004100ull, 0x100u));
-    static_cast<void>(shared.Note(0x400004200ull, 0x100u));
-    static_cast<void>(imageLog.Note(0x400400800ull, 0x200u));
-    index.Changed(shared, s1, imageLog, i0, hit);
-    Expect(hit == std::vector<std::uint32_t>({1u, 2u}), "recent-range fastpath finds and deduplicates overlapping elements");
-    const auto s2 = shared.Serial();
-    const auto i2 = imageLog.Serial();
-    for (std::uint64_t k = 0; k < 40u; ++k) static_cast<void>(shared.Note(0x500000000ull + k * 0x10000ull, 0x100u));
-    static_cast<void>(shared.Note(0x400000000ull, 0x100u));
-    hit.clear();
-    index.Changed(shared, s2, imageLog, i2, hit);
-    Expect(hit == std::vector<std::uint32_t>({0u}), "ElementIndex stays exact across 40 recent writes");
-    const auto s3 = shared.Serial();
-    for (std::uint64_t k = 0; k < 140u; ++k) static_cast<void>(shared.Note(0x500000000ull + k * 0x10000ull, 0x100u));
-    static_cast<void>(shared.Note(0x400000000ull, 0x100u));
-    hit.clear();
-    index.Changed(shared, s3, imageLog, i2, hit);
-    Expect(hit == std::vector<std::uint32_t>({0u, 1u}), "ElementIndex falls back cleanly when delta exceeds recent window");
 }
 
 void testPreparedTablesBuildTheSameMirror() {
@@ -741,8 +734,10 @@ void testWrittenMapsMatchTheirMirror() {
         bound.slotBase = base->slotBase;
         auto expected = base->map;
         if ((round & 1u) != 0u) {
-            for (std::uint32_t slot = 0; slot < 20u; ++slot) bound.tail.push_back(slot + 7u);
-            std::ranges::copy(bound.tail, expected.begin() + 40);
+            auto tail = std::make_shared<std::vector<std::uint32_t>>();
+            for (std::uint32_t slot = 0; slot < 20u; ++slot) tail->push_back(slot + 7u);
+            std::ranges::copy(*tail, expected.begin() + 40);
+            bound.tail = std::move(tail);
         }
         if ((round & 2u) != 0u) bound.overrides.insert(bound.overrides.end(), {{3u, 9u}, {900u, 1u}});
         if ((round & 4u) != 0u) bound.overrides.insert(bound.overrides.end(), {{45u, 8u}, {59u, 6u}, {45u, 5u}});
@@ -769,7 +764,7 @@ void testMapDifferenceComparesTheWords() {
     Tables::Mirror first;
     first.source = base;
     first.slotBase = 40u;
-    first.tail.assign(20u, 6u);
+    first.tail = std::make_shared<const std::vector<std::uint32_t>>(20u, 6u);
     Tables::Mirror second = first;
     second.id = 9u;
     Expect(Tables::MapDifference(first, second).empty(), "two versions with the same words do not differ");
@@ -806,6 +801,7 @@ void testMirrorsListWhatChangedSinceTheOneBefore() {
     }
     std::size_t listed = 0;
     std::size_t listedChanges = 0;
+    std::size_t keptTails = 0;
     std::string reason;
     std::shared_ptr<ShaderRecompiler::ResolvedImageTables> held;
     std::vector<std::uint32_t> heldWords;
@@ -839,6 +835,18 @@ void testMirrorsListWhatChangedSinceTheOneBefore() {
         Expect(before != seen.end(), "a mirror names a version that was handed out");
         if (before == seen.end()) return;
         const auto& old = before->second->deferred;
+        if (built->keepsTail) {
+            auto expected = std::vector<std::uint32_t>(before->second->map.begin() + before->second->slotBase, before->second->map.end());
+            auto now = std::vector<std::uint32_t>(built->map.begin() + built->slotBase, built->map.end());
+            bool sameIndices = old.size() == built->deferred.size() && expected.size() == now.size();
+            for (std::size_t position = 0; sameIndices && position < old.size(); ++position) {
+                sameIndices = old[position].index == built->deferred[position].index;
+                expected[old[position].index] = 0u;
+                now[old[position].index] = 0u;
+            }
+            Expect(sameIndices && expected == now, "a mirror that keeps its tail differs from the one before only in the slots of its deferred elements");
+            ++keptTails;
+        }
         std::vector<std::uint32_t> changed;
         for (std::size_t position = 0; position < std::min(old.size(), built->deferred.size()); ++position) {
             const auto& left = old[position];
@@ -850,6 +858,7 @@ void testMirrorsListWhatChangedSinceTheOneBefore() {
         listedChanges += changed.size();
     }
     Expect(listed > 100u && listedChanges > 100u && listedChanges < listed * 40u, "most versions list their changes and keep the rest in place");
+    Expect(keptTails > 20u, "versions that only change elements in place keep their tail");
 }
 
 void testMirrorsCarryTheMapWrittenAhead() {
@@ -1180,11 +1189,12 @@ int main() {
     testMirrorsCarryTheMapWrittenAhead();
     testMirrorsListWhatChangedSinceTheOneBefore();
     testMapDeltaMatchesAFullCompare();
-    testElementIndexRecentRangesFastpath();
-    testElementIndexAtAddressAndChanged();
+    testElementIndexFindsElements();
     testElementIndexCopiesStayApart();
-    testElementIndexUpdateFollowsMovedElements();
-    testElementIndexFollowMatchesBuild();
+    testElementIndexMatchesAFullSearch();
+    testElementIndexReportsChanges();
+    testChangeFeedReportsEveryNoteOverATable();
+    testChangeFeedForgetsHonestly();
     testReleasedTablesAreDropped();
     testBoundedSpansMergeSmallestGaps();
     testQuietRegionsSkipSpanQueries();

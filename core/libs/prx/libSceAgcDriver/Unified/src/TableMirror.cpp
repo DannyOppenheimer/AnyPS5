@@ -111,286 +111,122 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> Outside(std::pair<std::uint
 
 namespace {
 
-std::uint32_t addressHashSlot(std::uint64_t address, std::uint32_t mask) noexcept {
-    std::uint64_t x = address ^ (address >> 30u);
-    x *= 0xbf58476d1ce4e5b9ull;
-    x ^= x >> 27u;
-    x *= 0x94d049bb133111ebull;
-    x ^= x >> 31u;
-    return static_cast<std::uint32_t>(x) & mask;
+std::optional<PlacedSpan> placedSpan(const Heap::Span& memory, std::size_t element) {
+    if (memory.bytes == 0u || memory.address == 0u || memory.address + memory.bytes < memory.address) return std::nullopt;
+    return PlacedSpan{memory.address, static_cast<std::uint32_t>(element), memory.address + memory.bytes};
 }
 
 }
 
-void ElementIndex::Update(std::span<const Heap::Span> elementMemory, std::span<const std::size_t> positions) {
-    static const bool rebuilds = std::getenv("APS5_RECODE_TABLE_INDEX_REBUILD") != nullptr;
-    if (rebuilds || elementMemory.size() != memory.size()) {
-        Build(elementMemory);
-        return;
-    }
-    for (const auto position : positions) {
-        if (position >= memory.size()) continue;
-        const auto& next = elementMemory[position];
-        const auto prev = memory[position];
-        if (next.address == prev.address && next.bytes == prev.bytes) continue;
-        memory[position] = next;
-        const auto elem = static_cast<std::uint32_t>(position);
-        const bool wasMoved = isMoved[position] != 0u;
-        if (!wasMoved) {
-            isMoved[position] = 1u;
-            moved.push_back(elem);
-        } else if (prev.bytes != 0u && prev.address != 0u) {
-            const auto oldPair = std::pair<std::uint64_t, std::uint32_t>{prev.address, elem};
-            const auto it = std::lower_bound(movedAddresses.begin(), movedAddresses.end(), oldPair);
-            if (it != movedAddresses.end() && *it == oldPair) movedAddresses.erase(it);
-        }
-        if (next.bytes != 0u && next.address != 0u) {
-            const auto newPair = std::pair<std::uint64_t, std::uint32_t>{next.address, elem};
-            const auto it = std::lower_bound(movedAddresses.begin(), movedAddresses.end(), newPair);
-            if (it == movedAddresses.end() || *it != newPair) movedAddresses.insert(it, newPair);
-        }
-    }
-    if (moved.size() * 8u > memory.size() + 8u) Build(elementMemory);
+std::size_t ElementIndex::Bytes() const {
+    return places.Bytes() + moved.capacity() * sizeof(PlacedSpan) + (order != nullptr ? order->spans.capacity() * sizeof(PlacedSpan) + order->reach.capacity() * sizeof(std::uint64_t) : 0u);
 }
 
-void ElementIndex::Follow(std::span<const Heap::Span> elementMemory, std::span<const std::uint32_t> previous) {
-    if (built == nullptr || previous.size() != elementMemory.size()) {
-        Build(elementMemory);
-        return;
+std::shared_ptr<const ElementIndex::Order> ElementIndex::arranged(std::vector<PlacedSpan>&& spans) {
+    auto made = std::make_shared<Order>();
+    made->spans = std::move(spans);
+    made->reach.reserve(made->spans.size());
+    std::uint64_t reached = 0;
+    for (const auto& span : made->spans) {
+        reached = std::max(reached, span.end);
+        made->reach.push_back(reached);
     }
-    std::vector<std::uint32_t> landed(memory.size(), NoSpan);
-    std::vector<std::uint8_t> nextMoved(elementMemory.size(), 0u);
+    return made;
+}
+
+void ElementIndex::Build(std::span<const Heap::Span> memory) {
+    places = {};
+    places.Resize(memory.size());
     moved.clear();
-    movedAddresses.clear();
-    for (std::size_t position = 0; position < elementMemory.size(); ++position) {
-        const auto& span = elementMemory[position];
-        if (span.bytes == 0u) continue;
-        const auto from = previous[position];
-        if (from < memory.size() && isMoved[from] == 0u && landed[from] == NoSpan && memory[from].address == span.address && memory[from].bytes == span.bytes) {
-            landed[from] = static_cast<std::uint32_t>(position);
-            continue;
-        }
-        nextMoved[position] = 1u;
-        moved.push_back(static_cast<std::uint32_t>(position));
-        if (span.address != 0u) movedAddresses.emplace_back(span.address, static_cast<std::uint32_t>(position));
-    }
-    if (moved.size() * 16u > elementMemory.size() + 16u) {
-        Build(elementMemory);
-        return;
-    }
-    std::sort(movedAddresses.begin(), movedAddresses.end());
-    if (placed.empty()) {
-        placed = std::move(landed);
-    } else {
-        for (auto& position : placed) {
-            if (position != NoSpan) position = landed[position];
-        }
-    }
-    memory.assign(elementMemory.begin(), elementMemory.end());
-    isMoved = std::move(nextMoved);
-}
-
-void ElementIndex::Build(std::span<const Heap::Span> elementMemory) {
-    const auto made = std::make_shared<Built>();
-    auto& [spans, spanStarts, spanElements, regions, regionStarts, regionSpans, addrBuckets, addrNext, addrMask] = *made;
-    memory.assign(elementMemory.begin(), elementMemory.end());
-    placed.clear();
-    moved.clear();
-    movedAddresses.clear();
-    isMoved.assign(memory.size(), 0u);
-    std::size_t nonZeroCount = 0;
-    for (const auto& span : memory) {
-        if (span.bytes != 0u && span.address != 0u) ++nonZeroCount;
-    }
-    addrBuckets.clear();
-    addrNext.assign(memory.size(), NoSpan);
-    addrMask = 0u;
-    if (nonZeroCount != 0u) {
-        std::size_t cap = 16u;
-        while (cap < nonZeroCount * 2u) cap <<= 1u;
-        addrBuckets.assign(cap, AddressBucket{});
-        addrMask = static_cast<std::uint32_t>(cap - 1u);
-        for (std::size_t idx = memory.size(); idx != 0u; --idx) {
-            const auto element = idx - 1u;
-            const auto& span = memory[element];
-            if (span.bytes == 0u || span.address == 0u) continue;
-            auto slot = addressHashSlot(span.address, addrMask);
-            while (addrBuckets[slot].address != 0u && addrBuckets[slot].address != span.address) {
-                slot = (slot + 1u) & addrMask;
-            }
-            if (addrBuckets[slot].address == 0u) {
-                addrBuckets[slot].address = span.address;
-                addrBuckets[slot].head = static_cast<std::uint32_t>(element);
-            } else {
-                addrNext[element] = addrBuckets[slot].head;
-                addrBuckets[slot].head = static_cast<std::uint32_t>(element);
-            }
-        }
-    }
-    spans.clear();
+    settledMoved = 0;
+    longestMoved = 0;
+    std::vector<PlacedSpan> spans;
     spans.reserve(memory.size());
-    for (const auto& span : memory) {
-        if (span.bytes != 0u && span.address + span.bytes >= span.address) {
-            spans.emplace_back(span.address, span.address + span.bytes);
-        }
-    }
-    std::sort(spans.begin(), spans.end());
-    if (!spans.empty()) {
-        std::size_t kept = 0;
-        for (std::size_t index = 1; index < spans.size(); ++index) {
-            if (spans[index].first <= spans[kept].second) spans[kept].second = std::max(spans[kept].second, spans[index].second);
-            else spans[++kept] = spans[index];
-        }
-        spans.resize(kept + 1u);
-    }
-    struct ElementIndexBuildScratch {
-        std::vector<std::uint32_t> spanOf;
-        std::vector<std::uint32_t> cursor;
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> regionSpan;
-        std::vector<std::uint32_t> touched;
-    };
-    static FastTls<ElementIndexBuildScratch> buildScratchTls;
-    auto& buildScratch = buildScratchTls.Get();
-    auto& spanOf = buildScratch.spanOf;
-    spanOf.assign(memory.size(), NoSpan);
-    spanStarts.assign(spans.size() + 1u, 0u);
     for (std::size_t element = 0; element < memory.size(); ++element) {
-        if (memory[element].bytes == 0u) continue;
-        const auto next = std::upper_bound(spans.begin(), spans.end(), memory[element].address, [](std::uint64_t address, const auto& span) { return address < span.first; });
-        if (next == spans.begin()) continue;
-        spanOf[element] = static_cast<std::uint32_t>(std::prev(next) - spans.begin());
-        spanStarts[spanOf[element] + 1u]++;
+        if (memory[element].address == 0u && memory[element].bytes == 0u) continue;
+        places.At(element) = memory[element];
+        if (const auto span = placedSpan(memory[element], element)) spans.push_back(*span);
     }
-    for (std::size_t span = 0; span < spans.size(); ++span) spanStarts[span + 1u] += spanStarts[span];
-    spanElements.assign(spanStarts.back(), 0u);
-    auto& cursor = buildScratch.cursor;
-    cursor.assign(spanStarts.begin(), spanStarts.end());
-    for (std::size_t element = 0; element < memory.size(); ++element) {
-        if (spanOf[element] != NoSpan) spanElements[cursor[spanOf[element]]++] = static_cast<std::uint32_t>(element);
-    }
-    auto& regionSpan = buildScratch.regionSpan;
-    regionSpan.clear();
-    regionSpan.reserve(spans.size() * 2u);
-    auto& touched = buildScratch.touched;
-    for (std::size_t span = 0; span < spans.size(); ++span) {
-        touched.clear();
-        Events::ChangeLog::AppendRegions(spans[span].first, spans[span].second - spans[span].first, touched);
-        for (const auto region : touched) regionSpan.emplace_back(region, static_cast<std::uint32_t>(span));
-    }
-    std::sort(regionSpan.begin(), regionSpan.end());
-    regionSpan.erase(std::unique(regionSpan.begin(), regionSpan.end()), regionSpan.end());
-    regions.clear();
-    regionStarts.clear();
-    regionSpans.clear();
-    for (const auto& [region, span] : regionSpan) {
-        if (regions.empty() || regions.back() != region) {
-            regions.push_back(region);
-            regionStarts.push_back(static_cast<std::uint32_t>(regionSpans.size()));
-        }
-        regionSpans.push_back(span);
-    }
-    regionStarts.push_back(static_cast<std::uint32_t>(regionSpans.size()));
-    built = made;
+    std::ranges::sort(spans);
+    order = arranged(std::move(spans));
 }
 
-void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements) const {
-    std::vector<std::uint32_t> candidates;
-    Changed(shared, sharedStamp, images, imagesStamp, elements, candidates);
+void ElementIndex::Move(std::size_t position, const Heap::Span& memory) {
+    const auto& held = places[position];
+    if (held.address == memory.address && held.bytes == memory.bytes) return;
+    places.At(position) = memory;
+    if (const auto span = placedSpan(memory, position)) moved.push_back(*span);
 }
 
-void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements, std::vector<std::uint32_t>& candidates) const {
-    if (built == nullptr) return;
-    const bool sharedMoved = sharedStamp != shared.Serial();
-    const bool imagesMoved = imagesStamp != images.Serial();
-    if (!sharedMoved && !imagesMoved) return;
-    const auto& [spans, spanStarts, spanElements, regions, regionStarts, regionSpans, addrBuckets, addrNext, addrMask] = *built;
-    std::array<std::pair<std::uint64_t, std::uint64_t>, 256> recentRanges;
-    std::size_t recentCount = 0;
-    bool recentOk = true;
-    if (sharedMoved) recentOk = shared.RecentRangesSince(sharedStamp, recentRanges, recentCount, 128u);
-    if (recentOk && imagesMoved) recentOk = images.RecentRangesSince(imagesStamp, recentRanges, recentCount, 128u);
-    if (recentOk) {
-        if (recentCount == 0u) return;
-        const auto startSize = elements.size();
-        for (std::size_t idx = 0; idx < recentCount; ++idx) {
-            const auto [begin, end] = recentRanges[idx];
-            for (const auto element : moved) {
-                const auto& piece = memory[element];
-                if (piece.bytes != 0u && piece.address < end && begin < piece.address + piece.bytes) elements.push_back(element);
-            }
-            if (spans.empty()) continue;
-            auto it = std::lower_bound(spans.begin(), spans.end(), begin, [](const auto& span, std::uint64_t addr) { return span.second <= addr; });
-            for (; it != spans.end() && it->first < end; ++it) {
-                const auto spanIdx = static_cast<std::size_t>(it - spans.begin());
-                for (auto at = spanStarts[spanIdx]; at < spanStarts[spanIdx + 1u]; ++at) {
-                    const auto element = currentPosition(spanElements[at]);
-                    if (element == NoSpan) continue;
-                    const auto& piece = memory[element];
-                    if (piece.bytes != 0u && piece.address < end && begin < piece.address + piece.bytes) elements.push_back(element);
-                }
-            }
+void ElementIndex::Settle() {
+    if (settledMoved == moved.size()) return;
+    constexpr std::size_t FewMoved = 32;
+    const auto keeps = [&](const PlacedSpan& span) { return holds(span) && !ordered(span); };
+    if (moved.size() - settledMoved <= FewMoved && moved.size() <= MovedLimit) {
+        for (auto at = settledMoved; at < moved.size(); ++at) {
+            const auto span = moved[at];
+            if (!keeps(span)) continue;
+            const auto settledEnd = moved.begin() + static_cast<std::ptrdiff_t>(settledMoved);
+            const auto place = std::lower_bound(moved.begin(), settledEnd, span);
+            if (place != settledEnd && *place == span) continue;
+            std::move_backward(place, settledEnd, settledEnd + 1);
+            *place = span;
+            longestMoved = std::max(longestMoved, span.end - span.begin);
+            ++settledMoved;
         }
-        if (recentCount > 1u && elements.size() - startSize > 1u) {
-            std::sort(elements.begin() + static_cast<std::ptrdiff_t>(startSize), elements.end());
-            elements.erase(std::unique(elements.begin() + static_cast<std::ptrdiff_t>(startSize), elements.end()), elements.end());
-        }
+        moved.resize(settledMoved);
         return;
     }
-    const auto changedPiece = [&](const Heap::Span& piece) {
-        return (sharedMoved && shared.ChangedSince(piece.address, piece.bytes, sharedStamp)) || (imagesMoved && images.ChangedSince(piece.address, piece.bytes, imagesStamp));
-    };
-    for (const auto element : moved) {
-        const auto& piece = memory[element];
-        if (piece.bytes != 0u && changedPiece(piece)) elements.push_back(element);
-    }
-    candidates.clear();
-    std::size_t matchedRegions = 0;
-    for (std::size_t position = 0; position < regions.size(); ++position) {
-        if ((!sharedMoved || !shared.RegionChangedSince(regions[position], sharedStamp)) && (!imagesMoved || !images.RegionChangedSince(regions[position], imagesStamp))) continue;
-        matchedRegions++;
-        candidates.insert(candidates.end(), regionSpans.begin() + regionStarts[position], regionSpans.begin() + regionStarts[position + 1u]);
-    }
-    if (candidates.empty()) return;
-    if (matchedRegions > 1u) {
-        std::sort(candidates.begin(), candidates.end());
-        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-    }
-    for (const auto span : candidates) {
-        const auto& [begin, end] = spans[span];
-        if ((!sharedMoved || !shared.ChangedSince(begin, end - begin, sharedStamp)) && (!imagesMoved || !images.ChangedSince(begin, end - begin, imagesStamp))) continue;
-        for (auto at = spanStarts[span]; at < spanStarts[span + 1u]; ++at) {
-            const auto element = currentPosition(spanElements[at]);
-            if (element == NoSpan) continue;
-            const auto& piece = memory[element];
-            if (changedPiece(piece)) elements.push_back(element);
+    std::erase_if(moved, [&](const PlacedSpan& span) { return !keeps(span); });
+    std::ranges::sort(moved);
+    moved.erase(std::unique(moved.begin(), moved.end()), moved.end());
+    if (moved.size() > MovedLimit) {
+        std::vector<PlacedSpan> spans;
+        spans.reserve((order != nullptr ? order->spans.size() : 0u) + moved.size());
+        auto next = moved.begin();
+        if (order != nullptr) {
+            for (const auto& span : order->spans) {
+                if (!holds(span)) continue;
+                while (next != moved.end() && *next < span) spans.push_back(*next++);
+                spans.push_back(span);
+            }
         }
+        spans.insert(spans.end(), next, moved.end());
+        order = arranged(std::move(spans));
+        moved.clear();
+    }
+    settledMoved = moved.size();
+    longestMoved = 0;
+    for (const auto& span : moved) longestMoved = std::max(longestMoved, span.end - span.begin);
+}
+
+void ElementIndex::Follow(const ElementIndex& from, std::vector<std::shared_ptr<const void>>& retired) {
+    places.Follow(from.places, retired);
+    order = from.order;
+    moved = from.moved;
+    settledMoved = from.settledMoved;
+    longestMoved = from.longestMoved;
+}
+
+void ElementIndex::Changed(const Events::ChangeLog& log, std::uint64_t stamp, std::vector<std::uint32_t>& elements) const {
+    if (stamp >= log.Serial()) return;
+    for (std::size_t element = 0; element < places.size(); ++element) {
+        const auto& memory = places[element];
+        if (memory.bytes != 0u && log.ChangedSince(memory.address, memory.bytes, stamp)) elements.push_back(static_cast<std::uint32_t>(element));
     }
 }
 
 void ElementIndex::AtAddress(std::uint64_t address, std::vector<std::uint32_t>& elements) const {
-    if (address == 0u || built == nullptr) return;
-    const auto& addrBuckets = built->addrBuckets;
-    const auto& addrNext = built->addrNext;
-    const auto addrMask = built->addrMask;
-    if (!movedAddresses.empty()) {
-        auto it = std::lower_bound(movedAddresses.begin(), movedAddresses.end(), address, [](const auto& entry, std::uint64_t addr) { return entry.first < addr; });
-        for (; it != movedAddresses.end() && it->first == address; ++it) {
-            const auto element = it->second;
-            if (memory[element].bytes != 0u && memory[element].address == address) elements.push_back(element);
+    if (address == 0u) return;
+    const auto take = [&](std::span<const PlacedSpan> spans) {
+        for (auto at = std::ranges::lower_bound(spans, address, {}, &PlacedSpan::begin); at != spans.end() && at->begin == address; ++at) {
+            if (holds(*at)) elements.push_back(at->element);
         }
-    }
-    if (addrBuckets.empty()) return;
-    auto slot = addressHashSlot(address, addrMask);
-    while (addrBuckets[slot].address != 0u) {
-        if (addrBuckets[slot].address == address) {
-            for (auto held = addrBuckets[slot].head; held != NoSpan; held = addrNext[held]) {
-                const auto element = currentPosition(held);
-                if (element == NoSpan) continue;
-                if (memory[element].bytes != 0u && memory[element].address == address) elements.push_back(element);
-            }
-            return;
-        }
-        slot = (slot + 1u) & addrMask;
+    };
+    if (order != nullptr) take(order->spans);
+    take(std::span(moved).first(settledMoved));
+    for (auto at = settledMoved; at < moved.size(); ++at) {
+        if (moved[at].begin == address && holds(moved[at])) elements.push_back(moved[at].element);
     }
 }
 
@@ -503,7 +339,7 @@ void WriteMap(const Mirror& mirror, std::span<std::byte> out, bool headWritten, 
     const std::span<const std::uint32_t> words(held.map);
     const auto split = std::min<std::size_t>(held.slotBase, words.size());
     if (!headWritten && split != 0u) std::memcpy(out.data(), words.data(), split * sizeof(std::uint32_t));
-    auto slots = mirror.tail.size() == words.size() - split ? std::span<const std::uint32_t>(mirror.tail) : words.subspan(split);
+    auto slots = mirror.tail != nullptr && mirror.tail->size() == words.size() - split ? std::span<const std::uint32_t>(*mirror.tail) : words.subspan(split);
     if (std::ranges::any_of(mirror.overrides, [&](const auto& change) { return change.first >= split; })) {
         scratch.assign(slots.begin(), slots.end());
         for (const auto& [position, slot] : mirror.overrides) {
@@ -976,6 +812,11 @@ void TableMirror::placeTouched(const Cached& entry, std::vector<Heap::DeferredIm
     }
 }
 
+bool TableMirror::keepsTail(const Cached& entry, const Mirror& previous, std::span<const std::uint32_t> touched) {
+    if (previous.source != nullptr || previous.map.size() != previous.slotBase + entry.slots.size()) return false;
+    return std::ranges::all_of(touched, [&](std::uint32_t element) { return entry.deferred[element] || previous.map[previous.slotBase + element] == entry.slots[element]; });
+}
+
 void TableMirror::placeElements(const Cached& entry, const Mirror* previous, Mirror& mirror, const std::vector<std::uint32_t>* touched) {
     std::vector<Heap::DeferredImage> placed;
     if (previous == nullptr || !keepsPositions()) {
@@ -994,6 +835,7 @@ void TableMirror::placeElements(const Cached& entry, const Mirror* previous, Mir
     placed.assign(previous->deferred.begin(), previous->deferred.end());
     if (touched != nullptr) placeTouched(entry, placed, changed, *touched);
     else placeByContent(entry, {previous->deferred.begin(), previous->deferred.size()}, placed);
+    mirror.keepsTail = touched != nullptr && missing.empty() && holes.empty() && keepsTail(entry, *previous, *touched);
     const auto place = [&](std::uint32_t position, std::uint32_t element) {
         if (!sameRequest(placed[position].request, entry.requests[element])) changed.push_back(position);
         placed[position] = {element, entry.requests[element]};

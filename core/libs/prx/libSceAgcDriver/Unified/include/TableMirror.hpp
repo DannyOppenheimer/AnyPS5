@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Unified/include/TableColumns.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableUploads.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -36,7 +37,8 @@ struct Mirror {
     SharedList<Heap::DeferredImage> deferred;
     std::shared_ptr<const Mirror> source;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> overrides;
-    std::vector<std::uint32_t> tail;
+    std::shared_ptr<const std::vector<std::uint32_t>> tail;
+    bool keepsTail = false;
     std::shared_ptr<const Upload> upload;
 };
 
@@ -86,42 +88,63 @@ void MapDelta(std::span<const std::uint32_t> words, std::span<const std::pair<st
 [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> BoundedSpans(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::size_t limit);
 [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> Outside(std::pair<std::uint64_t, std::uint64_t> span, std::vector<std::pair<std::uint64_t, std::uint64_t>> holes);
 
+struct PlacedSpan {
+    std::uint64_t begin = 0;
+    std::uint32_t element = 0;
+    std::uint64_t end = 0;
+
+    [[nodiscard]] auto operator<=>(const PlacedSpan&) const = default;
+};
+
 class ElementIndex {
 public:
+    static constexpr std::size_t MovedLimit = 1024;
+
+    [[nodiscard]] std::size_t Size() const { return places.size(); }
+    [[nodiscard]] const Heap::Span& Memory(std::size_t position) const { return places[position]; }
+    [[nodiscard]] std::size_t Bytes() const;
     void Build(std::span<const Heap::Span> memory);
-    void Update(std::span<const Heap::Span> memory, std::span<const std::size_t> positions);
-    void Follow(std::span<const Heap::Span> memory, std::span<const std::uint32_t> previous);
-    void Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements) const;
-    void Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements, std::vector<std::uint32_t>& candidates) const;
+    void Resize(std::size_t count) { places.Resize(count); }
+    void Move(std::size_t position, const Heap::Span& memory);
+    void Settle();
+    void Follow(const ElementIndex& from, std::vector<std::shared_ptr<const void>>& retired);
+    void Changed(const Events::ChangeLog& log, std::uint64_t stamp, std::vector<std::uint32_t>& elements) const;
     void AtAddress(std::uint64_t address, std::vector<std::uint32_t>& elements) const;
 
-private:
-    struct AddressBucket {
-        std::uint64_t address = 0;
-        std::uint32_t head = NoSpan;
-    };
-    struct Built {
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
-        std::vector<std::uint32_t> spanStarts;
-        std::vector<std::uint32_t> spanElements;
-        std::vector<std::uint32_t> regions;
-        std::vector<std::uint32_t> regionStarts;
-        std::vector<std::uint32_t> regionSpans;
-        std::vector<AddressBucket> addrBuckets;
-        std::vector<std::uint32_t> addrNext;
-        std::uint32_t addrMask = 0;
-    };
-    [[nodiscard]] std::uint32_t currentPosition(std::uint32_t element) const {
-        const auto position = placed.empty() ? element : placed[element];
-        return position == NoSpan || isMoved[position] != 0u ? NoSpan : position;
+    template <typename Visit>
+    void In(std::uint64_t begin, std::uint64_t end, Visit&& visit) const {
+        const auto take = [&](const PlacedSpan& span) {
+            if (span.end > begin && span.begin < end && holds(span)) visit(span.element);
+        };
+        if (order != nullptr) {
+            const auto& [spans, reach] = *order;
+            for (auto at = static_cast<std::size_t>(std::ranges::upper_bound(reach, begin) - reach.begin()); at < spans.size() && spans[at].begin < end; ++at) take(spans[at]);
+        }
+        const auto settled = std::span(moved).first(settledMoved);
+        const auto from = begin > longestMoved ? begin - longestMoved : 0u;
+        for (auto at = std::ranges::lower_bound(settled, from, {}, &PlacedSpan::begin); at != settled.end() && at->begin < end; ++at) take(*at);
+        for (auto at = settledMoved; at < moved.size(); ++at) take(moved[at]);
     }
 
-    std::shared_ptr<const Built> built;
-    std::vector<std::uint32_t> placed;
-    std::vector<Heap::Span> memory;
-    std::vector<std::uint32_t> moved;
-    std::vector<std::uint8_t> isMoved;
-    std::vector<std::pair<std::uint64_t, std::uint32_t>> movedAddresses;
+private:
+    struct Order {
+        std::vector<PlacedSpan> spans;
+        std::vector<std::uint64_t> reach;
+    };
+
+    [[nodiscard]] bool holds(const PlacedSpan& span) const {
+        if (span.element >= places.size()) return false;
+        const auto& memory = places[span.element];
+        return memory.address == span.begin && memory.bytes == span.end - span.begin;
+    }
+    [[nodiscard]] bool ordered(const PlacedSpan& span) const { return order != nullptr && std::ranges::binary_search(order->spans, span); }
+    static std::shared_ptr<const Order> arranged(std::vector<PlacedSpan>&& spans);
+
+    std::shared_ptr<const Order> order;
+    SharedColumn<Heap::Span> places;
+    std::vector<PlacedSpan> moved;
+    std::size_t settledMoved = 0;
+    std::uint64_t longestMoved = 0;
 };
 
 class TableMirror {
@@ -182,6 +205,7 @@ private:
     [[nodiscard]] bool refillInPlace(Cached& entry, const SpanScan& scan, std::string& reason, bool& slotsChanged, std::span<const std::uint32_t> differing = {});
     [[nodiscard]] std::shared_ptr<Mirror> makeMirror(const Cached& entry, std::span<const std::uint32_t> map, const Mirror* previous, PreparedTables* prepared, const std::vector<std::uint32_t>* touched = nullptr);
     void placeElements(const Cached& entry, const Mirror* previous, Mirror& mirror, const std::vector<std::uint32_t>* touched);
+    [[nodiscard]] static bool keepsTail(const Cached& entry, const Mirror& previous, std::span<const std::uint32_t> touched);
     void placeByContent(const Cached& entry, std::span<const Heap::DeferredImage> old, std::vector<Heap::DeferredImage>& placed);
     void placeTouched(const Cached& entry, std::vector<Heap::DeferredImage>& placed, std::vector<std::uint32_t>& changed, std::span<const std::uint32_t> touched);
     [[nodiscard]] std::shared_ptr<const Mirror> publish(Cached& entry, const ShaderRecompiler::ResolvedImageTables& tables, bool slotsChanged, std::vector<Heap::ImageUse>* uses, PreparedTables* prepared = nullptr, const std::vector<std::uint32_t>* touched = nullptr);

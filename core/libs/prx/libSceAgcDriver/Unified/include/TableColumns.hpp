@@ -31,43 +31,43 @@ private:
     std::shared_ptr<const std::vector<Value>> values;
 };
 
-template <typename Pointer>
+template <typename Value>
 class SharedColumn {
 public:
     static constexpr std::size_t ChunkSize = 64u;
 
     [[nodiscard]] std::size_t size() const { return count; }
     [[nodiscard]] bool empty() const { return count == 0u; }
-    [[nodiscard]] const Pointer& operator[](std::size_t position) const {
+    [[nodiscard]] const Value& operator[](std::size_t position) const {
         const auto* chunk = chunks[position / ChunkSize].get();
         return chunk == nullptr ? nothing() : (*chunk)[position % ChunkSize];
     }
 
-    [[nodiscard]] Pointer& At(std::size_t position) {
+    [[nodiscard]] Value& At(std::size_t position) {
         auto& chunk = chunks[position / ChunkSize];
         if (chunk == nullptr) chunk = std::make_shared<Chunk>();
         else if (!owns(chunk)) chunk = std::make_shared<Chunk>(*chunk);
         return (*chunk)[position % ChunkSize];
     }
 
-    [[nodiscard]] Pointer Take(std::size_t position) {
+    [[nodiscard]] Value Take(std::size_t position) {
         if (std::as_const(*this)[position] == nullptr) return {};
-        return std::exchange(At(position), Pointer{});
+        return std::exchange(At(position), Value{});
     }
 
-    [[nodiscard]] Pointer Extract(std::size_t position) {
+    [[nodiscard]] Value Extract(std::size_t position) {
         auto& chunk = chunks[position / ChunkSize];
         if (chunk == nullptr) return {};
         auto& held = (*chunk)[position % ChunkSize];
-        return owns(chunk) ? std::exchange(held, Pointer{}) : held;
+        return owns(chunk) ? std::exchange(held, Value{}) : held;
     }
 
     void Clear(std::size_t position) {
-        if (std::as_const(*this)[position] != nullptr) At(position) = Pointer{};
+        if (std::as_const(*this)[position] != nullptr) At(position) = Value{};
     }
 
     void Resize(std::size_t size) {
-        for (std::size_t position = size; position < count && position % ChunkSize != 0u; ++position) Clear(position);
+        for (std::size_t position = size; position < count && position % ChunkSize != 0u && chunks[position / ChunkSize] != nullptr; ++position) At(position) = Value{};
         count = size;
         chunks.resize((size + ChunkSize - 1u) / ChunkSize);
     }
@@ -91,10 +91,10 @@ public:
     [[nodiscard]] std::size_t Bytes() const { return chunks.size() * (sizeof(std::shared_ptr<Chunk>) + sizeof(Chunk)); }
 
 private:
-    using Chunk = std::array<Pointer, ChunkSize>;
+    using Chunk = std::array<Value, ChunkSize>;
 
-    [[nodiscard]] static const Pointer& nothing() {
-        static const Pointer none{};
+    [[nodiscard]] static const Value& nothing() {
+        static const Value none{};
         return none;
     }
     [[nodiscard]] static bool owns(const std::shared_ptr<Chunk>& chunk) {

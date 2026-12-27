@@ -843,6 +843,16 @@ Optimisations have broken these before, so:
   `Take`, `Clear` or `Extract`, which copy a shared chunk first. `std::move` out of `[]` compiles and only copies.
   (e) An element whose slot changes gives up its owner block even when record and device stay (`ownerRuns.Take`).
   (f) The address list of a table (`uses`) may be too large for at most 256 versions, never too small (`followUses`).
+  (g) What changed in memory comes from one reader of the change log (`Tables::ChangeFeed`), not from a search per table. A table
+  remembers the position the reader had reached at its last bind; the memory of an element is watched from the moment it is placed.
+  Notes that were overwritten before they were read, or places dropped for newer ones, make every older position unknown, and such a table
+  is checked whole once. The reader never moves past a note that is still being written (I56).
+  (h) `ElementIndex` owns the places of the elements. An element moves with `Move`, and `Settle` runs once per bind.
+  (i) The slots of a bound map are patched into a copy of the last ones (`tableTail`) only if the words between them are the same
+  (`Mirror::keepsTail`) and every slot that changed since is in the bind's own list. Whatever changes a slot elsewhere, moves elements
+  to other positions or binds without a tail drops the kept one (`tail.reset()`).
+  Checks: `APS5_RECODE_TABLE_CHANGES=compare`, `APS5_RECODE_TABLE_TAILS=compare`; `[recode-table-change-missed]` and
+  `[recode-table-tail-differs]` never appear.
   Tests: `agc_unified_table_mirror` (`testListedChangesBuildTheSameMirror`, `testEveryChainHasItsLineage`,
   `testMirrorsListWhatChangedSinceTheOneBefore`, `testSharedColumnsMatchPlainVectors`, `testOwnerRunsMatchTheirElements`),
   `agc_shader_memory` (every changed element is listed).

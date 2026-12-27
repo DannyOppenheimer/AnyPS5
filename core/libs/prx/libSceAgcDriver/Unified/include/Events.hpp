@@ -97,7 +97,15 @@ public:
     [[nodiscard]] bool RegionChangedSince(std::uint32_t regionIndex, std::uint64_t stamp) const noexcept {
         return regions[regionIndex & (RegionCount - 1u)].load(std::memory_order_acquire) > stamp;
     }
-    [[nodiscard]] bool RecentRangesSince(std::uint64_t stamp, std::span<std::pair<std::uint64_t, std::uint64_t>> out, std::size_t& outCount, std::size_t maxSteps = 32u) const;
+    struct Noted {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+    };
+    enum class NoteRead { Read, Busy, Lost };
+    static constexpr std::uint64_t NotesKept = std::uint64_t{1} << 15u;
+    [[nodiscard]] bool KeepsNotes() const { return recent != nullptr; }
+    [[nodiscard]] std::uint64_t NotesTaken() const { return recentNext.load(std::memory_order_acquire); }
+    [[nodiscard]] NoteRead NoteAt(std::uint64_t position, Noted& note) const;
     static void AppendRegions(std::uint64_t address, std::uint64_t bytes, std::vector<std::uint32_t>& regionIndices);
 
 private:
@@ -146,7 +154,7 @@ private:
     };
     enum class RecentRead { Read, Busy, Overwritten };
     RecentRead readRecent(std::uint64_t index, RecentEntry& out) const;
-    static constexpr std::size_t RecentCount = std::size_t{1} << 15u;
+    static constexpr std::size_t RecentCount = NotesKept;
     std::unique_ptr<Recent[]> recent;
     std::atomic<std::uint64_t> recentNext{0};
     std::array<StripeLock, WriterStripes> stripes;
