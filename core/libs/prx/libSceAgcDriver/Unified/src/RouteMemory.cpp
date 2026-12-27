@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Unified/include/UploadClash.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MetadataWatch.hpp"
 #include <atomic>
@@ -903,6 +904,12 @@ void AdvanceFrame() {
     if (!Installed()) return;
     MemoryCore::Get().AdvanceFrame();
     ResidencyService::Get().AdvanceFrame();
+    Images::RelievePoolsInPlay();
+    if (auto* surfaces = Resolve::Surfaces(); surfaces != nullptr) {
+        const auto now = std::chrono::steady_clock::now();
+        surfaces->RelieveIdle(Images::TakeIdleReliefBytes(), now);
+        if (const auto relief = Images::TakePressureRelief(); relief.bytes != 0u) surfaces->Relieve(relief.bytes, relief.takesRecent, now);
+    }
     Counts().frames.fetch_add(1, std::memory_order_relaxed);
 }
 

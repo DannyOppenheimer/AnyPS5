@@ -711,6 +711,20 @@ Optimisations have broken these before, so:
   Where: `unboundListSlot` in `ResourceMaterializer.cpp`, `Heap::NullImageWords`, `Resolve::KnownBufferSpan`.
   Tests: `agc_shader_memory`, `agc_unified_replay`.
 
+- **I45. Video memory stays under a limit, and what is given up waits for the GPU.** Symptom (Astro Bot, 27 Dec): 14.9 GB in
+  use when a level loads, frames of over a second, and out-of-memory handling in the middle of a frame.
+  Cause: images of the old scene stayed until an allocation failed, every image unpacked in a batch had its own temporary
+  buffer (2.8 GiB in the loading frame), and the mirror under filled images was unbound late.
+  Rule: the limit is what a PS5 gives a game (12.5 GiB), or the card less 1 GiB below 12 GB. Relief starts at two thirds
+  with what is unused for 30 s and is spread over many frames, because dropping 400 MiB at once costs a frame of 180 ms.
+  Below 92 % of the card's budget only images and parked images not used for half a second go: taking those in use makes
+  the game fill them again every frame (007: 40 GB unpacked in 15 s instead of 14 to 28, about 1 ms a frame).
+  An image given up goes through `evictedHold`, so the batches that may read it finish first; only the out-of-memory path
+  frees at once. An image only the GPU holds is never taken. A temporary buffer is used again within a batch only after the
+  copies out of it and a barrier from copy and compute to compute. The mirror sweep keeps its floor of 8 frames.
+  Where: `ImagePool::relieve`, `SurfaceTable::RelieveIdle`, `ScratchReuse`, `releaseQuietMirror`.
+  Test: `agc_unified_images`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
@@ -820,7 +834,7 @@ Zen 5 only.
 1. The user runs `run-benchmark.bat` in each game folder at that game's heaviest section. The report lists every thread's
    time per frame for the heaviest ten seconds.
 2. The largest cost shared by the games is worked on first, not one game's.
-3. After that: images unused for long are released when video memory is low; then the rest of 6.1.
+3. Done: images unused for long are released when video memory is low (I45). Then the rest of 6.1.
 
 Measured 27 Dec, the thread that limits each game: recorder in GTA 5 (18.7 ms a frame at the heavy spot after gather
 plans, 52 to 73 ms before), recorder in Age of Mythology (22 to 26 ms after moving table entries, about 40 ms before),

@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
@@ -93,6 +94,7 @@ std::chrono::milliseconds mirrorQuietTime() {
 }
 
 constexpr std::uint64_t MirrorSweepFloorFrames = 8;
+constexpr std::chrono::milliseconds MirrorQuietTimeUnderPressure{500};
 
 void releaseQuietMirror(const SurfaceTable& table, std::uint64_t frame) {
     using Clock = std::chrono::steady_clock;
@@ -105,7 +107,8 @@ void releaseQuietMirror(const SurfaceTable& table, std::uint64_t frame) {
     const auto span = frame - swept;
     if (span < quietFrames && quietTime.count() == 0) return;
     const auto now = Clock::now();
-    if (span < quietFrames && now - sweptAt < quietTime) return;
+    const auto sweepTime = CurrentVideoPressure() == VideoPressure::High ? std::min(quietTime, MirrorQuietTimeUnderPressure) : quietTime;
+    if (span < quietFrames && now - sweptAt < sweepTime) return;
     swept = frame;
     sweptAt = now;
     const auto spans = table.SpansForMirror(frame - std::min(span, quietFrames));
@@ -286,6 +289,8 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
         if (serial != batch) {
             detiler->BeginBatch();
             batch = serial;
+            batchScratch.Clear();
+            batchScratchBuffers.clear();
         }
         commands = recorder.Commands();
         timing = recorder.BeginGpuTiming(DetileTimingKey);
@@ -380,69 +385,8 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
         };
         std::vector<PendingCopy> copies;
         copies.reserve(served.size() - directCount);
-        for (const auto& one : served) {
-            if (one.direct) continue;
-            try {
-                const auto& resource = one.vulkan->Resource();
-                const auto& geometry = one.vulkan->Geometry();
-                const auto elementBytes = Graphics::BytesPerElement(resource.format);
-                const auto layers = copyLayers(geometry);
-                Graphics::DetileWindow window;
-                window.pipeBankXor = resource.pipeBankXor;
-                const auto blockWidth = std::max(Graphics::BlockWidth(resource.format), 1u);
-                std::uint64_t total = 0;
-                for (const auto& mip : geometry.mips) total = std::max(total, mip.linearOffset + mip.linearSize);
-                const auto layerBytes = std::max<std::uint64_t>(geometry.sliceLinearBytes, total);
-                std::vector<VkBufferImageCopy> regions;
-                const auto changed = changedLayers(**one.surface, *one.vulkan, layers);
-                std::vector<std::uint32_t> scratchSlots(layers, 0u);
-                std::uint32_t usedLayers = 0;
-                for (std::uint32_t layer = 0; layer < layers; ++layer) {
-                    if (changed.empty() || changed[layer] != 0u) scratchSlots[layer] = usedLayers++;
-                }
-                if (!changed.empty()) {
-                    counts.partialRefreshes++;
-                    counts.partialLayers += usedLayers;
-                }
-                for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
-                    const auto& mip = geometry.mips[level];
-                    if (mip.pitchBytes == 0u || mip.pitchBytes % elementBytes != 0u) throw std::runtime_error("linear mip pitch");
-                    const auto rowTexels = mip.pitchBytes / elementBytes * blockWidth;
-                    for (std::uint32_t layer = 0; layer < layers; ++layer) {
-                        if (!geometry.HasLayer(level, layer) || (!changed.empty() && changed[layer] == 0u)) continue;
-                        VkBufferImageCopy region{};
-                        region.bufferOffset = static_cast<std::uint64_t>(scratchSlots[layer]) * layerBytes + mip.linearOffset;
-                        region.bufferRowLength = rowTexels;
-                        region.bufferImageHeight = 0u;
-                        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, geometry.CopyLayer(layer), 1u};
-                        region.imageOffset = {0, 0, geometry.CopyDepth(layer)};
-                        region.imageExtent = {std::max(resource.width >> level, 1u), one.vulkan->Line() ? 1u : std::max(resource.height >> level, 1u), 1u};
-                        regions.push_back(region);
-                    }
-                }
-                if (regions.empty()) {
-                    table.MarkReady(**one.surface, stamp, imageStamp);
-                    continue;
-                }
-                auto scratch = acquireScratch(static_cast<std::size_t>(layerBytes * std::max(usedLayers, 1u)));
-                std::vector<Graphics::SliceDispatch> dispatches;
-                dispatches.reserve(regions.size());
-                std::size_t index = 0;
-                for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
-                    const auto& mip = geometry.mips[level];
-                    for (std::uint32_t layer = 0; layer < layers; ++layer) {
-                        if (!geometry.HasLayer(level, layer) || (!changed.empty() && changed[layer] == 0u)) continue;
-                        dispatches.push_back({one.base + geometry.GuestOffset(layer, mip), regions[index++].bufferOffset, &mip, layer});
-                    }
-                }
-                counts.dispatches += detiler->DispatchSlices(commands, resource.tileMode, elementBytes, one.buffer, scratch->Handle(), dispatches, false, geometry.thick, window);
-                copies.push_back({&one, std::move(scratch), std::move(regions)});
-            } catch (const std::exception& error) {
-                counts.refused++;
-                refused(std::string("detile: ") + error.what());
-            }
-        }
-        if (!copies.empty()) {
+        const auto flushCopies = [&] {
+            if (copies.empty()) return;
             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             std::vector<VkImageMemoryBarrier> preBarriers;
             std::vector<VkImageMemoryBarrier> postBarriers;
@@ -489,10 +433,131 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                 recorder.Keep(*copy.one->surface);
                 recorder.Keep(copy.scratch);
             }
+            copies.clear();
+        };
+        for (const auto& one : served) {
+            if (one.direct) continue;
+            try {
+                const auto& resource = one.vulkan->Resource();
+                const auto& geometry = one.vulkan->Geometry();
+                const auto elementBytes = Graphics::BytesPerElement(resource.format);
+                const auto layers = copyLayers(geometry);
+                Graphics::DetileWindow window;
+                window.pipeBankXor = resource.pipeBankXor;
+                const auto blockWidth = std::max(Graphics::BlockWidth(resource.format), 1u);
+                std::uint64_t total = 0;
+                for (const auto& mip : geometry.mips) total = std::max(total, mip.linearOffset + mip.linearSize);
+                const auto layerBytes = std::max<std::uint64_t>(geometry.sliceLinearBytes, total);
+                std::vector<VkBufferImageCopy> regions;
+                const auto changed = changedLayers(**one.surface, *one.vulkan, layers);
+                std::vector<std::uint32_t> scratchSlots(layers, 0u);
+                std::uint32_t usedLayers = 0;
+                for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                    if (changed.empty() || changed[layer] != 0u) scratchSlots[layer] = usedLayers++;
+                }
+                if (!changed.empty()) {
+                    counts.partialRefreshes++;
+                    counts.partialLayers += usedLayers;
+                }
+                for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
+                    const auto& mip = geometry.mips[level];
+                    if (mip.pitchBytes == 0u || mip.pitchBytes % elementBytes != 0u) throw std::runtime_error("linear mip pitch");
+                    const auto rowTexels = mip.pitchBytes / elementBytes * blockWidth;
+                    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                        if (!geometry.HasLayer(level, layer) || (!changed.empty() && changed[layer] == 0u)) continue;
+                        VkBufferImageCopy region{};
+                        region.bufferOffset = static_cast<std::uint64_t>(scratchSlots[layer]) * layerBytes + mip.linearOffset;
+                        region.bufferRowLength = rowTexels;
+                        region.bufferImageHeight = 0u;
+                        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, geometry.CopyLayer(layer), 1u};
+                        region.imageOffset = {0, 0, geometry.CopyDepth(layer)};
+                        region.imageExtent = {std::max(resource.width >> level, 1u), one.vulkan->Line() ? 1u : std::max(resource.height >> level, 1u), 1u};
+                        regions.push_back(region);
+                    }
+                }
+                if (regions.empty()) {
+                    table.MarkReady(**one.surface, stamp, imageStamp);
+                    continue;
+                }
+                const auto scratchBytes = static_cast<std::size_t>(layerBytes * std::max(usedLayers, 1u));
+                if (batchScratch.Full(scratchBytes)) {
+                    flushCopies();
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                    batchScratch.Release();
+                }
+                auto scratch = acquireBatchScratch(scratchBytes);
+                std::vector<Graphics::SliceDispatch> dispatches;
+                dispatches.reserve(regions.size());
+                std::size_t index = 0;
+                for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
+                    const auto& mip = geometry.mips[level];
+                    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                        if (!geometry.HasLayer(level, layer) || (!changed.empty() && changed[layer] == 0u)) continue;
+                        dispatches.push_back({one.base + geometry.GuestOffset(layer, mip), regions[index++].bufferOffset, &mip, layer});
+                    }
+                }
+                counts.dispatches += detiler->DispatchSlices(commands, resource.tileMode, elementBytes, one.buffer, scratch->Handle(), dispatches, false, geometry.thick, window);
+                copies.push_back({&one, std::move(scratch), std::move(regions)});
+            } catch (const std::exception& error) {
+                counts.refused++;
+                refused(std::string("detile: ") + error.what());
+            }
         }
+        flushCopies();
         counts.throughBufNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - bufStart).count());
     }
     recorder.EndGpuTiming(timing);
+}
+
+std::uint64_t DetileScratchLimit() {
+    static const std::uint64_t limit = [] {
+        const char* value = std::getenv("APS5_RECODE_DETILE_SCRATCH_MB");
+        return (value == nullptr || *value == '\0' ? std::uint64_t{64} : std::uint64_t{std::strtoull(value, nullptr, 10)}) << 20u;
+    }();
+    return limit;
+}
+
+bool ScratchReuse::Full(std::uint64_t bytes) const {
+    return limit != 0u && busyBytes != 0u && busyBytes + bytes > limit;
+}
+
+std::optional<std::size_t> ScratchReuse::Take(std::uint64_t bytes) {
+    std::optional<std::size_t> best;
+    for (std::size_t index = 0; index < slots.size(); ++index) {
+        if (slots[index].busy || slots[index].bytes < bytes || (best && slots[*best].bytes <= slots[index].bytes)) continue;
+        best = index;
+    }
+    if (!best) return std::nullopt;
+    slots[*best].busy = true;
+    busyBytes += slots[*best].bytes;
+    return best;
+}
+
+void ScratchReuse::Add(std::uint64_t bytes) {
+    slots.push_back({bytes, true});
+    busyBytes += bytes;
+}
+
+void ScratchReuse::Release() {
+    for (auto& slot : slots) slot.busy = false;
+    busyBytes = 0;
+}
+
+void ScratchReuse::Clear() {
+    slots.clear();
+    busyBytes = 0;
+}
+
+std::shared_ptr<Graphics::DeviceBuffer> SurfaceDetiler::acquireBatchScratch(std::size_t bytes) {
+    if (DetileScratchLimit() == 0u) return acquireScratch(bytes);
+    if (const auto slot = batchScratch.Take(bytes)) {
+        counts.scratchHits++;
+        return batchScratchBuffers[*slot];
+    }
+    auto created = acquireScratch(bytes);
+    batchScratchBuffers.push_back(created);
+    batchScratch.Add(created->Size());
+    return created;
 }
 
 constexpr std::uint64_t ScratchIdleUses = 2048;

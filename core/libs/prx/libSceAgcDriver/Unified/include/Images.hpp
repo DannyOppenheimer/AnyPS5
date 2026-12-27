@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -29,6 +30,10 @@ struct GuestTextureResource;
 namespace AgcDriver::Unified::Images {
 
 inline constexpr std::uint64_t IndexedSurfaceBytes = std::uint64_t{4} << 20u;
+inline constexpr std::uint64_t ParkedUnderPressureBytes = std::uint64_t{256} << 20u;
+inline constexpr std::chrono::seconds IdleImageTime{30};
+inline constexpr std::chrono::milliseconds RecentImageTime{500};
+inline constexpr std::chrono::milliseconds UseMarkInterval{100};
 
 struct SurfaceKey {
     std::uint64_t address = 0;
@@ -332,6 +337,8 @@ public:
     [[nodiscard]] std::string OwnersLine() const;
     [[nodiscard]] TableCounts TakeCounts();
     [[nodiscard]] std::uint64_t Reclaim(std::uint64_t bytes);
+    std::uint64_t Relieve(std::uint64_t bytes, bool takesRecent, std::chrono::steady_clock::time_point now);
+    std::uint64_t RelieveIdle(std::uint64_t bytes, std::chrono::steady_clock::time_point now);
     [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] std::uint64_t HeldBytes() const;
     [[nodiscard]] std::uint64_t ParkedMemory() const;
@@ -387,6 +394,7 @@ private:
     struct ParkedEntry {
         SurfaceKey key;
         std::shared_ptr<DeviceSurface> device;
+        std::uint64_t parkedAt = 0;
     };
 
     using ParkedList = std::list<ParkedEntry>;
@@ -397,7 +405,12 @@ private:
     void parkLocked(const SurfaceKey& key, std::shared_ptr<DeviceSurface> device);
     void evict();
     void evictEntryLocked(const SurfaceKey& key, const std::shared_ptr<Surface>& surface);
-    std::uint64_t reclaimLocked(std::uint64_t bytes);
+    std::uint64_t reclaimLocked(std::uint64_t bytes, bool untilCompleted = false, std::uint64_t usedBefore = std::numeric_limits<std::uint64_t>::max());
+    void markUse(std::chrono::steady_clock::time_point now);
+    [[nodiscard]] std::uint64_t useMarkBefore(std::chrono::steady_clock::time_point time) const;
+    std::uint64_t reclaimSurfacesLocked(std::uint64_t bytes, bool untilCompleted, std::uint64_t usedBefore);
+    std::uint64_t relieveIdleLocked(std::uint64_t bytes, std::chrono::steady_clock::time_point now);
+    void relievePendingLocked();
     void dropStale(Surface& surface);
     void indexSurface(const std::shared_ptr<Surface>& surface);
     void unindexSurface(const Surface& surface);
@@ -431,6 +444,7 @@ private:
     std::atomic<bool> hasWork{false};
     std::vector<std::shared_ptr<Surface>> evictedHold;
     std::atomic<bool> hasEvicted{false};
+    std::deque<std::pair<std::chrono::steady_clock::time_point, std::uint64_t>> useMarks;
     std::vector<std::shared_ptr<Surface>> newer;
     mutable std::vector<std::weak_ptr<Surface>> retiredSurfaces;
     ParkedList parked;

@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace AgcDriver::Unified::Images {
@@ -14,6 +15,15 @@ namespace AgcDriver::Unified::Images {
 inline constexpr VkDeviceSize PoolBlockBytes = VkDeviceSize{64} << 20u;
 inline constexpr VkDeviceSize PooledLimitBytes = VkDeviceSize{32} << 20u;
 inline constexpr VkDeviceSize DefaultDedicatedSpareBytes = VkDeviceSize{256} << 20u;
+inline constexpr VkDeviceSize DefaultVideoLimitBytes = VkDeviceSize{12800} << 20u;
+inline constexpr VkDeviceSize FullLimitCardBytes = VkDeviceSize{11776} << 20u;
+inline constexpr VkDeviceSize SmallCardReserveBytes = VkDeviceSize{1} << 30u;
+inline constexpr VkDeviceSize ReliefStepBytes = VkDeviceSize{256} << 20u;
+inline constexpr VkDeviceSize ReliefInPlayBytes = VkDeviceSize{64} << 20u;
+inline constexpr VkDeviceSize IdleReliefInPlayBytes = VkDeviceSize{16} << 20u;
+inline constexpr VkDeviceSize ReliefGrowthBytes = VkDeviceSize{128} << 20u;
+
+enum class VideoPressure : std::uint32_t { None, Raised, High };
 
 struct PooledMemory {
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -54,6 +64,7 @@ public:
     [[nodiscard]] PoolCounts Counts() const;
     [[nodiscard]] VkDevice Device() const { return device; }
     [[nodiscard]] std::uint64_t ReleaseSpares();
+    void RelieveInPlay();
 
 private:
     struct Block {
@@ -84,8 +95,10 @@ private:
     std::shared_ptr<Graphics::BufferPool> buffers;
     std::shared_ptr<const Graphics::Context> budgetContext;
     std::chrono::steady_clock::time_point lastRelief{};
+    VkDeviceSize grownSinceRelief = 0;
+    std::optional<std::uint32_t> imageMemoryType;
     bool reclaimIdle(VkDeviceSize bytes);
-    void relieve(std::uint32_t memoryType);
+    void relieve(std::uint32_t memoryType, bool inPlay = false);
     void account(VkDeviceMemory memory, const VkMemoryAllocateInfo& allocation, const char* category);
     void reportMemory();
     mutable std::mutex mutex;
@@ -97,7 +110,20 @@ private:
 [[nodiscard]] std::shared_ptr<ImagePool> PoolFor(const Graphics::Context& context);
 [[nodiscard]] PoolCounts TotalPoolCounts();
 [[nodiscard]] bool PoolsImages();
-[[nodiscard]] std::uint64_t TakePressureReliefBytes();
+[[nodiscard]] VkDeviceSize ReliefNeeded(VkDeviceSize budget, VkDeviceSize usage, VkDeviceSize limit);
+[[nodiscard]] VkDeviceSize VideoLimitBytes();
+[[nodiscard]] VkDeviceSize VideoLimitFor(VkDeviceSize card, VkDeviceSize limit);
+[[nodiscard]] VideoPressure PressureOf(VkDeviceSize budget, VkDeviceSize usage, VkDeviceSize limit);
+[[nodiscard]] VideoPressure CurrentVideoPressure();
+[[nodiscard]] std::uint64_t TakeIdleReliefBytes();
+struct PressureRelief {
+    std::uint64_t bytes = 0;
+    bool takesRecent = false;
+};
+
+[[nodiscard]] bool CardNearlyFull(VkDeviceSize budget, VkDeviceSize usage);
+[[nodiscard]] PressureRelief TakePressureRelief();
+void RelievePoolsInPlay();
 [[nodiscard]] std::uint64_t ReleaseAllSpares();
 
 }

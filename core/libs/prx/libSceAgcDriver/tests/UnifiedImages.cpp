@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ImageDetile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
 #include <array>
@@ -491,6 +492,99 @@ void testReclaimEvictsIdleReadySurfaces() {
     static_cast<void>(pinDevice);
 }
 
+void testReliefKeepsImagesUntilTheGpuIsDone() {
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable table(device, shared, gpuWrites);
+    std::string reason;
+    const auto oldest = table.Create(Key(0xd10000000ull), words, reason);
+    const auto gpuWritten = table.Create(Key(0xd10010000ull), words, reason);
+    const auto newest = table.Create(Key(0xd10020000ull), words, reason);
+    for (const auto& surface : {oldest, gpuWritten, newest}) table.MarkReady(*surface, shared.Serial(), gpuWrites.Serial());
+    table.MarkGpuWritten(*gpuWritten);
+    const auto start = std::chrono::steady_clock::now();
+    Expect(table.Relieve(0x10000u, false, start) == 0u && !oldest->retired, "an image in use a moment ago stays while the card has room");
+    static_cast<void>(table.Create(Key(0xd10020000ull), words, reason));
+    Expect(table.Relieve(0x100000u, false, start + RecentImageTime) == 0x10000u && oldest->retired && !newest->retired, "relief takes only what was not used lately");
+    Expect(table.HasEvicted(), "an image given up for memory waits for the batches that may read it");
+    const auto held = table.TakeEvicted();
+    Expect(held.size() == 1u && held.front() == oldest, "the recorder gets the image given up");
+    static_cast<void>(table.Relieve(0x100000u, true, start + RecentImageTime));
+    Expect(!gpuWritten->retired, "relief never takes an image only the GPU holds");
+}
+
+void testIdleReliefTakesOnlyImagesUnusedForLong() {
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable table(device, shared, gpuWrites);
+    std::string reason;
+    const auto start = std::chrono::steady_clock::now();
+    const auto idle = table.Create(Key(0xd20000000ull), words, reason);
+    const auto idleWritten = table.Create(Key(0xd20010000ull), words, reason);
+    const auto busy = table.Create(Key(0xd20020000ull), words, reason);
+    for (const auto& surface : {idle, idleWritten, busy}) table.MarkReady(*surface, shared.Serial(), gpuWrites.Serial());
+    table.MarkGpuWritten(*idleWritten);
+    Expect(table.RelieveIdle(0x1000000u, start) == 0u, "nothing is known to be idle at the first look");
+    static_cast<void>(table.Create(Key(0xd20020000ull), words, reason));
+    Expect(table.RelieveIdle(0x1000000u, start + IdleImageTime / 2) == 0u && !idle->retired, "an image unused for a short time stays");
+    static_cast<void>(table.RelieveIdle(0x1000000u, start + IdleImageTime));
+    Expect(!busy->retired, "an image used since the mark stays");
+    static_cast<void>(table.Create(Key(0xd20020000ull), words, reason));
+    static_cast<void>(table.RelieveIdle(0x1000000u, start + IdleImageTime + IdleImageTime / 2));
+    Expect(idle->retired && !busy->retired && !idleWritten->retired, "only the idle image that memory can restore is taken");
+    Expect(table.HasEvicted(), "an idle image waits for the batches that may read it");
+}
+
+void testScratchIsReusedOnlyAfterRelease() {
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    ScratchReuse scratch(16u * MiB);
+    Expect(!scratch.Full(32u * MiB) && !scratch.Take(8u * MiB), "one image larger than the limit is still unpacked");
+    scratch.Add(8u * MiB);
+    scratch.Add(4u * MiB);
+    Expect(!scratch.Full(4u * MiB) && scratch.Full(8u * MiB), "the limit counts the buffers in use");
+    Expect(!scratch.Take(1u * MiB), "a buffer in use is not handed out again");
+    scratch.Release();
+    const auto small = scratch.Take(3u * MiB);
+    const auto large = scratch.Take(3u * MiB);
+    Expect(small == std::optional<std::size_t>{1u} && large == std::optional<std::size_t>{0u} && !scratch.Take(1u), "after the barrier each buffer is used once, the smallest that fits first");
+    scratch.Clear();
+    Expect(!scratch.Take(1u) && !scratch.Full(16u * MiB), "a new batch starts without buffers");
+    ScratchReuse unlimited(0u);
+    unlimited.Add(64u * MiB);
+    Expect(!unlimited.Full(64u * MiB), "no limit when switched off");
+}
+
+void testSmallCardsKeepOneGigabyteFree() {
+    constexpr VkDeviceSize GiB = VkDeviceSize{1} << 30u;
+    constexpr VkDeviceSize MiB = VkDeviceSize{1} << 20u;
+    Expect(VideoLimitFor(16u * GiB, DefaultVideoLimitBytes) == DefaultVideoLimitBytes, "a 16 GB card keeps the PS5's limit");
+    Expect(VideoLimitFor(11990u * MiB, DefaultVideoLimitBytes) == DefaultVideoLimitBytes, "a 12 GB card reports a little less and keeps the rule too");
+    Expect(VideoLimitFor(10u * GiB, DefaultVideoLimitBytes) == 9u * GiB && VideoLimitFor(8u * GiB, DefaultVideoLimitBytes) == 7u * GiB, "a smaller card is used up to 1 GB below its size");
+    Expect(VideoLimitFor(GiB, DefaultVideoLimitBytes) == GiB / 2u, "a very small heap keeps half");
+    Expect(VideoLimitFor(8u * GiB, 4u * GiB) == 4u * GiB && VideoLimitFor(8u * GiB, 0u) == 0u, "a lower limit or none stays as set");
+}
+
+void testPressure() {
+    constexpr VkDeviceSize GiB = VkDeviceSize{1} << 30u;
+    Expect(PressureOf(15u * GiB, 14u * GiB, 0u) == VideoPressure::None, "no pressure without a limit");
+    Expect(PressureOf(15u * GiB, 7u * GiB, 12u * GiB) == VideoPressure::None, "no pressure far below the limit");
+    Expect(PressureOf(15u * GiB, 8u * GiB, 12u * GiB) == VideoPressure::Raised, "idle images go from two thirds of the limit");
+    Expect(PressureOf(15u * GiB, 12u * GiB, 12u * GiB) == VideoPressure::High, "at the limit the pressure is high");
+}
+
+void testReliefNeeded() {
+    constexpr VkDeviceSize GiB = VkDeviceSize{1} << 30u;
+    Expect(CardNearlyFull(15u * GiB, 14u * GiB) && !CardNearlyFull(15u * GiB, 13u * GiB) && !CardNearlyFull(0u, GiB), "images in use go only from 92 % of the card's budget");
+    Expect(ReliefNeeded(0u, 20u * GiB, 12u * GiB) == 0u, "no relief without a reported budget");
+    Expect(ReliefNeeded(15u * GiB, 11u * GiB, 12u * GiB) == 0u, "no relief below the limit");
+    Expect(ReliefNeeded(15u * GiB, 12u * GiB - 12u * GiB / 16u, 12u * GiB) == 12u * GiB / 32u, "relief starts just below the limit, so that the limit holds");
+    Expect(ReliefNeeded(15u * GiB, 13u * GiB, 0u) == 0u, "without a limit only a nearly full card is relieved");
+    Expect(ReliefNeeded(15u * GiB, 14u * GiB, 0u) == 14u * GiB - 15u * GiB / 100u * 85u, "a nearly full card is relieved to 85 %");
+    Expect(ReliefNeeded(8u * GiB, 7u * GiB, 12u * GiB) == 0u && ReliefNeeded(8u * GiB, 15u * GiB / 2u, 12u * GiB) == 15u * GiB / 2u - 8u * GiB / 100u * 85u, "a smaller card follows its own budget");
+}
+
 void testBucketOverlapBoundariesAndLargeQueries() {
     FakeDevice device;
     Events::ChangeLog shared;
@@ -876,6 +970,12 @@ int main() {
     testCpuWrittenRecordIsDetiledAgain();
     testWaitersHearOfNewAndSeededRecords();
     testReclaimEvictsIdleReadySurfaces();
+    testReliefKeepsImagesUntilTheGpuIsDone();
+    testReliefNeeded();
+    testIdleReliefTakesOnlyImagesUnusedForLong();
+    testPressure();
+    testSmallCardsKeepOneGigabyteFree();
+    testScratchIsReusedOnlyAfterRelease();
     testGpuWrittenSurfacesAreLeftToTheExistingCache();
     testImageSetNotesAreNotGpuWrites();
     testBlockTexelViews();

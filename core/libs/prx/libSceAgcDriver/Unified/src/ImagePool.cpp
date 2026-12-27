@@ -21,12 +21,57 @@ namespace AgcDriver::Unified::Images {
 namespace {
 
 std::atomic<std::uint64_t> pendingSurfaceRelief{0};
+std::atomic<std::uint64_t> pendingIdleRelief{0};
+std::atomic<bool> pendingReliefTakesRecent{false};
+std::atomic<VideoPressure> videoPressure{VideoPressure::None};
 
 }
 
-std::uint64_t TakePressureReliefBytes() {
-    if (pendingSurfaceRelief.load(std::memory_order_relaxed) == 0u) return 0u;
-    return pendingSurfaceRelief.exchange(0u, std::memory_order_acq_rel);
+VkDeviceSize ReliefNeeded(VkDeviceSize budget, VkDeviceSize usage, VkDeviceSize limit) {
+    if (budget == 0u) return 0u;
+    const auto full = budget / 100u * 92u;
+    const auto start = limit != 0u ? std::min(full, limit - limit / 16u) : full;
+    if (usage < start) return 0u;
+    const auto target = std::min(budget / 100u * 85u, limit != 0u ? limit - limit / 32u * 3u : budget);
+    return usage > target ? usage - target : 0u;
+}
+
+VkDeviceSize VideoLimitBytes() {
+    static const VkDeviceSize limit = [] {
+        const char* value = std::getenv("APS5_RECODE_VIDEO_MB");
+        return value == nullptr || *value == '\0' ? DefaultVideoLimitBytes : static_cast<VkDeviceSize>(std::strtoull(value, nullptr, 10)) << 20u;
+    }();
+    return limit;
+}
+
+VkDeviceSize VideoLimitFor(VkDeviceSize card, VkDeviceSize limit) {
+    if (limit == 0u || card == 0u || card >= FullLimitCardBytes) return limit;
+    return std::min(limit, std::max(card / 2u, card - std::min(card, SmallCardReserveBytes)));
+}
+
+VideoPressure PressureOf(VkDeviceSize budget, VkDeviceSize usage, VkDeviceSize limit) {
+    if (budget == 0u || limit == 0u) return VideoPressure::None;
+    if (ReliefNeeded(budget, usage, limit) != 0u) return VideoPressure::High;
+    return usage >= std::min(budget, limit) / 3u * 2u ? VideoPressure::Raised : VideoPressure::None;
+}
+
+VideoPressure CurrentVideoPressure() {
+    return videoPressure.load(std::memory_order_relaxed);
+}
+
+std::uint64_t TakeIdleReliefBytes() {
+    if (pendingIdleRelief.load(std::memory_order_relaxed) == 0u) return 0u;
+    return pendingIdleRelief.exchange(0u, std::memory_order_acq_rel);
+}
+
+bool CardNearlyFull(VkDeviceSize budget, VkDeviceSize usage) {
+    return budget != 0u && usage >= budget / 100u * 92u;
+}
+
+PressureRelief TakePressureRelief() {
+    if (pendingSurfaceRelief.load(std::memory_order_relaxed) == 0u) return {};
+    const auto bytes = pendingSurfaceRelief.exchange(0u, std::memory_order_acq_rel);
+    return {bytes, pendingReliefTakesRecent.load(std::memory_order_acquire)};
 }
 
 ImagePool::ImagePool(const Graphics::Context& context) : device(context.device), allocateMemory(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")), freeMemory(context.Function<PFN_vkFreeMemory>("vkFreeMemory")) {
@@ -125,13 +170,17 @@ void ImagePool::reportMemory() {
     }
 }
 
-void ImagePool::relieve(std::uint32_t memoryType) {
+void ImagePool::relieve(std::uint32_t memoryType, bool inPlay) {
     if (budgetContext == nullptr || budgetContext->memoryProperties2 == nullptr || memoryType >= budgetContext->memory.memoryTypeCount) return;
     const auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard lock(mutex);
-        if (now - lastRelief < std::chrono::seconds(2)) return;
+        if (!inPlay) imageMemoryType = memoryType;
+        const auto interval = VideoLimitBytes() != 0u ? std::chrono::milliseconds(500) : std::chrono::milliseconds(2000);
+        const bool grew = VideoLimitBytes() != 0u && grownSinceRelief >= ReliefGrowthBytes;
+        if (!grew && now - lastRelief < interval) return;
         lastRelief = now;
+        grownSinceRelief = 0;
     }
     VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
@@ -140,20 +189,44 @@ void ImagePool::relieve(std::uint32_t memoryType) {
     const auto heap = budgetContext->memory.memoryTypes[memoryType].heapIndex;
     const auto budget = reported.heapBudget[heap];
     const auto usage = reported.heapUsage[heap];
-    if (budget == 0u || usage < budget / 100u * 92u) return;
-    const auto target = budget / 100u * 85u;
-    const auto needed = usage > target ? usage - target : VkDeviceSize{0};
+    const auto limit = VideoLimitFor(budgetContext->memory.memoryHeaps[heap].size, VideoLimitBytes());
+    const auto pressure = PressureOf(budget, usage, limit);
+    videoPressure.store(pressure, std::memory_order_relaxed);
+    if (pressure != VideoPressure::None) pendingIdleRelief.store(inPlay ? IdleReliefInPlayBytes : ReliefStepBytes, std::memory_order_release);
+    auto needed = ReliefNeeded(budget, usage, limit);
+    if (needed == 0u) {
+        if (inPlay && buffers != nullptr && pressure != VideoPressure::None) {
+            const auto idle = buffers->ReclaimIdleDevice(ReliefStepBytes / 2u, now);
+            std::lock_guard lock(mutex);
+            counts.bufferBytesReclaimed += idle;
+        }
+        return;
+    }
+    const bool nearlyFull = CardNearlyFull(budget, usage);
+    if (inPlay) needed = std::min(needed, ReliefInPlayBytes);
     std::uint64_t releasedBytes = 0;
     {
         std::lock_guard lock(mutex);
-        releasedBytes = releaseSpares();
+        if (nearlyFull || (!inPlay && usage >= limit)) releasedBytes = releaseSpares();
     }
     const auto reclaimed = buffers != nullptr ? buffers->ReclaimIdleDevice(needed, now) : VkDeviceSize{0};
     const auto freed = releasedBytes + reclaimed;
-    if (needed > freed) pendingSurfaceRelief.store(needed - freed, std::memory_order_release);
+    if (needed > freed) {
+        pendingReliefTakesRecent.store(nearlyFull, std::memory_order_release);
+        pendingSurfaceRelief.store(needed - freed, std::memory_order_release);
+    }
     std::lock_guard lock(mutex);
     counts.pressureReliefs++;
     counts.bufferBytesReclaimed += reclaimed;
+}
+
+void ImagePool::RelieveInPlay() {
+    std::optional<std::uint32_t> memoryType;
+    {
+        std::lock_guard lock(mutex);
+        memoryType = imageMemoryType;
+    }
+    if (memoryType) relieve(*memoryType, true);
 }
 
 VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint32_t memoryType, PooledMemory& out, VkDeviceSize pooledLimit) {
@@ -197,6 +270,7 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
         counts.dedicated++;
         counts.dedicatedBytes += requirements.size;
         counts.dedicatedAllocated++;
+        grownSinceRelief += requirements.size;
         return VK_SUCCESS;
     }
     std::lock_guard lock(mutex);
@@ -243,6 +317,7 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
     counts.blocks++;
     counts.blockBytes += blockBytes;
     counts.blocksAllocated++;
+    grownSinceRelief += blockBytes;
     counts.pooled++;
     counts.pooledBytes += requirements.size;
     return VK_SUCCESS;
@@ -459,6 +534,20 @@ std::shared_ptr<ImagePool> PoolFor(const Graphics::Context& context) {
 bool PoolsImages() {
     static const bool pooled = std::getenv("APS5_RECODE_NO_IMAGE_POOL") == nullptr;
     return pooled;
+}
+
+void RelievePoolsInPlay() {
+    if (VideoLimitBytes() == 0u) return;
+    auto& registry = poolRegistry();
+    std::vector<std::shared_ptr<ImagePool>> live;
+    {
+        std::unique_lock lock(registry.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        for (const auto& [device, held] : registry.pools) {
+            if (auto pool = held.lock()) live.push_back(std::move(pool));
+        }
+    }
+    for (const auto& pool : live) pool->RelieveInPlay();
 }
 
 std::uint64_t ReleaseAllSpares() {

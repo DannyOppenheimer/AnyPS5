@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <map>
 #include <shared_mutex>
@@ -415,7 +416,7 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
     counts.created++;
     counts.pending++;
     if (budget != 0u && heldBytes > budget && heldBytes >= evictRetryBytes) evict();
-    if (const auto relief = TakePressureReliefBytes(); relief != 0u) reclaimLocked(relief);
+    relievePendingLocked();
     return Found{surface, false};
 }
 
@@ -466,6 +467,14 @@ std::uint64_t SurfaceTable::Reclaim(std::uint64_t bytes) {
     return reclaimLocked(bytes);
 }
 
+std::uint64_t SurfaceTable::Relieve(std::uint64_t bytes, bool takesRecent, std::chrono::steady_clock::time_point now) {
+    if (bytes == 0u) return 0u;
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return 0u;
+    markUse(now);
+    return reclaimLocked(bytes, true, takesRecent ? std::numeric_limits<std::uint64_t>::max() : useMarkBefore(now - RecentImageTime));
+}
+
 void SurfaceTable::evictEntryLocked(const SurfaceKey& key, const std::shared_ptr<Surface>& surface) {
     watchLife("evicted", *surface);
     surface->retired = true;
@@ -512,10 +521,10 @@ std::vector<std::shared_ptr<Surface>> SurfaceTable::TakeEvicted() {
     return taken;
 }
 
-std::uint64_t SurfaceTable::reclaimLocked(std::uint64_t bytes) {
+std::uint64_t SurfaceTable::reclaimLocked(std::uint64_t bytes, bool untilCompleted, std::uint64_t usedBefore) {
     std::uint64_t reclaimed = 0;
     for (auto it = parked.begin(); it != parked.end() && reclaimed < bytes;) {
-        if (it->device.use_count() == 1) {
+        if (it->device.use_count() == 1 && it->parkedAt < usedBefore) {
             reclaimed += it->key.bytes;
             counts.releasedForMemory++;
             it = eraseParkedLocked(it);
@@ -523,26 +532,76 @@ std::uint64_t SurfaceTable::reclaimLocked(std::uint64_t bytes) {
             ++it;
         }
     }
-    if (reclaimed < bytes && surfaces.size() > 1u) {
-        std::vector<std::pair<std::uint64_t, SurfaceKey>> order;
-        order.reserve(surfaces.size());
-        for (const auto& [key, surface] : surfaces) {
-            if (!surface->gpuNewer && !surface->refreshing && surface->state == State::Ready && surface->device != nullptr && surface->device.use_count() == 1) {
-                order.emplace_back(surface->used, key);
-            }
-        }
-        std::ranges::sort(order, {}, &std::pair<std::uint64_t, SurfaceKey>::first);
-        for (const auto& [used, key] : order) {
-            if (reclaimed >= bytes || surfaces.size() <= 1u) break;
-            const auto found = surfaces.find(key);
-            if (found == surfaces.end()) continue;
-            evictEntryLocked(key, found->second);
-            surfaces.erase(found);
-            reclaimed += key.bytes;
-        }
-    }
+    if (reclaimed < bytes) reclaimed += reclaimSurfacesLocked(bytes - reclaimed, untilCompleted, usedBefore);
     if (budget != 0u && heldBytes <= budget - budget / 8u) evictRetryBytes = 0u;
     return reclaimed;
+}
+
+std::uint64_t SurfaceTable::reclaimSurfacesLocked(std::uint64_t bytes, bool untilCompleted, std::uint64_t usedBefore) {
+    if (surfaces.size() <= 1u) return 0u;
+    std::uint64_t reclaimed = 0;
+    std::vector<std::pair<std::uint64_t, SurfaceKey>> order;
+    for (const auto& [key, surface] : surfaces) {
+        if (surface->used < usedBefore && !surface->gpuNewer && !surface->refreshing && surface->state == State::Ready && surface->device != nullptr && surface->device.use_count() == 1) {
+            order.emplace_back(surface->used, key);
+        }
+    }
+    std::ranges::sort(order, {}, &std::pair<std::uint64_t, SurfaceKey>::first);
+    for (const auto& [used, key] : order) {
+        if (reclaimed >= bytes || surfaces.size() <= 1u) break;
+        const auto found = surfaces.find(key);
+        if (found == surfaces.end()) continue;
+        evictEntryLocked(key, found->second);
+        if (untilCompleted) {
+            evictedHold.push_back(std::move(found->second));
+            hasEvicted.store(true, std::memory_order_release);
+        }
+        surfaces.erase(found);
+        reclaimed += key.bytes;
+    }
+    return reclaimed;
+}
+
+std::uint64_t SurfaceTable::RelieveIdle(std::uint64_t bytes, std::chrono::steady_clock::time_point now) {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return 0u;
+    return relieveIdleLocked(bytes, now);
+}
+
+std::uint64_t SurfaceTable::relieveIdleLocked(std::uint64_t bytes, std::chrono::steady_clock::time_point now) {
+    markUse(now);
+    if (bytes == 0u) return 0u;
+    const auto recent = useMarkBefore(now - RecentImageTime);
+    std::uint64_t reclaimed = 0;
+    for (auto it = parked.begin(); it != parked.end() && parkedBytes > ParkedUnderPressureBytes;) {
+        if (it->device.use_count() != 1 || it->parkedAt >= recent) {
+            ++it;
+            continue;
+        }
+        reclaimed += it->key.bytes;
+        counts.releasedForMemory++;
+        it = eraseParkedLocked(it);
+    }
+    return reclaimed + reclaimSurfacesLocked(bytes, true, useMarkBefore(now - IdleImageTime));
+}
+
+void SurfaceTable::markUse(std::chrono::steady_clock::time_point now) {
+    if (useMarks.empty() || now - useMarks.back().first >= UseMarkInterval) useMarks.emplace_back(now, clock + 1u);
+    while (useMarks.size() > 1u && now - useMarks[1].first >= IdleImageTime) useMarks.pop_front();
+}
+
+std::uint64_t SurfaceTable::useMarkBefore(std::chrono::steady_clock::time_point time) const {
+    const auto after = std::upper_bound(useMarks.begin(), useMarks.end(), time, [](std::chrono::steady_clock::time_point value, const auto& mark) { return value < mark.first; });
+    return after == useMarks.begin() ? 0u : std::prev(after)->second;
+}
+
+void SurfaceTable::relievePendingLocked() {
+    if (const auto idle = TakeIdleReliefBytes(); idle != 0u) relieveIdleLocked(idle, std::chrono::steady_clock::now());
+    if (const auto relief = TakePressureRelief(); relief.bytes != 0u) {
+        const auto now = std::chrono::steady_clock::now();
+        markUse(now);
+        reclaimLocked(relief.bytes, true, relief.takesRecent ? std::numeric_limits<std::uint64_t>::max() : useMarkBefore(now - RecentImageTime));
+    }
 }
 
 std::vector<std::shared_ptr<Surface>> SurfaceTable::TakeWork() {
@@ -614,7 +673,7 @@ SurfaceTable::ParkedList::iterator SurfaceTable::eraseParkedLocked(ParkedList::i
 }
 
 void SurfaceTable::parkLocked(const SurfaceKey& key, std::shared_ptr<DeviceSurface> parkedDevice) {
-    const auto it = parked.emplace(parked.end(), ParkedEntry{key, std::move(parkedDevice)});
+    const auto it = parked.emplace(parked.end(), ParkedEntry{key, std::move(parkedDevice), clock});
     parkedByShape[shapeOf(key)].push_back(it);
     parkedBytes += key.bytes;
     const auto recordLimit = parkedRecordLimit();
@@ -799,7 +858,7 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     counts.created++;
     noteCreatedLocked(key.address);
     if (budget != 0u && heldBytes > budget && heldBytes >= evictRetryBytes) evict();
-    if (const auto relief = TakePressureReliefBytes(); relief != 0u) reclaimLocked(relief);
+    relievePendingLocked();
     return surface;
 }
 

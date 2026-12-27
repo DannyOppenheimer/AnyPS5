@@ -130,6 +130,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_POOL_WORKERS` | `4` | Builder pool worker thread count (`1–16`). |
 | `APS5_RECODE_PENDING_LIMIT` | `96` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
 | `APS5_RECODE_PARKED_RECORDS` / `PARKED_MIB` | `256` / `384` | Caps unused parked retired device images by record count and total MiB (lowered from `512` / `1024`). |
+| `APS5_RECODE_VIDEO_MB` | `12800` | Most video memory the game process should use; idle images, buffers and parked images are released to stay below it. A card smaller than about 12 GB uses its size less 1 GiB. `0` = only when the card is 92 % full. |
+| `APS5_RECODE_DETILE_SCRATCH_MB` | `64` | Temporary memory per command batch for unpacking images; reused behind a barrier when full. `0` = one buffer per image. |
 | `APS5_RECODE_MIRROR_IDLE_FRAMES` | `180` | Idle frames before an untouched 2 MiB mirror granule is unbound (lowered from `300`). |
 | `APS5_RECODE_SPLIT_TIMERS` | `1` | Opt-in fine-grained per-substage `steady_clock` timers inside `DrawRecorder` hot loops (off by default). |
 | `APS5_RECODE_INDIRECT_GROUP_COUNTS` | `1` | Opt-in GPU readback of indirect dispatch group counts when `APS5_RECODE_DOWNGRADES` is active (off by default to avoid per-dispatch GPU drains). |

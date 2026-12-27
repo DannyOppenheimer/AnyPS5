@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Unified/include/WriteBackParts.hpp"
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -47,6 +48,28 @@ struct DetileCounts {
     std::uint64_t scratchMisses = 0;
     std::uint64_t partialRefreshes = 0;
     std::uint64_t partialLayers = 0;
+};
+
+[[nodiscard]] std::uint64_t DetileScratchLimit();
+
+class ScratchReuse {
+public:
+    explicit ScratchReuse(std::uint64_t limit) : limit(limit) {}
+    [[nodiscard]] bool Full(std::uint64_t bytes) const;
+    [[nodiscard]] std::optional<std::size_t> Take(std::uint64_t bytes);
+    void Add(std::uint64_t bytes);
+    void Release();
+    void Clear();
+
+private:
+    struct Slot {
+        std::uint64_t bytes = 0;
+        bool busy = false;
+    };
+
+    std::uint64_t limit = 0;
+    std::uint64_t busyBytes = 0;
+    std::vector<Slot> slots;
 };
 
 class SurfaceDetiler {
@@ -105,6 +128,7 @@ private:
     void noteBatchRange(std::uint64_t begin, std::uint64_t end);
     void emitWriteBackSync(VkCommandBuffer commands, VkPipelineStageFlags2 srcStage, VkPipelineStageFlags2 dstStage, VkAccessFlags2 srcAccess, VkAccessFlags2 dstAccess, const VkImageMemoryBarrier2* imgBarrier = nullptr) const;
     std::shared_ptr<Graphics::DeviceBuffer> acquireScratch(std::size_t bytes);
+    std::shared_ptr<Graphics::DeviceBuffer> acquireBatchScratch(std::size_t bytes);
 
     const Graphics::Context context;
     std::unique_ptr<Graphics::TextureDetiler> detiler;
@@ -122,6 +146,8 @@ private:
         std::uint64_t used = 0;
     };
     std::vector<Scratch> scratchPool;
+    ScratchReuse batchScratch{DetileScratchLimit()};
+    std::vector<std::shared_ptr<Graphics::DeviceBuffer>> batchScratchBuffers;
     std::uint64_t scratchClock = 0;
     std::uint64_t scratchSweep = 0;
     std::size_t scratchPoolBytes = 0;
