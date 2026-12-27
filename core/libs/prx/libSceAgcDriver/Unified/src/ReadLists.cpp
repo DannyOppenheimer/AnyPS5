@@ -683,22 +683,35 @@ Table& table() {
 
 ReadStatus readGuestWord(void* context, std::uint64_t address, std::uint64_t learnedAddress, std::uint32_t& value) {
     auto& cache = *static_cast<GuestPageCache*>(context);
-    if (TableUpdates::Read(address, sizeof(value), std::as_writable_bytes(std::span(&value, 1))) == TableUpdates::Cover::All) return ReadStatus::Ok;
+    if (cache.memo != nullptr) {
+        if (const auto* known = cache.memo->Find(address); known != nullptr) {
+            value = *known;
+            return ReadStatus::Ok;
+        }
+    }
+    const auto keep = [&] {
+        if (cache.memo != nullptr) cache.memo->Keep(address, value);
+        return ReadStatus::Ok;
+    };
+    if (TableUpdates::Read(address, sizeof(value), std::as_writable_bytes(std::span(&value, 1))) == TableUpdates::Cover::All) return keep();
     auto& core = MemoryCore::Get();
     const auto page = address & ~(PageBytes - 1u);
     if (page != cache.page) {
         const auto state = core.Pages().StateOf(address);
         if (state == PageState::GpuOwned) {
-            if (core.TryReadUnwrittenOwned(address, &value, sizeof(value))) return ReadStatus::Ok;
+            if (core.TryReadUnwrittenOwned(address, &value, sizeof(value))) return keep();
             return ReadStatus::GpuOwned;
         }
         if (state == PageState::Reserved) return ReadStatus::Unreadable;
         if (state == PageState::Untracked && page != (learnedAddress & ~(PageBytes - 1u)) && !GuestMemory::Accessible(reinterpret_cast<const void*>(page), PageBytes)) return ReadStatus::Unreadable;
         cache.page = page;
     }
-    if (auto& written = core.Written(); !written.Empty() && written.Any(address, sizeof(value))) return ReadStatus::GpuOwned;
+    if (page != cache.unwrittenPage) {
+        if (auto& written = core.Written(); written.Empty() || !written.Any(page, PageBytes)) cache.unwrittenPage = page;
+        else if (written.Any(address, sizeof(value))) return ReadStatus::GpuOwned;
+    }
     GuestMemory::CopyGuestBytes(&value, reinterpret_cast<const void*>(address), sizeof(value));
-    return ReadStatus::Ok;
+    return keep();
 }
 
 bool guardedReadLists() {

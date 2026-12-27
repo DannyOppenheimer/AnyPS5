@@ -2064,32 +2064,23 @@ private:
             } else {
                 attempt.learn = true;
                 if (found.count != 0u && memo != nullptr) {
-                    struct ProgramCache {
-                        const void* registry = nullptr;
-                        struct Item {
-                            std::uint64_t address = 0;
-                            std::uint8_t type = 0;
-                            std::shared_ptr<const DriverDetail::ShaderSnapshot> snapshot;
-                        };
-                        std::array<Item, 8> items{};
-                        std::size_t count = 0;
-                    } programCache{state.CurrentSubmission()->shaders.get(), {}, 0u};
-                    const auto cachedLookup = [](const void* raw, std::uint64_t address, std::uint8_t type) -> std::shared_ptr<const DriverDetail::ShaderSnapshot> {
-                        auto& cache = *const_cast<ProgramCache*>(static_cast<const ProgramCache*>(raw));
-                        for (std::size_t i = 0; i < cache.count; ++i) {
-                            if (cache.items[i].address == address && cache.items[i].type == type) return cache.items[i].snapshot;
-                        }
-                        auto snap = Resolver::lookupProgram(cache.registry, address, type);
-                        if (cache.count < cache.items.size()) cache.items[cache.count++] = {address, type, snap};
-                        return snap;
+                    struct SharedInputs {
+                        Plans::DrawInputs inputs;
+                        ReadLists::WordMemo words;
                     };
+                    static FastTls<SharedInputs> sharedInputs;
+                    auto& shared = sharedInputs.Get();
+                    shared.inputs.Begin();
+                    shared.words.Begin();
                     ReadLists::GuestPageCache cache;
+                    cache.memo = &shared.words;
                     Plans::Live live;
+                    live.inputs = &shared.inputs;
                     live.operation = &operation;
                     live.patch = patch;
                     live.shader = &state.Live().shader;
-                    live.registry = found.count > 1u ? static_cast<const void*>(&programCache) : state.CurrentSubmission()->shaders.get();
-                    live.lookup = found.count > 1u ? static_cast<Plans::ProgramLookup>(cachedLookup) : &Resolver::lookupProgram;
+                    live.registry = state.CurrentSubmission()->shaders.get();
+                    live.lookup = &Resolver::lookupProgram;
                     live.bufferUses = &Resolver::bufferUses;
                     live.reader = ReadLists::GuestReader(&cache);
                     live.cache = &cache;

@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
@@ -177,6 +178,8 @@ constexpr std::size_t DepthWrite = 34;
 constexpr std::size_t StencilWrite = 35;
 constexpr std::size_t HtileBase = 36;
 constexpr std::uint32_t ColourStride = 0xf;
+constexpr std::uint32_t BaseVertexRegister = 0x24a;
+constexpr std::size_t MaxStages = 8;
 constexpr std::uint64_t KeyedAddressBytes = std::uint64_t{1} << 16u;
 
 using Deltas = std::array<std::uint64_t, TargetBases>;
@@ -244,6 +247,53 @@ bool relocate(Graphics::State& state, const Deltas& deltas) {
     return shift(depth.address, deltas[DepthRead]) && shift(depth.stencilAddress, deltas[StencilRead]) && shift(depth.htileAddress, deltas[HtileBase]);
 }
 
+bool clearWordOf(std::uint32_t offset, ClearWord& clear) {
+    if (offset < StructKey::ClearWordBase) return false;
+    clear.slot = (offset - StructKey::ClearWordBase) / StructKey::ColourRegisterStride;
+    clear.word = (offset - StructKey::ClearWordBase) % StructKey::ColourRegisterStride;
+    return clear.slot < StructKey::ColourSlotCount && clear.word < 2u;
+}
+
+bool clearsDiffer(const Graphics::ColorTarget& target, const ClearWord& clear, std::uint32_t value) {
+    return target.slot == clear.slot && target.clearWords[clear.word] != value;
+}
+
+bool clearsDiffer(const Graphics::State& state, const Plan& plan, std::span<const PatchWord> patch) {
+    return std::ranges::any_of(plan.clears, [&](const ClearWord& clear) {
+        const auto value = patch[clear.position].value;
+        return (state.hasColorTarget && clearsDiffer(state.color, clear, value)) || std::ranges::any_of(state.colors, [&](const Graphics::ColorTarget& target) { return clearsDiffer(target, clear, value); });
+    });
+}
+
+void takeClears(Graphics::State& state, const Plan& plan, std::span<const PatchWord> patch) {
+    for (const auto& clear : plan.clears) {
+        const auto value = patch[clear.position].value;
+        if (state.hasColorTarget && state.color.slot == clear.slot) state.color.clearWords[clear.word] = value;
+        for (auto& target : state.colors) {
+            if (target.slot == clear.slot) target.clearWords[clear.word] = value;
+        }
+    }
+}
+
+struct ClearedStates {
+    static constexpr std::size_t Slots = 256;
+    struct Held {
+        std::shared_ptr<const Graphics::State> learned;
+        std::shared_ptr<const Graphics::State> cleared;
+    };
+    std::vector<Held> held = std::vector<Held>(Slots);
+
+    std::shared_ptr<const Graphics::State> Take(const Plan& plan, std::span<const PatchWord> patch) {
+        const auto address = reinterpret_cast<std::uintptr_t>(plan.state.get());
+        auto& entry = held[static_cast<std::size_t>((address >> 4u) ^ (address >> 14u)) & (Slots - 1u)];
+        if (entry.learned == plan.state && !clearsDiffer(*entry.cleared, plan, patch)) return entry.cleared;
+        auto made = std::make_shared<Graphics::State>(*plan.state);
+        takeClears(*made, plan, patch);
+        entry = {plan.state, std::move(made)};
+        return entry.cleared;
+    }
+};
+
 bool reachable(const Graphics::State& state, const Deltas& deltas) {
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
     for (const auto& target : state.colors) {
@@ -267,6 +317,7 @@ bool IsTargetAddress(std::uint32_t contextOffset) {
 void LearnPatch(Plan& plan, std::span<const PatchWord> patch) {
     plan.compared.clear();
     plan.addresses.clear();
+    plan.clears.clear();
     plan.bases = {};
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
     for (std::size_t index = 0; index < patch.size(); ++index) {
@@ -274,6 +325,14 @@ void LearnPatch(Plan& plan, std::span<const PatchWord> patch) {
         const auto source = word.Source();
         if (source != PatchSource::Context && source != PatchSource::UserConfig) continue;
         const auto position = static_cast<std::uint32_t>(index);
+        if (StructKey::KeepsDataWordsOut()) {
+            if (source == PatchSource::UserConfig && word.Index() == BaseVertexRegister) continue;
+            ClearWord clear{position};
+            if (source == PatchSource::Context && clearWordOf(word.Index(), clear)) {
+                plan.clears.push_back(clear);
+                continue;
+            }
+        }
         const auto place = source == PatchSource::Context ? baseRegisterOf(word.Index()) : BaseRegister{};
         if (place.base >= TargetBases) {
             plan.compared.emplace_back(position, word);
@@ -562,7 +621,7 @@ std::size_t PlanBytes() {
 }
 
 std::size_t EstimateBytes(const Plan& plan) {
-    std::size_t bytes = sizeof(Plan) + plan.compared.size() * sizeof(std::pair<std::uint32_t, PatchWord>) + plan.addresses.size() * sizeof(AddressWord) + plan.overlaps.size() * sizeof(std::uint32_t) + plan.targetUses.size() * sizeof(GuestUse) + plan.layout.bindings.size() * sizeof(Bindings::Binding) + (plan.layout.keys[0].size() + plan.layout.keys[1].size()) * sizeof(std::uint32_t);
+    std::size_t bytes = sizeof(Plan) + plan.compared.size() * sizeof(std::pair<std::uint32_t, PatchWord>) + plan.addresses.size() * sizeof(AddressWord) + plan.clears.size() * sizeof(ClearWord) + plan.overlaps.size() * sizeof(std::uint32_t) + plan.targetUses.size() * sizeof(GuestUse) + plan.layout.bindings.size() * sizeof(Bindings::Binding) + (plan.layout.keys[0].size() + plan.layout.keys[1].size()) * sizeof(std::uint32_t);
     for (const auto& stage : plan.stages) {
         bytes += sizeof(PlanStage) + stage.slots.size() * sizeof(std::uint32_t) + stage.deferredImages.size() * sizeof(Heap::DeferredImage);
         bytes += stage.learn.owners.size() * sizeof(std::weak_ptr<const void>) + (stage.learn.imageUses.size() + stage.learn.tableUses.size()) * sizeof(Heap::ImageUse) + stage.learn.imageSpans.size() * sizeof(Heap::Span);
@@ -615,6 +674,44 @@ Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans
     return Miss::None;
 }
 
+std::uint32_t DrawInputs::Of(const StageSource& source, const Registers& shader, const void* registry, ProgramLookup lookup) {
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto& known = held[index];
+        if (known.address == source.address && known.type == source.type && known.resourceRegister == source.resourceRegister && known.userDataBase == source.userDataBase && known.hiddenUserWords == source.hiddenUserWords && known.compute == source.compute && known.nullPixel == source.nullPixel) return index;
+    }
+    if (count == held.size()) held.emplace_back();
+    auto& made = held[count];
+    made.address = source.address;
+    made.type = source.type;
+    made.resourceRegister = source.resourceRegister;
+    made.userDataBase = source.userDataBase;
+    made.hiddenUserWords = source.hiddenUserWords;
+    made.compute = source.compute;
+    made.nullPixel = source.nullPixel;
+    made.decoded = false;
+    made.reads.clear();
+    made.userData.clear();
+    made.snapshot = lookup(registry, source.address, source.type);
+    std::uint32_t words = 0;
+    if (source.compute) {
+        words = (DriverDetail::readRegister(shader, source.resourceRegister) >> 1u) & 0x1fu;
+    } else if (!source.nullPixel) {
+        const auto resources = DriverDetail::readUserData(shader, source.resourceRegister);
+        words = ((resources >> 1u) & 0x1fu) | (((resources >> 27u) & 1u) << 5u);
+    }
+    made.countRefused = words > 32u;
+    if (!made.countRefused) {
+        for (std::uint32_t word = 0; word < words; ++word) made.userData.push_back(DriverDetail::readUserData(shader, source.userDataBase + word));
+    }
+    return count++;
+}
+
+void DrawInputs::DecodeVertex(StageInputs& inputs) {
+    inputs.vertex = DriverDetail::DecodeOrderedVertexStageInfo(inputs.snapshot->header, inputs.snapshot->headerAddress, inputs.userData, inputs.reads, inputs.hiddenUserWords);
+    inputs.vertexFormat = VertexFormatHash(inputs.vertex);
+    inputs.decoded = true;
+}
+
 Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check, bool* targetsMoved) try {
     const auto fail = [&](Check failed) {
         check = failed;
@@ -648,70 +745,70 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         const auto inPlace = [&](std::size_t read, std::size_t write) { return (combined(live.patch, plan.bases[read]) == combined(live.patch, plan.bases[write])) == (plan.bases[read].learned == plan.bases[write].learned); };
         if (!inPlace(DepthRead, DepthWrite) || !inPlace(StencilRead, StencilWrite)) return fail(Check::TargetBits);
     }
+    const auto stageCount = plan.stages.size();
+    struct ReplayScratch {
+        DrawInputs inputs;
+        std::vector<ReadLists::RunState> runStates;
+        std::vector<StageProgram> programs;
+        std::array<std::vector<Heap::ImageUse>, MaxStages> movedImageUses{};
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
+        std::vector<std::uint32_t> pattern;
+        ClearedStates clearedStates;
+    };
+    static FastTls<ReplayScratch> scratchTls;
+    auto& scratch = scratchTls.Get();
+    if (live.inputs == nullptr) scratch.inputs.Begin();
+    auto& inputs = live.inputs != nullptr ? *live.inputs : scratch.inputs;
+    auto& runStates = scratch.runStates;
+    if (stageCount > MaxStages) return Miss::Unplanned;
+    if (runStates.size() < stageCount) runStates.resize(stageCount);
+    const auto& shader = *live.shader;
+    std::array<std::uint32_t, MaxStages> inputOf{};
+    for (std::size_t index = 0; index < stageCount; ++index) {
+        const auto& source = plan.stages[index].source;
+        inputOf[index] = inputs.Of(source, shader, live.registry, live.lookup);
+        auto& stageInputs = inputs.At(inputOf[index]);
+        if (stageInputs.snapshot == nullptr || stageInputs.snapshot != source.snapshot) return fail(Check::Program);
+        if (source.compute && (DriverDetail::SkippedShader(source.address) || DriverDetail::RefusedDispatch(source.address))) return fail(Check::Program);
+        if (stageInputs.countRefused) return fail(Check::UserData);
+        if (!source.decodesVertex) continue;
+        if (!stageInputs.decoded) DrawInputs::DecodeVertex(stageInputs);
+        if (stageInputs.vertexFormat != plan.stages[index].program.vertexKey) return fail(Check::Vertex);
+    }
+    for (std::size_t index = 0; index < stageCount; ++index) {
+        const auto& stage = plan.stages[index];
+        if (stage.program.readList == nullptr) return Miss::Unplanned;
+        const auto& list = *stage.program.readList;
+        if (list.registeredImages && list.allocationsGeneration != live.allocationsGeneration) return Miss::Allocations;
+        if (live.cache != nullptr) live.cache->Restart();
+        if (const auto outcome = ReadLists::Run(list, inputs.At(inputOf[index]).userData, live.reader, runStates[index], stage.allDirectImagesDeferred); outcome != ReadLists::Outcome::Hit) return MissOf(outcome);
+    }
     std::shared_ptr<Graphics::State> movedState;
     if (moved && !plan.dispatch) {
         if (plan.state == nullptr) return Miss::Unplanned;
         movedState = std::make_shared<Graphics::State>(*plan.state);
         if (!relocate(*movedState, deltas) || !reachable(*movedState, deltas)) return fail(Check::TargetMemory);
+        takeClears(*movedState, plan, live.patch);
     }
-    const auto stageCount = plan.stages.size();
-    struct ReplayScratch {
-        std::vector<std::vector<std::uint32_t>> userData;
-        std::vector<ShaderRecompiler::ShaderVertexStageInfo> vertices;
-        std::vector<Graphics::DecodeRead> reads;
-        ReadLists::RunState runState;
-        std::vector<StageProgram> programs;
-        std::array<std::vector<Heap::ImageUse>, 8> movedImageUses{};
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
-        std::vector<std::uint32_t> pattern;
-    };
-    static FastTls<ReplayScratch> scratchTls;
-    auto& scratch = scratchTls.Get();
-    auto& userData = scratch.userData;
-    auto& vertices = scratch.vertices;
-    auto& reads = scratch.reads;
-    auto& runState = scratch.runState;
-    if (userData.size() < stageCount) userData.resize(stageCount);
-    if (vertices.size() < stageCount) vertices.resize(stageCount);
     out = ResolvedDraw{operation, {}, {}, true};
-    const auto& shader = *live.shader;
     for (std::size_t index = 0; index < stageCount; ++index) {
-        const auto& source = plan.stages[index].source;
-        const auto snapshot = live.lookup(live.registry, source.address, source.type);
-        if (snapshot == nullptr || snapshot != source.snapshot) return fail(Check::Program);
-        if (source.compute && (DriverDetail::SkippedShader(source.address) || DriverDetail::RefusedDispatch(source.address))) return fail(Check::Program);
-        auto& words = userData[index];
-        words.clear();
-        std::uint32_t count = 0;
-        if (source.compute) {
-            count = (DriverDetail::readRegister(shader, source.resourceRegister) >> 1u) & 0x1fu;
-        } else if (!source.nullPixel) {
-            const auto resources = DriverDetail::readUserData(shader, source.resourceRegister);
-            count = ((resources >> 1u) & 0x1fu) | (((resources >> 27u) & 1u) << 5u);
-        }
-        if (count > 32u) return fail(Check::UserData);
-        for (std::uint32_t word = 0; word < count; ++word) words.push_back(DriverDetail::readUserData(shader, source.userDataBase + word));
-        if (index == 0u && !plan.dispatch && plan.stages[index].program.result != nullptr) out.offsets = OffsetsOf(*plan.stages[index].program.result, words, 8u - source.hiddenUserWords, source.userDataBase, 0u);
-        if (!source.decodesVertex) continue;
-        vertices[index] = DriverDetail::DecodeOrderedVertexStageInfo(snapshot->header, snapshot->headerAddress, words, reads, source.hiddenUserWords);
-        for (const auto& read : reads) {
+        const auto& stage = plan.stages[index];
+        const auto& stageInputs = inputs.At(inputOf[index]);
+        if (index == 0u && !plan.dispatch && stage.program.result != nullptr) out.offsets = OffsetsOf(*stage.program.result, stageInputs.userData, 8u - stage.source.hiddenUserWords, stage.source.userDataBase, 0u);
+        if (!stage.source.decodesVertex) continue;
+        for (const auto& read : stageInputs.reads) {
             if (read.address != 0u && read.size != 0u) out.decodeReads.emplace_back(read.address, static_cast<std::uint64_t>(read.size));
         }
-        if (VertexFormatHash(vertices[index]) != plan.stages[index].program.vertexKey) return fail(Check::Vertex);
     }
     auto& programs = scratch.programs;
     programs.clear();
     programs.resize(stageCount);
-    std::array<bool, 8> stageMovedImage{};
+    std::array<bool, MaxStages> stageMovedImage{};
     for (std::size_t index = 0; index < stageCount; ++index) {
         const auto& stage = plan.stages[index];
         const auto& learned = stage.program;
-        if (learned.readList == nullptr) return Miss::Unplanned;
         const auto& list = *learned.readList;
-        if (list.registeredImages && list.allocationsGeneration != live.allocationsGeneration) return Miss::Allocations;
-        if (live.cache != nullptr) *live.cache = {};
-        const bool allowImageMove = stage.allDirectImagesDeferred;
-        if (const auto outcome = ReadLists::Run(list, userData[index], live.reader, runState, allowImageMove); outcome != ReadLists::Outcome::Hit) return MissOf(outcome);
+        const auto& runState = runStates[index];
         auto& program = programs[index];
         TakeReadList(list, runState, program, out.decodeReads);
         if (runState.changed && learned.capture != nullptr) {
@@ -743,9 +840,9 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         program.readList = learned.readList;
         program.vertexKey = learned.vertexKey;
         program.vertexAttributes = learned.vertexAttributes;
-        FormGpuKeys(program, userData[index]);
+        FormGpuKeys(program, inputs.At(inputOf[index]).userData);
         if (plan.stages[index].source.decodesVertex) {
-            const auto& vertex = vertices[index];
+            const auto& vertex = inputs.At(inputOf[index]).vertex;
             for (auto& attribute : program.vertexAttributes) {
                 if (attribute.location >= vertex.resources.size()) return fail(Check::Vertex);
                 attribute.resource = vertex.resources[attribute.location];
@@ -781,7 +878,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
             out.state = std::move(movedState);
         } else {
             out.uses.insert(out.uses.end(), plan.targetUses.begin(), plan.targetUses.end());
-            out.state = plan.state;
+            out.state = plan.state != nullptr && clearsDiffer(*plan.state, plan, live.patch) ? scratch.clearedStates.Take(plan, live.patch) : plan.state;
         }
         out.targetEnd = out.uses.size();
     }
@@ -911,15 +1008,6 @@ std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full) {
     for (std::size_t index = 0; index < replayed.stages.size(); ++index) {
         if (const auto* what = stageDifference(replayed.stages[index], full.stages[index]); what != nullptr) return "stage " + std::to_string(index) + " " + what;
     }
-    if (!CoversReads(replayed.decodeReads, full.decodeReads)) return "decode reads";
-    if (replayed.targetBegin != full.targetBegin || replayed.targetEnd != full.targetEnd) return "target range";
-    if (replayed.imageBegin != full.imageBegin) return "image range";
-    if (replayed.uses.size() != full.uses.size()) return "use count";
-    for (std::size_t index = 0; index < replayed.uses.size(); ++index) {
-        if (replayed.uses[index] == full.uses[index]) continue;
-        const bool target = index >= full.targetBegin && index < full.targetEnd;
-        return std::string(target ? "target use " : index >= full.imageBegin ? "image use " : "buffer use ") + std::to_string(index);
-    }
     if (replayed.complete != full.complete) return "completeness";
     if (replayed.layout.split != full.layout.split || replayed.layout.keys != full.layout.keys || replayed.layout.bindings.size() != full.layout.bindings.size()) return "binding layout";
     if ((replayed.state == nullptr) != (full.state == nullptr)) return "state presence";
@@ -932,6 +1020,15 @@ std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full) {
         if (left.renderExtent.width != right.renderExtent.width || left.renderExtent.height != right.renderExtent.height || left.renderLayers != right.renderLayers) return "render extent";
         if (left.samples != right.samples || left.depthTest != right.depthTest || left.depthWrite != right.depthWrite || left.stencilTest != right.stencilTest || left.blends.size() != right.blends.size()) return "target state";
         if (left.scissor.offset.x != right.scissor.offset.x || left.scissor.offset.y != right.scissor.offset.y || left.scissor.extent.width != right.scissor.extent.width || left.scissor.extent.height != right.scissor.extent.height) return "scissor";
+    }
+    if (!CoversReads(replayed.decodeReads, full.decodeReads)) return "decode reads";
+    if (replayed.targetBegin != full.targetBegin || replayed.targetEnd != full.targetEnd) return "target range";
+    if (replayed.imageBegin != full.imageBegin) return "image range";
+    if (replayed.uses.size() != full.uses.size()) return "use count";
+    for (std::size_t index = 0; index < replayed.uses.size(); ++index) {
+        if (replayed.uses[index] == full.uses[index]) continue;
+        const bool target = index >= full.targetBegin && index < full.targetEnd;
+        return std::string(target ? "target use " : index >= full.imageBegin ? "image use " : "buffer use ") + std::to_string(index);
     }
     return {};
 }

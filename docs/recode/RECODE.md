@@ -461,6 +461,11 @@ Optimisations have broken these before, so:
   (g) `APS5_RECODE_DRAW_CHAIN=compare` must report next to no difference after any change to either path
   (at most 0.1 % of compared draws). Passes the normal path ended for an upload or an image refresh that
   arrived after the first draw belong to a later submission; they are listed as memory written later.
+  (h) Up to 16 setups of the open pass are kept at once (`APS5_RECODE_DRAW_CHAIN_HELD`), because games
+  alternate between materials. What (a) to (f) ask for holds against the first draw of the setup that is
+  taken up again. Everything that ended the one chain ends them all: a pass change, a raised break, a
+  refusal, written memory that was noted, also in a try that then failed. The target state of a kept setup
+  is compared again whenever another setup recorded in between.
   Tests: `agc_unified_draw_chain_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
@@ -724,6 +729,20 @@ Optimisations have broken these before, so:
   copies out of it and a barrier from copy and compute to compute. The mirror sweep keeps its floor of 8 frames.
   Where: `ImagePool::relieve`, `SurfaceTable::RelieveIdle`, `ScratchReuse`, `releaseQuietMirror`.
   Test: `agc_unified_images`.
+
+- **I46. A replayed draw reads the guest's memory once, and checks all of it before it builds anything.** No picture fault
+  stands behind this one; it holds the conditions of lane plans that share their inputs (`DrawInputs`, `StageInputs`,
+  `WordMemo`, `ReadLists::GuestPageCache`).
+  (a) Words, decoded buffers and page states read for one plan may serve the other plans tried for the same draw, never
+  another draw: `DrawInputs::Begin` and `GuestPageCache::Restart` start each draw empty. A word the GPU may still write
+  is never served from the memo without the written check of its page.
+  (b) Every stage's inputs and read lists are compared before the state and the result are filled in, so a plan that does
+  not fit leaves nothing behind for the next one.
+  (c) Clear colours and the base vertex are data (`APS5_RECODE_KEY_DATA_WORDS`): they are not part of the structural key,
+  and so they must be taken from the draw at hand (`takeClears`), never from the plan.
+  Check: `APS5_RECODE_REPLAY_VERIFY=16` with `APS5_RECODE_DOWNGRADES=10` may report `decode reads` (the full path lists
+  more reads than the replay needs), never a state, layout, value or slot.
+  Tests: `agc_unified_replay` (`testSharedInputs`), `agc_unified_struct_key`.
 
 **Checking a change against these rules**
 

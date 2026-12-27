@@ -75,7 +75,28 @@ Miss samePipeline(const RecordAhead::PipelineSlot& left, const RecordAhead::Pipe
 Mode ModeOf(const char* value) {
     if (value == nullptr || *value == '\0') return Mode::On;
     if (std::strcmp(value, "0") == 0) return Mode::Off;
-    return std::strcmp(value, "compare") == 0 ? Mode::Compare : Mode::On;
+    return std::strncmp(value, "compare", 7) == 0 ? Mode::Compare : Mode::On;
+}
+
+std::uint32_t CompareEveryOf(const char* value) {
+    if (value == nullptr || std::strncmp(value, "compare:", 8) != 0) return 1u;
+    return std::max<std::uint32_t>(static_cast<std::uint32_t>(std::strtoul(value + 8, nullptr, 10)), 1u);
+}
+
+std::uint32_t CompareEvery() {
+    static const std::uint32_t every = CompareEveryOf(std::getenv("APS5_RECODE_DRAW_CHAIN"));
+    return every;
+}
+
+std::size_t HeldOf(const char* value) {
+    constexpr std::size_t Usual = 16;
+    if (value == nullptr || *value == '\0') return Usual;
+    return std::clamp<std::size_t>(std::strtoul(value, nullptr, 10), 1u, MaxHeld);
+}
+
+std::size_t Held() {
+    static const std::size_t held = HeldOf(std::getenv("APS5_RECODE_DRAW_CHAIN_HELD"));
+    return held;
 }
 
 Mode Chosen() {
@@ -288,7 +309,7 @@ std::string Line(const Counts& now, const Counts& before) {
     char text[384];
     const auto chained = of(&Counts::chained);
     const auto missed = of(&Counts::missedNanoseconds);
-    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu consumed, known buffers %llu in place %llu copied; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), static_cast<double>(missed) / 1e6);
+    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu taken up again, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu consumed, known buffers %llu in place %llu copied; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::switched), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), static_cast<double>(missed) / 1e6);
     std::string line = text;
     const auto list = [&](const char* title, const auto& counts, const auto& earlier, const auto& name) {
         bool any = false;

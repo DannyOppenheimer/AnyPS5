@@ -241,6 +241,27 @@ void testTargetBasesStayOutOfTheKey() {
     Expect(patchValue(patch, PatchSource::Context, 0x3a8 + 7) == 0x20000000u + (0x3a8u + 7u) * 0x100u, "the patch holds the last DCC base extension");
 }
 
+void testClearWordsStayOutOfTheKey() {
+    const auto drawWith = [](std::uint32_t seed, std::uint32_t slots, std::vector<PatchWord>* patch) {
+        Stream stream;
+        for (std::uint32_t slot = 0; slot < slots; ++slot) {
+            stream.SetContext(StructKey::ClearWordBase + slot * StructKey::ColourRegisterStride, seed + slot);
+            stream.SetContext(StructKey::ClearWordBase + 1u + slot * StructKey::ColourRegisterStride, seed * 3u + slot);
+        }
+        addDraw(stream, {});
+        DecodeState state(0);
+        state.EnableStructure();
+        const auto decoded = decode(stream, state);
+        if (patch != nullptr && !decoded.patches.empty()) *patch = decoded.patches.front();
+        return decoded.operations.empty() ? 0u : decoded.operations.front().structure.key;
+    };
+    std::vector<PatchWord> patch;
+    const auto key = drawWith(0x100u, 8u, nullptr);
+    Expect(key != 0u && key == drawWith(0x90000u, 8u, &patch), "clear colours can change without changing the key");
+    Expect(patchValue(patch, PatchSource::Context, 0x35f) == 0x90004u && patchValue(patch, PatchSource::Context, 0x360) == 0x1b0004u, "the patch holds the clear words of every slot");
+    Expect(key != drawWith(0x100u, 7u, nullptr), "clear words that were never set are another shape");
+}
+
 void testDispatchKeysAndPatches() {
     const auto dispatchWith = [](std::uint32_t program, std::uint32_t threads, std::uint32_t pointer, std::uint32_t x, std::vector<PatchWord>* patch) {
         Stream stream;
@@ -472,6 +493,7 @@ int main() {
     testDataWordsLeaveTheKey();
     testStructureChangesTheKey();
     testTargetBasesStayOutOfTheKey();
+    testClearWordsStayOutOfTheKey();
     testDispatchKeysAndPatches();
     testRunsAreCutAtSyncPoints();
     testRunKeysAreStableAcrossFrames();

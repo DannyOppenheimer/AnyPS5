@@ -259,8 +259,41 @@ void AppendReads(const ReadList& list, const RunState& state, std::vector<std::p
 
 [[nodiscard]] Reader GuestReader(void* pageCache);
 
+class WordMemo {
+public:
+    void Begin() {
+        if (++epoch != 0u) return;
+        entries = {};
+        epoch = 1u;
+    }
+    [[nodiscard]] const std::uint32_t* Find(std::uint64_t address) const {
+        const auto& entry = entries[slotOf(address)];
+        return entry.epoch == epoch && entry.address == address ? &entry.value : nullptr;
+    }
+    void Keep(std::uint64_t address, std::uint32_t value) { entries[slotOf(address)] = {address, epoch, value}; }
+
+private:
+    static constexpr std::size_t Slots = 512;
+    struct Entry {
+        std::uint64_t address = 0;
+        std::uint32_t epoch = 0;
+        std::uint32_t value = 0;
+    };
+    static std::size_t slotOf(std::uint64_t address) { return static_cast<std::size_t>((address >> 2u) ^ (address >> 11u)) & (Slots - 1u); }
+
+    std::array<Entry, Slots> entries{};
+    std::uint32_t epoch = 1u;
+};
+
 struct GuestPageCache {
     std::uint64_t page = ~std::uint64_t{0};
+    std::uint64_t unwrittenPage = ~std::uint64_t{0};
+    WordMemo* memo = nullptr;
+
+    void Restart() {
+        page = ~std::uint64_t{0};
+        unwrittenPage = ~std::uint64_t{0};
+    }
 };
 
 struct StageKey {

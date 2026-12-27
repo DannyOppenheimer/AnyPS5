@@ -83,6 +83,11 @@ namespace StructKey {
 
 [[nodiscard]] bool Enabled();
 [[nodiscard]] std::span<const std::uint32_t> TargetAddressRegisters();
+[[nodiscard]] bool KeepsDataWordsOut();
+
+inline constexpr std::uint32_t ClearWordBase = 0x323u;
+inline constexpr std::uint32_t ColourRegisterStride = 0xfu;
+inline constexpr std::uint32_t ColourSlotCount = 8u;
 void Publish(const ReplayTally& frame);
 [[nodiscard]] ReplayTally TakeCensus();
 [[nodiscard]] std::string FormatCensus(const ReplayTally& tally);

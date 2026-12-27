@@ -17,6 +17,12 @@ enum class Mode : std::uint8_t { Off, On, Compare };
 
 [[nodiscard]] Mode ModeOf(const char* value);
 [[nodiscard]] Mode Chosen();
+[[nodiscard]] std::uint32_t CompareEveryOf(const char* value);
+[[nodiscard]] std::uint32_t CompareEvery();
+
+inline constexpr std::size_t MaxHeld = 32;
+[[nodiscard]] std::size_t HeldOf(const char* value);
+[[nodiscard]] std::size_t Held();
 
 enum class Miss : std::uint8_t {
     None,
@@ -135,6 +141,7 @@ private:
 struct Counts {
     std::uint64_t chained = 0;
     std::uint64_t opened = 0;
+    std::uint64_t switched = 0;
     std::uint64_t cleared = 0;
     std::uint64_t checkedDraws = 0;
     std::uint64_t checkedRanges = 0;

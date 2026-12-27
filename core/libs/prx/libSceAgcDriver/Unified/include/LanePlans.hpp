@@ -157,6 +157,12 @@ struct AddressWord {
     PatchWord learned;
 };
 
+struct ClearWord {
+    std::uint32_t position = 0;
+    std::uint32_t slot = 0;
+    std::uint32_t word = 0;
+};
+
 struct TargetBase {
     std::uint32_t low = NoWord;
     std::uint32_t high = NoWord;
@@ -171,6 +177,7 @@ struct Plan {
     std::vector<PlanStage> stages;
     std::vector<std::pair<std::uint32_t, PatchWord>> compared;
     std::vector<AddressWord> addresses;
+    std::vector<ClearWord> clears;
     std::array<TargetBase, TargetBases> bases{};
     std::vector<std::uint32_t> overlaps;
     std::uint32_t patchCount = 0;
@@ -204,6 +211,35 @@ void Clear();
 using ProgramLookup = std::shared_ptr<const DriverDetail::ShaderSnapshot> (*)(const void* registry, std::uint64_t address, std::uint8_t type);
 using BufferUseFunction = void (*)(const std::shared_ptr<const ShaderRecompiler::CompiledVariant>& variant, const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& plan, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo);
 
+struct StageInputs {
+    std::uint64_t address = 0;
+    std::uint8_t type = 0;
+    std::uint32_t resourceRegister = 0;
+    std::uint32_t userDataBase = 0;
+    std::uint32_t hiddenUserWords = 0;
+    bool compute = false;
+    bool nullPixel = false;
+    bool countRefused = false;
+    bool decoded = false;
+    std::shared_ptr<const DriverDetail::ShaderSnapshot> snapshot;
+    std::vector<std::uint32_t> userData;
+    ShaderRecompiler::ShaderVertexStageInfo vertex;
+    std::uint64_t vertexFormat = 0;
+    std::vector<Graphics::DecodeRead> reads;
+};
+
+class DrawInputs {
+public:
+    void Begin() { count = 0; }
+    [[nodiscard]] std::uint32_t Of(const StageSource& source, const Registers& shader, const void* registry, ProgramLookup lookup);
+    [[nodiscard]] StageInputs& At(std::uint32_t index) { return held[index]; }
+    static void DecodeVertex(StageInputs& inputs);
+
+private:
+    std::vector<StageInputs> held;
+    std::uint32_t count = 0;
+};
+
 struct Live {
     const Operation* operation = nullptr;
     std::span<const PatchWord> patch;
@@ -213,6 +249,7 @@ struct Live {
     BufferUseFunction bufferUses = nullptr;
     ReadLists::Reader reader;
     ReadLists::GuestPageCache* cache = nullptr;
+    DrawInputs* inputs = nullptr;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t storageWrittenVersion = 0;
     Heap::Stamps now{};

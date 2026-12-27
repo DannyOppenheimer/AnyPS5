@@ -242,7 +242,7 @@ std::unique_ptr<Scene> MakeScene() {
     for (std::uint32_t word = 0; word < 8u; ++word) s.third.words[16u + word] = 0x1000u * (word + 1u);
     s.third.words[32] = 0x7777u;
     s.Load();
-    s.patch = {{PatchFrom(PatchSource::Context, 0x318u), 0x1000u}, {PatchFrom(PatchSource::Shader, 0x240u), s.userData[0]}, {PatchFrom(PatchSource::Shader, 0x241u), s.userData[1]}, {PatchFrom(PatchSource::UserConfig, 0x24au), 0x10u}, {PatchFrom(PatchSource::Context, 0x390u), 0x1u}};
+    s.patch = {{PatchFrom(PatchSource::Context, 0x318u), 0x1000u}, {PatchFrom(PatchSource::Shader, 0x240u), s.userData[0]}, {PatchFrom(PatchSource::Shader, 0x241u), s.userData[1]}, {PatchFrom(PatchSource::UserConfig, 0x24bu), 0x10u}, {PatchFrom(PatchSource::Context, 0x390u), 0x1u}};
     s.operation.kind = OpKind::Dispatch;
     s.operation.dispatch = {128u, 1u, 1u, 0x20u, false, 0u};
     s.operation.structure.key = Key;
@@ -428,6 +428,50 @@ void testGpuWritten() {
     ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::GpuOwned, "gpu: a GPU-written V# takes the full path");
     static_cast<void>(written.Discard(address, 16u));
     ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::None, "gpu: landed again");
+}
+
+void testSharedInputs() {
+    auto scene = MakeScene();
+    if (scene == nullptr) return;
+    auto& s = *scene;
+    Plans::DrawInputs inputs;
+    ReadLists::WordMemo words;
+    const auto live = [&] {
+        auto made = s.Live();
+        s.cache.memo = &words;
+        made.inputs = &inputs;
+        return made;
+    };
+    const auto next = [&] {
+        inputs.Begin();
+        words.Begin();
+    };
+    ResolvedDraw out;
+    auto check = Plans::Check::Count;
+    next();
+    ExpectMiss(Plans::Replay(*s.plan, live(), out, check), Plans::Miss::None, "shared: the first plan of a draw replays");
+    s.third.words[6] = 0x200u;
+    ExpectMiss(Plans::Replay(*s.plan, live(), out, check), Plans::Miss::None, "shared: a second plan of the same draw sees the same words");
+    next();
+    ExpectMiss(Plans::Replay(*s.plan, live(), out, check), Plans::Miss::KeyChanged, "shared: the next draw reads the memory again");
+    s.third.words[6] = 0x100u;
+    MoveTable(s);
+    next();
+    ExpectMiss(Plans::Replay(*s.plan, live(), out, check), Plans::Miss::None, "shared: the next draw takes new user data");
+    Expect(Uses(out, 0x3420000000ull, 0x100u), "shared: the buffer use follows the new table");
+    auto& written = MemoryCore::Get().Written();
+    const auto beside = Address(&s.moved.words[48]);
+    static_cast<void>(written.Note(beside, 16u, 1u));
+    next();
+    ExpectMiss(Plans::Replay(*s.plan, live(), out, check), Plans::Miss::None, "shared: a GPU write beside the words leaves them readable");
+    static_cast<void>(written.Discard(beside, 16u));
+    const auto address = Address(&s.moved.words[4]);
+    static_cast<void>(written.Note(address, 16u, 1u));
+    next();
+    ExpectMiss(Plans::Replay(*s.plan, live(), out, check), Plans::Miss::GpuOwned, "shared: a GPU-written word is never kept");
+    ExpectMiss(Plans::Replay(*s.plan, live(), out, check), Plans::Miss::GpuOwned, "shared: nor by the next plan");
+    static_cast<void>(written.Discard(address, 16u));
+    s.cache.memo = nullptr;
 }
 
 void testSync() {
@@ -908,12 +952,15 @@ struct Targets {
     std::uint64_t depth = 0;
     std::uint64_t stencil = 0;
     std::uint64_t htile = 0;
+    std::uint32_t clearLow = 0x3f000000u;
+    std::uint32_t clearHigh = 0x11u;
+    std::uint32_t baseVertex = 0x20u;
 };
 
 AgcDriver::QueueState TargetQueue(const Targets& at) {
     AgcDriver::QueueState queue;
     queue.userConfig[0x242] = 4;
-    queue.userConfig[0x24a] = 0x20;
+    queue.userConfig[0x24a] = at.baseVertex;
     queue.context = {
         {0x2d5, 0x2000}, {0x1b6, 0}, {0x1b8, 0}, {0x207, 0}, {0x203, 0x800}, {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa}, {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
@@ -940,6 +987,9 @@ AgcDriver::QueueState TargetQueue(const Targets& at) {
     base(0x013, 0x01b, at.stencil);
     base(0x015, 0x01d, at.stencil);
     base(0x005, 0x01e, at.htile);
+    queue.context[0x323] = at.clearLow;
+    queue.context[0x324] = at.clearHigh;
+    queue.context[0x332] = at.clearHigh + 1u;
     queue.shader[0x008] = 0x100;
     queue.shader[0x009] = 0;
     return queue;
@@ -1024,7 +1074,7 @@ void testMovedTargets() {
     const auto& plan = *s.plan;
     Expect(plan.state->colors.size() == 1u && plan.state->depth.has_value() && plan.state->depth->stencilAddress != 0u && plan.state->depth->htileAddress != 0u, "targets: the learning registers decode a colour target and a depth target with stencil and HTILE");
     Expect(plan.overlaps.empty(), "targets: the learned targets overlap nothing");
-    Expect(plan.compared.size() == 1u && s.patch[plan.compared[0].first].Source() == PatchSource::UserConfig && plan.addresses.size() >= 12u, "targets: user config 0x24a stays compared and every target base word is an address word");
+    Expect(plan.compared.empty() && plan.clears.size() == 3u && plan.addresses.size() >= 12u, "targets: the base vertex is not compared, clear words are listed and every target base word is an address word");
     for (const auto& address : plan.addresses) Expect(Plans::IsTargetAddress(s.patch[address.position].Index()), "targets: only target base registers are address words");
     ResolvedDraw out;
     auto check = Plans::Check::Count;
@@ -1062,6 +1112,25 @@ void testMovedTargets() {
     compare({learned.colour, blocks.At(5), blocks.At(6), learned.htile}, "depth and stencil moved");
     compare({blocks.At(7), blocks.At(4), blocks.At(5), blocks.At(6)}, "every target moved");
     compare({learned.colour, learned.depth, learned.stencil, blocks.At(7)}, "HTILE moved");
+    compare({blocks.At(4), learned.depth, learned.stencil, learned.htile, 0x80402010u, 0x77u}, "colour moved with another clear colour");
+    std::shared_ptr<const AgcDriver::Graphics::State> cleared;
+    for (const std::uint32_t clear : {0x3f800000u, 0x3f800000u, 0x3e000000u}) {
+        auto recoloured = learned;
+        recoloured.clearLow = clear;
+        recoloured.clearHigh = clear + 1u;
+        out = {};
+        ExpectMiss(ReplayAt(s, recoloured, out, check, &moved), Plans::Miss::None, "targets: another clear colour replays");
+        const auto built = Decoded(TargetQueue(recoloured));
+        Expect(!moved && built.has_value() && out.state != nullptr && out.state != plan.state, "targets: another clear colour has its own state and does not count as moved");
+        if (!built.has_value() || out.state == nullptr) return;
+        Expect(out.state->colors[0].clearWords == std::array<std::uint32_t, 2>{clear, clear + 1u}, "targets: the replayed state holds the new clear colour");
+        const auto state = StateDifference(*out.state, *built);
+        Expect(state.empty(), "targets: the recoloured state differs from the builders' in " + state);
+        Expect(out.targetEnd - out.targetBegin == plan.targetUses.size(), "targets: another clear colour keeps the learned target uses");
+        if (cleared != nullptr) Expect((cleared == out.state) == (cleared->colors[0].clearWords[0] == clear), "targets: draws with one clear colour share a state");
+        cleared = out.state;
+    }
+    Expect(plan.state->colors[0].clearWords[0] == learned.clearLow, "targets: the learned state keeps its clear colour");
     auto keyed = learned;
     keyed.colour += 0x100u;
     ExpectMiss(ReplayAt(s, keyed, out, check), Plans::Miss::Check, "targets: a colour base off its 64 KiB block");
@@ -1079,12 +1148,10 @@ void testMovedTargets() {
         ExpectMiss(Plans::Replay(plan, s.Live(), out, check), Plans::Miss::Check, "targets: unused high bits of a colour base");
         Expect(check == Plans::Check::TargetBits, "targets: unused high bits fail the target bits check");
     }
-    auto userConfig = TargetQueue(learned);
-    userConfig.userConfig[0x24a] = 0x21;
-    static_cast<void>(StructuralKey(userConfig, s.patch));
-    out = {};
-    ExpectMiss(Plans::Replay(plan, s.Live(), out, check), Plans::Miss::Check, "targets: a changed user-config word");
-    Expect(check == Plans::Check::Patch, "targets: user config 0x24a fails the patch check");
+    auto shifted = learned;
+    shifted.baseVertex = 0x21u;
+    ExpectMiss(ReplayAt(s, shifted, out, check, &moved), Plans::Miss::None, "targets: another base vertex replays");
+    Expect(!moved && out.state == plan.state, "targets: another base vertex shares the learned state");
     std::vector<PatchWord> ignored;
     for (const auto& [offset, value, what] : {std::tuple{0x31cu, 0x28024u, "format"}, std::tuple{0x3b0u, (31u << 14u) | 3u, "pitch"}, std::tuple{0x31bu, 0u | (1u << 13u), "slice"}}) {
         auto changed = TargetQueue(learned);
@@ -1404,6 +1471,7 @@ int main() {
     testLearnThenHit();
     testKeyChanges();
     testGpuWritten();
+    testSharedInputs();
     testSync();
     testImagesAndOwners();
     testOrder();

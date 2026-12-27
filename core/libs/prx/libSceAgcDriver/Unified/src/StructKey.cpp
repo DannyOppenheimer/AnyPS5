@@ -155,6 +155,14 @@ bool Enabled() {
     return on;
 }
 
+bool KeepsDataWordsOut() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_KEY_DATA_WORDS");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
 std::span<const std::uint32_t> TargetAddressRegisters() {
     return targetAddresses;
 }
@@ -294,6 +302,18 @@ void StructKeys::contextPart(std::uint64_t id, const QueueState& queue) {
         part ^= contribution(offset, value);
         layout = mix(layout, offset);
         context.words.push_back({PatchFrom(PatchSource::Context, offset), value});
+    }
+    if (StructKey::KeepsDataWordsOut()) {
+        for (std::uint32_t slot = 0; slot < StructKey::ColourSlotCount; ++slot) {
+            for (std::uint32_t word = 0; word < 2u; ++word) {
+                const auto offset = StructKey::ClearWordBase + word + slot * StructKey::ColourRegisterStride;
+                if (!registers.contains(offset)) continue;
+                const auto value = registers.at(offset);
+                part ^= contribution(offset, value);
+                layout = mix(layout, offset);
+                context.words.push_back({PatchFrom(PatchSource::Context, offset), value});
+            }
+        }
     }
     std::uint64_t nonZero = 0;
     const auto raw = [&](std::uint32_t offset) {
