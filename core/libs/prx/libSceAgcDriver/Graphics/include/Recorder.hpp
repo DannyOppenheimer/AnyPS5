@@ -211,6 +211,7 @@ public:
     VkCommandBuffer ContinueDrawPass(std::uint64_t key, bool fenced, const PassAccess& access);
     void AfterRenderPass(std::function<void(Recorder&)> work);
     void SealPassWriteOnly();
+    [[nodiscard]] bool PassHoldsWrites() const { return open != nullptr && open->renderPass.open && open->passHazards.HoldsWrites(); }
     static bool HasWriteOnlyHazards();
     // DCC "uncompressed" key stores (DccMetadata.cpp StoreUncompressedOnGpu): queued on the open
     // batch and recorded as one run (one barrier pair for every queued fill) at Submit, before a

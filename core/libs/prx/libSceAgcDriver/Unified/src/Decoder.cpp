@@ -48,6 +48,9 @@ std::uint8_t touchedBanks(std::span<const std::uint32_t> packet, std::uint32_t o
     }
 }
 
+constexpr std::uint32_t DbShaderControl = 0x203;
+constexpr std::uint32_t PrimitiveOrderedPixelShader = 1u << 16u;
+
 bool sealsPassWrites(std::span<const std::uint32_t> packet) {
     if (packet.size() < 2) return false;
     switch (packet[1] & 0x3fu) {
@@ -326,6 +329,7 @@ private:
     }
 
     void emitDraw(OpKind kind, std::span<const std::uint32_t> packet) {
+        if (const auto shaderControl = state.state.context.find(DbShaderControl); shaderControl != state.state.context.end() && (shaderControl->second & PrimitiveOrderedPixelShader) != 0u) startBarrierEpoch();
         const auto ids = snapshot();
         const std::uint64_t address = kind == OpKind::DrawIndirect && packet.size() >= 2 ? state.state.drawIndirectBase + packet[1] : 0;
         if (state.resolve && resolveDraw(kind, packet, ids)) return;

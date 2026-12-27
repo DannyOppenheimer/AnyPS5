@@ -33,6 +33,7 @@ struct PassAccess {
     bool anyReads = false;
     bool anyWrites = false;
     GuestRangeList writeOnly = {};
+    std::uint32_t step = 0;
 };
 
 enum class PassHazard : std::uint8_t { None, ReadAfterWrite, WriteAfterWrite, WriteAfterRead, Image, UnknownRead, UnknownWrite };
@@ -74,8 +75,8 @@ public:
     void Add(const PassAccess& access);
     void BeginPass() { ++pass; }
     void SealWriteOnly();
-    bool HasWriteOnly() const { return !writeOnly.Empty(); }
-    bool HoldsWrites() const { return anyWrites || !writes.Empty() || !writeOnly.Empty(); }
+    bool HasWriteOnly() const { return !settled.writeOnly.Empty() || !current.writeOnly.Empty(); }
+    bool HoldsWrites() const { return settled.HoldsWrites() || current.HoldsWrites(); }
     void Clear();
     bool Empty() const;
 
@@ -88,15 +89,26 @@ private:
         std::uint32_t firstSlice = 0;
         std::uint32_t sliceCount = 0;
     };
-    bool overlapsAny(const GuestRangeSet& set, GuestRangeList ranges) const;
-    GuestRangeSet reads;
-    GuestRangeSet writes;
-    GuestRangeSet writeOnly;
+    struct Memory {
+        GuestRangeSet reads;
+        GuestRangeSet writes;
+        GuestRangeSet writeOnly;
+        bool anyReads = false;
+        bool anyWrites = false;
+
+        PassHazard Check(const PassAccess& access) const;
+        void Add(const PassAccess& access);
+        void Clear();
+        bool Empty() const { return reads.Empty() && !anyReads && !HoldsWrites(); }
+        bool HoldsWrites() const { return anyWrites || !writes.Empty() || !writeOnly.Empty(); }
+    };
+    void settle();
+    Memory settled;
+    Memory current;
     std::unordered_map<VkImage, bool> images;
     std::unordered_map<VkImage, std::vector<Attachment>> attachments;
     std::uint64_t pass = 0;
-    bool anyReads = false;
-    bool anyWrites = false;
+    std::uint32_t step = 0;
 };
 
 }

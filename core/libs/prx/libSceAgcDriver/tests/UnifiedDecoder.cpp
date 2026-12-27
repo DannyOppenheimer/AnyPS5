@@ -149,6 +149,28 @@ void testBarrierEpochsSplitDispatches() {
     Expect(later.size() == 1 && later.front().barrierEpoch > epochs[5], "a submission starts a new barrier epoch");
 }
 
+void testDrawsOfOneStep() {
+    Stream stream;
+    stream.Draw(3);
+    stream.SetContext(0x8e, 0xf);
+    stream.Draw(3);
+    stream.Add({type3(0x58, 8), 0, 0xffffffffu, 0, 0, 0, 0xa, 0});
+    stream.Draw(3);
+    stream.SetContext(0x203, 1u << 16u);
+    stream.Draw(3);
+    stream.Draw(3);
+    DecodeState state(0);
+    std::vector<std::uint32_t> steps;
+    for (const auto& operation : decode(stream, state)) {
+        if (IsDraw(operation.kind)) steps.push_back(operation.barrierEpoch);
+    }
+    Expect(steps.size() == 5, "every draw is emitted");
+    if (steps.size() != 5) return;
+    Expect(steps[0] == steps[1], "register writes leave draws unordered");
+    Expect(steps[2] > steps[1], "a cache acquire orders the draws around it");
+    Expect(steps[3] > steps[2] && steps[4] > steps[3], "draws with an ordered pixel shader are steps of their own");
+}
+
 void testTimestampStores() {
     Stream stream;
     stream.Add({type3(0x49, 8), 0x528, 3u << 29u, 0x2000, 0x3, 0, 0, 0});
@@ -570,6 +592,7 @@ int main() {
     testDrawsShareSnapshotsUntilWrite();
     testDispatchGroupsEnterTheShaderSnapshot();
     testBarrierEpochsSplitDispatches();
+    testDrawsOfOneStep();
     testTimestampStores();
     testWaitsLabelsAndStores();
     testConditionalRangesArePredicated();

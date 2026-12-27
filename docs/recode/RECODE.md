@@ -466,6 +466,11 @@ Optimisations have broken these before, so:
   taken up again. Everything that ended the one chain ends them all: a pass change, a raised break, a
   refusal, written memory that was noted, also in a try that then failed. The target state of a kept setup
   is compared again whenever another setup recorded in between.
+  (i) A draw that writes buffers may open a chain, and draws may follow it, only if every write is a known range
+  (no store through an unknown address, no storage image), no image or depth record lies over it, and each following
+  draw writes exactly ranges the first one wrote and registered in the same batch. Any other writing draw raises
+  `BreakDrawChain`, as in (a). While the pass holds writes, what was checked is dropped at every new step (I47), so
+  that the pass sees every read of that step.
   Tests: `agc_unified_draw_chain_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
@@ -743,6 +748,21 @@ Optimisations have broken these before, so:
   Check: `APS5_RECODE_REPLAY_VERIFY=16` with `APS5_RECODE_DOWNGRADES=10` may report `decode reads` (the full path lists
   more reads than the replay needs), never a state, layout, value or slot.
   Tests: `agc_unified_replay` (`testSharedInputs`), `agc_unified_struct_key`.
+
+- **I47. A buffer write of a draw orders only the draws after the game's next synchronisation.** No picture fault stands
+  behind this one; it holds the conditions of `APS5_RECODE_PASS_STEPS` (`PassAccess::step`, `PassHazards`).
+  Astro Bot's flight wrote one 128-byte buffer from 900 draws a frame, and each of them ended the render pass.
+  (a) A step is `Operation::barrierEpoch`: everything that is not a draw, a dispatch or plain register state starts a new
+  one, every submission too. Within a step the console does not order draws against each other's buffer writes either.
+  (b) A draw with a primitive-ordered pixel shader (`DB_SHADER_CONTROL` bit 16) is a step of its own: there the console
+  does order.
+  (c) Only buffer ranges have steps. Targets, sampled images and storage images still end the pass as before, and so do
+  our own copies, uploads, clears and dispatches.
+  (d) Accesses of a finished step stay held until the pass ends, so a read two steps later still waits. Step 0 means
+  "order against everything"; other queues and the switch use it.
+  (e) A draw counts as writing anywhere only if a store of its shader cannot be traced to a known buffer
+  (`shaderUnattributedBdaAccess`) or its resources are incomplete.
+  Tests: `agc_pass_hazards_tests` (`testSteps`), `agc_unified_decoder_tests` (`testDrawsOfOneStep`).
 
 **Checking a change against these rules**
 

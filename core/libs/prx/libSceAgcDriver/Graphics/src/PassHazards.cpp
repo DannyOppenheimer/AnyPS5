@@ -40,12 +40,16 @@ bool GuestRangeSet::Overlaps(std::uint64_t begin, std::uint64_t end) const {
     return it != ranges.end() && it->first < end;
 }
 
-bool PassHazards::overlapsAny(const GuestRangeSet& set, GuestRangeList ranges) const {
+namespace {
+
+bool overlapsAny(const GuestRangeSet& set, GuestRangeList ranges) {
     if (set.Empty()) return false;
     return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return set.Overlaps(range.first, range.second); });
 }
 
-PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
+}
+
+PassHazard PassHazards::Memory::Check(const PassAccess& access) const {
     const auto touchesMemory = [](const PassAccess& use) {
         const auto nonEmpty = [](GuestRangeList ranges) { return std::any_of(ranges.begin(), ranges.end(), [](const auto& range) { return range.first < range.second; }); };
         return use.anyReads || use.anyWrites || nonEmpty(use.reads) || nonEmpty(use.writes) || nonEmpty(use.writeOnly);
@@ -58,6 +62,33 @@ PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
     if (overlapsAny(writes, access.reads) || overlapsAny(writeOnly, access.reads)) return PassHazard::ReadAfterWrite;
     if (overlapsAny(writes, access.writes) || overlapsAny(writeOnly, access.writes) || overlapsAny(writes, access.writeOnly)) return PassHazard::WriteAfterWrite;
     if (overlapsAny(reads, access.writes) || overlapsAny(reads, access.writeOnly)) return PassHazard::WriteAfterRead;
+    return PassHazard::None;
+}
+
+void PassHazards::Memory::Add(const PassAccess& access) {
+    if (anyReads || access.anyReads) {
+        if (!anyReads && access.anyReads) reads.Clear();
+    } else {
+        for (const auto& [begin, end] : access.reads) reads.Insert(begin, end);
+    }
+    for (const auto& [begin, end] : access.writes) writes.Insert(begin, end);
+    for (const auto& [begin, end] : access.writeOnly) writeOnly.Insert(begin, end);
+    anyReads = anyReads || access.anyReads;
+    anyWrites = anyWrites || access.anyWrites;
+}
+
+void PassHazards::Memory::Clear() {
+    reads.Clear();
+    writes.Clear();
+    writeOnly.Clear();
+    anyReads = anyWrites = false;
+}
+
+PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
+    if (const auto hazard = settled.Check(access); hazard != PassHazard::None) return hazard;
+    if (access.step == 0u || access.step != step) {
+        if (const auto hazard = current.Check(access); hazard != PassHazard::None) return hazard;
+    }
     const auto conflicts = [](bool earlier, bool later) { return earlier || later; };
     const auto attachmentsOverlap = [](const Attachment& seen, const PassAttachment& incoming) {
         if (seen.image != incoming.image) return false;
@@ -83,14 +114,16 @@ PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
     return PassHazard::None;
 }
 
+void PassHazards::settle() {
+    if (current.Empty()) return;
+    settled.Add({current.reads.Ranges(), current.writes.Ranges(), {}, {}, current.anyReads, current.anyWrites, current.writeOnly.Ranges()});
+    current.Clear();
+}
+
 void PassHazards::Add(const PassAccess& access) {
-    if (anyReads || access.anyReads) {
-        if (!anyReads && access.anyReads) reads.Clear();
-    } else {
-        for (const auto& [begin, end] : access.reads) reads.Insert(begin, end);
-    }
-    for (const auto& [begin, end] : access.writes) writes.Insert(begin, end);
-    for (const auto& [begin, end] : access.writeOnly) writeOnly.Insert(begin, end);
+    if (access.step != step) settle();
+    step = access.step;
+    (step == 0u ? settled : current).Add(access);
     for (const auto& [image, written] : access.images) {
         if (image == VK_NULL_HANDLE) continue;
         auto& seen = images.try_emplace(image, false).first->second;
@@ -103,26 +136,23 @@ void PassHazards::Add(const PassAccess& access) {
         if (it == seen.end()) seen.push_back({incoming.image, incoming.written, pass, incoming.mip, incoming.firstSlice, incoming.sliceCount});
         else it->written = it->written || incoming.written;
     }
-    anyReads = anyReads || access.anyReads;
-    anyWrites = anyWrites || access.anyWrites;
 }
 
 void PassHazards::SealWriteOnly() {
-    for (const auto& [begin, end] : writeOnly.Ranges()) writes.Insert(begin, end);
-    writeOnly.Clear();
+    settle();
+    for (const auto& [begin, end] : settled.writeOnly.Ranges()) settled.writes.Insert(begin, end);
+    settled.writeOnly.Clear();
 }
 
 void PassHazards::Clear() {
-    reads.Clear();
-    writes.Clear();
-    writeOnly.Clear();
+    settled.Clear();
+    current.Clear();
     images.clear();
     attachments.clear();
-    anyReads = anyWrites = false;
 }
 
 bool PassHazards::Empty() const {
-    return reads.Empty() && writes.Empty() && writeOnly.Empty() && images.empty() && attachments.empty() && !anyReads && !anyWrites;
+    return settled.Empty() && current.Empty() && images.empty() && attachments.empty();
 }
 
 }

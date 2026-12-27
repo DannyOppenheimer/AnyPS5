@@ -207,6 +207,19 @@ void testRangesAgainstPages() {
     }
 }
 
+void testRemovedRanges() {
+    CheckedRanges ranges;
+    ranges.Add(Base, 3u * Page, Level::Ordered);
+    ranges.Add(Base + 64u * Page, 16u * Page, Level::Ordered);
+    ranges.Add(Base + 128u * Page, 16u * Page, Level::Ordered);
+    ranges.Remove(Base + Page + 8u, 4u);
+    Expect(ranges.Holds(Base, 16u, Level::Ordered) && !ranges.Holds(Base + Page, 16u, Level::Ordered) && ranges.Holds(Base + 2u * Page, 16u, Level::Ordered), "only the written page is checked again");
+    ranges.Remove(Base + 70u * Page, 4u);
+    Expect(!ranges.Holds(Base + 66u * Page, 16u, Level::Ordered) && ranges.Holds(Base + 130u * Page, 16u, Level::Ordered), "a large span goes as a whole, the next one stays");
+    ranges.Remove(Base, static_cast<std::uint64_t>(CheckedRanges::Slots) * Page);
+    Expect(!ranges.Holds(Base, 16u, Level::Ordered) && !ranges.Holds(Base + 130u * Page, 16u, Level::Ordered), "a write as wide as the memo drops everything");
+}
+
 void testHazardsHoldWrites() {
     Graphics::PassHazards hazards;
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> range{{Base, Base + 16}};
@@ -270,6 +283,7 @@ int main() {
     testUnchecked();
     testRangesAgainstPages();
     testHazardsHoldWrites();
+    testRemovedRanges();
     testSortedReads();
     testModeAndLine();
     if (failures != 0) {

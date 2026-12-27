@@ -275,6 +275,22 @@ std::pair<std::uint64_t, std::uint64_t> CheckedRanges::Unchecked(std::uint64_t a
     return {first, last - first};
 }
 
+void CheckedRanges::Remove(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return;
+    const auto first = address & ~(Page - 1u);
+    const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
+    if ((last - first) / Page >= Slots) return Clear();
+    for (auto page = first; page < last; page += Page) {
+        auto& slot = pages[slotOf(page)];
+        if (slot.stamp == stamp && slot.page == page) slot.stamp = 0;
+    }
+    for (std::size_t index = 0; index < largeCount;) {
+        if (first < large[index].last && large[index].first < last) large[index] = large[--largeCount];
+        else ++index;
+    }
+    largeNext = 0;
+}
+
 void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level, const Served& at) {
     if (bytes == 0u) return;
     const auto first = address & ~(Page - 1u);
@@ -306,10 +322,10 @@ void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level,
 
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
-    char text[384];
+    char text[448];
     const auto chained = of(&Counts::chained);
     const auto missed = of(&Counts::missedNanoseconds);
-    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu taken up again, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu consumed, known buffers %llu in place %llu copied; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::switched), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), static_cast<double>(missed) / 1e6);
+    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu taken up again, kept over %llu writing draws, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu consumed, known buffers %llu in place %llu copied; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), static_cast<double>(missed) / 1e6);
     std::string line = text;
     const auto list = [&](const char* title, const auto& counts, const auto& earlier, const auto& name) {
         bool any = false;

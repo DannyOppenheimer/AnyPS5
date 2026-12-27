@@ -110,6 +110,7 @@ public:
     [[nodiscard]] bool Find(std::uint64_t address, std::uint64_t bytes, Served& out) const;
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> Unchecked(std::uint64_t address, std::uint64_t bytes, Level level) const;
     void Add(std::uint64_t address, std::uint64_t bytes, Level level, const Served& at = {});
+    void Remove(std::uint64_t address, std::uint64_t bytes);
 
 private:
     struct Slot {
@@ -142,6 +143,7 @@ struct Counts {
     std::uint64_t chained = 0;
     std::uint64_t opened = 0;
     std::uint64_t switched = 0;
+    std::uint64_t keptOver = 0;
     std::uint64_t cleared = 0;
     std::uint64_t checkedDraws = 0;
     std::uint64_t checkedRanges = 0;

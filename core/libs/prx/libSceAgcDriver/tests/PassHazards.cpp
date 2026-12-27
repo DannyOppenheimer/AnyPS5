@@ -87,6 +87,54 @@ void testRanges() {
     Expect(hazards.Empty() && hazards.Check(writer.View(), true) == PassHazard::None, "a barrier clears the accesses");
 }
 
+void testSteps() {
+    Use writer;
+    writer.writes = {{0x100, 0x180}};
+    Use reader;
+    reader.reads = {{0x100, 0x104}};
+    Use unknown;
+    unknown.anyReads = true;
+    unknown.anyWrites = true;
+    const auto at = [](const Use& use, std::uint32_t step) {
+        auto access = use.View();
+        access.step = step;
+        return access;
+    };
+    PassHazards hazards;
+    hazards.BeginPass();
+    hazards.Add(at(writer, 5));
+    Expect(hazards.HoldsWrites(), "a write of the open step is held");
+    Expect(hazards.Check(at(writer, 5), true) == PassHazard::None, "writes of one step are not ordered");
+    Expect(hazards.Check(at(reader, 5), true) == PassHazard::None, "a read of the writing step is not ordered");
+    Expect(hazards.Check(at(unknown, 5), true) == PassHazard::None, "unknown accesses of the writing step are not ordered");
+    Expect(hazards.Check(at(reader, 6), true) == PassHazard::ReadAfterWrite, "a read of the next step waits for the write");
+    Expect(hazards.Check(at(writer, 6), true) == PassHazard::WriteAfterWrite, "a write of the next step waits for the write");
+    Expect(hazards.Check(at(reader, 0), true) == PassHazard::ReadAfterWrite, "a read without a step waits for the write");
+    Use apart;
+    apart.reads = {{0x1000, 0x1100}};
+    hazards.Add(at(apart, 6));
+    Expect(hazards.Check(at(reader, 6), true) == PassHazard::ReadAfterWrite, "the earlier step stays held once a later one began");
+    Use over;
+    over.writes = {{0x1000, 0x1004}};
+    Expect(hazards.Check(at(over, 6), true) == PassHazard::None && hazards.Check(at(over, 7), true) == PassHazard::WriteAfterRead, "a write waits only for reads of earlier steps");
+    hazards.Add(at(unknown, 6));
+    Expect(hazards.Check(at(apart, 6), true) == PassHazard::None && hazards.Check(at(apart, 7), true) == PassHazard::UnknownWrite, "an unknown write holds back later steps only");
+    hazards.Clear();
+    Expect(hazards.Empty() && hazards.Check(at(unknown, 8), true) == PassHazard::None, "a barrier clears every step");
+    Use target;
+    target.attachments = {{image(3), true, 0, 0, 1}};
+    Use sampler;
+    sampler.images = {{image(3), false}};
+    hazards.Add(at(target, 9));
+    Expect(hazards.Check(at(sampler, 9), true) == PassHazard::Image, "sampling a target still ends the pass within a step");
+    hazards.Clear();
+    Use filler;
+    filler.writeOnly = {{0x100, 0x180}};
+    hazards.Add(at(filler, 10));
+    hazards.SealWriteOnly();
+    Expect(!hazards.HasWriteOnly() && hazards.Check(at(filler, 11), true) == PassHazard::WriteAfterWrite, "sealing covers the open step");
+}
+
 void testUnknown() {
     PassHazards hazards;
     hazards.BeginPass();
@@ -372,6 +420,7 @@ int main() {
     testRangeSet();
     testRanges();
     testUnknown();
+    testSteps();
     testImages();
     testAttachments();
     testAttachmentSlices();
