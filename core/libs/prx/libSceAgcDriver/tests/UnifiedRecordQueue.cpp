@@ -183,6 +183,45 @@ void testCollectLeadingDraws() {
     Expect(queue.Counts().popped == 0 && queue.Size() == 7, "scans do not take operations off the queue");
 }
 
+void testABurstIsTakenWhileOthersPush() {
+    constexpr std::uint64_t Each = 20000;
+    Loop::RecordQueue queue;
+    std::vector<std::thread> producers;
+    for (std::uint64_t producer = 0; producer < 2u; ++producer) {
+        producers.emplace_back([&, producer] {
+            for (std::uint64_t index = 0; index < Each; ++index) {
+                auto item = itemOf(producer * Each + index, OpKind::Draw);
+                item.operation.submission = producer;
+                queue.Push(std::move(item));
+                if (index % 97u == 0u) std::this_thread::yield();
+            }
+        });
+    }
+    std::array<std::uint64_t, 2> next{0u, Each};
+    std::uint64_t count = 0;
+    bool ordered = true;
+    bool fronted = true;
+    while (count < 2u * Each) {
+        const auto front = queue.FrontSubmission();
+        const auto item = queue.TryPop();
+        if (!item) continue;
+        const auto producer = item->operation.submission;
+        ordered = ordered && producer < 2u && item->operation.sequence == next[producer];
+        fronted = fronted && (!front || *front == producer);
+        if (producer < 2u) ++next[producer];
+        ++count;
+        if (count % 1000u == 0u) {
+            std::size_t looked = 0;
+            queue.ForEachLeading([&](const Loop::Item&) { return ++looked < 50u; });
+            static_cast<void>(queue.Size());
+        }
+    }
+    for (auto& producer : producers) producer.join();
+    Expect(ordered, "operations of each producer come out in their order");
+    Expect(fronted, "the submission named at the front is that of the next operation");
+    Expect(!queue.TryPop().has_value() && !queue.FrontSubmission().has_value() && queue.Size() == 0u && queue.Counts().popped == 2u * Each, "nothing is left or counted twice");
+}
+
 void testCloseEndsAWait() {
     Loop::RecordQueue queue;
     std::thread closer([&] {
@@ -406,6 +445,7 @@ int main() {
     testArgumentChecksEndWithTheirRun();
     testItemsComeOutInOrder();
     testPopWaitsForAPush();
+    testABurstIsTakenWhileOthersPush();
     testCloseEndsAWait();
     testCollectLeadingDraws();
     testExpectedSubmissionsEndInOrder();

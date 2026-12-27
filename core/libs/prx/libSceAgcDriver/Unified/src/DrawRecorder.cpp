@@ -3425,6 +3425,10 @@ public:
 
     bool FindPipelineAhead(const Context& context, const Resolve::ResolvedDraw& draw) {
         std::lock_guard aheadLock(aheadMutex);
+        return findPipeline(context, draw);
+    }
+
+    bool findPipeline(const Context& context, const Resolve::ResolvedDraw& draw) {
         if (attachedDevice.load(std::memory_order_acquire) != context.device) return false;
         const auto* heap = Resolve::HeapDevice();
         if (heap == nullptr || draw.state == nullptr || draw.stages.empty() || draw.stages.size() > 4u || DrawPipelinePending(context, draw)) return false;
@@ -3612,8 +3616,8 @@ public:
     }
 
     bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source) {
-        if (offer->aheadPipeline.Get() == nullptr && DrawChain::FindsPipelines()) static_cast<void>(FindPipelineAhead(context, *offer));
         std::lock_guard lock(mutex);
+        if (offer->aheadPipeline.Get() == nullptr && DrawChain::FindsPipelines()) static_cast<void>(findPipeline(context, *offer));
         const auto& draw = *offer;
         const auto started = TickClock::now();
         bool emitted = false;
@@ -3628,7 +3632,7 @@ public:
         }
         const auto spent = elapsed(started);
         if (!emitted) {
-            if (Events::ThreadNotes() != notes && DrawChain::Chosen() != DrawChain::Mode::Compare) {
+            if (Events::ThreadNotes() != notes && miss != DrawChain::Miss::None) {
                 if (notesAreHarmless(draw, notes)) closeNotedSetups();
                 else dropChains();
             }
@@ -12868,8 +12872,11 @@ private:
         std::uint64_t timedProgram = 0;
         std::optional<Graphics::State> masked;
         VkCommandBuffer commands = VK_NULL_HANDLE;
-        ChainDraw last;
-        ChainDraw next;
+        std::array<ChainDraw, 2> states;
+        std::uint32_t current = 0;
+
+        [[nodiscard]] ChainDraw& Next() { return states[current]; }
+        [[nodiscard]] ChainDraw& Last() { return states[current ^ 1u]; }
     };
 
     struct ChainScope {
@@ -13069,7 +13076,7 @@ private:
 
     [[nodiscard]] DrawChain::Miss sameChain(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& draw) {
         const auto miss = DrawChain::SameKeyedShape(opener, draw);
-        if (DrawChain::Chosen() != DrawChain::Mode::Compare) return miss;
+        if (DrawChain::Chosen() != DrawChain::Mode::Compare || shapeCompareTurn++ % DrawChain::CompareEvery() != 0u) return miss;
         const auto whole = DrawChain::SameShape(opener, draw);
         if (miss == DrawChain::Miss::None && whole != DrawChain::Miss::None) {
             ++chainCounts.differed;
@@ -13787,7 +13794,7 @@ private:
 
     DrawChain::Miss findArguments(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
         using DrawChain::Miss;
-        auto& next = chain->next;
+        auto& next = chain->Next();
         next.arguments = VK_NULL_HANDLE;
         next.argumentOffset = 0;
         next.argumentCopy = 0;
@@ -13806,7 +13813,7 @@ private:
 
     DrawChain::Miss placeArguments(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed) {
         using DrawChain::Miss;
-        auto& next = chain->next;
+        auto& next = chain->Next();
         if (next.argumentCopy == 0u) return Miss::None;
         if (!argumentsReadable(*context.recorder, *parameters.indirect, next.argumentCopy)) return Miss::Indirect;
         const auto copied = snapshotArguments(draw, *parameters.indirect, next.argumentCopy, chain->serial, completed);
@@ -14092,7 +14099,7 @@ private:
     }
 
     [[nodiscard]] bool placeChainMesh(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
-        auto& next = chain->next;
+        auto& next = chain->Next();
         next.mesh.reset();
         const auto& mesh = draw.state->stages.mesh;
         if (!mesh.has_value()) return true;
@@ -14105,7 +14112,7 @@ private:
 
     DrawChain::Miss buildChain(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed) {
         using DrawChain::Miss;
-        auto& next = chain->next;
+        auto& next = chain->Next();
         const auto inputOf = [&](std::size_t ask) {
             const auto& at = chainAsks[ask].at;
             return DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(at.handle)), static_cast<VkDeviceSize>(at.offset)};
@@ -14500,7 +14507,7 @@ private:
 
     void comparePacked(const Resolve::ResolvedDraw& draw, const PackedDraw& source, std::string difference) {
         const auto& entry = source.pack->draws[source.index];
-        if (difference.empty()) difference = packDifference(draw, *source.pack, entry, packNext, chain->next);
+        if (difference.empty()) difference = packDifference(draw, *source.pack, entry, packNext, chain->Next());
         ++packCounts.compared;
         if (difference.empty()) return;
         ++packCounts.differed;
@@ -14515,8 +14522,8 @@ private:
     }
 
     void emitChain(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
-        auto& next = chain->next;
-        const auto& last = chain->last;
+        auto& next = chain->Next();
+        const auto& last = chain->Last();
         const bool bound = chain->bound && chain->commands == commands;
         chain->bound = false;
         chain->pipeline->Continue(recorder.GraphicsState(), *draw.state, chain->masked.has_value() ? &*chain->masked : nullptr);
@@ -14555,7 +14562,7 @@ private:
             context.Resolved(&Graphics::DeviceFunctions::cmdDraw, "vkCmdDraw")(commands, parameters.indexCount, parameters.instanceCount, parameters.firstVertex, parameters.firstInstance);
         }
         recorder.EndGpuTiming(timing);
-        std::swap(chain->last, chain->next);
+        chain->current ^= 1u;
         chain->commands = commands;
         chain->bound = true;
     }
@@ -14587,7 +14594,7 @@ private:
         if (parameters.indirect.has_value()) {
             prepatchedArguments.erase({draw.operation.queue, draw.operation.submission, draw.operation.packetOffset});
             totals.indirect++;
-            if (chain->last.argumentCopy == 0u) totals.mirrorArguments++;
+            if (chain->Last().argumentCopy == 0u) totals.mirrorArguments++;
         }
         const auto& facts = draw.operation.structure;
         auto& runs = RecordPlans::SharedRuns();
@@ -14639,25 +14646,25 @@ private:
         if (const auto miss = guardChainStream(draw); miss != Miss::None) return miss;
         openChainRanges(draw, recorder);
         const auto* const packed = packedDraw(context, recorder, source);
-        const bool usual = packed == nullptr || DrawPacks::Chosen() == DrawChain::Mode::Compare;
-        const bool compares = usual && packed != nullptr && packCompareTurn++ % DrawPacks::CompareEvery() == 0u && buildPacked(context, *source.pack, *packed, parameters, packNext, recorder.CompletedThrough()) == Miss::None;
+        const bool usual = packed == nullptr || (DrawPacks::Chosen() == DrawChain::Mode::Compare && packCompareTurn++ % DrawPacks::CompareEvery() == 0u);
+        const bool compares = usual && packed != nullptr && buildPacked(context, *source.pack, *packed, parameters, packNext, recorder.CompletedThrough()) == Miss::None;
         std::string difference;
         if (compares && askChainInputs(draw, parameters) == Miss::None && askChainKnown(draw) == Miss::None) difference = packUncovered(*source.pack, source.index);
         if (compares) openChainRanges(draw, recorder);
         if (const auto miss = usual ? askUsual(context, recorder, draw, parameters) : notePackWrites(*source.pack, *packed) ? Miss::None : Miss::Written; miss != Miss::None) return miss;
         if (const auto miss = direct ? verifyDirect(recorder) : Miss::None; miss != Miss::None) return miss;
         if (const auto miss = verifyUnnamed(recorder); miss != Miss::None) return miss;
-        if (const auto miss = usual ? buildChain(context, draw, parameters, recorder.CompletedThrough()) : buildPacked(context, *source.pack, *packed, parameters, chain->next, recorder.CompletedThrough()); miss != Miss::None) return miss;
+        if (const auto miss = usual ? buildChain(context, draw, parameters, recorder.CompletedThrough()) : buildPacked(context, *source.pack, *packed, parameters, chain->Next(), recorder.CompletedThrough()); miss != Miss::None) return miss;
         if (!usual) {
             if (const auto miss = findArguments(draw, parameters); miss != Miss::None) return miss;
             if (const auto miss = placeArguments(context, draw, parameters, recorder.CompletedThrough()); miss != Miss::None) return miss;
         }
         if (compares) comparePacked(draw, source, std::move(difference));
-        if (!placeTessellationLevels(*draw.state, draw.stages, chain->next.block) || !placeChainMesh(context, draw, parameters)) return Miss::Layout;
+        if (!placeTessellationLevels(*draw.state, draw.stages, chain->Next().block) || !placeChainMesh(context, draw, parameters)) return Miss::Layout;
         const bool noted = Events::ThreadNotes() != notes;
         const bool harmless = noted && notesAreHarmless(draw, notes);
-        if (DrawChain::Chosen() == DrawChain::Mode::Compare) {
-            if (chainCompareTurn++ % DrawChain::CompareEvery() != 0u) return Miss::None;
+        if (DrawChain::Chosen() == DrawChain::Mode::Compare && chainCompareTurn++ % DrawChain::CompareEvery() == 0u) {
+            if (direct) keepDirect(recorder, draw);
             chain->expecting = true;
             chain->later = false;
             chain->noted = noted && !harmless;
@@ -14735,7 +14742,7 @@ private:
     };
 
     std::string chainDifference(const Resolve::ResolvedDraw& draw, const ChainNormal& normal) {
-        const auto& next = chain->next;
+        const auto& next = chain->Next();
         if (normal.pipeline != chain->pipeline.get()) return "pipeline";
         const bool general = !normal.continued && chainKeepsGeneral;
         if (!normal.continued && !chain->later && !general) return "the normal path ended the pass" + chainForcedBy;
@@ -19732,6 +19739,7 @@ private:
     Chain* chain = &chains.front();
     std::size_t chainNext = 0;
     std::uint64_t chainCompareTurn = 0;
+    std::uint64_t shapeCompareTurn = 0;
     std::uint64_t recordTargetMemoEpoch = 0;
     ChainScope chainScope;
     DrawChain::CheckedRanges chainRanges;

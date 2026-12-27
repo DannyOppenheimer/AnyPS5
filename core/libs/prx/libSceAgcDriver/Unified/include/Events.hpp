@@ -18,10 +18,10 @@ inline constexpr std::uint64_t BucketBytes = 0x10000;
 inline constexpr std::uint64_t BucketsPerBlock = 16;
 inline constexpr std::uint64_t RegionBytes = 0x400000;
 inline constexpr std::uint64_t BucketsPerRegion = RegionBytes / BucketBytes;
-inline constexpr std::uint64_t WindowBytes = std::uint64_t{1} << 30u;
+inline constexpr std::uint64_t WindowBytes = std::uint64_t{64} << 20u;
 inline constexpr std::size_t WindowBuckets = WindowBytes / BucketBytes;
 inline constexpr std::size_t WindowRegions = WindowBytes / RegionBytes;
-inline constexpr std::size_t WindowCount = 256;
+inline constexpr std::size_t WindowCount = 1024;
 inline constexpr std::size_t RegionCount = WindowRegions * WindowCount;
 inline constexpr std::uint64_t WidestLook = std::uint64_t{1} << 34u;
 inline constexpr std::size_t WriterStripes = 256;
@@ -133,6 +133,7 @@ private:
     };
     struct alignas(64) Parts {
         std::array<std::atomic<std::uint64_t>, 8> notes{};
+        std::array<std::atomic<std::uint32_t>, 16> pages{};
     };
     struct Part {
         std::uint64_t epoch = 0;
@@ -164,6 +165,7 @@ private:
     enum class Exact { Unchanged, Changed, Unknown };
     enum class PartsMode { Off, On, Compare };
     static constexpr std::uint64_t PartBytes = BucketBytes / 256u;
+    static constexpr std::uint32_t PartsPerPage = 16;
     static constexpr std::uint64_t ExactBytes = std::uint64_t{64} << 20u;
     struct Seen {
         std::uint64_t epoch = 0;
@@ -177,6 +179,7 @@ private:
     static Part partIn(std::uint64_t bucket, std::uint64_t begin, std::uint64_t end);
     static Wanted wantedIn(std::uint64_t bucket, std::uint64_t begin, std::uint64_t end, std::uintptr_t owner);
     static void keepPart(Parts& held, const Part& part);
+    static bool pagesUntouched(const Parts& held, const Wanted& wanted, std::uint64_t newest, std::uint64_t stamp);
     static void noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu, bool found, Parts* parts, const Part& part);
     static void raise(std::atomic<std::uint64_t>& held, std::uint64_t epoch);
     [[nodiscard]] Window& windowAt(std::size_t slot);

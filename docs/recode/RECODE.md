@@ -543,7 +543,11 @@ Optimisations have broken these before, so:
   `APS5_RECODE_CHAIN_KEEP_NOTED`). The thread remembers its last 64 notes for it (`Events::ThreadNotesSince`). If a note lies over an
   image of the draw itself or over a target of the pass, or if there were more, all setups are dropped as before.
   (z) If `rc ahead` has not reached a draw yet, the recorder looks its pipeline up itself before it tries the short path
-  (`APS5_RECODE_CHAIN_FIND_PIPELINE`). `aheadMutex` comes before the recorder's own lock; nothing under it may take the recorder's lock.
+  (`APS5_RECODE_CHAIN_FIND_PIPELINE`). It does so under its own lock, which `Detach` holds as well, and without `aheadMutex`: waiting for
+  `rc ahead` there cost 0.7 ms a frame. Where both locks are taken, `aheadMutex` comes first.
+  (aa) The self-check has to run in the scene it is meant for. `compare:N` works every N-th draw out both ways and draws the others on the
+  short path. Until 27 Dec all draws of a checked run took the normal path; Astro Bot's replay fell behind on the map, and its checks never
+  saw the flight. `scripts/checkread.py` (outside the repository) says whether a run reached its scene.
   Test: `agc_unified_residency_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
@@ -848,6 +852,8 @@ Optimisations have broken these before, so:
   (d) Queues that wait for their own recording (`resolvesAfterRecord`, `resolvesAfterWaits`) and runs with
   `APS5_RECODE_SETTLE_CAPTURE` replay on the lane as before, because there the order of reading matters.
   (e) A replay that fails falls through to the full build in the same job, so the place in the queue stays the same.
+  (f) A lane with too many unfinished draws waits until there is room again, not for the lock of the thread that commits
+  (`awaitRoom`, `APS5_RECODE_LANE_ROOM_WAIT`). Whoever takes a finished draw out of the list says so (`noteRoom`).
   Test: `agc_unified_replay` (`testHeldBatch`, `testOrder`).
 
 - **I49. The store of record plans gives up a few plans at a time.** Symptom (Astro Bot, 27 Dec): in the flight one frame of
@@ -996,14 +1002,16 @@ Optimisations have broken these before, so:
   memory wider than that (Astro Bot over 3 such ranges, 007 and Stray over 5), so writes in one range looked like changes in another. The list
   knows full addresses and hid it from the images; the first exact marks trusted the folded place and loaded 10,000 to 24,000 images per
   10 s again for nothing (2,000 before), 1.5 ms a frame on the recorder and 2 ms on the GPU.
-  Rule: (a) Every GiB of address space that is written or watched gets marks of its own (`Window`, up to 256, made at the first note;
+  Rule: (a) Every 64 MiB of address space that are written or watched get marks of their own (`Window`, up to 1,024, made at the first note;
   later ones share the last place, which is safe but coarse). `windowOf` gives the place, also for the region numbers of `AppendRegions`.
   A note wider than 16 GiB counts everywhere (`widest`).
   (b) Each mark keeps its last 8 notes with their parts in steps of 256 bytes, their number and a tag of their owner (`ChangeLog::Parts`).
-  They are written and read inside the version window of the mark.
+  They are written and read inside the version window of the mark. For each of its 16 pages it also keeps the number of the last note
+  that touched it.
   (c) They answer only what they know: "unchanged" needs one kept note that is not newer than the question, or fewer than 8 notes ever.
   "Changed" needs a newer note in a step that the question covers whole. A newer note with the asker's own tag proves nothing, since tags
-  collide. In all other cases the list decides as before.
+  collide. Then the page numbers may still answer "unchanged", if no page of the question was touched since. In all other cases the list
+  decides as before, and that walk takes up to 0.1 ms: a busy page beside an image used to cost it at nearly every look.
   (d) A note that covers a whole block of 1 MiB is kept at the block alone and always counts as a change. A block that a note covers only
   in part must be marked piece by piece: the block mark used to stand for those too, and a neighbour of the note then looked changed.
   Before a change to the marks counts as right, `APS5_RECODE_CHANGE_PARTS=compare` has to report 0 missed and 0 invented changes in a
@@ -1020,6 +1028,14 @@ Optimisations have broken these before, so:
   (b) "Since the last look" is the settled number taken before that look (I56). A note of somebody else over the target must always lead to
   a new note and a new stamp, or the picture looks older than that memory and is thrown away.
   Where: `noteDrawWritten` in `DrawRecorder.cpp`. Switch: `APS5_RECODE_TARGET_NOTES_ONCE=0`.
+
+- **I59. What the recorder took from its queue belongs to it alone.** No picture fault behind it. The recorder used to lock the queue for every
+  operation, against all threads that push. It now takes everything that waits in one step and works through it (`takeWaitingLocked`,
+  `APS5_RECODE_QUEUE_CHUNKS`).
+  Rule: (a) Only the thread that pops may touch `taken`; the scans of leading operations (`ForEachLeading`, `CollectLeading*`) read it and
+  belong to that thread too. All others see `items`, `left` and the submission at the front.
+  (b) `hasFront` becomes false only under the lock and only when both lists are empty, or a push could be missed.
+  Test: `agc_unified_record_queue` (`testABurstIsTakenWhileOthersPush`).
 
 **Checking a change against these rules**
 

@@ -107,7 +107,10 @@ public:
     [[nodiscard]] QueueCounts Counts() const;
 
 private:
-    void syncFrontLocked();
+    [[nodiscard]] Item takeFront();
+    template <typename Visit>
+    std::size_t collectLeading(std::size_t skip, std::size_t limit, Visit&& visit) const;
+    void takeWaitingLocked();
     void syncExpectedLocked();
     void noteTakenLocked(const Item& item);
     void feedAheadLocked(const Item& item);
@@ -115,8 +118,11 @@ private:
     mutable SrwMutex mutex;
     SrwCondVar ready;
     std::deque<Item> items;
+    std::deque<Item> taken;
     std::deque<std::uint64_t> expected;
     QueueCounts counts;
+    std::atomic<std::uint64_t> popped{0};
+    std::atomic<std::size_t> left{0};
     bool closed = false;
     std::uint32_t popWaiters = 0;
     RecordAhead::Feed* ahead = nullptr;

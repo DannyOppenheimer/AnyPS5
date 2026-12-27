@@ -30,6 +30,14 @@ WakeSignal& wakeSignal() {
     return signal;
 }
 
+bool takesAllWaiting() {
+    static const bool all = [] {
+        const char* value = std::getenv("APS5_RECODE_QUEUE_CHUNKS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return all;
+}
+
 }
 
 std::uint64_t WakeSerial() {
@@ -68,13 +76,40 @@ void WaitForWake(std::uint64_t seen, std::chrono::microseconds limit) {
     Waits::NoteSleep(Waits::Kind::Record, sleptAt, !woken);
 }
 
-void RecordQueue::syncFrontLocked() {
-    if (items.empty()) {
+void RecordQueue::takeWaitingLocked() {
+    if (takesAllWaiting()) {
+        taken.swap(items);
+    } else if (!items.empty()) {
+        taken.push_back(std::move(items.front()));
+        items.pop_front();
+    }
+    left.store(taken.size(), std::memory_order_relaxed);
+    if (taken.empty()) {
         hasFront.store(false, std::memory_order_release);
     } else {
-        frontSubmission.store(items.front().operation.submission, std::memory_order_relaxed);
+        frontSubmission.store(taken.front().operation.submission, std::memory_order_relaxed);
         hasFront.store(true, std::memory_order_release);
     }
+}
+
+Item RecordQueue::takeFront() {
+    Item item = std::move(taken.front());
+    taken.pop_front();
+    left.store(taken.size(), std::memory_order_relaxed);
+    const auto count = popped.load(std::memory_order_relaxed) + 1u;
+    popped.store(count, std::memory_order_release);
+    if (ahead != nullptr) ahead->NotePopped(count);
+    if (item.operation.kind == OpKind::SubmissionEnd) {
+        std::lock_guard lock(mutex);
+        noteTakenLocked(item);
+    }
+    if (!taken.empty()) {
+        frontSubmission.store(taken.front().operation.submission, std::memory_order_relaxed);
+    } else {
+        std::lock_guard lock(mutex);
+        takeWaitingLocked();
+    }
+    return item;
 }
 
 bool EarlierWork::Holds(std::uint64_t awaited, std::chrono::steady_clock::time_point now) {
@@ -133,10 +168,11 @@ void RecordQueue::Push(Item item) {
     {
         std::lock_guard lock(mutex);
         if (ahead != nullptr) feedAheadLocked(item);
+        if (!hasFront.load(std::memory_order_relaxed)) frontSubmission.store(item.operation.submission, std::memory_order_relaxed);
         items.push_back(std::move(item));
         counts.pushed++;
-        counts.deepest = std::max(counts.deepest, items.size());
-        syncFrontLocked();
+        counts.deepest = std::max(counts.deepest, items.size() + left.load(std::memory_order_relaxed));
+        hasFront.store(true, std::memory_order_release);
         notify = popWaiters != 0u;
     }
     if (notify) ready.notify_one();
@@ -145,82 +181,78 @@ void RecordQueue::Push(Item item) {
 
 std::optional<Item> RecordQueue::TryPop(Touches::Upcoming* upcoming) {
     if (!hasFront.load(std::memory_order_acquire)) return std::nullopt;
-    std::lock_guard lock(mutex);
-    if (items.empty()) return std::nullopt;
-    std::optional<Item> item(std::in_place, std::move(items.front()));
-    items.pop_front();
-    noteTakenLocked(*item);
-    counts.popped++;
-    if (ahead != nullptr) ahead->NotePopped(counts.popped);
-    syncFrontLocked();
+    if (taken.empty()) {
+        std::lock_guard lock(mutex);
+        takeWaitingLocked();
+    }
+    if (taken.empty()) return std::nullopt;
+    std::optional<Item> item(takeFront());
     if (upcoming != nullptr) {
-        if (items.size() > ItemAhead) upcoming->item = &items[ItemAhead];
-        if (items.size() > DrawAhead) upcoming->draw = items[DrawAhead].resolved.get();
-        if (items.size() > ListAhead) upcoming->listed = items[ListAhead].resolved.get();
+        if (taken.size() > ItemAhead) upcoming->item = &taken[ItemAhead];
+        if (taken.size() > DrawAhead) upcoming->draw = taken[DrawAhead].resolved.get();
+        if (taken.size() > ListAhead) upcoming->listed = taken[ListAhead].resolved.get();
     }
     return item;
 }
 
 void RecordQueue::ForEachLeading(const std::function<bool(const Item&)>& visitor) const {
     if (!hasFront.load(std::memory_order_acquire)) return;
+    if (!std::ranges::all_of(taken, visitor)) return;
     std::lock_guard lock(mutex);
-    for (const auto& item : items) {
-        if (!visitor(item)) break;
-    }
+    static_cast<void>(std::ranges::all_of(items, visitor));
 }
 
 bool RecordQueue::TryForEachLeading(const std::function<bool(const Item&)>& visitor) const {
-    if (!hasFront.load(std::memory_order_acquire)) return true;
+    if (!hasFront.load(std::memory_order_acquire) || !std::ranges::all_of(taken, visitor)) return true;
     std::unique_lock lock(mutex, std::try_to_lock);
     if (!lock.owns_lock()) return false;
-    for (const auto& item : items) {
-        if (!visitor(item)) break;
-    }
+    static_cast<void>(std::ranges::all_of(items, visitor));
     return true;
 }
 
-std::size_t RecordQueue::CollectLeadingDraws(std::size_t skip, std::size_t limit, std::vector<std::shared_ptr<const Resolve::ResolvedDraw>>& out) const {
+template <typename Visit>
+std::size_t RecordQueue::collectLeading(std::size_t skip, std::size_t limit, Visit&& visit) const {
     if (!hasFront.load(std::memory_order_acquire)) return 0u;
+    std::size_t looked = 0;
+    const auto look = [&](const std::deque<Item>& from) {
+        const auto first = std::min(skip, from.size());
+        skip -= first;
+        for (auto at = first; at < from.size() && looked < limit; ++at, ++looked) visit(from[at]);
+    };
+    look(taken);
+    if (looked == limit) return looked;
     std::lock_guard lock(mutex);
-    if (skip >= items.size()) return 0u;
-    const auto end = skip + std::min(limit, items.size() - skip);
-    for (auto at = skip; at < end; ++at) {
-        const auto& item = items[at];
+    look(items);
+    return looked;
+}
+
+std::size_t RecordQueue::CollectLeadingDraws(std::size_t skip, std::size_t limit, std::vector<std::shared_ptr<const Resolve::ResolvedDraw>>& out) const {
+    return collectLeading(skip, limit, [&](const Item& item) {
         if (IsDraw(item.operation.kind) && item.resolved != nullptr && !item.ReplacesDraw()) out.push_back(item.resolved);
-    }
-    return end - skip;
+    });
 }
 
 std::size_t RecordQueue::CollectLeadingPipelineOps(std::size_t skip, std::size_t limit, std::vector<std::pair<bool, std::shared_ptr<const Resolve::ResolvedDraw>>>& out) const {
-    if (!hasFront.load(std::memory_order_acquire)) return 0u;
-    std::lock_guard lock(mutex);
-    if (skip >= items.size()) return 0u;
-    const auto end = skip + std::min(limit, items.size() - skip);
-    for (auto at = skip; at < end; ++at) {
-        const auto& item = items[at];
-        if (item.resolved == nullptr) continue;
+    return collectLeading(skip, limit, [&](const Item& item) {
+        if (item.resolved == nullptr) return;
         if (IsDraw(item.operation.kind) && !item.ReplacesDraw()) out.emplace_back(false, item.resolved);
         else if (IsDispatch(item.operation.kind)) out.emplace_back(true, item.resolved);
-    }
-    return end - skip;
+    });
 }
 
 std::optional<Item> RecordQueue::Pop(std::chrono::milliseconds wait) {
-    std::unique_lock lock(mutex);
-    if (items.empty() && !closed) {
-        counts.waited++;
-        ++popWaiters;
-        ready.wait_for(lock, wait, [&] { return !items.empty() || closed; });
-        --popWaiters;
+    if (taken.empty()) {
+        std::unique_lock lock(mutex);
+        if (items.empty() && !closed) {
+            counts.waited++;
+            ++popWaiters;
+            ready.wait_for(lock, wait, [&] { return !items.empty() || closed; });
+            --popWaiters;
+        }
+        takeWaitingLocked();
     }
-    if (items.empty()) return std::nullopt;
-    std::optional<Item> item(std::in_place, std::move(items.front()));
-    items.pop_front();
-    noteTakenLocked(*item);
-    counts.popped++;
-    if (ahead != nullptr) ahead->NotePopped(counts.popped);
-    syncFrontLocked();
-    return item;
+    if (taken.empty()) return std::nullopt;
+    return takeFront();
 }
 
 void RecordQueue::Close() {
@@ -233,7 +265,7 @@ void RecordQueue::Close() {
 
 std::size_t RecordQueue::Size() const {
     std::lock_guard lock(mutex);
-    return items.size();
+    return items.size() + left.load(std::memory_order_relaxed);
 }
 
 std::optional<std::uint64_t> RecordQueue::FrontSubmission() const {
@@ -244,13 +276,14 @@ std::optional<std::uint64_t> RecordQueue::FrontSubmission() const {
 }
 
 std::uint64_t RecordQueue::Popped() const {
-    std::lock_guard lock(mutex);
-    return counts.popped;
+    return popped.load(std::memory_order_acquire);
 }
 
 QueueCounts RecordQueue::Counts() const {
     std::lock_guard lock(mutex);
-    return counts;
+    auto now = counts;
+    now.popped = popped.load(std::memory_order_acquire);
+    return now;
 }
 
 RecordQueue& QueueFor(std::uint32_t queue) {

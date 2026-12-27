@@ -824,6 +824,14 @@ bool poolsDispatches() {
     return on;
 }
 
+bool waitsForRoom() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_LANE_ROOM_WAIT");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return on;
+}
+
 bool workerCommits() {
     static const bool on = std::getenv("APS5_RECODE_NO_WORKER_COMMIT") == nullptr;
     return on;
@@ -2518,7 +2526,7 @@ private:
         }
         auto job = std::move(found->second.front());
         found->second.pop_front();
-        if (queue < FastQueueCounts) pendingQueueCounts[queue].fetch_sub(1u, std::memory_order_acq_rel);
+        if (queue < FastQueueCounts) noteRoom(pendingQueueCounts[queue].fetch_sub(1u, std::memory_order_seq_cst) - 1u);
         return job;
     }
 
@@ -2659,6 +2667,20 @@ private:
         setResolvingQueue(previous);
     }
 
+    void awaitRoom(std::uint32_t queue, std::size_t keepLimit) {
+        constexpr auto LongestWait = std::chrono::milliseconds(1);
+        std::unique_lock lock(roomMutex);
+        roomWaiters.fetch_add(1u, std::memory_order_seq_cst);
+        roomCv.wait_for(lock, LongestWait, [&] { return pendingQueueCounts[queue].load(std::memory_order_seq_cst) <= keepLimit; });
+        roomWaiters.fetch_sub(1u, std::memory_order_seq_cst);
+    }
+
+    void noteRoom(std::size_t pending) {
+        if (pending > pendingLimit() || roomWaiters.load(std::memory_order_seq_cst) == 0u) return;
+        { std::lock_guard lock(roomMutex); }
+        roomCv.notify_all();
+    }
+
     bool lockForCommit(std::unique_lock<SrwMutex>& commitLock, std::uint32_t queue, std::size_t keepLimit) {
         if (keepLimit != 0u && queue < FastQueueCounts) {
             constexpr auto SpinLimit = std::chrono::microseconds(100);
@@ -2666,6 +2688,10 @@ private:
             while (!commitLock.try_lock()) {
                 if (pendingQueueCounts[queue].load(std::memory_order_acquire) <= keepLimit) return false;
                 if (std::chrono::steady_clock::now() - started >= SpinLimit) {
+                    if (waitsForRoom()) {
+                        awaitRoom(queue, keepLimit);
+                        continue;
+                    }
                     commitLock.lock();
                     return true;
                 }
@@ -3825,6 +3851,9 @@ private:
     SrwMutex pendingMutex;
     std::map<std::uint32_t, std::deque<std::shared_ptr<BuiltDrawJob>>> pendingBuilds;
     std::map<std::uint32_t, std::unique_ptr<SrwMutex>> commitMutexes;
+    SrwMutex roomMutex;
+    SrwCondVar roomCv;
+    std::atomic<std::uint32_t> roomWaiters{0};
     SrwMutex commitThreadMutex;
     SrwCondVar commitThreadCv;
     std::set<std::uint32_t> commitAsked;

@@ -232,6 +232,20 @@ void testPartsAnswerLikeAllNotes() {
     Expect(log->Counts().knownExactly > log->Counts().searched, "most answers come from the parts");
 }
 
+void testABusyNeighbourNeedsNoList() {
+    ChangeLog log;
+    constexpr std::uint64_t PageBytes = 0x1000;
+    static_cast<void>(log.Note(Base + 3u * PageBytes, 0x100));
+    const auto stamp = log.Serial();
+    for (std::uint32_t round = 0; round < 1000u; ++round) static_cast<void>(log.Note(Base + 5u * PageBytes + (round % 16u) * 0x100u, 0x100));
+    const auto before = log.Counts().searched;
+    Expect(!log.ChangedSincePrecise(Base, 4u * PageBytes, stamp, 0u) && !log.ChangedSincePrecise(Base + 6u * PageBytes, 8u * PageBytes, stamp, 0u), "pages beside a page that is written all the time are unchanged");
+    Expect(log.Counts().searched == before, "and nobody looks through the list of notes for it");
+    Expect(log.ChangedSincePrecise(Base + 5u * PageBytes, 0x100, stamp, 0u) && !log.ChangedSincePrecise(Base + 5u * PageBytes + 0x100u, 0x100, log.Serial(), 0u), "the busy page itself is changed");
+    static_cast<void>(log.Note(Base + 3u * PageBytes, 0x100));
+    Expect(log.ChangedSincePrecise(Base, 4u * PageBytes, stamp, 0u), "one write to a quiet page counts");
+}
+
 void testALookNeverPassesANote() {
     constexpr std::uint64_t Watched = 0x100000000ull;
     constexpr std::uint64_t WatchedBytes = 0x1000;
@@ -295,6 +309,7 @@ void testAThreadKnowsWhatItNoted() {
 int main() {
     testALookNeverPassesANote();
     testPartsAnswerLikeAllNotes();
+    testABusyNeighbourNeedsNoList();
     testWritesFoundLateAreToldApart();
     testChangesWithoutAnOwnerAreToldApart();
     testWriteMovesItsBucketOnly();

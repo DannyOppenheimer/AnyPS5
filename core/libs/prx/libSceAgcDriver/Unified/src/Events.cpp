@@ -11,7 +11,7 @@ namespace AgcDriver::Unified::Events {
 
 namespace {
 
-constexpr std::size_t WindowNumbers = std::size_t{1} << 18u;
+constexpr std::size_t WindowNumbers = (std::size_t{1} << 48u) / WindowBytes;
 
 struct ThreadNoted {
     static constexpr std::size_t Kept = 64;
@@ -37,7 +37,7 @@ std::atomic<std::uint16_t>& heldSlot(std::uint64_t address) {
 }
 
 std::size_t takeWindow(std::uint64_t address) {
-    constexpr std::uint64_t FoldedWindows = 16;
+    constexpr std::uint64_t FoldedWindows = WidestLook / WindowBytes;
     static const bool separate = isSwitchedOn("APS5_RECODE_CHANGE_WINDOWS");
     static std::mutex taking;
     static std::size_t taken = 0;
@@ -248,6 +248,20 @@ void ChangeLog::keepPart(Parts& held, const Part& part) {
         oldest = &held.notes[index];
     }
     oldest->store(packed(part), std::memory_order_relaxed);
+    const auto epoch = static_cast<std::uint32_t>(part.epoch);
+    for (auto page = part.first / PartsPerPage; page <= part.last / PartsPerPage; ++page) {
+        auto& last = held.pages[page];
+        if (static_cast<std::int32_t>(epoch - last.load(std::memory_order_relaxed)) > 0) last.store(epoch, std::memory_order_relaxed);
+    }
+}
+
+bool ChangeLog::pagesUntouched(const Parts& held, const Wanted& wanted, std::uint64_t newest, std::uint64_t stamp) {
+    constexpr std::uint64_t Comparable = std::uint64_t{1} << 31u;
+    if (newest - stamp >= Comparable) return false;
+    for (auto page = wanted.first / PartsPerPage; page <= wanted.last / PartsPerPage; ++page) {
+        if (static_cast<std::int32_t>(held.pages[page].load(std::memory_order_relaxed) - static_cast<std::uint32_t>(stamp)) > 0) return false;
+    }
+    return true;
 }
 
 ChangeLog::Exact ChangeLog::exactIn(const Bucket& bucket, const Parts& held, const Wanted& wanted, std::uint64_t stamp) const {
@@ -265,9 +279,11 @@ ChangeLog::Exact ChangeLog::exactIn(const Bucket& bucket, const Parts& held, con
             const bool overlaps = std::max(part.first, wanted.wholeBegin) < std::min(part.last + 1u, wanted.wholeEnd);
             (overlaps && (wanted.owner == 0u || part.owner != wanted.owner) ? certain : possible) = true;
         }
+        const bool isOpen = !certain && (possible || oldest > stamp);
+        const bool untouched = isOpen && pagesUntouched(held, wanted, bucket.epoch.load(std::memory_order_relaxed), stamp);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (bucket.version.load(std::memory_order_relaxed) != before) continue;
-        return certain ? Exact::Changed : possible || oldest > stamp ? Exact::Unknown : Exact::Unchanged;
+        return certain ? Exact::Changed : isOpen && !untouched ? Exact::Unknown : Exact::Unchanged;
     }
     return Exact::Unknown;
 }
