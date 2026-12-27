@@ -196,6 +196,11 @@ private:
     std::shared_ptr<void> htileFramebuffer;
 };
 
+struct GatherLayer {
+    std::uint32_t layer = 0;
+    const DepthRecord* record = nullptr;
+};
+
 class DepthArray {
 public:
     DepthArray(const Graphics::Context& context, VkFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t layers);
@@ -210,6 +215,7 @@ public:
     [[nodiscard]] std::uint32_t Height() const { return height; }
     [[nodiscard]] std::uint32_t Layers() const { return layers; }
     [[nodiscard]] bool NeedsGather(const std::vector<std::shared_ptr<DepthRecord>>& sources) const;
+    [[nodiscard]] bool NeedsGather(std::span<const GatherLayer> sources) const;
     bool Gather(VkCommandBuffer commands, const std::vector<std::shared_ptr<DepthRecord>>& sources);
 
 private:
@@ -501,11 +507,20 @@ private:
     };
 
     void invalidateExtentsLocked() const {
+        gatherPlansCurrent = false;
         extentsCurrent = false;
         extentBoundsValid.store(false, std::memory_order_release);
         extentFilter.InvalidateLocked();
     }
 
+    struct GatherPlan {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        const DepthArray* array = nullptr;
+        std::vector<GatherLayer> layers;
+    };
+
+    void indexGatherPlans() const;
     void indexExtents() const;
     void overlapping(std::uint64_t address, std::uint64_t bytes, std::vector<std::size_t>& orders) const;
     void recordEarlyGpuHtileWrite(std::uint64_t address, std::uint64_t bytes);
@@ -515,6 +530,8 @@ private:
     std::map<std::uint64_t, std::set<DepthKey>> byStencil;
     std::map<std::tuple<std::uint64_t, std::uint32_t, VkFormat, std::uint32_t, std::uint32_t>, std::shared_ptr<DepthArray>> arrays;
     std::atomic<bool> hasArrays{false};
+    mutable std::vector<GatherPlan> gatherPlans;
+    mutable bool gatherPlansCurrent = false;
     mutable std::vector<Extent> extents;
     mutable std::vector<std::shared_ptr<DepthRecord>> ordered;
     mutable std::vector<HtileSpan> htileSpans;

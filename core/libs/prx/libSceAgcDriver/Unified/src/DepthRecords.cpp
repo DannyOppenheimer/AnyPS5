@@ -479,6 +479,20 @@ bool DepthArray::NeedsGather(const std::vector<std::shared_ptr<DepthRecord>>& so
     return false;
 }
 
+bool DepthArray::NeedsGather(std::span<const GatherLayer> sources) const {
+    if (!initialized || gatheredFrom.size() != layers) return true;
+    std::size_t at = 0;
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        const DepthRecord* source = nullptr;
+        for (; at < sources.size() && sources[at].layer == layer; ++at) {
+            if (sources[at].record->Initialized()) source = sources[at].record;
+        }
+        if (gatheredFrom[layer] != source) return true;
+        if (source != nullptr && gatheredSerials[layer] != source->DrawSerial()) return true;
+    }
+    return false;
+}
+
 bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_ptr<DepthRecord>>& sources) {
     if (!NeedsGather(sources)) return false;
     const auto previousFrom = gatheredFrom;
@@ -1028,6 +1042,7 @@ std::shared_ptr<DepthArray> DepthRecords::ArrayAt(const Graphics::Context& conte
     auto& made = arrays[{address, layers, foundFormat, width, height}];
     hasArrays.store(true, std::memory_order_release);
     if (made == nullptr) {
+        gatherPlansCurrent = false;
         made = std::make_shared<DepthArray>(context, foundFormat, width, height, layers);
         std::fprintf(stderr, "[recode-depth] array 0x%llx %u layers %ux%u format %d gathered from its layer records\n", static_cast<unsigned long long>(address), layers, width, height, static_cast<int>(foundFormat));
     }
@@ -1051,9 +1066,39 @@ std::shared_ptr<DepthRecord> DepthRecords::LayerAt(std::uint64_t address, std::u
     return nullptr;
 }
 
+void DepthRecords::indexGatherPlans() const {
+    if (gatherPlansCurrent) return;
+    gatherPlans.clear();
+    for (const auto& [shape, array] : arrays) {
+        const auto& [address, layers, format, width, height] = shape;
+        const DepthKey head{address, 0u, 0u, width, height, format, 0u};
+        const auto layerBytes = planeBytes(head);
+        GatherPlan plan{address, address + layerBytes * layers, array.get(), {}};
+        for (const auto& [key, record] : records) {
+            if (key.samples != 1u || key.format != format || key.width != width || key.height != height || key.address < address) continue;
+            const auto offset = key.address - address;
+            if (offset % layerBytes != 0u || offset / layerBytes >= layers) continue;
+            plan.layers.push_back({static_cast<std::uint32_t>(offset / layerBytes), record.get()});
+        }
+        std::ranges::stable_sort(plan.layers, {}, &GatherLayer::layer);
+        gatherPlans.push_back(std::move(plan));
+    }
+    gatherPlansCurrent = true;
+}
+
 std::vector<PendingGather> DepthRecords::Gathers(std::uint64_t drawingDepth) {
     if (!hasArrays.load(std::memory_order_acquire)) return {};
     std::lock_guard lock(mutex);
+    static const bool plans = [] {
+        const char* value = std::getenv("APS5_RECODE_GATHER_PLANS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    if (plans) {
+        indexGatherPlans();
+        if (std::ranges::none_of(gatherPlans, [&](const GatherPlan& plan) {
+                return (drawingDepth < plan.begin || drawingDepth >= plan.end) && plan.array->NeedsGather(std::span<const GatherLayer>(plan.layers));
+            })) return {};
+    }
     std::vector<PendingGather> found;
     for (const auto& [shape, array] : arrays) {
         const auto& [address, layers, format, width, height] = shape;
