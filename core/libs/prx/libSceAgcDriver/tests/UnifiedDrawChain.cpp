@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PassHazards.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -382,6 +383,56 @@ void testReadPages() {
     Expect(small && once, "the lists hold whole pages once, in pieces a page lookup can answer");
 }
 
+void testUpcomingDrawsAreNamed() {
+    Loop::RecordQueue queue;
+    constexpr std::uint64_t Count = 40;
+    std::vector<const Resolve::ResolvedDraw*> pushed;
+    for (std::uint64_t index = 0; index < Count; ++index) {
+        Loop::Item item;
+        item.operation.kind = OpKind::Draw;
+        item.operation.sequence = index;
+        if (index % 3u != 0u) {
+            Resolve::ResolvedDraw draw;
+            draw.stages.resize(2);
+            draw.stages[1].knownBuffers.resize(static_cast<std::size_t>(index));
+            draw.stages[1].slots.resize(static_cast<std::size_t>(index) * 40u);
+            Touches::Collect(draw);
+            item.resolved = std::make_shared<const Resolve::ResolvedDraw>(std::move(draw));
+        }
+        pushed.push_back(item.resolved.get());
+        queue.Push(std::move(item));
+    }
+    bool named = true;
+    bool listed = true;
+    for (std::uint64_t index = 0; index < Count; ++index) {
+        Touches::Upcoming upcoming;
+        const auto item = queue.TryPop(&upcoming);
+        const auto at = [&](std::uint64_t ahead) { return index + ahead < Count ? pushed[index + ahead] : nullptr; };
+        named = named && item.has_value() && item->operation.sequence == index && item->resolved.get() == pushed[index] && upcoming.draw == at(4u) && upcoming.listed == at(2u) && (upcoming.item != nullptr) == (index + 6u < Count);
+        Touches::Prefetch(upcoming);
+        if (!named || item->resolved == nullptr) continue;
+        const auto lines = item->resolved->touches.Lines();
+        const auto first = reinterpret_cast<std::uintptr_t>(item->resolved->stages.data()) & ~(Touches::List::Line - 1u);
+        listed = listed && !lines.empty() && lines.size() <= Touches::List::Limit && lines.front() == first && item->resolved.use_count() == 1;
+    }
+    Expect(named, "a pop names the operations that follow and leaves their order alone");
+    Expect(listed, "a draw's list survives the move into its shared place");
+}
+
+void testTouchedLines() {
+    Touches::List list;
+    list.Add(0u, 64u, 256u);
+    list.Add(0x1000u, 0u, 256u);
+    Expect(list.Lines().empty(), "nothing is listed for an empty range");
+    list.Add(0x1030u, 0x20u, 256u);
+    list.Add(0x1050u, 8u, 256u);
+    Expect(list.Lines().size() == 2u && list.Lines()[0] == 0x1000u && list.Lines()[1] == 0x1040u, "a range names each line once");
+    list.Add(0x2000u, 0x10000u, 256u);
+    Expect(list.Lines().size() == 6u, "a long range names its first lines");
+    for (std::uint64_t index = 0; index < 200u; ++index) list.Add(0x100000u + index * 128u, 1u, 256u);
+    Expect(list.Lines().size() == Touches::List::Limit, "a list is bounded");
+}
+
 void testModeAndLine() {
     using DrawChain::Mode;
     Expect(DrawChain::ModeOf(nullptr) == Mode::On && DrawChain::ModeOf("") == Mode::On && DrawChain::ModeOf("1") == Mode::On, "the chain is on by default");
@@ -417,6 +468,8 @@ int main() {
     testPageIndex();
     testSortedReads();
     testReadPages();
+    testUpcomingDrawsAreNamed();
+    testTouchedLines();
     testModeAndLine();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

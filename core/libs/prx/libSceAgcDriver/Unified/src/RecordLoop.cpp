@@ -2565,8 +2565,10 @@ void runSharedThread() {
                     if (!next || *next != lowest) break;
                     if (gpuSections().waiting.load(std::memory_order_relaxed) || submitRequest().load(std::memory_order_relaxed) != 0u || ((token.owns_lock() || burstLock.owns_lock()) && RecordMutex().Waiters() != 0u)) break;
                 }
-                auto item = queue.TryPop();
+                Touches::Upcoming upcoming;
+                auto item = queue.TryPop(Touches::Enabled() ? &upcoming : nullptr);
                 if (!item) break;
+                if (Touches::Enabled()) Touches::Prefetch(upcoming);
                 const bool guarded = !item->guards.empty();
                 const bool graphicsOp = IsDraw(item->operation.kind) || IsDispatch(item->operation.kind);
                 const bool simpleLabelStore = item->operation.kind == OpKind::LabelStore && (item->operation.opcode == 0x37u || item->operation.opcode == 0x49u);

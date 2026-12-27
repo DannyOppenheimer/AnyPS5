@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Operation.hpp"
 #include "prx/libSceAgcDriver/Unified/include/OperationGuard.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Touches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include <array>
 #include <atomic>
@@ -85,7 +86,7 @@ public:
     void Expect(std::uint64_t submission);
     void Push(Item item);
     [[nodiscard]] std::optional<Item> Pop(std::chrono::milliseconds wait);
-    [[nodiscard]] std::optional<Item> TryPop();
+    [[nodiscard]] std::optional<Item> TryPop(Touches::Upcoming* upcoming = nullptr);
     void ForEachLeading(const std::function<bool(const Item&)>& visitor) const;
     bool TryForEachLeading(const std::function<bool(const Item&)>& visitor) const;
     std::size_t CollectLeadingDraws(std::size_t skip, std::size_t limit, std::vector<std::shared_ptr<const Resolve::ResolvedDraw>>& out) const;

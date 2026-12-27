@@ -21,6 +21,10 @@ struct WakeSignal {
     std::atomic<std::uint32_t> waiters{0};
 };
 
+constexpr std::size_t ItemAhead = 5;
+constexpr std::size_t DrawAhead = 3;
+constexpr std::size_t ListAhead = 1;
+
 WakeSignal& wakeSignal() {
     static auto& signal = *new WakeSignal();
     return signal;
@@ -139,7 +143,7 @@ void RecordQueue::Push(Item item) {
     Wake();
 }
 
-std::optional<Item> RecordQueue::TryPop() {
+std::optional<Item> RecordQueue::TryPop(Touches::Upcoming* upcoming) {
     if (!hasFront.load(std::memory_order_acquire)) return std::nullopt;
     std::lock_guard lock(mutex);
     if (items.empty()) return std::nullopt;
@@ -149,6 +153,11 @@ std::optional<Item> RecordQueue::TryPop() {
     counts.popped++;
     if (ahead != nullptr) ahead->NotePopped(counts.popped);
     syncFrontLocked();
+    if (upcoming != nullptr) {
+        if (items.size() > ItemAhead) upcoming->item = &items[ItemAhead];
+        if (items.size() > DrawAhead) upcoming->draw = items[DrawAhead].resolved.get();
+        if (items.size() > ListAhead) upcoming->listed = items[ListAhead].resolved.get();
+    }
     return item;
 }
 

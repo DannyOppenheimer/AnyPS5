@@ -2210,6 +2210,7 @@ private:
                             }
                             if (RecordPlans::Enabled()) out.lanePlan = found.plans[index];
                             if (!dispatch && DrawChain::AsksPages()) DrawChain::CollectReadPages(out);
+                            if (Touches::Enabled()) Touches::Collect(out);
                             attempt.resolved = std::make_shared<const ResolvedDraw>(std::move(out));
                             used = found.plans[index];
                             miss = Plans::Miss::None;
@@ -3303,6 +3304,7 @@ private:
         if (!draw.complete) counts.incomplete++;
         counts.resolved++;
         if (draw.state != nullptr && DrawChain::AsksPages()) DrawChain::CollectReadPages(draw);
+        if (Touches::Enabled()) Touches::Collect(draw);
         return std::make_shared<const ResolvedDraw>(std::move(draw));
     }
 

@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Ranges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Touches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <atomic>
 #include <cstdint>
@@ -120,6 +121,7 @@ struct ResolvedDraw {
     RecordAhead::PipelineSlot aheadPipeline;
     KeptAnswer nonTargetWrite;
     ReadPages readPages;
+    Touches::List touches;
 };
 
 [[nodiscard]] DrawOffsets OffsetsOf(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> userData, std::uint32_t firstUserSgpr, std::uint32_t userDataBase, std::uint32_t hiddenUserWords);

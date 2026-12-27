@@ -501,6 +501,10 @@ Optimisations have broken these before, so:
   The list is made where the draw is finished, and for many draws that is `rc commit`, one thread for all of them. A read
   is therefore joined to the pages already listed before anything is sorted; sorting every read cost Age of Mythology 2.8 ms
   of that thread a frame and starved the recorder. Work added to `finishBuiltDraw` has to be measured on `rc commit`.
+  (q) The thread that finishes a draw lists up to 62 cache lines the recorder will read for it (`Touches::Collect`), and the
+  recorder prefetches them two draws ahead, the draw object four ahead (`APS5_RECODE_PREFETCH_DRAWS`). A list only holds
+  addresses for prefetching; nothing is read through it, so a stale address is harmless. Only the thread that pops a queue may
+  ask for `Upcoming`: the named draws stay in the queue until that thread takes them. In-run switch in Astro Bot: 1.95 ms a frame less (error 0.12).
   Tests: `agc_unified_draw_chain_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
