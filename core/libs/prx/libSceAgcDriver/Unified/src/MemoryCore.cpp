@@ -1535,6 +1535,31 @@ void MemoryCore::NoteStoredBeside(std::uint64_t address, std::uint64_t size) {
     }
 }
 
+bool MemoryCore::HoldsStoredBeside(std::uint64_t address, std::uint64_t size) {
+    if (size == 0u || address + size < address) return false;
+    std::vector<DirtyRange> stored;
+    {
+        MemoryCoreHold lock(mutex);
+        const auto end = address + size;
+        const auto collect = [&](std::uint64_t page, const auto& ranges) {
+            for (const auto& [first, last] : ranges) {
+                const auto begin = std::max(page + first, address);
+                const auto stop = std::min(page + last, end);
+                if (begin < stop) stored.push_back({begin, stop - begin});
+            }
+        };
+        const auto firstPage = address & ~(PageBytes - 1u);
+        if (landedInShared.size() < (end - firstPage) / PageBytes) {
+            for (const auto& [page, ranges] : landedInShared) collect(page, ranges);
+        } else {
+            for (auto page = firstPage; page < end; page += PageBytes) {
+                if (const auto found = landedInShared.find(page); found != landedInShared.end()) collect(page, found->second);
+            }
+        }
+    }
+    return std::ranges::any_of(stored, [&](const DirtyRange& range) { return !WithoutGpuWritten({&range, 1u}).empty(); });
+}
+
 void MemoryCore::TrackGpuShared(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return;
     MemoryCoreHold lock(mutex);

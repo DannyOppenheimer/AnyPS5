@@ -891,6 +891,24 @@ Optimisations have broken these before, so:
   Switch: `APS5_RECODE_DRAW_PACK=0`. Check: `APS5_RECODE_DRAW_PACK=compare:16` builds every 16th packed draw both ways, draws the
   usual one and prints `[recode-draw-pack-differs]`. Tests: `agc_unified_draw_packs` (3,000 random draws, two threads),
   `agc_unified_events` (writes found late).
+- **I54. A memory copy in the command stream reads and writes like a dispatch.** Symptom (Stray, 27 Dec): one copy of 125 KB a frame,
+  the game's texture feedback, kept the recorder waiting for the GPU for 14.3 ms, half of the frame. Found with it by the new test, not
+  seen in a game: an image kept its old content after a copy over its memory, and a copy out of an image's memory gave old bytes.
+  Cause: a copy of more than 64 KB whose source the GPU had just written was made by the CPU after the GPU had run dry. The CPU copy
+  neither wrote back images over its source nor told the image tables that its destination had changed.
+  Rule: (a) A copy whose source is still in flight, or that touches the memory of an image the GPU wrote, is recorded in stream order.
+  (b) Before it, both ranges are registered with the write tracking (`ServeOwned`), CPU changes of the source are taken, images over the
+  source are written back, images over the destination handed over, and waiting uploads recorded.
+  (c) It stays with the CPU, after settling, while a label is pending over one of the ranges, when the source holds label bytes that
+  exist only in guest memory (I42), when the ranges overlap each other, when one has no place in the mirror, above 16 MiB, and for GDS.
+  (d) Its result lands in guest memory before the labels of its batch.
+  (e) The copy, and every other store the driver makes itself (`NoteDriverStore`), goes into the change log as new content
+  (`NoteCpu`): games move textures this way, and only such a change wakes a placeholder (I20) and refreshes a speculative image.
+  Result: Stray from 33-35 to 24-26 ms a frame (60 to 110 s of the replay); its GPU sets the pace now. 007 and Age of
+  Mythology make no such copies, and the sources of Astro Bot's were written by the CPU only.
+  Where: `landNow` in `RecordLoop.cpp`; `CopyInMirror`, `ReadForCopy`, `ImagesBesideCopy`, `YieldToCopy` in `DrawRecorder.cpp`;
+  `MemoryCore::HoldsStoredBeside`. Switch: `APS5_RECODE_NO_COPIES_IN_MIRROR`. Counters: "copies" in the `[recode-loop]` line.
+  Tests: `agc_driver_unified_memory_copy`, `agc_driver_unified_memory_copy_on_cpu` (need a GPU).
 - **I55. Old depth is never saved over memory that was written after its last draw.** Symptom (Stray, 27 Dec, seen once in about 20
   runs, with the first build of I54): the level stays blown out to white and cyan for the whole run. The fault below is proven by its
   test; that it caused this run is likely, not proven: the save of a freed shadow map fell together with the start of the fault.

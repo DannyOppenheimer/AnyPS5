@@ -64,6 +64,7 @@ namespace AgcDriver::Unified::Loop {
 namespace {
 
 constexpr std::size_t GpuStoreLimit = 65536;
+constexpr std::size_t GpuCopyLimit = std::size_t{16} << 20u;
 constexpr auto WaitReport = std::chrono::seconds(5);
 std::chrono::microseconds waitSubmitInterval() {
     static const auto interval = [] {
@@ -178,6 +179,10 @@ struct Totals {
     std::atomic<std::uint64_t> copiedBytes{0};
     std::atomic<std::uint64_t> copiesOnGpu{0};
     std::atomic<std::uint64_t> copiesFromMirror{0};
+    std::atomic<std::uint64_t> copiesTooLarge{0};
+    std::atomic<std::uint64_t> copiesBesideLabels{0};
+    std::atomic<std::uint64_t> copiesUnplaced{0};
+    std::atomic<std::uint64_t> copiesBesideImages{0};
     std::atomic<std::uint64_t> submitsDeferred{0};
     std::atomic<std::uint64_t> keptSubmits{0};
     std::atomic<std::uint64_t> keptReaps{0};
@@ -1833,9 +1838,45 @@ private:
         GuestMemory::Write(destination, bytes, 1);
     }
 
+    static bool imagesBeside(VulkanDevice& device, const Pm4::MemoryCopy& copy) {
+        std::lock_guard lock(RecordMutex());
+        if (!Record::ImagesBesideCopy(device.graphicsContextRef(), copy)) return false;
+        totals().copiesBesideImages.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    static std::shared_ptr<Graphics::Buffer> readForCopy(VulkanDevice& device, const Pm4::MemoryCopy& copy) {
+        std::lock_guard lock(RecordMutex());
+        const auto& context = device.graphicsContextRef();
+        return context.recorder == nullptr ? nullptr : Record::ReadForCopy(context, *context.recorder, copy);
+    }
+
+    static bool copyOnGpu(VulkanDevice& device, const Pm4::MemoryCopy& copy, bool besideImages) {
+        static const bool ordersCopies = std::getenv("APS5_RECODE_NO_COPIES_IN_MIRROR") == nullptr;
+        if (!ordersCopies) return false;
+        if (copy.bytes > GpuCopyLimit) {
+            totals().copiesTooLarge.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        std::lock_guard lock(RecordMutex());
+        const auto& context = device.graphicsContextRef();
+        if (context.recorder == nullptr || (!besideImages && context.recorder->Idle())) return false;
+        if (LabelsPending(copy.source, copy.bytes) || LabelsPending(copy.destination, copy.bytes) || MemoryCore::Get().HoldsStoredBeside(copy.source, copy.bytes)) {
+            totals().copiesBesideLabels.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (!Record::CopyInMirror(context, *context.recorder, copy)) {
+            totals().copiesUnplaced.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        totals().copiesOnGpu.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
     void landNow(VulkanDevice& device, std::span<const std::uint32_t> words) {
         if (Gds::InVideoMemory() && Gds::Touches(words)) settle(device, "settling for a GDS packet");
         auto copy = memoryCopyOf(words);
+        const bool plainCopy = copy.has_value();
         if (!copy && words.size() == 7u && ((words[0] >> 8u) & 0xffu) == 0x50u) {
             const auto end = [&](std::uint32_t select, std::uint32_t low, std::uint32_t high) -> std::optional<std::uint64_t> {
                 if (select == 0u || select == 3u) return static_cast<std::uint64_t>(low) | (static_cast<std::uint64_t>(high) << 32u);
@@ -1847,33 +1888,38 @@ private:
             const auto bytes = Pm4::DmaBytes(words);
             if (from && to && bytes != 0u && (*from + bytes <= *to || *to + bytes <= *from)) copy = Pm4::MemoryCopy{*from, *to, bytes};
         }
+        bool overGds = false;
         if (copy) {
             const auto gds = Pm4::GdsAddress();
             const auto overlapsGds = [&](std::uint64_t address) { return address < gds + Pm4::GdsBytes && gds < address + copy->bytes; };
-            if (overlapsGds(copy->source) || overlapsGds(copy->destination)) settle(device, "settling for a GDS copy");
+            overGds = overlapsGds(copy->source) || overlapsGds(copy->destination);
+            if (overGds) settle(device, "settling for a GDS copy");
         }
-        if (copy && copy->bytes <= GpuStoreLimit && MemoryCore::Get().GpuWritesPending(copy->source, copy->bytes)) {
+        const bool sourcePending = copy && MemoryCore::Get().GpuWritesPending(copy->source, copy->bytes);
+        const bool besideImages = copy && !overGds && imagesBeside(device, *copy);
+        if ((sourcePending || besideImages) && !overGds && copyOnGpu(device, *copy, besideImages)) return;
+        std::shared_ptr<Graphics::Buffer> landing;
+        if (besideImages) {
+            if (LabelsPending(copy->source, copy->bytes)) settle(device, "settling for a label in a copy source");
+            landing = readForCopy(device, *copy);
+        } else if (sourcePending && copy->bytes <= GpuStoreLimit && !LabelsPending(copy->source, copy->bytes)) {
             const std::array source{DirtyRange{copy->source, copy->bytes}};
-            std::shared_ptr<Graphics::Buffer> landing;
             if (MemoryCore::Get().WithoutGpuWritten(source).empty()) {
-                static const bool ordersCopies = std::getenv("APS5_RECODE_NO_COPIES_IN_MIRROR") == nullptr;
                 std::lock_guard lock(RecordMutex());
                 auto* recorder = device.graphicsContextRef().recorder;
-                if (ordersCopies && recorder != nullptr && !recorder->Idle() && !LabelsPending(copy->destination, copy->bytes) && Record::CopyInMirror(device.graphicsContextRef(), *recorder, *copy)) {
-                    totals().copiesOnGpu.fetch_add(1, std::memory_order_relaxed);
-                    return;
-                }
                 if (recorder != nullptr) landing = Record::ReadMirrorAfterBatch(device.graphicsContextRef(), *recorder, copy->source, copy->bytes);
             }
-            if (landing != nullptr) {
-                settle(device, "settling for a copy read from the mirror");
-                stage("writing a copy destination");
-                landing->Invalidate();
-                writeCopy(copy->destination, std::span<const std::byte>(landing->Bytes().data(), static_cast<std::size_t>(copy->bytes)));
-                totals().copiesFromMirror.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
         }
+        if (besideImages || landing != nullptr) settle(device, "settling for a copy read from the mirror");
+        if (landing != nullptr) {
+            stage("writing a copy destination");
+            landing->Invalidate();
+            writeCopy(copy->destination, std::span<const std::byte>(landing->Bytes().data(), static_cast<std::size_t>(copy->bytes)));
+            totals().copiesFromMirror.fetch_add(1, std::memory_order_relaxed);
+            if (plainCopy) totals().copiesOnCpu.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (plainCopy) totals().copiesOnCpu.fetch_add(1, std::memory_order_relaxed);
         if (copy) {
             const bool sourceReadable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(copy->source)), static_cast<std::size_t>(copy->bytes));
             if (MemoryCore::Get().GpuWritesPending(copy->source, copy->bytes) || LabelsPending(copy->source, copy->bytes) || !sourceReadable) settle(device, "settling for a copy source");
@@ -2045,7 +2091,6 @@ private:
                     totals().copiesOnGpu.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
-                totals().copiesOnCpu.fetch_add(1, std::memory_order_relaxed);
             } else {
                 totals().runTimeStores.fetch_add(1, std::memory_order_relaxed);
                 static const bool atOnce = std::getenv("APS5_RECODE_RUNTIME_STORES_AT_ONCE") != nullptr;
@@ -2849,9 +2894,9 @@ void PrintRecentWaits() {
 
 std::string Line() {
     const auto counts = Counts();
-    char text[1024];
-    std::snprintf(text, sizeof(text), "draws %llu, dispatches %llu, refused %llu; label stores %llu (%llu at once on the CPU), interrupts %llu; waits %llu (%llu from the label table, %llu from guest memory, %llu of them stored by the GPU, %llu polls); copies %llu (%llu on the CPU in stream order, %.1f MiB; %llu in the mirror; %llu read from the mirror after their batch); run-time stores %llu (%llu landed in order, %llu refused); occlusion dumps %llu; constant RAM dumps %llu; indirect buffers changed after decode %llu; pass write seals %llu; flips %llu (%llu released by the loop, %llu by the worker); guarded operations %llu (%llu skipped, %llu conditions read); predicated operations with no guard %llu; idle reaps %llu",
-                  static_cast<unsigned long long>(counts.draws), static_cast<unsigned long long>(counts.dispatches), static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(counts.labels), static_cast<unsigned long long>(counts.labelsAtOnce), static_cast<unsigned long long>(counts.interrupts), static_cast<unsigned long long>(counts.waits), static_cast<unsigned long long>(counts.waitsFromTable), static_cast<unsigned long long>(counts.waitsFromGuest), static_cast<unsigned long long>(counts.waitsFromOwnStores), static_cast<unsigned long long>(counts.waitPolls), static_cast<unsigned long long>(counts.copies), static_cast<unsigned long long>(counts.copiesOnCpu), static_cast<double>(totals().copiedBytes.load()) / 1048576.0, static_cast<unsigned long long>(totals().copiesOnGpu.load()), static_cast<unsigned long long>(totals().copiesFromMirror.load()),static_cast<unsigned long long>(totals().runTimeStores.load()), static_cast<unsigned long long>(totals().runTimeStoresInOrder.load()), static_cast<unsigned long long>(totals().runTimeRefused.load()), static_cast<unsigned long long>(totals().sampleDumps.load()), static_cast<unsigned long long>(totals().constantRamDumps.load()), static_cast<unsigned long long>(totals().refreshedSegments.load()), static_cast<unsigned long long>(totals().seals.load()), static_cast<unsigned long long>(counts.flips), static_cast<unsigned long long>(totals().flipsReleased.load()), static_cast<unsigned long long>(totals().flipsReleasedByWorker.load()), static_cast<unsigned long long>(totals().guarded.load()), static_cast<unsigned long long>(totals().skipped.load()), static_cast<unsigned long long>(totals().conditionsRead.load()), static_cast<unsigned long long>(totals().predicated.load()), static_cast<unsigned long long>(totals().idleReaps.load()));
+    char text[1280];
+    std::snprintf(text, sizeof(text), "draws %llu, dispatches %llu, refused %llu; label stores %llu (%llu at once on the CPU), interrupts %llu; waits %llu (%llu from the label table, %llu from guest memory, %llu of them stored by the GPU, %llu polls); copies %llu (%llu on the CPU in stream order, %.1f MiB; %llu in the mirror; %llu read from the mirror after their batch; %llu with an image over them; wanted in the mirror but left to the CPU: %llu over the limit, %llu beside a label, %llu with no place there); run-time stores %llu (%llu landed in order, %llu refused); occlusion dumps %llu; constant RAM dumps %llu; indirect buffers changed after decode %llu; pass write seals %llu; flips %llu (%llu released by the loop, %llu by the worker); guarded operations %llu (%llu skipped, %llu conditions read); predicated operations with no guard %llu; idle reaps %llu",
+                  static_cast<unsigned long long>(counts.draws), static_cast<unsigned long long>(counts.dispatches), static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(counts.labels), static_cast<unsigned long long>(counts.labelsAtOnce), static_cast<unsigned long long>(counts.interrupts), static_cast<unsigned long long>(counts.waits), static_cast<unsigned long long>(counts.waitsFromTable), static_cast<unsigned long long>(counts.waitsFromGuest), static_cast<unsigned long long>(counts.waitsFromOwnStores), static_cast<unsigned long long>(counts.waitPolls), static_cast<unsigned long long>(counts.copies), static_cast<unsigned long long>(counts.copiesOnCpu), static_cast<double>(totals().copiedBytes.load()) / 1048576.0, static_cast<unsigned long long>(totals().copiesOnGpu.load()), static_cast<unsigned long long>(totals().copiesFromMirror.load()), static_cast<unsigned long long>(totals().copiesBesideImages.load()), static_cast<unsigned long long>(totals().copiesTooLarge.load()), static_cast<unsigned long long>(totals().copiesBesideLabels.load()), static_cast<unsigned long long>(totals().copiesUnplaced.load()), static_cast<unsigned long long>(totals().runTimeStores.load()), static_cast<unsigned long long>(totals().runTimeStoresInOrder.load()), static_cast<unsigned long long>(totals().runTimeRefused.load()), static_cast<unsigned long long>(totals().sampleDumps.load()), static_cast<unsigned long long>(totals().constantRamDumps.load()), static_cast<unsigned long long>(totals().refreshedSegments.load()), static_cast<unsigned long long>(totals().seals.load()), static_cast<unsigned long long>(counts.flips), static_cast<unsigned long long>(totals().flipsReleased.load()), static_cast<unsigned long long>(totals().flipsReleasedByWorker.load()), static_cast<unsigned long long>(totals().guarded.load()), static_cast<unsigned long long>(totals().skipped.load()), static_cast<unsigned long long>(totals().conditionsRead.load()), static_cast<unsigned long long>(totals().predicated.load()), static_cast<unsigned long long>(totals().idleReaps.load()));
     std::size_t handed = 0;
     std::size_t reached = 0;
     {

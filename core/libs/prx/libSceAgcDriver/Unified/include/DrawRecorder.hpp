@@ -54,6 +54,8 @@ void DeviceReplaced(const Graphics::Context& context, Graphics::Recorder& record
 [[nodiscard]] std::optional<Pm4::MemoryCopy> MirrorCopyOf(std::span<const std::uint32_t> packet);
 [[nodiscard]] std::shared_ptr<Graphics::Buffer> ReadMirrorAfterBatch(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool CopyInMirror(const Graphics::Context& context, Graphics::Recorder& recorder, const Pm4::MemoryCopy& copy);
+[[nodiscard]] bool ImagesBesideCopy(const Graphics::Context& context, const Pm4::MemoryCopy& copy);
+[[nodiscard]] std::shared_ptr<Graphics::Buffer> ReadForCopy(const Graphics::Context& context, Graphics::Recorder& recorder, const Pm4::MemoryCopy& copy);
 struct GdsTransferHooks {
     bool (*busy)(std::uint64_t address, std::uint64_t bytes) = nullptr;
     void (*pending)(std::uint64_t address, std::uint64_t bytes) = nullptr;
