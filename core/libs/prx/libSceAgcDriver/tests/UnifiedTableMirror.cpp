@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <map>
 #include <memory>
+#include <random>
 #include <atomic>
 #include <cstring>
 #include <set>
@@ -407,6 +408,80 @@ void testElementIndexUpdateFollowsMovedElements() {
     Expect(found.size() == 1u && found[0] == 6u, "Changed still reports unmoved elements");
 }
 
+void testElementIndexFollowMatchesBuild() {
+    std::mt19937 random(7u);
+    std::uint64_t nextAddress = 0x100000000ull;
+    const auto fresh = [&]() -> Heap::Span {
+        nextAddress += 0x3000u;
+        if (random() % 16u == 0u) return {};
+        return {nextAddress, 0x800u + (random() % 4u) * 0x1000u};
+    };
+    std::vector<Heap::Span> memory;
+    for (std::size_t element = 0; element < 600u; ++element) memory.push_back(fresh());
+    memory[40] = memory[41];
+    Tables::ElementIndex index;
+    index.Build(memory);
+    for (std::size_t round = 0; round < 200u; ++round) {
+        std::vector<Heap::Span> next;
+        std::vector<std::uint32_t> previous;
+        const auto skipped = random() % memory.size();
+        const auto inserted = random() % memory.size();
+        const auto repeated = random() % memory.size();
+        for (std::size_t element = 0; element < memory.size(); ++element) {
+            if (element == inserted) {
+                next.push_back(fresh());
+                previous.push_back(Tables::NoSpan);
+            }
+            if (element == skipped && round % 3u != 0u) continue;
+            next.push_back(memory[element]);
+            previous.push_back(static_cast<std::uint32_t>(element));
+            if (element == repeated && round % 5u == 0u) {
+                next.push_back(memory[element]);
+                previous.push_back(static_cast<std::uint32_t>(element));
+            }
+        }
+        if (round % 4u == 0u) {
+            const auto half = static_cast<std::ptrdiff_t>(next.size() / 2u);
+            std::rotate(next.begin(), next.begin() + half, next.end());
+            std::rotate(previous.begin(), previous.begin() + half, previous.end());
+        }
+        next[random() % next.size()] = fresh();
+        memory = next;
+        index.Follow(memory, previous);
+        if (round % 2u == 0u) {
+            const std::vector<std::size_t> position{random() % memory.size()};
+            memory[position[0]] = fresh();
+            index.Update(memory, position);
+        }
+        Tables::ElementIndex built;
+        built.Build(memory);
+        for (const auto writes : {1u, 200u}) {
+            Events::ChangeLog shared;
+            Events::ChangeLog images;
+            const auto sharedStamp = shared.Serial();
+            const auto imagesStamp = images.Serial();
+            for (std::uint32_t write = 0; write < writes; ++write) static_cast<void>(shared.Note(0x100000000ull + (random() % ((nextAddress - 0x100000000ull) / 0x100u)) * 0x100u, 0x100u));
+            std::vector<std::uint32_t> followedChanges;
+            std::vector<std::uint32_t> builtChanges;
+            index.Changed(shared, sharedStamp, images, imagesStamp, followedChanges);
+            built.Changed(shared, sharedStamp, images, imagesStamp, builtChanges);
+            std::ranges::sort(followedChanges);
+            std::ranges::sort(builtChanges);
+            Expect(followedChanges == builtChanges, "a followed index reports the same changed elements as a new one");
+        }
+        for (std::size_t probe = 0; probe < 40u; ++probe) {
+            const auto address = memory[random() % memory.size()].address;
+            std::vector<std::uint32_t> followedAt;
+            std::vector<std::uint32_t> builtAt;
+            index.AtAddress(address, followedAt);
+            built.AtAddress(address, builtAt);
+            std::ranges::sort(followedAt);
+            std::ranges::sort(builtAt);
+            Expect(followedAt == builtAt, "a followed index finds the same elements at an address as a new one");
+        }
+    }
+}
+
 void testInheritedTablesMatchShiftedAndAlternating() {
     Fixture fixture(512u);
     std::string reason;
@@ -800,6 +875,7 @@ int main() {
     testElementIndexAtAddressAndChanged();
     testElementIndexCopiesStayApart();
     testElementIndexUpdateFollowsMovedElements();
+    testElementIndexFollowMatchesBuild();
     testReleasedTablesAreDropped();
     testBoundedSpansMergeSmallestGaps();
     testQuietRegionsSkipSpanQueries();

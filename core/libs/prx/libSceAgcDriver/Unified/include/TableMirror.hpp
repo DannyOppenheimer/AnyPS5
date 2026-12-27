@@ -82,6 +82,7 @@ class ElementIndex {
 public:
     void Build(std::span<const Heap::Span> memory);
     void Update(std::span<const Heap::Span> memory, std::span<const std::size_t> positions);
+    void Follow(std::span<const Heap::Span> memory, std::span<const std::uint32_t> previous);
     void Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements) const;
     void Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements, std::vector<std::uint32_t>& candidates) const;
     void AtAddress(std::uint64_t address, std::vector<std::uint32_t>& elements) const;
@@ -102,7 +103,13 @@ private:
         std::vector<std::uint32_t> addrNext;
         std::uint32_t addrMask = 0;
     };
+    [[nodiscard]] std::uint32_t currentPosition(std::uint32_t element) const {
+        const auto position = placed.empty() ? element : placed[element];
+        return position == NoSpan || isMoved[position] != 0u ? NoSpan : position;
+    }
+
     std::shared_ptr<const Built> built;
+    std::vector<std::uint32_t> placed;
     std::vector<Heap::Span> memory;
     std::vector<std::uint32_t> moved;
     std::vector<std::uint8_t> isMoved;

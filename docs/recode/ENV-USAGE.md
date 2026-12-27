@@ -99,6 +99,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_TRACK_BDA_WRITES` | `off` (elision `on`) | `1` | Restores per-write device-scope `note_bda_write` atomics in Mirror-mode BDA stores/atomics (disabled by default when Mirror mode is active). |
 | `APS5_RECODE_TABLE_READ_LISTS` | `off` | `1` | Experimental opt-in for Table-Aware `ReadLists` (`Role::TableSource`) on quiet CPU tables (`APS5_RECODE_NO_TABLE_READ_LISTS` overrides off). |
 | `APS5_RECODE_TABLE_MAP_DELTA` | `off` | `1` | Experimental opt-in for persistent per-lineage GPU `TableMaps` delta patching via ring `vkCmdCopyBuffer`. |
+| `APS5_RECODE_GATHER_PLANS` | `on` | `0` | Keeps a list of which depth record feeds which layer of a depth array instead of comparing all of them before each operation. |
+| `APS5_RECODE_TABLE_FOLLOW` | `on` | `0` | Bound images and the element index of an image table move with entries that only change position. |
 | `APS5_RECODE_AHEAD_PAST_WAITS` | `on` | `0` | The helper thread `rc ahead` looks past queued label waits and looks again at busy reads when older memory checks stop counting. |
 | `APS5_RECODE_ARGUMENT_CHECKS_AHEAD` | `on` | `0` | Checks the group counts of the indirect dispatches of one barrier epoch together when a run of dispatches starts (only while `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` is on). |
 | `APS5_RECODE_AWAIT_PUBLISHES_ONCE` | `on` | `0` | Operations with unknown addresses wait once per submission for the memory checks of other threads instead of each time. |

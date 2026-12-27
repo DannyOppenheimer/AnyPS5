@@ -572,6 +572,14 @@ bool takesTablesOver() {
     return on;
 }
 
+bool followsTableMoves() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_TABLE_FOLLOW");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
 bool tableMapDeltaEnabled() {
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_TABLE_MAP_DELTA");
@@ -9558,6 +9566,9 @@ private:
         rebind.clear();
         bool inPlaceRebase = false;
         bool needsIndexBuild = fresh;
+        auto& previousPositions = previousPositionsScratch;
+        previousPositions.clear();
+        constexpr auto NoPosition = ~std::uint32_t{0};
         TableReaper::RetiredBatch ownerBlockRetired;
         const auto retireOwnerBlockAt = [&](std::size_t position) {
             const auto block = position / TableImages::OwnerBlockSize;
@@ -9592,7 +9603,13 @@ private:
             const auto oldCount = entry.elements.size();
             const auto count = base->deferred.size();
             const auto common = std::min(oldCount, count);
-            if (count != oldCount) needsIndexBuild = true;
+            if (count != oldCount) {
+                needsIndexBuild = true;
+                if (followsTableMoves()) {
+                    previousPositions.assign(count, NoPosition);
+                    std::iota(previousPositions.begin(), previousPositions.begin() + static_cast<std::ptrdiff_t>(common), 0u);
+                }
+            }
             if (!entry.overwritten.empty()) entry.overwritten.resize(count, 0u);
             if (count < oldCount) {
                 for (std::size_t position = count; position < oldCount; ++position) {
@@ -9729,6 +9746,12 @@ private:
             if (seedSource != nullptr) blockDirtyScratch.assign(newBlockCount, 0u);
             bool allSamePosition = rebased && count == prev.elements.size();
             std::size_t positionalMisses = 0;
+            const bool follows = rebased && followsTableMoves();
+            const bool takesPointers = follows && seedSource == nullptr;
+            auto& landed = landedPositionsScratch;
+            if (follows) previousPositions.assign(count, NoPosition);
+            if (takesPointers) landed.assign(prev.elements.size(), NoPosition);
+            std::ptrdiff_t shift = 0;
             std::vector<std::uint32_t> slots(count, 0u);
             std::vector<Heap::Span> memory(count);
             std::vector<std::shared_ptr<const void>> owners(count);
@@ -9750,9 +9773,14 @@ private:
                         matchedPrev = true;
                     } else {
                         positionalMisses++;
-                        if (positionalMisses > 64u) {
+                        const auto shifted = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(position) + shift);
+                        if (follows && shift != 0 && shifted < prev.elements.size() && (!staleInit || !stale[shifted]) && !placeholderAt(shifted) && sameRequest(prev.elements[shifted].request, element.request)) {
+                            prevPos = shifted;
+                            matchedPrev = true;
+                        } else if (follows || positionalMisses > 64u) {
                             prevPos = findPreviousByRequest(element.request);
                             matchedPrev = prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && !placeholderAt(prevPos);
+                            if (matchedPrev) shift = static_cast<std::ptrdiff_t>(prevPos) - static_cast<std::ptrdiff_t>(position);
                         }
                     }
                 }
@@ -9763,8 +9791,18 @@ private:
                     }
                     slots[position] = prev.slots[prevPos];
                     memory[position] = prev.memory[prevPos];
-                    owners[position] = prev.owners[prevPos];
-                    records[position] = prev.records[prevPos];
+                    if (follows) previousPositions[position] = static_cast<std::uint32_t>(prevPos);
+                    if (!takesPointers) {
+                        owners[position] = prev.owners[prevPos];
+                        records[position] = prev.records[prevPos];
+                    } else if (landed[prevPos] == NoPosition) {
+                        landed[prevPos] = static_cast<std::uint32_t>(position);
+                        owners[position] = std::move(entry.owners[prevPos]);
+                        records[position] = std::move(entry.records[prevPos]);
+                    } else {
+                        owners[position] = owners[landed[prevPos]];
+                        records[position] = records[landed[prevPos]];
+                    }
                     if (const auto* surface = records[position].get(); surface != nullptr) {
                         indexedRecords[position] = surface;
                         const bool alreadyIndexed = prevPos < prev.indexedRecords.size() && prev.indexedRecords[prevPos] == surface;
@@ -9797,6 +9835,7 @@ private:
             entry.owners = std::move(owners);
             entry.records = std::move(records);
             entry.indexedRecords = std::move(indexedRecords);
+            if (seedSource != nullptr && follows) entry.index = prev.index;
             if (seedSource != nullptr && allSamePosition && count == prev.elements.size() && rebind.size() * 8u <= count + 64u) {
                 entry.index = prev.index;
                 needsIndexBuild = false;
@@ -10033,7 +10072,8 @@ private:
         const bool anyRejectedStorage = std::ranges::any_of(entry.storagePositions, [&](std::size_t position) { return position < entry.records.size() && entry.records[position] == nullptr; });
         entry.reportsStores = tableStoresReported(*base) && (bindlessStorage || anyRejectedStorage);
         if (entry.reportsStores != prevReportsStores) anyOverrideChanged = true;
-        if (needsIndexBuild) entry.index.Build(entry.memory);
+        if (needsIndexBuild && !previousPositions.empty()) entry.index.Follow(entry.memory, previousPositions);
+        else if (needsIndexBuild) entry.index.Build(entry.memory);
         else if (memoryChanged || (seedSource != nullptr && !rebind.empty())) entry.index.Update(entry.memory, rebind);
         const auto ownCount = std::min({entry.memory.size(), entry.records.size(), entry.owners.size()});
         if (seedSource == nullptr && entry.unboundKnown) {
@@ -18441,6 +18481,8 @@ private:
     std::vector<std::uint32_t> retirePosScratch;
     std::vector<std::uint64_t> dirtyGroupsScratch;
     std::vector<std::uint32_t> rebaseReqScratch;
+    std::vector<std::uint32_t> previousPositionsScratch;
+    std::vector<std::uint32_t> landedPositionsScratch;
     std::vector<std::uint8_t> blockDirtyScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> drawReadRangesScratch;
     std::vector<std::shared_ptr<Images::Surface>> ownedOverlapScratch;

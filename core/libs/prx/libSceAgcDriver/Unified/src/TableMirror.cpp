@@ -153,10 +153,48 @@ void ElementIndex::Update(std::span<const Heap::Span> elementMemory, std::span<c
     if (moved.size() * 8u > memory.size() + 8u) Build(elementMemory);
 }
 
+void ElementIndex::Follow(std::span<const Heap::Span> elementMemory, std::span<const std::uint32_t> previous) {
+    if (built == nullptr || previous.size() != elementMemory.size()) {
+        Build(elementMemory);
+        return;
+    }
+    std::vector<std::uint32_t> landed(memory.size(), NoSpan);
+    std::vector<std::uint8_t> nextMoved(elementMemory.size(), 0u);
+    moved.clear();
+    movedAddresses.clear();
+    for (std::size_t position = 0; position < elementMemory.size(); ++position) {
+        const auto& span = elementMemory[position];
+        if (span.bytes == 0u) continue;
+        const auto from = previous[position];
+        if (from < memory.size() && isMoved[from] == 0u && landed[from] == NoSpan && memory[from].address == span.address && memory[from].bytes == span.bytes) {
+            landed[from] = static_cast<std::uint32_t>(position);
+            continue;
+        }
+        nextMoved[position] = 1u;
+        moved.push_back(static_cast<std::uint32_t>(position));
+        if (span.address != 0u) movedAddresses.emplace_back(span.address, static_cast<std::uint32_t>(position));
+    }
+    if (moved.size() * 16u > elementMemory.size() + 16u) {
+        Build(elementMemory);
+        return;
+    }
+    std::sort(movedAddresses.begin(), movedAddresses.end());
+    if (placed.empty()) {
+        placed = std::move(landed);
+    } else {
+        for (auto& position : placed) {
+            if (position != NoSpan) position = landed[position];
+        }
+    }
+    memory.assign(elementMemory.begin(), elementMemory.end());
+    isMoved = std::move(nextMoved);
+}
+
 void ElementIndex::Build(std::span<const Heap::Span> elementMemory) {
     const auto made = std::make_shared<Built>();
     auto& [spans, spanStarts, spanElements, regions, regionStarts, regionSpans, addrBuckets, addrNext, addrMask] = *made;
     memory.assign(elementMemory.begin(), elementMemory.end());
+    placed.clear();
     moved.clear();
     movedAddresses.clear();
     isMoved.assign(memory.size(), 0u);
@@ -285,8 +323,8 @@ void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t shared
             for (; it != spans.end() && it->first < end; ++it) {
                 const auto spanIdx = static_cast<std::size_t>(it - spans.begin());
                 for (auto at = spanStarts[spanIdx]; at < spanStarts[spanIdx + 1u]; ++at) {
-                    const auto element = spanElements[at];
-                    if (isMoved[element] != 0u) continue;
+                    const auto element = currentPosition(spanElements[at]);
+                    if (element == NoSpan) continue;
                     const auto& piece = memory[element];
                     if (piece.bytes != 0u && piece.address < end && begin < piece.address + piece.bytes) elements.push_back(element);
                 }
@@ -321,8 +359,8 @@ void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t shared
         const auto& [begin, end] = spans[span];
         if ((!sharedMoved || !shared.ChangedSince(begin, end - begin, sharedStamp)) && (!imagesMoved || !images.ChangedSince(begin, end - begin, imagesStamp))) continue;
         for (auto at = spanStarts[span]; at < spanStarts[span + 1u]; ++at) {
-            const auto element = spanElements[at];
-            if (isMoved[element] != 0u) continue;
+            const auto element = currentPosition(spanElements[at]);
+            if (element == NoSpan) continue;
             const auto& piece = memory[element];
             if (changedPiece(piece)) elements.push_back(element);
         }
@@ -345,8 +383,9 @@ void ElementIndex::AtAddress(std::uint64_t address, std::vector<std::uint32_t>& 
     auto slot = addressHashSlot(address, addrMask);
     while (addrBuckets[slot].address != 0u) {
         if (addrBuckets[slot].address == address) {
-            for (auto element = addrBuckets[slot].head; element != NoSpan; element = addrNext[element]) {
-                if (isMoved[element] != 0u) continue;
+            for (auto held = addrBuckets[slot].head; held != NoSpan; held = addrNext[held]) {
+                const auto element = currentPosition(held);
+                if (element == NoSpan) continue;
                 if (memory[element].bytes != 0u && memory[element].address == address) elements.push_back(element);
             }
             return;

@@ -768,11 +768,20 @@ One record per shape of a guest range; content is handed over when a new shape r
 is saved to memory only for a reader, only the blocks it needs, and in place (I33). Compression data (DCC, HTILE,
 CMASK) is read for its clears and otherwise derived.
 
+Layered depth arrays are gathered from the depth records of their layers. Which record feeds which layer is kept in a
+list (`GatherPlan`) that holds plain pointers, so every change of the depth records or of the arrays must clear it under
+the same lock (`invalidateExtentsLocked`). Off: `APS5_RECODE_GATHER_PLANS=0`.
+
 ### 4.5 Descriptors and addresses
 
 One global heap for images and samplers. Texture tables become tables of slots, versioned by the game's update
 lists. The constants a shader uses to find descriptors are worked out on the CPU before it runs; what cannot be
 worked out is a read by address through the mirror, whose missing pages read zero (I44).
+
+A game may list the same textures in another order for every pass (Age of Mythology: 17,000 entries, about 7 orders a
+frame). The bound images and the element index then move with the entries (`ElementIndex::Follow`) and only new entries
+are bound. References are moved, not dropped: what is left over still goes through the delayed release. Off:
+`APS5_RECODE_TABLE_FOLLOW=0`.
 
 ### 4.6 Shaders and pipelines
 
@@ -813,8 +822,10 @@ Zen 5 only.
 2. The largest cost shared by the games is worked on first, not one game's.
 3. After that: images unused for long are released when video memory is low; then the rest of 6.1.
 
-Known before those runs: GTA 5 (up to 110 ms a frame), Stray, Age of Mythology and Astro Bot's first real level (about
-12 fps, recorder 54 to 58 ms, lane read lists 67 to 75 ms, 8,620 operations a frame) are limited by the CPU.
+Measured 27 Dec, the thread that limits each game: recorder in GTA 5 (18.7 ms a frame at the heavy spot after gather
+plans, 52 to 73 ms before), recorder in Age of Mythology (22 to 26 ms after moving table entries, about 40 ms before),
+recorder and lane 0 together in Astro Bot's flight into Sky Garden (about 68 ms each, 13 fps), the game's own render
+thread in 007 (37 ms frames), stages that run one after another in Stray (33 to 37 ms). Astro Bot is next.
 
 ### 6.0.1 Known minor faults (parked by the user)
 
