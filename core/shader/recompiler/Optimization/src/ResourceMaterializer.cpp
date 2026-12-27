@@ -3232,7 +3232,7 @@ struct TablePatchScratch {
 
 class TablePatcher {
 public:
-    TablePatcher(ResolvedImageTables& out, TablePatchScratch& scratch, std::uint64_t memoKey) : out(out), scratch(scratch), memoKey(memoKey), gcn(GcnGuestShaders()), faultsStart(out.map[ImageTableAbi::HeaderElementFaults]) {}
+    TablePatcher(ResolvedImageTables& out, TablePatchScratch& scratch, std::uint64_t memoKey, std::vector<std::uint32_t>* changedElements) : out(out), scratch(scratch), changedElements(changedElements), memoKey(memoKey), gcn(GcnGuestShaders()), faultsStart(out.map[ImageTableAbi::HeaderElementFaults]) {}
 
     bool Count(const std::vector<std::pair<std::uint32_t, std::uint32_t>>& maps) {
         namespace Abi = ImageTableAbi;
@@ -3483,6 +3483,7 @@ private:
             scratch.elementMarks.push_back(0u);
         }
         out.elements[slot] = wanted;
+        if (changedElements != nullptr) changedElements->push_back(static_cast<std::uint32_t>(slot));
         scratch.elementUses[slot] = 1u;
         scratch.elementMarks[slot] = mark;
         element = static_cast<std::uint32_t>(slot);
@@ -3491,6 +3492,7 @@ private:
 
     ResolvedImageTables& out;
     TablePatchScratch& scratch;
+    std::vector<std::uint32_t>* changedElements;
     std::uint64_t memoKey;
     bool gcn;
     std::uint32_t faultsStart;
@@ -3506,7 +3508,7 @@ private:
 
 }
 
-std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, const std::vector<ImageTableColumnSnapshot>& previousTables, const ResolvedImageTables& previous, const char*& refusal) {
+std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, const std::vector<ImageTableColumnSnapshot>& previousTables, const ResolvedImageTables& previous, const char*& refusal, std::vector<std::uint32_t>* changedElements) {
     namespace Abi = ImageTableAbi;
     const auto& tables = snapshot.tables.tables;
     if (!snapshot.tables.nested.empty()) {
@@ -3608,7 +3610,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
         if (out->map[header + Abi::TableFault] == 0u) maps.emplace_back(out->map[header + Abi::TableMapStart], tables[table].keys);
     }
     struct PatchStorage {};
-    TablePatcher patcher(*out, HostThreadLocal<TablePatchScratch, PatchStorage>(), memoKey);
+    TablePatcher patcher(*out, HostThreadLocal<TablePatchScratch, PatchStorage>(), memoKey, changedElements);
     if (!patcher.Count(maps)) {
         refusal = "map shape";
         return nullptr;

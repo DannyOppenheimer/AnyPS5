@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/TableResolutions.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -271,6 +272,8 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
     const bool samplersOnly = otherSamplers != nullptr && SameColumns(otherSamplers->tables, snapshot.tables.tables, comparesContent) && SameColumns(otherSamplers->nested, snapshot.tables.nested, comparesContent);
     ResolutionCounts noted;
     std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> patched;
+    std::vector<std::uint32_t> changedElements;
+    bool changesKnown = false;
     const char* refusal = "";
     if (!samplersOnly && latest != nullptr) {
         bool moved = false;
@@ -280,7 +283,8 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
         static const bool patchesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_PATCH") != nullptr;
         static const bool patchesWords = std::getenv("APS5_RECODE_TABLE_PATCH_OFF") == nullptr;
         if (patchesWords && (change == Change::Words || change == Change::Identities || change == Change::Codes)) {
-            patched = ShaderRecompiler::ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, latestColumns->tables, *latest->resolved, refusal);
+            patched = ShaderRecompiler::ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, latestColumns->tables, *latest->resolved, refusal, &changedElements);
+            changesKnown = patched != nullptr;
             if (patched == nullptr) noted.patchRefused++;
         } else if (patchesMoves && moved && change == Change::Identities) {
             patched = movedResolution(*latest->resolved, snapshot);
@@ -295,6 +299,7 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
             if (full != nullptr && !sameResolution(*full, *patched)) {
                 noted.moveMismatches++;
                 resolved = full;
+                changesKnown = false;
             }
         }
     } else {
@@ -308,6 +313,14 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
     entry->samplers = std::move(samplers);
     entry->resolved = resolved;
     if (prepare) entry->prepared = prepare(*resolved);
+    if (entry->prepared != nullptr) entry->prepared->chain = memoKey;
+    if (entry->prepared != nullptr && changesKnown) {
+        std::ranges::sort(changedElements);
+        changedElements.erase(std::unique(changedElements.begin(), changedElements.end()), changedElements.end());
+        entry->prepared->parent = latest->resolved;
+        entry->prepared->parentElements = latest->resolved->elements.size();
+        entry->prepared->changedElements = std::move(changedElements);
+    }
     entry->bytes = sizeof(Entry) + columnBytes(entry->columns->tables) + columnBytes(entry->columns->nested) + resolvedBytes(*resolved);
     std::lock_guard lock(mutex);
     reportPoison(*resolved, memoKey);

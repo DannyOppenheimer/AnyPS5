@@ -786,6 +786,25 @@ Optimisations have broken these before, so:
   (`Store::TakesKey`, off with `APS5_RECODE_RECORD_NEW_KEYS=all`). Learning everything a frame later costs hits instead:
   in Stray 62 instead of 76 % served.
   Tests: `agc_unified_record_replay` (`testStoreAtItsLimit`, `testSeenKeys`).
+- **I50. A new version of an image table costs its changes, on every thread.** Symptom (Age of Mythology, 27 Dec): tables of
+  17,000 images, 17 new versions a frame with about 5 changed images each, and each version was searched, sorted and copied
+  whole: 1 ms in the ordered commit and 0.5 ms on the recorder. Frame 30 -> 21 ms once all of the following held.
+  (a) The builder hands its change list on (`PreparedTables::parent`, `changedElements`, from `PatchImageTables`). The mirror
+  uses it only when the parent is still the one held under its address (`listedParent`); otherwise it compares as before.
+  An element that is written and not listed shows the image of the version before: every write in `TablePatcher` lists its slot.
+  (b) An element keeps its position in `Mirror::deferred` while its content stays (`placeElements`); only `index` changes.
+  Nothing may read a position as a map index. `changed` names every position below both sizes whose content differs.
+  (c) Tables of different shaders are different chains and get a lineage each (`opensLineage`). In one lineage their orders
+  drift apart and the recorder compares and binds thousands of images again (recorder 14 -> 49 ms). A new lineage copies the
+  bound images of the table it was made from and then has to enter every record in `recordTables` under its own group, drop
+  `overwritten`, and look at all unbound elements again: otherwise a retired image stays bound.
+  (d) `owners` and `records` are shared between versions in chunks (`SharedColumn`). Read with `[]`; write only with `At`,
+  `Take`, `Clear` or `Extract`, which copy a shared chunk first. `std::move` out of `[]` compiles and only copies.
+  (e) An element whose slot changes gives up its owner block even when record and device stay (`ownerRuns.Take`).
+  (f) The address list of a table (`uses`) may be too large for at most 256 versions, never too small (`followUses`).
+  Tests: `agc_unified_table_mirror` (`testListedChangesBuildTheSameMirror`, `testEveryChainHasItsLineage`,
+  `testMirrorsListWhatChangedSinceTheOneBefore`, `testSharedColumnsMatchPlainVectors`, `testOwnerRunsMatchTheirElements`),
+  `agc_shader_memory` (every changed element is listed).
 
 **Checking a change against these rules**
 

@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TableColumns.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableUploads.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include <atomic>
@@ -32,7 +33,7 @@ struct Mirror {
     std::vector<std::uint32_t> map;
     std::vector<std::shared_ptr<const void>> owners;
     std::uint32_t slotBase = 0;
-    std::vector<Heap::DeferredImage> deferred;
+    SharedList<Heap::DeferredImage> deferred;
     std::shared_ptr<const Mirror> source;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> overrides;
     std::vector<std::uint32_t> tail;
@@ -45,6 +46,10 @@ struct PreparedTables {
     std::vector<std::uint32_t> map;
     std::vector<Heap::SlotRequest> requests;
     std::shared_ptr<const Upload> upload;
+    std::uint64_t chain = 0;
+    std::weak_ptr<const ShaderRecompiler::ResolvedImageTables> parent;
+    std::size_t parentElements = 0;
+    std::vector<std::uint32_t> changedElements;
     std::atomic<bool> taken{false};
 };
 
@@ -58,6 +63,8 @@ struct MirrorCounts {
     std::uint64_t clears = 0;
     std::uint64_t dropped = 0;
     std::uint64_t inPlace = 0;
+    std::uint64_t listed = 0;
+    std::uint64_t indexed = 0;
 };
 
 [[nodiscard]] bool ElementRequests(const ShaderRecompiler::ResolvedImageTables& tables, std::vector<Heap::SlotRequest>& requests, std::string& reason);
@@ -151,8 +158,10 @@ private:
         std::vector<std::uint32_t> regionSpans;
         std::vector<std::uint32_t> pending;
         std::vector<Heap::ImageUse> uses;
+        std::uint64_t chain = 0;
+        std::uint32_t looseVersions = 0;
+        bool opensLineage = false;
         bool complete = false;
-        bool deferredMoved = false;
     };
 
     struct SpanScan {
@@ -167,9 +176,14 @@ private:
     [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> changedSpans(const Cached& cached) const;
     [[nodiscard]] bool fill(const Cached* base, Cached& out, std::string& reason);
     void index(Cached& out);
+    [[nodiscard]] bool followUses(Cached& entry, std::span<const std::uint32_t> moved);
+    [[nodiscard]] std::unordered_map<const void*, Cached>::iterator listedParent(const PreparedTables* prepared, const ShaderRecompiler::ResolvedImageTables& tables, std::vector<std::uint32_t>& differing);
     [[nodiscard]] bool refillInPlace(Cached& entry, const SpanScan& scan, std::string& reason, bool& slotsChanged, std::span<const std::uint32_t> differing = {});
-    [[nodiscard]] std::shared_ptr<Mirror> makeMirror(const Cached& entry, std::span<const std::uint32_t> map, const Mirror* previous, PreparedTables* prepared, const std::vector<std::uint32_t>* differing = nullptr);
-    [[nodiscard]] std::shared_ptr<const Mirror> publish(Cached& entry, const ShaderRecompiler::ResolvedImageTables& tables, bool slotsChanged, std::vector<Heap::ImageUse>* uses, PreparedTables* prepared = nullptr, const std::vector<std::uint32_t>* differing = nullptr);
+    [[nodiscard]] std::shared_ptr<Mirror> makeMirror(const Cached& entry, std::span<const std::uint32_t> map, const Mirror* previous, PreparedTables* prepared, const std::vector<std::uint32_t>* touched = nullptr);
+    void placeElements(const Cached& entry, const Mirror* previous, Mirror& mirror, const std::vector<std::uint32_t>* touched);
+    void placeByContent(const Cached& entry, std::span<const Heap::DeferredImage> old, std::vector<Heap::DeferredImage>& placed);
+    void placeTouched(const Cached& entry, std::vector<Heap::DeferredImage>& placed, std::vector<std::uint32_t>& changed, std::span<const std::uint32_t> touched);
+    [[nodiscard]] std::shared_ptr<const Mirror> publish(Cached& entry, const ShaderRecompiler::ResolvedImageTables& tables, bool slotsChanged, std::vector<Heap::ImageUse>* uses, PreparedTables* prepared = nullptr, const std::vector<std::uint32_t>* touched = nullptr);
     [[nodiscard]] bool inherit(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::uint64_t key, std::uint64_t shape, std::string& reason, std::shared_ptr<const Mirror>& out, std::vector<Heap::ImageUse>* uses, PreparedTables* prepared);
     void recordShapePredecessor(std::uint64_t shape, const void* tables, const void* replaced = nullptr);
     void prune();
@@ -183,6 +197,15 @@ private:
     std::vector<std::uint32_t> requestHashScratch;
     std::vector<std::uint32_t> matchScratch;
     std::vector<std::uint32_t> candidateMatchScratch;
+    std::vector<std::uint32_t> elementAtScratch;
+    std::vector<std::uint32_t> positionOfScratch;
+    std::vector<std::uint32_t> missingScratch;
+    std::vector<std::uint32_t> holeScratch;
+    std::vector<std::uint32_t> touchedScratch;
+    std::vector<std::uint32_t> movedScratch;
+    std::vector<std::uint8_t> markScratch;
+    std::vector<std::uint32_t> leftoverScratch;
+    std::vector<std::uint32_t> chainScratch;
     bool deferredStable = false;
     std::uint64_t nextId = 1;
     std::size_t pruneAt = MirrorPruneFloor;

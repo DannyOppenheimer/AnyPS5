@@ -605,7 +605,6 @@ struct LineageMap {
 };
 
 struct TableImages {
-    static constexpr std::size_t OwnerBlockSize = 32u;
     std::uint64_t lineage = 0;
     std::uint64_t holder = 0;
     bool taken = false;
@@ -620,12 +619,12 @@ struct TableImages {
     std::uint64_t lastUse = 0;
     std::uint64_t lastBatchSerial = 0;
     Tables::ElementIndex index;
-    std::vector<Heap::DeferredImage> elements;
+    Tables::SharedList<Heap::DeferredImage> elements;
     std::vector<std::uint32_t> slots;
     std::vector<Heap::Span> memory;
-    std::vector<std::shared_ptr<const void>> owners;
-    std::vector<std::shared_ptr<const std::vector<std::shared_ptr<const void>>>> ownerBlocks;
-    std::vector<std::shared_ptr<Images::Surface>> records;
+    Tables::SharedColumn<std::shared_ptr<const void>> owners;
+    Tables::OwnerRuns ownerRuns;
+    Tables::SharedColumn<std::shared_ptr<Images::Surface>> records;
     std::vector<const Images::Surface*> indexedRecords;
     std::vector<std::size_t> storagePositions;
     bool reportsStores = false;
@@ -642,12 +641,12 @@ struct TableImages {
 
 std::size_t tableImagesBytes(const TableImages& entry) {
     return sizeof(TableImages) +
-        entry.elements.capacity() * sizeof(Heap::DeferredImage) +
+        entry.elements.Bytes() +
         entry.slots.capacity() * sizeof(std::uint32_t) +
         entry.memory.capacity() * sizeof(Heap::Span) +
-        entry.owners.capacity() * sizeof(std::shared_ptr<const void>) +
-        entry.ownerBlocks.capacity() * (sizeof(std::shared_ptr<const std::vector<std::shared_ptr<const void>>>) + TableImages::OwnerBlockSize * sizeof(std::shared_ptr<const void>)) +
-        entry.records.capacity() * sizeof(std::shared_ptr<Images::Surface>) +
+        entry.owners.Bytes() +
+        entry.ownerRuns.Bytes() +
+        entry.records.Bytes() +
         entry.indexedRecords.capacity() * sizeof(const Images::Surface*) +
         entry.storagePositions.capacity() * sizeof(std::size_t) +
         entry.depthPositions.capacity() * sizeof(std::size_t) +
@@ -876,6 +875,10 @@ struct Totals {
     std::uint64_t tablesReturned = 0;
     std::uint64_t tablesFromPrevious = 0;
     std::uint64_t tableChangesListed = 0;
+    std::uint64_t tableOwnerRunsBuilt = 0;
+    std::uint64_t tableOwnerRunsHeld = 0;
+    std::uint64_t tableFullRebases = 0;
+    std::uint64_t tableLineagesOpened = 0;
     std::uint64_t mapRetired = 0;
     std::uint64_t tableImageHits = 0;
     std::uint64_t tableImageBuilds = 0;
@@ -4463,7 +4466,7 @@ public:
         line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list; helper merges " + std::to_string(helperMergesAtOnce.load(std::memory_order_relaxed)) + " at once, " + std::to_string(helperMergesBuilt.load(std::memory_order_relaxed)) + " built behind, " + std::to_string(helperMergesSkipped.load(std::memory_order_relaxed)) + " skipped, " + std::to_string(helperMergesRefused.load(std::memory_order_relaxed)) + " refused, " + std::to_string(helperMerges.Waiting()) + " waiting";
         std::snprintf(text, sizeof(text), "; table maps %llu hits, %llu uploads (%.1f MiB), %llu retired, %zu held (%.1f MiB); table images %llu reused, %llu bound (%llu whole), %llu elements bound, %llu checked for a refresh, %llu depth kept, %llu retired, %zu held, %llu rebased (%llu elements kept, %llu changed), elements stale %llu touched and %llu unbound; compressed records beside another format %llu; consumes for CPU-written mirror inputs %llu",static_cast<unsigned long long>(totals.mapHits), static_cast<unsigned long long>(totals.mapUploads), static_cast<double>(totals.mapUploadBytes) / 1048576.0, static_cast<unsigned long long>(totals.mapRetired), maps.size(), static_cast<double>(mapBytes) / 1048576.0, static_cast<unsigned long long>(totals.tableImageHits), static_cast<unsigned long long>(totals.tableImageBuilds), static_cast<unsigned long long>(totals.tableImageWhole), static_cast<unsigned long long>(totals.tableImageBinds), static_cast<unsigned long long>(totals.tableImageRefreshes), static_cast<unsigned long long>(totals.tableImageDepthKept), static_cast<unsigned long long>(totals.tableImageRetired), tableImages.size(), static_cast<unsigned long long>(totals.tableImageRebased), static_cast<unsigned long long>(totals.tableImageRebasedKept), static_cast<unsigned long long>(totals.tableImageRebasedChanged), static_cast<unsigned long long>(totals.tableImageStaleTouched), static_cast<unsigned long long>(totals.tableImageStaleUnbound), static_cast<unsigned long long>(totals.compressedAliases), static_cast<unsigned long long>(inputConsumes().load(std::memory_order_relaxed)));
         line += text;
-        line += "; table maps written ahead " + std::to_string(totals.mapsPrepared) + " (large ones copied when recorded " + std::to_string(totals.mapsCopiedLarge) + "), tables taken over while still referenced " + std::to_string(totals.tablesTakenOver) + ", changed back to an older version " + std::to_string(totals.tablesReturned) + ", followed the version they were built from " + std::to_string(totals.tablesFromPrevious) + ", changes listed by the mirror " + std::to_string(totals.tableChangesListed);
+        line += "; table maps written ahead " + std::to_string(totals.mapsPrepared) + " (large ones copied when recorded " + std::to_string(totals.mapsCopiedLarge) + "), tables taken over while still referenced " + std::to_string(totals.tablesTakenOver) + ", changed back to an older version " + std::to_string(totals.tablesReturned) + ", followed the version they were built from " + std::to_string(totals.tablesFromPrevious) + ", changes listed by the mirror " + std::to_string(totals.tableChangesListed) + ", chains opened from another " + std::to_string(totals.tableLineagesOpened) + ", moved whole " + std::to_string(totals.tableFullRebases) + ", owner runs built " + std::to_string(totals.tableOwnerRunsBuilt) + " of " + std::to_string(totals.tableOwnerRunsHeld);
         line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; tessellated draws " + std::to_string(totals.tessellationDraws) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
         line += "; table image entries dropped for retired records " + std::to_string(totals.tableImageEntriesDropped);
         line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; surfaces promoted to storage/mutable " + std::to_string(totals.surfacesPromoted) + " (metadata " + std::to_string(totals.surfacesPromotedBy[0]) + ", feedback " + std::to_string(totals.surfacesPromotedBy[1]) + ", target format " + std::to_string(totals.surfacesPromotedBy[2]) + ", storage " + std::to_string(totals.surfacesPromotedBy[3]) + ", sampled format " + std::to_string(totals.surfacesPromotedBy[4]) + ", display " + std::to_string(totals.surfacesPromotedBy[5]) + "); records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ", memory changes skipped for them " + std::to_string(totals.tableOverwrittenSkipped) + ", woken by a record made at their address " + std::to_string(totals.tableOverwrittenWoken) + ", kept across tables " + std::to_string(totals.overwrittenShapesKept) + ", dropped from that memory " + std::to_string(totals.overwrittenShapesDropped) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
@@ -9155,10 +9158,9 @@ private:
             for (std::size_t position = 0; position < held.records.size(); ++position) {
                 if (held.records[position] == nullptr || !held.records[position]->retired) continue;
                 if (keepsOverwrittenTableImages() && held.records[position]->handedToWrite) markOverwritten(held, position, held.records[position]->handedToWriteSerial);
-                retiredBatch.records.push_back(std::move(held.records[position]));
-                if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
-                const auto block = position / TableImages::OwnerBlockSize;
-                if (block < held.ownerBlocks.size() && held.ownerBlocks[block] != nullptr) retiredBatch.owners.push_back(std::move(held.ownerBlocks[block]));
+                retiredBatch.records.push_back(held.records.Take(position));
+                if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(held.owners.Take(position));
+                if (auto block = held.ownerRuns.Take(position)) retiredBatch.owners.push_back(std::move(block));
                 if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
                 released = true;
             }
@@ -9191,10 +9193,9 @@ private:
                 for (const auto position : retirePosScratch) {
                     if (position >= held.records.size() || held.records[position].get() != target) continue;
                     if (keepsOverwrittenTableImages() && target->handedToWrite) markOverwritten(held, position, target->handedToWriteSerial);
-                    retiredBatch.records.push_back(std::move(held.records[position]));
-                    if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
-                    const auto block = position / TableImages::OwnerBlockSize;
-                    if (block < held.ownerBlocks.size() && held.ownerBlocks[block] != nullptr) retiredBatch.owners.push_back(std::move(held.ownerBlocks[block]));
+                    retiredBatch.records.push_back(held.records.Take(position));
+                    if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(held.owners.Take(position));
+                    if (auto block = held.ownerRuns.Take(position)) retiredBatch.owners.push_back(std::move(block));
                     if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
                     if (!held.retiredScanAll) held.retiredPositions.push_back(position);
                     released = true;
@@ -9287,6 +9288,7 @@ private:
         const std::uint64_t tableKey = base->id != 0u ? base->id : base->lineage;
         const TableImages* seedSource = nullptr;
         TableImages* entryPtr = (tableKey != 0u && tableKey == lastTableLineage) ? lastTableEntry : nullptr;
+        bool opened = false;
         if (entryPtr == nullptr) {
             auto found = tableImages.find(tableKey);
             if (found != tableImages.end() && base->lineage != 0u && takesTablesOver()) {
@@ -9314,7 +9316,21 @@ private:
                     tableImages.erase(victimIt);
                     return tableImages.emplace(tableKey, std::move(stolen)).first;
                 };
-                if (const auto linIt = lineageLastId.find(base->lineage); linIt != lineageLastId.end() && linIt->second != tableKey) {
+                const auto linIt = lineageLastId.find(base->lineage);
+                if (const auto built = tableImages.find(base->previous); linIt == lineageLastId.end() && takesTablesOver() && built != tableImages.end() && !built->second.elements.empty()) {
+                    auto& pred = built->second;
+                    if (pred.retirements != retirements) releaseRetired(pred);
+                    found = tableImages.emplace(tableKey, TableImages{}).first;
+                    auto& held = found->second;
+                    followTable(held, pred, retiredBatch);
+                    held.holder = ++nextTableHolder;
+                    held.overwritten.clear();
+                    held.retiredPositions.clear();
+                    held.retiredScanAll = true;
+                    held.indexedRecords.assign(held.records.size(), nullptr);
+                    opened = true;
+                    totals.tableLineagesOpened++;
+                } else if (linIt != lineageLastId.end() && linIt->second != tableKey) {
                     const auto lastKey = linIt->second;
                     auto predKey = lastKey;
                     if (base->previous != 0u && base->previous != lastKey) {
@@ -9390,6 +9406,13 @@ private:
         }
         auto& entry = *entryPtr;
         const std::uint64_t groupKey = tableGroupKey(entry.lineage, tableKey);
+        for (std::size_t position = 0; opened && !sweepsAll && position < entry.records.size(); ++position) {
+            const auto* surface = entry.records[position].get();
+            if (surface == nullptr) continue;
+            entry.indexedRecords[position] = surface;
+            auto& list = recordTables[surface];
+            if (list.empty() || list.back() != groupKey) list.push_back(groupKey);
+        }
         const auto& prev = seedSource != nullptr ? *seedSource : entry;
         entry.lastUse = ++tableImagesClock;
         if (!sweepsAll && surfaces != nullptr) entry.retirements = retirements;
@@ -9561,7 +9584,8 @@ private:
             if (splitTimers) totals.tableSplit[1] += elapsed(tMark);
             totals.tableImageHits++;
             if (dumpsSampledEnabled() && dumpsSampled(Downgrades::ProgramHash(stage.program.codeAddress))) {
-                for (const auto& record : entry.records) {
+                for (std::size_t position = 0; position < entry.records.size(); ++position) {
+                    const auto& record = entry.records[position];
                     if (record == nullptr) continue;
                     if (context.recorder != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress));
                     else if (pendingSampledDumps.size() < 64u) pendingSampledDumps.emplace_back(record, Downgrades::ProgramHash(stage.program.codeAddress));
@@ -9586,12 +9610,9 @@ private:
         constexpr auto NoPosition = ~std::uint32_t{0};
         TableReaper::RetiredBatch ownerBlockRetired;
         const auto retireOwnerBlockAt = [&](std::size_t position) {
-            const auto block = position / TableImages::OwnerBlockSize;
-            if (block < entry.ownerBlocks.size() && entry.ownerBlocks[block] != nullptr) {
-                ownerBlockRetired.owners.push_back(std::move(entry.ownerBlocks[block]));
-            }
+            if (auto block = entry.ownerRuns.Take(position)) ownerBlockRetired.owners.push_back(std::move(block));
         };
-        if (rebased && seedSource == nullptr && base->samePositions && base->previous != 0u && base->previous == entry.baseId && entry.elements.size() == base->deferred.size()) {
+        if (rebased && seedSource == nullptr && base->samePositions && base->previous != 0u && base->previous == entry.baseId) {
             totals.tableChangesListed++;
             inPlaceRebase = base->changed.size() <= 64u || base->changed.size() * 4u <= base->deferred.size();
             if (inPlaceRebase) changedElementsScratch.assign(base->changed.begin(), base->changed.end());
@@ -9599,11 +9620,7 @@ private:
             const auto common = std::min(entry.elements.size(), base->deferred.size());
             inPlaceRebase = true;
             changedElementsScratch.clear();
-            for (std::size_t position = 0; position < common; ++position) {
-                if (entry.elements[position].index != base->deferred[position].index) {
-                    inPlaceRebase = false;
-                    break;
-                }
+            for (std::size_t position = entry.elements.SharesWith(base->deferred) ? common : 0u; position < common; ++position) {
                 if (!sameRequest(entry.elements[position].request, base->deferred[position].request)) {
                     changedElementsScratch.push_back(position);
                     if (changedElementsScratch.size() > 64u && changedElementsScratch.size() * 4u > common) {
@@ -9628,21 +9645,21 @@ private:
             if (!entry.overwritten.empty()) entry.overwritten.resize(count, 0u);
             if (count < oldCount) {
                 for (std::size_t position = count; position < oldCount; ++position) {
-                    if (position < entry.owners.size() && entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(std::move(entry.owners[position]));
-                    if (position < entry.records.size() && entry.records[position] != nullptr) ownerBlockRetired.records.push_back(std::move(entry.records[position]));
+                    if (position < entry.owners.size() && entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(entry.owners.Extract(position));
+                    if (position < entry.records.size() && entry.records[position] != nullptr) ownerBlockRetired.records.push_back(entry.records.Extract(position));
                     retireOwnerBlockAt(position);
                 }
                 std::erase_if(entry.depthPositions, [&](std::size_t pos) { return pos >= count; });
                 entry.slots.resize(count);
                 entry.memory.resize(count);
-                entry.owners.resize(count);
-                entry.records.resize(count);
+                entry.owners.Resize(count);
+                entry.records.Resize(count);
                 entry.indexedRecords.resize(count);
             } else if (count > oldCount) {
                 entry.slots.resize(count, 0u);
                 entry.memory.resize(count);
-                entry.owners.resize(count);
-                entry.records.resize(count);
+                entry.owners.Resize(count);
+                entry.records.Resize(count);
                 entry.indexedRecords.resize(count, nullptr);
             }
             const auto isStorage = [](const Heap::DeferredImage& element) { return (element.request.flags & Heap::RequestFlag::Storage) != 0u; };
@@ -9660,8 +9677,8 @@ private:
             dropped.erase(std::unique(dropped.begin(), dropped.end()), dropped.end());
             totals.tableImageRebasedKept += common - dropped.size();
             for (const auto position : dropped) {
-                if (entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(std::move(entry.owners[position]));
-                if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(std::move(entry.records[position]));
+                if (entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(entry.owners.Take(position));
+                if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(entry.records.Take(position));
                 retireOwnerBlockAt(position);
                 entry.indexedRecords[position] = nullptr;
                 if (position < entry.overwritten.size()) entry.overwritten[position] = 0u;
@@ -9672,11 +9689,7 @@ private:
                 totals.tableImageRebasedChanged++;
                 rebind.push_back(position);
             }
-            if (count != oldCount) {
-                entry.elements = base->deferred;
-            } else {
-                for (const auto position : changedElementsScratch) entry.elements[position] = base->deferred[position];
-            }
+            entry.elements = base->deferred;
             entry.base = base;
             entry.basePtr = base.get();
             entry.baseId = base->id;
@@ -9685,9 +9698,8 @@ private:
         } else if (fresh || rebased) {
             needsIndexBuild = true;
             if (rebased) totals.tableImageRebased++;
-            std::size_t rebaseMask = 0u;
+            if (rebased) totals.tableFullRebases++;
             std::size_t reqMask = 0u;
-            bool indexMapBuilt = false;
             bool reqMapBuilt = false;
             const auto hashRequest = [](const Heap::SlotRequest& req) noexcept -> std::size_t {
                 std::uint64_t hash = 0xcbf29ce484222325ull ^ req.kind ^ (static_cast<std::uint64_t>(req.flags) << 32u);
@@ -9696,24 +9708,6 @@ private:
                     hash = (hash ^ pair) * 0x9e3779b97f4a7c15ull;
                 }
                 return static_cast<std::size_t>(hash ^ (hash >> 29u));
-            };
-            const auto ensureIndexMap = [&] {
-                if (indexMapBuilt) return;
-                indexMapBuilt = true;
-                std::size_t cap = 16u;
-                const auto minCap = std::max<std::size_t>(16u, prev.elements.size() * 2u);
-                while (cap < minCap) cap <<= 1u;
-                rebaseMapScratch.assign(cap, {RebaseEmptyKey, 0u});
-                rebaseMask = cap - 1u;
-                for (std::size_t position = 0; position < prev.elements.size(); ++position) {
-                    const auto key = prev.elements[position].index;
-                    if (key == RebaseEmptyKey) continue;
-                    auto slot = static_cast<std::size_t>(key * 2654435761u) & rebaseMask;
-                    while (rebaseMapScratch[slot].first != RebaseEmptyKey && rebaseMapScratch[slot].first != key) {
-                        slot = (slot + 1u) & rebaseMask;
-                    }
-                    if (rebaseMapScratch[slot].first == RebaseEmptyKey) rebaseMapScratch[slot] = {key, position};
-                }
             };
             const auto ensureReqMap = [&] {
                 if (reqMapBuilt) return;
@@ -9734,16 +9728,6 @@ private:
                     if (rebaseReqScratch[rslot] == ~std::uint32_t{0}) rebaseReqScratch[rslot] = static_cast<std::uint32_t>(position);
                 }
             };
-            const auto findPrevious = [&](std::uint32_t key) -> std::size_t {
-                if (!rebased || key == RebaseEmptyKey) return ~std::size_t{0};
-                ensureIndexMap();
-                auto slot = static_cast<std::size_t>(key * 2654435761u) & rebaseMask;
-                while (rebaseMapScratch[slot].first != RebaseEmptyKey) {
-                    if (rebaseMapScratch[slot].first == key) return rebaseMapScratch[slot].second;
-                    slot = (slot + 1u) & rebaseMask;
-                }
-                return ~std::size_t{0};
-            };
             const auto findPreviousByRequest = [&](const Heap::SlotRequest& req) -> std::size_t {
                 if (!rebased) return ~std::size_t{0};
                 ensureReqMap();
@@ -9757,20 +9741,20 @@ private:
             };
             const auto placeholderAt = [&](std::size_t position) { return seedSource == nullptr && position < entry.overwritten.size() && entry.overwritten[position] != 0u; };
             const auto count = base->deferred.size();
-            const auto newBlockCount = (count + TableImages::OwnerBlockSize - 1u) / TableImages::OwnerBlockSize;
-            if (seedSource != nullptr) blockDirtyScratch.assign(newBlockCount, 0u);
             bool allSamePosition = rebased && count == prev.elements.size();
             std::size_t positionalMisses = 0;
             const bool follows = rebased && followsTableMoves();
             const bool takesPointers = follows && seedSource == nullptr;
+            const auto usable = [&](std::size_t at, const Heap::SlotRequest& request) { return at < prev.elements.size() && (!staleInit || !stale[at]) && !placeholderAt(at) && sameRequest(prev.elements[at].request, request); };
             auto& landed = landedPositionsScratch;
             if (follows) previousPositions.assign(count, NoPosition);
             if (takesPointers) landed.assign(prev.elements.size(), NoPosition);
-            std::ptrdiff_t shift = 0;
             std::vector<std::uint32_t> slots(count, 0u);
             std::vector<Heap::Span> memory(count);
-            std::vector<std::shared_ptr<const void>> owners(count);
-            std::vector<std::shared_ptr<Images::Surface>> records(count);
+            Tables::SharedColumn<std::shared_ptr<const void>> owners;
+            Tables::SharedColumn<std::shared_ptr<Images::Surface>> records;
+            owners.Resize(count);
+            records.Resize(count);
             std::vector<const Images::Surface*> indexedRecords(count, nullptr);
             entry.storagePositions.clear();
             for (std::size_t position = 0; position < count; ++position) {
@@ -9778,47 +9762,26 @@ private:
                 if ((element.request.flags & Heap::RequestFlag::Storage) != 0u) entry.storagePositions.push_back(position);
                 std::size_t prevPos = ~std::size_t{0};
                 bool matchedPrev = false;
-                if (rebased) {
-                    if (position < prev.elements.size() && prev.elements[position].index == element.index) {
-                        prevPos = position;
-                    } else {
-                        prevPos = findPrevious(element.index);
-                    }
-                    if (prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && !placeholderAt(prevPos) && sameRequest(prev.elements[prevPos].request, element.request)) {
-                        matchedPrev = true;
-                    } else {
-                        positionalMisses++;
-                        const auto shifted = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(position) + shift);
-                        if (follows && shift != 0 && shifted < prev.elements.size() && (!staleInit || !stale[shifted]) && !placeholderAt(shifted) && sameRequest(prev.elements[shifted].request, element.request)) {
-                            prevPos = shifted;
-                            matchedPrev = true;
-                        } else if (follows || positionalMisses > 64u) {
-                            prevPos = findPreviousByRequest(element.request);
-                            matchedPrev = prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && !placeholderAt(prevPos);
-                            if (matchedPrev) shift = static_cast<std::ptrdiff_t>(prevPos) - static_cast<std::ptrdiff_t>(position);
-                        }
-                    }
+                if (rebased && usable(position, element.request)) {
+                    prevPos = position;
+                    matchedPrev = true;
+                } else if (rebased && (follows || ++positionalMisses > 64u)) {
+                    prevPos = findPreviousByRequest(element.request);
+                    matchedPrev = prevPos != ~std::size_t{0} && usable(prevPos, element.request);
                 }
                 if (matchedPrev) {
-                    if (prevPos != position) {
-                        allSamePosition = false;
-                        if (seedSource != nullptr) blockDirtyScratch[position / TableImages::OwnerBlockSize] = 1u;
-                    }
+                    if (prevPos != position) allSamePosition = false;
                     slots[position] = prev.slots[prevPos];
                     memory[position] = prev.memory[prevPos];
                     if (follows) previousPositions[position] = static_cast<std::uint32_t>(prevPos);
-                    if (!takesPointers) {
-                        owners[position] = prev.owners[prevPos];
-                        records[position] = prev.records[prevPos];
-                    } else if (landed[prevPos] == NoPosition) {
-                        landed[prevPos] = static_cast<std::uint32_t>(position);
-                        owners[position] = std::move(entry.owners[prevPos]);
-                        records[position] = std::move(entry.records[prevPos]);
-                    } else {
-                        owners[position] = owners[landed[prevPos]];
-                        records[position] = records[landed[prevPos]];
-                    }
-                    if (const auto* surface = records[position].get(); surface != nullptr) {
+                    const bool again = takesPointers && landed[prevPos] != NoPosition;
+                    auto owner = again ? owners[landed[prevPos]] : takesPointers ? entry.owners.Extract(prevPos) : prev.owners[prevPos];
+                    auto record = again ? records[landed[prevPos]] : takesPointers ? entry.records.Extract(prevPos) : prev.records[prevPos];
+                    if (takesPointers && !again) landed[prevPos] = static_cast<std::uint32_t>(position);
+                    const auto* surface = record.get();
+                    if (owner != nullptr) owners.At(position) = std::move(owner);
+                    if (record != nullptr) records.At(position) = std::move(record);
+                    if (surface != nullptr) {
                         indexedRecords[position] = surface;
                         const bool alreadyIndexed = prevPos < prev.indexedRecords.size() && prev.indexedRecords[prevPos] == surface;
                         if (!sweepsAll && !alreadyIndexed) {
@@ -9829,7 +9792,6 @@ private:
                     totals.tableImageRebasedKept++;
                     continue;
                 }
-                if (seedSource != nullptr) blockDirtyScratch[position / TableImages::OwnerBlockSize] = 1u;
                 if (rebased) totals.tableImageRebasedChanged++;
                 rebind.push_back(position);
             }
@@ -9837,14 +9799,18 @@ private:
             entry.slots = std::move(slots);
             entry.memory = std::move(memory);
             entry.overwritten.clear();
-            if (!entry.owners.empty() || !entry.records.empty() || !entry.ownerBlocks.empty()) {
+            if (!entry.owners.empty() || !entry.records.empty() || !entry.ownerRuns.Empty() || (follows && !prev.ownerRuns.Empty())) {
                 TableReaper::RetiredBatch batch;
-                batch.owners = std::move(entry.owners);
-                batch.records = std::move(entry.records);
-                for (auto& block : entry.ownerBlocks) {
-                    if (block != nullptr) batch.owners.push_back(std::move(block));
+                entry.owners.Retire(batch.owners);
+                entry.records.Retire(batch.owners);
+                if (follows) {
+                    Tables::OwnerRuns moved;
+                    moved.Move(prev.ownerRuns, previousPositions, runScratch);
+                    entry.ownerRuns.Retire(batch.owners);
+                    entry.ownerRuns = std::move(moved);
+                } else {
+                    entry.ownerRuns.Retire(batch.owners);
                 }
-                entry.ownerBlocks.clear();
                 retireTableBatch(context.recorder, std::move(batch));
             }
             entry.owners = std::move(owners);
@@ -9854,18 +9820,6 @@ private:
             if (seedSource != nullptr && allSamePosition && count == prev.elements.size() && rebind.size() * 8u <= count + 64u) {
                 entry.index = prev.index;
                 needsIndexBuild = false;
-            }
-            if (seedSource != nullptr) {
-                entry.ownerBlocks.assign(newBlockCount, nullptr);
-                const auto minOwners = std::min(count, prev.owners.size());
-                for (std::size_t b = 0; b < newBlockCount; ++b) {
-                    if (blockDirtyScratch[b] != 0u || b >= prev.ownerBlocks.size() || prev.ownerBlocks[b] == nullptr) continue;
-                    const auto endPos = std::min((b + 1u) * TableImages::OwnerBlockSize, count);
-                    if (endPos > minOwners) continue;
-                    if (endPos == count && count != prev.owners.size() && (count % TableImages::OwnerBlockSize) != 0u) continue;
-                    if (endPos == prev.owners.size() && count != prev.owners.size() && (prev.owners.size() % TableImages::OwnerBlockSize) != 0u) continue;
-                    entry.ownerBlocks[b] = prev.ownerBlocks[b];
-                }
             }
             entry.base = base;
             entry.basePtr = base.get();
@@ -9953,8 +9907,8 @@ private:
                     entry.slots[position] = 0u;
                     entry.memory[position] = {};
                     retireOwnerBlockAt(position);
-                    entry.owners[position].reset();
-                    entry.records[position].reset();
+                    entry.owners.Clear(position);
+                    entry.records.Clear(position);
                     indexRecordPos(position);
                     if (prevSlot != 0u || !prevRecordNull) anyOverrideChanged = true;
                     if (prevOwner != nullptr) anyOwnerChanged = true;
@@ -9972,15 +9926,15 @@ private:
                 entry.memory[position] = {record->key.address, record->key.bytes};
                 if (entry.memory[position].address != prevMemory.address || entry.memory[position].bytes != prevMemory.bytes) memoryChanged = true;
                 if (entry.slots[position] != prevSlot || prevRecordNull) anyOverrideChanged = true;
-                if (record->device.get() != prevOwner || record.get() != prevRecord) {
+                if (record->device.get() != prevOwner || record.get() != prevRecord || entry.slots[position] != prevSlot) {
                     retireOwnerBlockAt(position);
                     anyOwnerChanged = true;
                 }
                 if (context.recorder != nullptr) {
                     if (auto slotOwner = record->StorageSlotOwner()) context.recorder->Keep(std::move(slotOwner));
                 }
-                entry.owners[position] = record->device;
-                entry.records[position] = std::move(record);
+                entry.owners.At(position) = record->device;
+                entry.records.At(position) = std::move(record);
                 indexRecordPos(position);
                 absorbPromotedPositions(position);
                 continue;
@@ -9990,7 +9944,7 @@ private:
             std::uint64_t keptAddress = 0;
             std::uint64_t keptSerial = 0;
             bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
-            const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, nullptr, feedbackDepthAddress, feedbackStencilAddress);
+            const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, entry.slots[position], &entry.owners.At(position), &entry.records.At(position), &hoist, nullptr, feedbackDepthAddress, feedbackStencilAddress);
             bool slotOk = memoHit;
             std::optional<Images::ImageKey> decodedKey;
             if (!memoHit) {
@@ -10011,14 +9965,12 @@ private:
                     if (overwrittenWaiting.size() >= 262144u) forgetWaitingElements();
                     overwrittenWaiting[keptAddress].push_back({groupKey, entry.holder, static_cast<std::uint32_t>(position)});
                     entry.slots[position] = 0u;
-                    if (entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(std::move(entry.owners[position]));
-                    if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(std::move(entry.records[position]));
-                    entry.owners[position].reset();
-                    entry.records[position].reset();
+                    if (entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(entry.owners.Take(position));
+                    if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(entry.records.Take(position));
                     indexRecordPos(position);
                     totals.tableOverwrittenKept++;
                 }
-                slotOk = kept || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, true, false, decodedPtr, nullptr, feedbackDepthAddress, feedbackStencilAddress);
+                slotOk = kept || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners.At(position), &entry.records.At(position), &hoist, true, false, decodedPtr, nullptr, feedbackDepthAddress, feedbackStencilAddress);
             }
             if (splitTimers) totals.rebindSub[totals.sampledMemoHits != hitsBefore ? 1 : 2] += elapsed(slotMark);
             if (!slotOk) {
@@ -10030,7 +9982,7 @@ private:
                 return false;
             }
             if (entry.slots[position] != prevSlot) anyOverrideChanged = true;
-            if (entry.owners[position].get() != prevOwner || entry.records[position].get() != prevRecord) {
+            if (entry.owners[position].get() != prevOwner || entry.records[position].get() != prevRecord || entry.slots[position] != prevSlot) {
                 retireOwnerBlockAt(position);
                 anyOwnerChanged = true;
             }
@@ -10147,8 +10099,6 @@ private:
             if (base->source != nullptr || tableMapDeltaEnabled() || base->slotBase > words.size()) {
                 bound->overrides.reserve(bound->overrides.size() + entry.elements.size());
                 for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->overrides.emplace_back(base->slotBase + entry.elements[position].index, entry.slots[position]);
-            } else if (entry.elements.size() == words.size() - base->slotBase) {
-                bound->tail = entry.slots;
             } else {
                 bound->tail.assign(words.begin() + base->slotBase, words.end());
                 for (std::size_t position = 0; position < entry.elements.size(); ++position) {
@@ -10160,33 +10110,25 @@ private:
             }
             if (entry.reportsStores) bound->overrides.emplace_back(ShaderRecompiler::ImageTableAbi::HeaderVersion, bound->source->map[ShaderRecompiler::ImageTableAbi::HeaderVersion] | ShaderRecompiler::ImageTableAbi::StoreNoteFlag);
         }
-        const auto blockCount = (entry.owners.size() + TableImages::OwnerBlockSize - 1u) / TableImages::OwnerBlockSize;
-        if (entry.ownerBlocks.size() > blockCount) {
-            for (std::size_t b = blockCount; b < entry.ownerBlocks.size(); ++b) {
-                if (entry.ownerBlocks[b] != nullptr) ownerBlockRetired.owners.push_back(std::move(entry.ownerBlocks[b]));
-            }
-        }
-        entry.ownerBlocks.resize(blockCount);
-        bound->owners.reserve(bound->owners.size() + blockCount);
-        for (std::size_t b = 0; b < blockCount; ++b) {
-            if (entry.ownerBlocks[b] == nullptr) {
-                const auto beginPos = b * TableImages::OwnerBlockSize;
-                const auto endPos = std::min(beginPos + TableImages::OwnerBlockSize, entry.owners.size());
-                std::vector<std::shared_ptr<const void>> blockOwners;
-                blockOwners.reserve((endPos - beginPos) * 2u);
-                for (std::size_t p = beginPos; p < endPos; ++p) {
-                    if (entry.owners[p] != nullptr) blockOwners.push_back(entry.owners[p]);
-                    if (p < entry.records.size() && entry.records[p] != nullptr) {
-                        const bool isStorage = p < entry.elements.size() && (entry.elements[p].request.flags & Heap::RequestFlag::Storage) != 0u;
-                        if (auto slotOwner = isStorage ? entry.records[p]->StorageSlotOwner() : entry.records[p]->SlotOwner()) blockOwners.push_back(std::move(slotOwner));
-                    }
-                }
-                if (!blockOwners.empty()) {
-                    entry.ownerBlocks[b] = std::make_shared<const std::vector<std::shared_ptr<const void>>>(std::move(blockOwners));
+        entry.ownerRuns.Fill(entry.owners.size(), ownerBlockRetired.owners, [&](std::size_t beginPos, std::size_t endPos) {
+            Tables::OwnerRuns::Block blockOwners;
+            blockOwners.reserve((endPos - beginPos) * 2u);
+            for (std::size_t p = beginPos; p < endPos; ++p) {
+                if (entry.owners[p] != nullptr) blockOwners.push_back(entry.owners[p]);
+                if (p < entry.records.size() && entry.records[p] != nullptr) {
+                    const bool isStorage = p < entry.elements.size() && (entry.elements[p].request.flags & Heap::RequestFlag::Storage) != 0u;
+                    if (auto slotOwner = isStorage ? entry.records[p]->StorageSlotOwner() : entry.records[p]->SlotOwner()) blockOwners.push_back(std::move(slotOwner));
                 }
             }
-            if (entry.ownerBlocks[b] != nullptr) bound->owners.push_back(entry.ownerBlocks[b]);
+            totals.tableOwnerRunsBuilt++;
+            return std::make_shared<const Tables::OwnerRuns::Block>(std::move(blockOwners));
+        });
+        const auto ownerRuns = entry.ownerRuns.Runs();
+        bound->owners.reserve(bound->owners.size() + ownerRuns.size());
+        for (const auto& run : ownerRuns) {
+            if (!run.block->empty()) bound->owners.push_back(run.block);
         }
+        totals.tableOwnerRunsHeld += ownerRuns.size();
         if (entry.bound != nullptr) {
             if (entry.bound->id != bound->id) retireMapId(entry.bound->id);
             ownerBlockRetired.bound = std::move(entry.bound);
@@ -15492,23 +15434,10 @@ private:
         return true;
     }
 
-    template <typename Pointer>
-    static void followPointers(std::vector<Pointer>& held, const std::vector<Pointer>& from, auto& retired) {
-        for (std::size_t position = from.size(); position < held.size(); ++position) {
-            if (held[position] != nullptr) retired.push_back(std::move(held[position]));
-        }
-        held.resize(from.size());
-        for (std::size_t position = 0; position < from.size(); ++position) {
-            if (held[position] == from[position]) continue;
-            if (held[position] != nullptr) retired.push_back(std::move(held[position]));
-            held[position] = from[position];
-        }
-    }
-
     static void followTable(TableImages& held, const TableImages& from, TableReaper::RetiredBatch& retired) {
-        followPointers(held.owners, from.owners, retired.owners);
-        followPointers(held.records, from.records, retired.records);
-        followPointers(held.ownerBlocks, from.ownerBlocks, retired.owners);
+        held.owners.Follow(from.owners, retired.owners);
+        held.records.Follow(from.records, retired.owners);
+        held.ownerRuns.Follow(from.ownerRuns, retired.owners);
         held.lineage = from.lineage;
         held.base = from.base;
         held.basePtr = from.basePtr;
@@ -16095,19 +16024,17 @@ private:
                     released = true;
                 }
                 if (pos < held.records.size() && held.records[pos] != nullptr) {
-                    if (inFlight) retiredBatch.records.push_back(std::move(held.records[pos]));
-                    else held.records[pos].reset();
+                    if (inFlight) retiredBatch.records.push_back(held.records.Take(pos));
+                    else held.records.Clear(pos);
                     released = true;
                 }
                 if (pos < held.owners.size() && held.owners[pos] != nullptr) {
-                    if (inFlight) retiredBatch.owners.push_back(std::move(held.owners[pos]));
-                    else held.owners[pos].reset();
+                    if (inFlight) retiredBatch.owners.push_back(held.owners.Take(pos));
+                    else held.owners.Clear(pos);
                     released = true;
                 }
-                const auto block = pos / TableImages::OwnerBlockSize;
-                if (block < held.ownerBlocks.size() && held.ownerBlocks[block] != nullptr) {
-                    if (inFlight) retiredBatch.owners.push_back(std::move(held.ownerBlocks[block]));
-                    else held.ownerBlocks[block].reset();
+                if (auto block = held.ownerRuns.Take(pos)) {
+                    if (inFlight) retiredBatch.owners.push_back(std::move(block));
                     released = true;
                 }
                 if (pos < held.indexedRecords.size()) held.indexedRecords[pos] = nullptr;
@@ -17763,11 +17690,10 @@ private:
         crossPassTargets = {};
         const auto invalidateTablePos = [&](TableImages& held, std::size_t position) {
             if (position < held.records.size() && held.records[position].get() == record.get()) {
-                held.records[position].reset();
+                held.records.Clear(position);
                 if (position < held.slots.size()) held.slots[position] = 0u;
-                if (position < held.owners.size()) held.owners[position].reset();
-                const auto block = position / TableImages::OwnerBlockSize;
-                if (block < held.ownerBlocks.size()) held.ownerBlocks[block].reset();
+                if (position < held.owners.size()) held.owners.Clear(position);
+                static_cast<void>(held.ownerRuns.Take(position));
                 if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
                 if (!held.retiredScanAll) held.retiredPositions.push_back(position);
                 if (held.bound != nullptr) {
@@ -18614,7 +18540,7 @@ private:
     std::vector<std::uint32_t> rebaseReqScratch;
     std::vector<std::uint32_t> previousPositionsScratch;
     std::vector<std::uint32_t> landedPositionsScratch;
-    std::vector<std::uint8_t> blockDirtyScratch;
+    std::vector<std::uint32_t> runScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> drawReadRangesScratch;
     std::vector<std::shared_ptr<Images::Surface>> ownedOverlapScratch;
     static constexpr std::size_t BlockTexelPlaceLimit = 1024;
@@ -18644,8 +18570,6 @@ private:
     std::unordered_map<std::uint64_t, std::uint64_t> overwrittenShapes;
     std::vector<bool> staleScratch;
     std::vector<std::size_t> rebindScratch;
-    static constexpr std::uint32_t RebaseEmptyKey = ~std::uint32_t{0};
-    std::vector<std::pair<std::uint32_t, std::size_t>> rebaseMapScratch;
     std::vector<Images::DepthRecords::PrimaryEntry> depthSnapshotScratch;
     std::uint64_t depthPrimaryGeneration = ~std::uint64_t{0};
     std::vector<std::uint64_t> depthPrimaryAddresses;

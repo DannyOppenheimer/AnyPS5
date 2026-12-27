@@ -6235,8 +6235,17 @@ void verifyImageTablePatches() {
             fill(snapshot.tables.tables[table], 0x200000u + table * 0x100000u, column);
         }
         const char* refusal = "";
-        const auto patched = ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, before, *held, refusal);
+        std::vector<std::uint32_t> changedElements;
+        const auto patched = ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, before, *held, refusal, &changedElements);
         require(patched != nullptr, ("image table patch: refused an update: " + std::string(refusal)).c_str());
+        require(patched->elements.size() >= held->elements.size() && patched->samplers.size() == held->samplers.size(), "image table patch: an update dropped elements");
+        for (std::uint32_t element = 0; element < patched->elements.size(); ++element) {
+            if (std::ranges::find(changedElements, element) != changedElements.end()) continue;
+            require(element < held->elements.size(), "image table patch: an added element is not listed");
+            const auto& was = held->elements[element];
+            const auto& is = patched->elements[element];
+            require(was.words == is.words && was.kind == is.kind && was.dimension == is.dimension && was.depthCompare == is.depthCompare && was.atomic == is.atomic && was.atomic64 == is.atomic64, "image table patch: a changed element is not listed");
+        }
         const auto full = ResourceMaterializer::ResolveImageTables(info, snapshot);
         for (std::uint32_t table = 0; table < values.size(); ++table) {
             for (std::uint32_t key = 0; key < Keys; ++key) {

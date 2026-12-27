@@ -107,7 +107,7 @@ public:
     static bool StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled);
     static const char* UnnormalizedSampleMismatch(const ImageResource& image);
     static std::shared_ptr<const ResolvedImageTables> ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey);
-    static std::shared_ptr<const ResolvedImageTables> PatchImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, const std::vector<ImageTableColumnSnapshot>& previousTables, const ResolvedImageTables& previous, const char*& refusal);
+    static std::shared_ptr<const ResolvedImageTables> PatchImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, const std::vector<ImageTableColumnSnapshot>& previousTables, const ResolvedImageTables& previous, const char*& refusal, std::vector<std::uint32_t>* changedElements = nullptr);
     static std::uint32_t ImageTableCount(const ShaderInfo& info);
     static bool NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor);
     static ResolvedImageTables ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey = 0);

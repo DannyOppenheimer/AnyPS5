@@ -105,6 +105,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_PASS_STEPS` | `on` | `0` | Buffer writes of draws end the render pass only for draws after the game's next synchronisation. |
 | `APS5_RECODE_KEY_DATA_WORDS` | `on` | `0` | Clear colours and the base vertex of a draw are data: they no longer make a new key or a new plan. |
 | `APS5_RECODE_TABLE_FOLLOW` | `on` | `0` | Bound images and the element index of an image table move with entries that only change position. |
+| `APS5_RECODE_TABLE_POSITIONS` | `on` | `0` | A new version of an image table costs only the images that changed; `0` compares every image again. |
 | `APS5_RECODE_AHEAD_PAST_WAITS` | `on` | `0` | The helper thread `rc ahead` looks past queued label waits and looks again at busy reads when older memory checks stop counting. |
 | `APS5_RECODE_ARGUMENT_CHECKS_AHEAD` | `on` | `0` | Checks the group counts of the indirect dispatches of one barrier epoch together when a run of dispatches starts (only while `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` is on). |
 | `APS5_RECODE_AWAIT_PUBLISHES_ONCE` | `on` | `0` | Operations with unknown addresses wait once per submission for the memory checks of other threads instead of each time. |

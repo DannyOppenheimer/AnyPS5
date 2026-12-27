@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
 #include "ImageTableAbi.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -791,39 +792,48 @@ void testMirrorsListWhatChangedSinceTheOneBefore() {
     std::size_t listedChanges = 0;
     std::string reason;
     std::shared_ptr<ShaderRecompiler::ResolvedImageTables> held;
-    for (unsigned round = 0; round < 400u; ++round) {
+    std::vector<std::uint32_t> heldWords;
+    for (unsigned round = 0; round < 600u; ++round) {
         auto& words = versions[next(3u)];
         for (std::uint32_t change = next(4u); change != 0u; --change) words[next(static_cast<std::uint32_t>(words.size()))] = 1u + next(500u);
         if (next(16u) == 0u) words.push_back(1u + next(500u));
         if (next(16u) == 0u && words.size() > 80u) words.pop_back();
+        if (next(6u) == 0u) words.insert(words.begin() + next(static_cast<std::uint32_t>(words.size())), 1u + next(500u));
+        if (next(6u) == 0u && words.size() > 80u) words.erase(words.begin() + next(static_cast<std::uint32_t>(words.size())));
         if (next(8u) == 0u) {
             const auto toggled = words[next(static_cast<std::uint32_t>(words.size()))];
             if (!ready.insert(toggled).second) ready.erase(toggled);
             static_cast<void>(imageLog.Note(0x300000000ull + toggled * Events::RegionBytes, 0x100u));
         }
-        if (held == nullptr || next(3u) != 0u) held = Tables(words);
+        if (held == nullptr || next(3u) != 0u) {
+            held = Tables(words);
+            heldWords = words;
+        }
         const auto built = mirror.Build(held, reason);
         Expect(built != nullptr, "a changing table keeps mirroring");
         if (built == nullptr) return;
         seen[built->id] = built;
+        std::set<std::uint32_t> elements;
+        bool own = true;
+        for (const auto& element : built->deferred) own = own && element.index < heldWords.size() && element.request.words[0] == heldWords[element.index] && elements.insert(element.index).second;
+        const auto waiting = static_cast<std::size_t>(std::ranges::count_if(heldWords, [&](std::uint32_t word) { return !ready.contains(word); }));
+        Expect(own && elements.size() == waiting, "every deferred element of a table has one position");
         if (!built->samePositions) continue;
         const auto before = seen.find(built->previous);
         Expect(before != seen.end(), "a mirror names a version that was handed out");
         if (before == seen.end()) return;
         const auto& old = before->second->deferred;
-        bool matches = old.size() == built->deferred.size();
         std::vector<std::uint32_t> changed;
-        for (std::size_t position = 0; matches && position < old.size(); ++position) {
+        for (std::size_t position = 0; position < std::min(old.size(), built->deferred.size()); ++position) {
             const auto& left = old[position];
             const auto& right = built->deferred[position];
-            matches = left.index == right.index;
             if (left.request.kind != right.request.kind || left.request.flags != right.request.flags || left.request.words != right.request.words) changed.push_back(static_cast<std::uint32_t>(position));
         }
-        Expect(matches && changed == built->changed, "the positions a mirror lists are the ones a full compare finds");
+        Expect(changed == built->changed, "the positions a mirror lists are the ones a full compare finds");
         ++listed;
         listedChanges += changed.size();
     }
-    Expect(listed > 100u && listedChanges > 100u, "most versions list their changes");
+    Expect(listed > 100u && listedChanges > 100u && listedChanges < listed * 40u, "most versions list their changes and keep the rest in place");
 }
 
 void testMirrorsCarryTheMapWrittenAhead() {
@@ -860,9 +870,291 @@ void testPreparedTablesAreTakenOnce() {
     Expect(one != nullptr && two != nullptr && one->map == two->map, "a second build of taken tables computes its own");
 }
 
+
+void testListedChangesBuildTheSameMirror() {
+    FakeDevice device;
+    SlotTable table(device, 2048u, 8u, 4u);
+    Events::ChangeLog shared;
+    Events::ChangeLog imageLog;
+    Memo memo(shared, imageLog);
+    auto owner = std::make_shared<int>(0);
+    const auto spanOf = [](std::uint32_t word) { return Span{0x300000000ull + word * Events::RegionBytes, 0x1000u}; };
+    Refill refill(table, memo,
+                  [&](const SlotRequest& request) -> std::optional<ResolvedImage> {
+                      if (request.words[0] % 40u != 0u) return ResolvedImage{{}, spanOf(request.words[0]), true};
+                      return ResolvedImage{{0x1000u + request.words[0], 1u, owner}, spanOf(request.words[0]), false};
+                  },
+                  [&](const SlotRequest& request) -> std::optional<ResolvedSampler> { return ResolvedSampler{0x9000u + request.words[0], owner}; });
+    Tables::TableMirror listed(refill, shared, imageLog);
+    Tables::TableMirror compared(refill, shared, imageLog);
+    listed.SetDeferredStable(true);
+    compared.SetDeferredStable(true);
+    std::mt19937 random(271227u);
+    const auto finish = [](ShaderRecompiler::ResolvedImageTables& tables) {
+        tables.map[Abi::HeaderElementCount] = static_cast<std::uint32_t>(tables.elements.size());
+        tables.map[Abi::HeaderSamplerCount] = static_cast<std::uint32_t>(tables.samplers.size());
+    };
+    std::vector<std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>> held;
+    {
+        auto first = Tables({});
+        for (std::uint32_t index = 0; index < 400u; ++index) first->elements.push_back(Element(1u + index));
+        first->samplers.resize(3u);
+        for (std::uint32_t index = 0; index < 3u; ++index) first->samplers[index].words[0] = 1u + index;
+        finish(*first);
+        held.push_back(first);
+    }
+    std::string reason;
+    std::map<std::uint64_t, std::shared_ptr<const Tables::Mirror>> seen;
+    bool same = true;
+    bool covered = true;
+    bool changesRight = true;
+    for (unsigned round = 0; round < 1500u; ++round) {
+        const auto parent = held[random() % held.size()];
+        auto next = std::make_shared<ShaderRecompiler::ResolvedImageTables>(*parent);
+        std::vector<std::uint32_t> changedElements;
+        for (auto change = random() % 6u; change != 0u; --change) {
+            const auto element = random() % next->elements.size();
+            next->elements[element] = Element(1u + random() % 900u);
+            changedElements.push_back(static_cast<std::uint32_t>(element));
+        }
+        if (random() % 8u == 0u && next->elements.size() < 500u) {
+            changedElements.push_back(static_cast<std::uint32_t>(next->elements.size()));
+            next->elements.push_back(Element(1u + random() % 900u));
+        }
+        finish(*next);
+        std::ranges::sort(changedElements);
+        changedElements.erase(std::unique(changedElements.begin(), changedElements.end()), changedElements.end());
+        const auto prepared = Tables::PrepareTables(*next);
+        prepared->parent = parent;
+        prepared->parentElements = parent->elements.size();
+        prepared->changedElements = changedElements;
+        std::vector<ImageUse> uses;
+        const auto built = listed.Build(next, reason, &uses, prepared.get());
+        const auto other = compared.Build(next, reason);
+        if (built == nullptr || other == nullptr) {
+            Expect(false, "a patched table mirrors");
+            return;
+        }
+        seen[built->id] = built;
+        const auto elementsOf = [](const Tables::Mirror& mirror) {
+            std::map<std::uint32_t, std::uint32_t> out;
+            for (const auto& element : mirror.deferred) out[element.index] = element.request.words[0];
+            return out;
+        };
+        const auto mine = elementsOf(*built);
+        same = same && built->map == other->map && mine == elementsOf(*other) && mine.size() == built->deferred.size();
+        for (const auto& element : next->elements) {
+            const auto span = spanOf(element.words[0]);
+            covered = covered && std::ranges::any_of(uses, [&](const ImageUse& use) { return use.memory.address <= span.address && span.address + span.bytes <= use.memory.address + use.memory.bytes; });
+        }
+        if (built->samePositions && seen.contains(built->previous)) {
+            const auto& old = seen[built->previous]->deferred;
+            std::vector<std::uint32_t> changed;
+            for (std::uint32_t position = 0; position < std::min(old.size(), built->deferred.size()); ++position) {
+                if (old[position].request.words != built->deferred[position].request.words) changed.push_back(position);
+            }
+            changesRight = changesRight && changed == built->changed;
+        }
+        held.push_back(next);
+        if (held.size() > 6u) held.erase(held.begin() + static_cast<std::ptrdiff_t>(random() % (held.size() - 1u)));
+    }
+    Expect(same, "a mirror made from the listed changes equals one made by comparing");
+    Expect(covered, "the uses of a mirror cover the images of its elements");
+    Expect(changesRight, "a mirror made from listed changes names the positions that changed");
+    Expect(listed.Counts().listed > 1000u && listed.Counts().indexed * 4u < listed.Counts().listed && compared.Counts().listed == 0u, "most patched tables follow their change list and keep their address list");
+}
+
+void testEveryChainHasItsLineage() {
+    Fixture fixture(512u);
+    std::string reason;
+    const auto build = [&](std::shared_ptr<ShaderRecompiler::ResolvedImageTables> tables, std::uint64_t chain, const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& parent, std::vector<std::uint32_t> changed) {
+        const auto prepared = Tables::PrepareTables(*tables);
+        prepared->chain = chain;
+        prepared->parent = parent;
+        prepared->parentElements = parent != nullptr ? parent->elements.size() : 0u;
+        prepared->changedElements = std::move(changed);
+        return fixture.mirror.Build(tables, reason, nullptr, prepared.get());
+    };
+    std::vector<std::uint32_t> words(100u);
+    for (std::uint32_t index = 0; index < words.size(); ++index) words[index] = 1u + index;
+    const auto first = Tables(words);
+    const auto firstMirror = build(first, 1u, nullptr, {});
+    const auto other = Tables(words);
+    const auto otherMirror = build(other, 2u, nullptr, {});
+    words[5] = 300u;
+    const auto child = Tables(words);
+    const auto childMirror = build(child, 1u, first, {5u});
+    words[6] = 301u;
+    const auto lost = Tables(words);
+    const auto lostMirror = build(lost, 1u, nullptr, {});
+    Expect(firstMirror != nullptr && otherMirror != nullptr && childMirror != nullptr && lostMirror != nullptr, "tables of two chains mirror");
+    if (firstMirror == nullptr || otherMirror == nullptr || childMirror == nullptr || lostMirror == nullptr) return;
+    Expect(otherMirror->lineage != firstMirror->lineage && otherMirror->previous == firstMirror->id && otherMirror->map == firstMirror->map, "another chain opens its lineage from the mirror it was made from");
+    Expect(childMirror->lineage == firstMirror->lineage && childMirror->previous == firstMirror->id, "a patched table stays in the lineage of its parent");
+    Expect(lostMirror->previous != childMirror->id || lostMirror->lineage == childMirror->lineage, "a table of the same chain without a change list keeps the lineage");
+}
+
+void testSharedColumnsMatchPlainVectors() {
+    using Pointer = std::shared_ptr<int>;
+    struct Pair {
+        Tables::SharedColumn<Pointer> column;
+        std::vector<Pointer> plain;
+    };
+    std::mt19937 random(20261227u);
+    std::array<Pair, 3> pairs;
+    std::vector<std::shared_ptr<const void>> retired;
+    bool same = true;
+    for (int step = 0; step < 6000; ++step) {
+        auto& pair = pairs[random() % pairs.size()];
+        const auto count = pair.plain.size();
+        const auto position = count == 0u ? 0u : random() % count;
+        switch (random() % 8u) {
+        case 0u: {
+            const auto next = random() % 300u;
+            pair.column.Resize(next);
+            pair.plain.resize(next);
+            break;
+        }
+        case 1u: {
+            const auto& from = pairs[random() % pairs.size()];
+            if (&from == &pair) break;
+            pair.column.Follow(from.column, retired);
+            pair.plain = from.plain;
+            break;
+        }
+        case 2u:
+            if (count != 0u) same = same && pair.column.Take(position) == std::exchange(pair.plain[position], nullptr);
+            break;
+        case 3u:
+            if (count == 0u) break;
+            pair.column.Clear(position);
+            pair.plain[position] = nullptr;
+            break;
+        case 4u:
+            if (count == 0u || pair.column.Extract(position) != pair.plain[position]) {
+                same = same && count == 0u;
+                break;
+            }
+            pair.column.Clear(position);
+            pair.plain[position] = nullptr;
+            break;
+        default:
+            if (count != 0u) pair.column.At(position) = pair.plain[position] = std::make_shared<int>(step);
+            break;
+        }
+        for (const auto& checked : pairs) {
+            same = same && checked.column.size() == checked.plain.size();
+            for (std::size_t at = 0; same && at < checked.plain.size(); ++at) same = checked.column[at] == checked.plain[at];
+        }
+    }
+    Expect(same, "shared columns hold what plain vectors hold while copies share their chunks");
+    pairs = {};
+    retired.clear();
+    auto value = std::make_shared<int>(1);
+    Tables::SharedColumn<Pointer> first;
+    first.Resize(200u);
+    first.At(150u) = value;
+    auto second = first;
+    Expect(value.use_count() == 2, "a copied column shares its chunks");
+    second.At(151u) = value;
+    Expect(first[151u] == nullptr && second[150u] == value, "a write to a copy leaves the first column alone");
+}
+
+void testOwnerRunsMatchTheirElements() {
+    using Runs = Tables::OwnerRuns;
+    constexpr auto none = ~std::uint32_t{0};
+    std::mt19937 random(12272026u);
+    std::vector<std::shared_ptr<const void>> elements;
+    const auto fresh = [] { return std::shared_ptr<const void>(std::make_shared<int>(0)); };
+    Runs runs;
+    std::vector<std::shared_ptr<const void>> retired;
+    std::vector<std::uint32_t> scratch;
+    std::size_t built = 0;
+    const auto fill = [&] {
+        built = 0;
+        runs.Fill(elements.size(), retired, [&](std::size_t begin, std::size_t end) {
+            built += end - begin;
+            return std::make_shared<const Runs::Block>(elements.begin() + static_cast<std::ptrdiff_t>(begin), elements.begin() + static_cast<std::ptrdiff_t>(end));
+        });
+        retired.clear();
+    };
+    const auto matches = [&] {
+        std::size_t position = 0;
+        for (const auto& run : runs.Runs()) {
+            if (run.begin != position || run.end <= run.begin || run.block == nullptr || run.block->size() != run.end - run.begin || run.end - run.begin > 2u * Runs::RunSize) return false;
+            for (const auto& owner : *run.block) {
+                if (position >= elements.size() || owner != elements[position++]) return false;
+            }
+        }
+        return position == elements.size();
+    };
+    bool good = true;
+    for (int step = 0; step < 4000; ++step) {
+        switch (random() % 4u) {
+        case 0u: {
+            std::vector<std::shared_ptr<const void>> next;
+            std::vector<std::uint32_t> previous;
+            for (std::size_t at = 0; at < elements.size(); ++at) {
+                if (random() % 90u == 0u) continue;
+                if (random() % 90u == 0u) {
+                    next.push_back(fresh());
+                    previous.push_back(none);
+                }
+                next.push_back(elements[at]);
+                previous.push_back(static_cast<std::uint32_t>(at));
+                if (random() % 400u == 0u) at = random() % elements.size();
+                if (next.size() > 700u) break;
+            }
+            Runs moved;
+            moved.Move(runs, previous, scratch);
+            runs = std::move(moved);
+            elements = std::move(next);
+            break;
+        }
+        case 1u: {
+            const auto count = random() % 600u;
+            for (std::size_t at = count; at < elements.size(); ++at) static_cast<void>(runs.Take(at));
+            const auto before = elements.size();
+            elements.resize(count);
+            for (std::size_t at = before; at < count; ++at) elements[at] = fresh();
+            break;
+        }
+        default:
+            for (int change = 0; change < 3 && !elements.empty(); ++change) {
+                const auto at = random() % elements.size();
+                static_cast<void>(runs.Take(at));
+                elements[at] = fresh();
+            }
+            break;
+        }
+        fill();
+        good = good && matches();
+    }
+    Expect(good, "owner runs hold the owners of their elements after moves, changes and resizes");
+    elements.assign(2000u, nullptr);
+    for (auto& element : elements) element = fresh();
+    runs = {};
+    fill();
+    Expect(built == 2000u && matches(), "owner runs cover a new table");
+    fill();
+    Expect(built == 0u, "a table without a change builds no owner run");
+    elements.insert(elements.begin() + 1000, fresh());
+    std::vector<std::uint32_t> previous(elements.size());
+    for (std::size_t at = 0; at < previous.size(); ++at) previous[at] = at == 1000u ? none : static_cast<std::uint32_t>(at < 1000u ? at : at - 1u);
+    Runs moved;
+    moved.Move(runs, previous, scratch);
+    runs = std::move(moved);
+    fill();
+    Expect(built <= 2u * Runs::RunSize && matches(), "an inserted element only builds the owner run around it");
+}
+
 }
 
 int main() {
+    testListedChangesBuildTheSameMirror();
+    testEveryChainHasItsLineage();
+    testSharedColumnsMatchPlainVectors();
+    testOwnerRunsMatchTheirElements();
     testPreparedTablesBuildTheSameMirror();
     testPreparedTablesAreTakenOnce();
     testUploadsKeepTheirBudgetAndAreTakenOnce();
