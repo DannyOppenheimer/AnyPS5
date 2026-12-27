@@ -107,6 +107,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_DEVICE_GDS` | `on` | `0` | The GDS counters shaders add to live in video memory, not in host memory. |
 | `APS5_RECODE_CHAIN_COPY_ARGUMENTS` | `on` | `0` | Indirect draws on the short draw path copy arguments the processor can read. |
 | `APS5_RECODE_CHAIN_READ_PAGES` | `on` | `0` | The short draw path asks once per page a draw reads, from a list the builders made. |
+| `APS5_RECODE_DRAW_PACK` | `on` | `0`, `compare:N` | Builders prepare up to 16 draws as one pack; the short draw path asks about them at once. |
 | `APS5_RECODE_PENDING_FILTER` | `on` | `0` | Answers "no upload pending here" without a lock. |
 | `APS5_RECODE_PREFETCH_DRAWS` | `on` | `0` | The recorder prefetches what the next draws touch. |
 | `APS5_RECODE_CHAIN_COPY_REUSE` | `on` | `0` | Draws on the short path share copies of known buffers within a submission and pass. |

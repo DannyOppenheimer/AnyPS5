@@ -89,6 +89,8 @@ public:
     [[nodiscard]] std::uintptr_t ChangedOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     std::uint64_t NoteCpu(std::uint64_t address, std::uint64_t bytes, const char* source);
+    std::uint64_t NoteCpuFound(std::uint64_t address, std::uint64_t bytes, const char* source);
+    [[nodiscard]] bool StoredSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool ChangedByCpuSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool RegionsChangedSince(std::span<const std::uint32_t> regionIndices, std::uint64_t stamp) const;
     [[nodiscard]] bool RegionChangedSince(std::uint32_t regionIndex, std::uint64_t stamp) const noexcept {
@@ -105,6 +107,7 @@ private:
         std::atomic<std::uint64_t> epochByOthers{0};
         std::atomic<std::uint64_t> epochWithoutOwner{0};
         std::atomic<std::uint64_t> epochCpu{0};
+        std::atomic<std::uint64_t> epochStored{0};
     };
     struct Seen {
         std::uint64_t epoch = 0;
@@ -114,8 +117,8 @@ private:
     static std::size_t bucketOf(std::uint64_t address) { return static_cast<std::size_t>(address / BucketBytes) & (BucketCount - 1); }
     static std::size_t blockOf(std::uint64_t bucket) { return static_cast<std::size_t>(bucket / BucketsPerBlock) & (BlockCount - 1); }
     static std::size_t regionOf(std::uint64_t address) { return static_cast<std::size_t>(address / RegionBytes) & (RegionCount - 1); }
-    static void noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu = false);
-    std::uint64_t noteImpl(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source, bool isCpu);
+    static void noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu, bool found);
+    std::uint64_t noteImpl(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source, bool isCpu, bool found = false);
     static bool moved(const Seen& seen, std::uint64_t stamp, std::uintptr_t owner, bool& exempted);
     Seen read(const Bucket& bucket) const;
 

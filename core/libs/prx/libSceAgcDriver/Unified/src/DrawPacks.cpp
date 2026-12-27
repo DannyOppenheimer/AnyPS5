@@ -1,0 +1,785 @@
+#include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawInputs.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/KnownReads.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <algorithm>
+#include <bit>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <numeric>
+#include <shared_mutex>
+#include <thread>
+#include <utility>
+
+namespace AgcDriver::Unified::DrawPacks {
+
+static_assert(PushBytes == Graphics::PipelinePushConstantBytes);
+
+namespace {
+
+constexpr std::size_t WordBytes = sizeof(std::uint32_t);
+constexpr std::uint32_t WordsAlignment = 16;
+constexpr std::uint64_t LineBytes = 64;
+constexpr std::uint64_t InputLimitBytes = std::uint64_t{1} << 31u;
+constexpr std::uint64_t TouchedDataBytes = 1024;
+constexpr std::uint64_t TouchedConstantBytes = 128;
+
+constexpr std::uint64_t alignUp(std::uint64_t value, std::uint64_t alignment) {
+    return (value + alignment - 1u) & ~(alignment - 1u);
+}
+
+bool placesWords(Bindings::Source source) {
+    return source != Bindings::Source::PageTable && source != Bindings::Source::Fault && source != Bindings::Source::TableMap;
+}
+
+bool readsPageTable(const Resolve::ResolvedDraw& draw) {
+    return std::ranges::any_of(draw.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
+}
+
+std::uint64_t keyOf(const Layout& layout) {
+    auto key = (std::uint64_t{layout.pushBytes} << 32u) | layout.wordBytes;
+    const auto mix = [&key](std::uint64_t low, std::uint64_t high) { key = (std::rotl(key, 23) ^ (low | (high << 32u))) * 0x9e3779b97f4a7c15ull; };
+    for (std::uint32_t index = 0; index < layout.blockCount; ++index) mix(layout.blocks[index].at, (std::uint64_t{layout.blocks[index].set} << 8u) | layout.blocks[index].slot);
+    for (const auto& stage : layout.stages) {
+        mix(stage.slots, stage.slotBytes);
+        mix(stage.known[0], stage.known[1]);
+    }
+    return key;
+}
+
+bool prefersOwned(const ShaderRecompiler::RecompileResult& result) {
+    return std::ranges::any_of(result.bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
+}
+
+std::atomic<std::uint64_t>& cpuReleases() {
+    alignas(64) static std::atomic<std::uint64_t> releases{0};
+    return releases;
+}
+
+struct Tally {
+    std::atomic<std::uint64_t> packs{0};
+    std::atomic<std::uint64_t> draws{0};
+    std::atomic<std::uint64_t> spans{0};
+    std::atomic<std::uint64_t> reads{0};
+    std::atomic<std::uint64_t> pages{0};
+    std::atomic<std::uint64_t> copies{0};
+    std::atomic<std::uint64_t> copiedBytes{0};
+    std::atomic<std::uint64_t> large{0};
+    std::atomic<std::uint64_t> unplain{0};
+    std::atomic<std::uint64_t> full{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Refusal::Count)> refusals{};
+};
+
+Tally& tally() {
+    static auto& shared = *new Tally();
+    return shared;
+}
+
+class PackPool {
+public:
+    std::shared_ptr<Pack> Take() {
+        std::unique_ptr<Pack> pack;
+        {
+            std::lock_guard lock(mutex);
+            if (!spare.empty()) {
+                pack = std::move(spare.back());
+                spare.pop_back();
+            }
+        }
+        if (pack == nullptr) pack = std::make_unique_for_overwrite<Pack>();
+        pack->ready.store(0u, std::memory_order_relaxed);
+        pack->id = next.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        return {pack.release(), [this](Pack* done) { give(std::unique_ptr<Pack>(done)); }};
+    }
+
+private:
+    static constexpr std::size_t SpareLimit = 256;
+
+    void give(std::unique_ptr<Pack> pack) {
+        for (auto& chunk : pack->chunks) chunk.reset();
+        std::lock_guard lock(mutex);
+        if (spare.size() < SpareLimit) spare.push_back(std::move(pack));
+    }
+
+    SrwMutex mutex;
+    std::vector<std::unique_ptr<Pack>> spare;
+    std::atomic<std::uint64_t> next{0};
+};
+
+PackPool& packs() {
+    static auto& pool = *new PackPool();
+    return pool;
+}
+
+struct ReadableEntry {
+    std::uint64_t address = 0;
+    std::uint64_t allocations = 0;
+    std::uint64_t forgets = 0;
+};
+
+bool readablePage(std::uint64_t address, std::uint64_t bytes) {
+    static FastTls<std::array<ReadableEntry, 1024>> entries;
+    auto& entry = entries.Get()[static_cast<std::size_t>((address * 0x9e3779b97f4a7c15ull) >> 54u)];
+    const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto forgets = GuestMemory::ForgetSerial();
+    if (entry.address == address && entry.allocations == allocations && entry.forgets == forgets) return true;
+    const auto* const pointer = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address));
+    if (!GuestArena::GuestArenaContains_nid_postfix(pointer, static_cast<std::size_t>(bytes)) || !GuestMemory::Accessible(pointer, static_cast<std::size_t>(bytes), false)) return false;
+    entry = {address, allocations, forgets};
+    return true;
+}
+
+bool plainMemory(std::uint64_t address, std::uint64_t bytes) {
+    auto& core = MemoryCore::Get();
+    const auto& pages = core.Pages();
+    return pages.NoGpuOwnedIn(address, bytes) && !pages.GpuWrittenIn(address, bytes) && !core.Written().Any(address, bytes) && readablePage(address, bytes);
+}
+
+Writer& threadWriter() {
+    static FastTls<Writer> writers;
+    return writers.Get();
+}
+
+}
+
+DrawChain::Mode Chosen() {
+    static const auto mode = DrawChain::Chosen() == DrawChain::Mode::Off || !DrawChain::AsksPages() ? DrawChain::Mode::Off : DrawChain::ModeOf(std::getenv("APS5_RECODE_DRAW_PACK"));
+    return mode;
+}
+
+std::uint32_t CompareEvery() {
+    static const auto every = DrawChain::CompareEveryOf(std::getenv("APS5_RECODE_DRAW_PACK"));
+    return every;
+}
+
+void NoteCpuRelease() {
+    cpuReleases().fetch_add(1u, std::memory_order_acq_rel);
+}
+
+std::uint64_t CpuReleases() {
+    return cpuReleases().load(std::memory_order_acquire);
+}
+
+const Memory& GuestMemoryView() {
+    static constexpr Memory view{&plainMemory, [] { return Events::Shared().Serial(); }};
+    return view;
+}
+
+bool LayOut(const Resolve::ResolvedDraw& draw, std::uint64_t alignment, Layout& out) {
+    out = {};
+    if (draw.stages.empty() || draw.stages.size() > MaxStages || alignment == 0u) return false;
+    const auto placeKnown = [&](std::size_t stage, std::size_t begin, std::size_t end) {
+        const auto& bindings = draw.stages[stage].program.variant->info.bindings;
+        const std::size_t count = bindings.knownBufferCount;
+        if (count == 0u) return begin;
+        const auto first = begin + std::size_t{bindings.KnownBufferDword()} * WordBytes;
+        const auto last = first + ((count - 1u) * ShaderRecompiler::KnownBufferDwords + KnownWords) * WordBytes;
+        const auto place = std::ranges::find(out.stages[stage].known, NoPlace);
+        if (last > end || place == out.stages[stage].known.end()) return end + 1u;
+        *place = static_cast<std::uint32_t>(first);
+        return last;
+    };
+    std::size_t pushEnd = 0;
+    for (std::size_t stage = 0; stage < draw.stages.size(); ++stage) {
+        const auto& program = draw.stages[stage].program;
+        if (program.result == nullptr) return false;
+        const auto size = program.words.pushConstants.size();
+        if (size == 0u) continue;
+        const std::size_t begin = program.pushOffset;
+        if (begin + size > PushBytes) return false;
+        pushEnd = std::max(pushEnd, begin + size);
+        const auto slots = std::size_t{program.result->directSlotDword} * WordBytes;
+        if (!DrawInputs::HasShaderData(*program.result) && slots < size) {
+            out.stages[stage].slots = static_cast<std::uint32_t>(begin + slots);
+            out.stages[stage].slotBytes = static_cast<std::uint32_t>(size - slots);
+        }
+        if (program.variant != nullptr && program.variant->info.bindings.UsesPushData()) {
+            const auto end = placeKnown(stage, begin, PushBytes);
+            if (end > PushBytes) return false;
+            pushEnd = std::max(pushEnd, end);
+        }
+    }
+    out.pushBytes = static_cast<std::uint32_t>(pushEnd);
+    out.wordsBegin = static_cast<std::uint32_t>(alignUp(pushEnd, WordsAlignment));
+    std::array<std::uint8_t, 2> counts{};
+    std::size_t used = 0;
+    for (const auto& binding : draw.layout.bindings) {
+        if (binding.count != 1u || binding.set > 1u || binding.stage >= draw.stages.size()) return false;
+        if (!placesWords(binding.source)) continue;
+        if (binding.source != Bindings::Source::Words || counts[binding.set] == SetBlocks) return false;
+        const auto& stage = draw.stages[binding.stage];
+        const auto& program = stage.program;
+        const bool data = DrawInputs::ShaderDataBinding(stage, binding.index);
+        const auto slots = std::size_t{program.result->directSlotDword} * WordBytes;
+        const auto slotEnd = data && !stage.deferredImages.empty() ? slots + stage.slots.size() * WordBytes : 0u;
+        const auto dataBytes = data && program.variant != nullptr ? std::size_t{program.variant->info.bindings.ShaderDataDwords()} * WordBytes : 0u;
+        const auto bytes = std::max<std::size_t>({DrawInputs::WordsOf(program.words, program, binding.index).size_bytes(), slotEnd, dataBytes, 16u});
+        used = static_cast<std::size_t>(alignUp(used, alignment));
+        const auto at = out.wordsBegin + used;
+        if (at + bytes > DrawDataBytes) return false;
+        out.blocks[out.blockCount++] = {static_cast<std::uint32_t>(at), static_cast<std::uint8_t>(binding.set), counts[binding.set]++};
+        if (data) {
+            if (slots < bytes) {
+                out.stages[binding.stage].slots = static_cast<std::uint32_t>(at + slots);
+                out.stages[binding.stage].slotBytes = static_cast<std::uint32_t>(bytes - slots);
+            }
+            if (program.variant != nullptr && placeKnown(binding.stage, at, at + bytes) > at + bytes) return false;
+        }
+        used += bytes;
+    }
+    out.wordBytes = static_cast<std::uint32_t>(used);
+    out.key = keyOf(out);
+    return true;
+}
+
+void FillWords(const Resolve::ResolvedDraw& draw, const Layout& layout, std::span<std::byte> out) {
+    std::memset(out.data(), 0, layout.Bytes());
+    for (const auto& stage : draw.stages) {
+        const auto& push = stage.program.words.pushConstants;
+        if (!push.empty()) std::memcpy(out.data() + stage.program.pushOffset, push.data(), push.size());
+    }
+    const auto* block = layout.blocks.data();
+    for (const auto& binding : draw.layout.bindings) {
+        if (!placesWords(binding.source)) continue;
+        const auto& program = draw.stages[binding.stage].program;
+        const auto words = DrawInputs::WordsOf(program.words, program, binding.index);
+        if (!words.empty()) std::memcpy(out.data() + block->at, words.data(), words.size_bytes());
+        ++block;
+    }
+}
+
+Arena& Arena::Get() {
+    static auto& shared = *new Arena();
+    return shared;
+}
+
+void Arena::Attach(std::shared_ptr<void> owner, std::span<std::byte> bytes, std::uint64_t device, std::uint64_t alignment, std::uint64_t zero) {
+    const auto count = std::min(bytes.size() / ChunkBytes, MaxChunks);
+    std::lock_guard lock(mutex);
+    held = std::move(owner);
+    room = bytes;
+    base = device;
+    facts = {++generations, alignment, zero};
+    generation.store(facts.generation, std::memory_order_seq_cst);
+    spare.resize(count);
+    for (std::size_t index = 0; index < count; ++index) spare[index] = static_cast<std::uint32_t>(count - 1u - index);
+    lowest = count;
+}
+
+void Arena::Detach() {
+    std::shared_ptr<void> dropped;
+    std::vector<std::shared_ptr<Seat>> writers;
+    {
+        std::lock_guard lock(mutex);
+        generation.store(0u, std::memory_order_seq_cst);
+        dropped = std::move(held);
+        writers = seats;
+        facts = {};
+        room = {};
+        base = 0;
+        spare.clear();
+        lowest = 0;
+    }
+    for (const auto& writer : writers) {
+        while (writer->busy.load(std::memory_order_seq_cst)) std::this_thread::yield();
+    }
+}
+
+std::shared_ptr<Arena::Seat> Arena::Join() {
+    auto seat = std::make_shared<Seat>();
+    std::lock_guard lock(mutex);
+    seats.push_back(seat);
+    return seat;
+}
+
+void Arena::Leave(const std::shared_ptr<Seat>& seat) {
+    std::lock_guard lock(mutex);
+    std::erase(seats, seat);
+}
+
+Arena::Facts Arena::Current() const {
+    std::shared_lock lock(mutex);
+    return facts;
+}
+
+std::shared_ptr<const Chunk> Arena::Take() {
+    std::unique_ptr<Chunk> chunk;
+    {
+        std::lock_guard lock(mutex);
+        if (spare.empty()) return nullptr;
+        const auto index = spare.back();
+        spare.pop_back();
+        lowest = std::min(lowest, spare.size());
+        chunk = std::make_unique<Chunk>(Chunk{room.subspan(index * ChunkBytes, ChunkBytes), base + index * ChunkBytes, facts.generation, index});
+    }
+    return {chunk.release(), [this](const Chunk* done) {
+        release(*done);
+        delete done;
+    }};
+}
+
+void Arena::release(const Chunk& chunk) {
+    std::lock_guard lock(mutex);
+    if (chunk.generation == facts.generation) spare.push_back(chunk.index);
+}
+
+std::size_t Arena::Free() const {
+    std::shared_lock lock(mutex);
+    return spare.size();
+}
+
+std::size_t Arena::Lowest() const {
+    std::shared_lock lock(mutex);
+    return lowest;
+}
+
+std::string_view RefusalName(Refusal refusal) {
+    switch (refusal) {
+        case Refusal::None: return "none";
+        case Refusal::Off: return "no arena";
+        case Refusal::Incomplete: return "incomplete";
+        case Refusal::Indirect: return "indirect";
+        case Refusal::Writes: return "writes";
+        case Refusal::Inputs: return "vertex or index input";
+        case Refusal::Known: return "known buffer";
+        case Refusal::Words: return "words";
+        case Refusal::Size: return "size";
+        case Refusal::Count: break;
+    }
+    return "?";
+}
+
+Writer::Writer(Arena& arena, const Memory& memory) : arena(arena), memory(memory), seat(arena.Join()) {}
+
+Writer::~Writer() {
+    Close();
+    arena.Leave(seat);
+}
+
+Writer::PageEntry& Writer::pageEntry(std::uint64_t page) {
+    auto& entry = pageEntries[static_cast<std::size_t>((page * 0x9e3779b97f4a7c15ull) >> 55u)];
+    if (entry.stamp != stamp || entry.page != page) entry = {page, stamp};
+    return entry;
+}
+
+Refusal Writer::knownOf(const Resolve::ResolvedDraw& draw, std::size_t& count) {
+    count = 0;
+    for (const auto& stage : draw.stages) {
+        if (stage.program.result == nullptr) return Refusal::Incomplete;
+        if (stage.program.variant == nullptr) continue;
+        const auto& info = stage.program.variant->info;
+        const std::size_t many = info.bindings.knownBufferCount;
+        if (many == 0u) continue;
+        if (stage.knownBuffers.size() != many) return Refusal::Known;
+        for (std::size_t index = 0; index < many; ++index) {
+            const auto& span = stage.knownBuffers[index];
+            if (span.written) return Refusal::Writes;
+            if (span.address == 0u || span.bytes == 0u) {
+                if (!span.empty) return Refusal::Known;
+            } else if (span.bytes > DrawInputs::KnownBufferLimitBytes || KnownReads::EndsInsideFixedReads(span.bytes, KnownReads::FixedBytes(info.info.knownBuffers, index))) {
+                return Refusal::Known;
+            }
+        }
+        count += many;
+    }
+    return count > MaxKnown ? Refusal::Known : Refusal::None;
+}
+
+Refusal Writer::inputsOf(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+    const auto& attributes = draw.stages.front().program.vertexAttributes;
+    if (attributes.size() > MaxVertexBuffers) return Refusal::Inputs;
+    wantedCount = 0;
+    const auto add = [&](std::uint64_t first, std::uint64_t last) {
+        if (first == 0u || last <= first || last - first > InputLimitBytes) return false;
+        wanted[wantedCount++] = {first, last, 0u};
+        return true;
+    };
+    try {
+        for (const auto& attribute : attributes) {
+            if (Graphics::NullVertexDescriptor(attribute) || Graphics::VertexFetchOutOfRange(attribute) || Graphics::VertexFetchUsesZeroBuffer(attribute) || attribute.fetchIndex > 1u) return Refusal::Inputs;
+            const auto address = DrawInputs::VertexAddress(attribute);
+            const auto end = address + Graphics::VertexBufferExtent(attribute);
+            if (!add(address, DrawInputs::StreamClamped(address, end, DrawInputs::UnclampedEnd(attribute, address, end)))) return Refusal::Inputs;
+        }
+    } catch (const std::exception&) {
+        return Refusal::Inputs;
+    }
+    vertexCount = wantedCount;
+    if (!parameters.indexed) return Refusal::None;
+    if (parameters.indexSize != 2u && parameters.indexSize != 4u) return Refusal::Inputs;
+    return add(parameters.indexAddress, parameters.indexAddress + std::uint64_t{parameters.indexCount} * parameters.indexSize) ? Refusal::None : Refusal::Inputs;
+}
+
+bool Writer::fits(const Resolve::ResolvedDraw& draw, std::size_t many) const {
+    return draws < Pack::Draws && spans + wantedCount <= Pack::Spans && reads + draw.readPages.others.size() + draw.readPages.decode.size() + 2u * many <= Pack::Reads &&
+        pages + 2u * many <= Pack::Pages && constants + many <= Pack::Constants && inputs + wantedCount <= Pack::Inputs && known + 2u * many <= Pack::Known && data + layout.Bytes() <= Pack::DataBytes;
+}
+
+void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations) {
+    Close();
+    facts = arena.Current();
+    pack = packs().Take();
+    pack->arena = facts.generation;
+    pack->allocations = allocations;
+    pack->releases = CpuReleases();
+    pack->stamp = memory.changes();
+    state = draw.state;
+    submission = draw.operation.submission;
+    queue = draw.operation.queue;
+    if (++stamp == 0u) {
+        pageEntries.fill({});
+        constantEntries.fill({});
+        stamp = 1u;
+    }
+    draws = spans = reads = pages = pagesFrom = constants = chunks = inputs = known = data = 0u;
+    full = false;
+    largeReads.clear();
+}
+
+void Writer::Close() {
+    if (pack == nullptr) return;
+    auto& shared = tally();
+    const auto add = [](std::atomic<std::uint64_t>& total, std::uint64_t count) {
+        if (count != 0u) total.fetch_add(count, std::memory_order_relaxed);
+    };
+    if (draws != 0u) add(shared.packs, 1u);
+    add(shared.draws, draws);
+    add(shared.spans, spans);
+    add(shared.reads, reads);
+    add(shared.pages, pages);
+    add(shared.copies, std::exchange(copies, 0u));
+    add(shared.copiedBytes, std::exchange(copiedBytes, 0u));
+    add(shared.large, std::exchange(large, 0u));
+    add(shared.unplain, std::exchange(unplain, 0u));
+    add(shared.full, std::exchange(refusedCopies, 0u));
+    pack.reset();
+    state.reset();
+}
+
+std::uint32_t Writer::spanFor(std::uint64_t first, std::uint64_t last) {
+    for (auto index = spans; index-- > 0u;) {
+        const auto& held = pack->spans[index];
+        if (held.address <= first && last <= held.address + held.bytes) return index;
+    }
+    pack->spans[spans] = {first, last - first};
+    return spans++;
+}
+
+void Writer::addInputs(Draw& entry) {
+    const auto limit = DrawInputs::WrittenCopyLimit();
+    const auto wide = [&](const Wanted& input) { return input.end - input.begin > limit; };
+    std::array<std::uint8_t, MaxInputs> order;
+    std::iota(order.begin(), order.begin() + wantedCount, std::uint8_t{0});
+    std::sort(order.begin(), order.begin() + wantedCount, [&](std::uint8_t left, std::uint8_t right) {
+        const auto& a = wanted[left];
+        const auto& b = wanted[right];
+        return std::pair{wide(a), a.begin} < std::pair{wide(b), b.begin};
+    });
+    for (std::uint32_t at = 0; at < wantedCount;) {
+        const bool large = wide(wanted[order[at]]);
+        const auto first = wanted[order[at]].begin;
+        auto last = wanted[order[at]].end;
+        auto next = at + 1u;
+        for (; next < wantedCount; ++next) {
+            const auto& other = wanted[order[next]];
+            const auto joined = std::max(last, other.end);
+            if (wide(other) != large || other.begin >= last || (!large && joined - first > limit)) break;
+            last = joined;
+        }
+        const auto span = spanFor(first, last);
+        for (; at < next; ++at) wanted[order[at]].span = span;
+    }
+    for (std::uint32_t index = 0; index < wantedCount; ++index) {
+        const auto& input = wanted[index];
+        pack->inputs[inputs + index] = {input.span, static_cast<std::uint32_t>(input.begin - pack->spans[input.span].address)};
+    }
+    entry.inputsBegin = inputs;
+    entry.vertexCount = static_cast<std::uint8_t>(vertexCount);
+    entry.indexed = wantedCount != vertexCount;
+    inputs += wantedCount;
+}
+
+void Writer::markRead(std::uint16_t read) {
+    if (read != NoRead) pack->readBits[draws][read / 64u] |= std::uint64_t{1} << (read % 64u);
+}
+
+std::uint16_t Writer::addRead(std::uint64_t address, std::uint64_t bytes, DrawChain::Level level, bool decode) {
+    const auto first = address & ~(Page - 1u);
+    const auto last = alignUp(address + bytes, Page);
+    const auto added = static_cast<std::uint16_t>(reads);
+    if (last - first <= DrawChain::CheckedRanges::SmallPages * Page) {
+        const auto code = static_cast<std::uint8_t>(static_cast<std::uint8_t>(level) + 1u);
+        const auto pageCount = static_cast<std::size_t>((last - first) / Page);
+        std::array<std::uint16_t, DrawChain::CheckedRanges::SmallPages> covering;
+        bool held = true;
+        for (std::size_t index = 0; index < pageCount; ++index) {
+            const auto& entry = pageEntry(first + index * Page);
+            held = held && entry.level >= code;
+            covering[index] = entry.read;
+        }
+        if (held) {
+            for (std::size_t index = 0; index < pageCount; ++index) markRead(covering[index]);
+            return covering[0];
+        }
+        for (std::size_t index = 0; index < pageCount; ++index) {
+            auto& entry = pageEntry(first + index * Page);
+            if (entry.level >= code) continue;
+            entry.level = code;
+            entry.read = added;
+        }
+    } else {
+        const auto covering = std::ranges::find_if(largeReads, [&](const auto& held) { return held.level >= level && held.span.address <= first && last <= held.span.address + held.span.bytes; });
+        if (covering != largeReads.end()) {
+            markRead(covering->read);
+            return covering->read;
+        }
+        largeReads.push_back({{first, last - first}, added, level});
+    }
+    pack->reads[reads++] = {address, bytes, level, decode};
+    markRead(added);
+    return added;
+}
+
+bool Writer::copyable(std::uint64_t address, std::uint64_t bytes, std::array<std::uint16_t, 2>& held, std::array<std::uint8_t, 2>& places) {
+    static_assert(Pack::Pages <= 256u && CopyLimitBytes <= Page);
+    const auto first = address & ~(Page - 1u);
+    const auto last = alignUp(address + bytes, Page);
+    for (auto page = first; page < last; page += Page) {
+        auto& entry = pageEntry(page);
+        if (entry.copies == 0u) entry.copies = memory.plain(page, Page) ? 1u : 2u;
+        if (entry.copies != 1u) return false;
+    }
+    std::size_t at = 0;
+    for (auto page = first; page < last; page += Page, ++at) {
+        held[at] = addRead(page, Page, DrawChain::Level::Ordered, false);
+        auto& entry = pageEntry(page);
+        if (!std::exchange(entry.listed, true)) {
+            if (pages != pagesFrom && pack->pages[pages - 1u].address + pack->pages[pages - 1u].bytes == page) pack->pages[pages - 1u].bytes += Page;
+            else pack->pages[pages++] = {page, Page};
+            entry.place = static_cast<std::uint8_t>(pages - 1u);
+        }
+        places[at] = entry.place;
+    }
+    if (at == 1u) places[1] = places[0];
+    return true;
+}
+
+std::uint64_t Writer::copy(std::uint64_t address, std::uint64_t bytes) {
+    const auto size = static_cast<std::size_t>(alignUp(bytes, facts.alignment));
+    if (!full && (chunk == nullptr || chunk->generation != facts.generation || chunkUsed + size > chunk->bytes.size())) {
+        chunk = arena.Take();
+        chunkUsed = 0;
+        full = chunk == nullptr || chunk->generation != facts.generation;
+    }
+    if (!full && (chunks == 0u || pack->chunks[chunks - 1u] != chunk)) {
+        full = chunks == Pack::Chunks;
+        if (!full) pack->chunks[chunks++] = chunk;
+    }
+    if (full) {
+        ++refusedCopies;
+        return 0u;
+    }
+    std::memcpy(chunk->bytes.data() + chunkUsed, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(bytes));
+    const auto device = chunk->device + chunkUsed;
+    chunkUsed += size;
+    copied = true;
+    ++copies;
+    copiedBytes += bytes;
+    return device;
+}
+
+std::uint32_t Writer::constantFor(std::uint64_t address, std::uint32_t bytes, bool owned) {
+    auto& entry = constantEntries[static_cast<std::size_t>(((address ^ (std::uint64_t{bytes} << 40u)) * 0x9e3779b97f4a7c15ull) >> 54u)];
+    if (entry.stamp == stamp && entry.address == address && entry.bytes == bytes && entry.owned == owned) {
+        for (const auto read : entry.reads) markRead(read);
+        return entry.index;
+    }
+    std::uint64_t device = 0;
+    std::array<std::uint8_t, 2> places{};
+    entry = {address, bytes, stamp, constants, {NoRead, NoRead}, owned};
+    if (bytes > CopyLimitBytes) ++large;
+    else if (!copyable(address, bytes, entry.reads, places)) ++unplain;
+    else device = copy(address, bytes);
+    pack->constants[constants] = {address, device, bytes, owned, places};
+    return constants++;
+}
+
+void Writer::addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte* words) {
+    std::array<KnownWord, 2 * MaxKnown> placed;
+    std::size_t placedCount = 0;
+    entry.knownBegin = known;
+    for (std::size_t stage = 0; stage < draw.stages.size(); ++stage) {
+        const auto& held = draw.stages[stage];
+        if (held.program.variant == nullptr) continue;
+        const std::size_t many = held.program.variant->info.bindings.knownBufferCount;
+        const bool prefers = many != 0u && prefersOwned(*held.program.result);
+        for (std::size_t index = 0; index < many; ++index) {
+            const auto& span = held.knownBuffers[index];
+            const bool empty = span.address == 0u || span.bytes == 0u;
+            const auto bytes = empty ? 0u : static_cast<std::uint32_t>(span.bytes);
+            const auto constant = empty ? NoPlace : constantFor(span.address, bytes, prefers && !span.pointer);
+            const auto device = empty ? facts.zero : pack->constants[constant].device;
+            const std::array<std::uint32_t, KnownWords> value{static_cast<std::uint32_t>(device), static_cast<std::uint32_t>(device >> 32u), bytes};
+            for (const auto first : layout.stages[stage].known) {
+                if (first == NoPlace) break;
+                const auto at = first + static_cast<std::uint32_t>(index * ShaderRecompiler::KnownBufferDwords * WordBytes);
+                std::memcpy(words + at, value.data(), sizeof(value));
+                if (empty) continue;
+                if (device == 0u) pack->known[known++] = {at, constant};
+                else placed[placedCount++] = {at, constant};
+            }
+        }
+    }
+    entry.copiedBegin = known;
+    std::copy_n(placed.begin(), placedCount, pack->known.begin() + known);
+    known += static_cast<std::uint32_t>(placedCount);
+    entry.knownEnd = known;
+}
+
+Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+    const auto refuse = [](Refusal why) {
+        tally().refusals[static_cast<std::size_t>(why)].fetch_add(1u, std::memory_order_relaxed);
+        return Reference{};
+    };
+    if (!draw.complete || draw.state == nullptr || draw.stages.empty() || draw.stages.size() > MaxStages || !draw.readPages.prepared) return refuse(Refusal::Incomplete);
+    if (parameters.indirect.has_value()) return refuse(Refusal::Indirect);
+    if (draw.readPages.writes) return refuse(Refusal::Writes);
+    const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    std::size_t many = 0;
+    if (const auto why = knownOf(draw, many); why != Refusal::None) return refuse(why);
+    if (const auto why = inputsOf(draw, parameters); why != Refusal::None) return refuse(why);
+    const Arena::Visit visit(*seat);
+    const bool joins = pack != nullptr && draws != Pack::Draws && facts.generation == arena.Generation() && pack->allocations == allocations && submission == draw.operation.submission && queue == draw.operation.queue &&
+        (state == draw.state || DrawChain::SamePass(*state, *draw.state) == DrawChain::Miss::None);
+    if (!joins) begin(draw, allocations);
+    if (facts.generation == 0u) return refuse(Refusal::Off);
+    if (!LayOut(draw, facts.alignment, layout)) return refuse(Refusal::Words);
+    if (!fits(draw, many)) {
+        begin(draw, allocations);
+        if (facts.generation == 0u) return refuse(Refusal::Off);
+        if (!LayOut(draw, facts.alignment, layout) || !fits(draw, many)) return refuse(Refusal::Size);
+    }
+    auto& entry = pack->draws[draws];
+    entry = {};
+    pack->readBits[draws] = {};
+    pagesFrom = pages;
+    addInputs(entry);
+    entry.decodes = readsPageTable(draw);
+    for (const auto& [address, bytes] : draw.readPages.others) addRead(address, bytes, DrawChain::Level::Ordered, false);
+    for (const auto& [address, bytes] : draw.readPages.decode) addRead(address, bytes, entry.decodes ? DrawChain::Level::Current : DrawChain::Level::Ordered, entry.decodes);
+    auto* const words = pack->data.data() + data;
+    FillWords(draw, layout, {words, layout.Bytes()});
+    addKnown(draw, entry, words);
+    entry.dataBegin = data;
+    entry.pushBytes = layout.pushBytes;
+    entry.wordBytes = layout.wordBytes;
+    entry.layout = layout.key;
+    entry.step = draw.operation.barrierEpoch;
+    entry.spansEnd = spans;
+    entry.readsEnd = reads;
+    entry.pagesEnd = pages;
+    entry.constantsEnd = constants;
+    entry.chunksEnd = chunks;
+    data = static_cast<std::uint32_t>(alignUp(data + layout.Bytes(), LineBytes));
+    if (std::exchange(copied, false)) std::atomic_thread_fence(std::memory_order_seq_cst);
+    pack->ready.store(++draws, std::memory_order_release);
+    return {pack, draws - 1u};
+}
+
+Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+    return Chosen() == DrawChain::Mode::Off ? Reference{} : threadWriter().Add(draw, parameters);
+}
+
+void Close() {
+    if (Chosen() != DrawChain::Mode::Off) threadWriter().Close();
+}
+
+void CollectTouches(const Reference& reference, Resolve::ResolvedDraw& draw) {
+    const auto& pack = *reference.pack;
+    const auto& entry = pack.draws[reference.index];
+    auto& list = draw.touches;
+    list.Clear();
+    const auto add = [&](const auto* first, std::size_t count, std::uint64_t most = TouchedDataBytes) { list.Add(reinterpret_cast<std::uintptr_t>(first), count * sizeof(*first), most); };
+    add(&entry, 1u);
+    add(pack.inputs.data() + entry.inputsBegin, entry.vertexCount + (entry.indexed ? 1u : 0u));
+    add(pack.known.data() + entry.knownBegin, entry.copiedBegin - entry.knownBegin);
+    add(pack.data.data() + entry.dataBegin, alignUp(entry.pushBytes, WordsAlignment) + entry.wordBytes);
+    for (const auto& stage : draw.stages) {
+        add(&stage.program.codeAddress, 1u);
+        add(&stage.owners, 1u);
+        add(stage.owners.data(), stage.owners.size());
+    }
+    for (auto at = entry.knownBegin; at < entry.copiedBegin; ++at) {
+        const auto& constant = pack.constants[pack.known[at].constant];
+        list.Add(constant.address, constant.bytes, TouchedConstantBytes);
+    }
+}
+
+std::string WriterLine() {
+    static SrwMutex mutex;
+    static std::array<std::uint64_t, 10 + static_cast<std::size_t>(Refusal::Count)> before{};
+    std::lock_guard lock(mutex);
+    auto& shared = tally();
+    std::size_t next = 0;
+    const auto since = [&](const std::atomic<std::uint64_t>& total) {
+        const auto now = total.load(std::memory_order_relaxed);
+        return static_cast<unsigned long long>(now - std::exchange(before[next++], now));
+    };
+    const auto packed = since(shared.packs);
+    const auto draws = since(shared.draws);
+    const auto spans = since(shared.spans);
+    const auto reads = since(shared.reads);
+    const auto pages = since(shared.pages);
+    const auto copies = since(shared.copies);
+    const auto bytes = since(shared.copiedBytes);
+    const auto large = since(shared.large);
+    const auto unplain = since(shared.unplain);
+    const auto full = since(shared.full);
+    char text[512];
+    std::snprintf(text, sizeof(text), "[recode-draw-packs] %llu packs of %llu draws with %llu inputs, %llu reads and %llu pages of constants; %llu constants copied ahead (%.1f MiB), left to the recorder %llu large, %llu on GPU or unreadable pages, %llu without room; chunks free %zu, at least %zu", packed, draws, spans, reads, pages, copies, static_cast<double>(bytes) / 1048576.0, large, unplain, full, Arena::Get().Free(), Arena::Get().Lowest());
+    std::string line = text;
+    bool any = false;
+    for (std::size_t index = 0; index < shared.refusals.size(); ++index) {
+        const auto count = since(shared.refusals[index]);
+        if (count == 0u) continue;
+        line += any ? ", " : "; not packed because ";
+        line += RefusalName(static_cast<Refusal>(index));
+        line += ' ';
+        line += std::to_string(count);
+        any = true;
+    }
+    return line;
+}
+
+std::string Line(const Counts& now, const Counts& before) {
+    const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
+    char text[512];
+    std::snprintf(text, sizeof(text), "[recode-draw-pack] %llu draws from packs with %llu checks, %llu of them split, %llu packs checked draw by draw, %llu packs older than a release by the CPU, %llu changed pages of constants, %llu draws from before a change of the memory map, %llu of another layout, %llu left to the usual checks; constants placed by the recorder %llu, used again %llu", of(&Counts::packed), of(&Counts::checks), of(&Counts::split), of(&Counts::alone), of(&Counts::stale), of(&Counts::changed), of(&Counts::remapped), of(&Counts::unusable), of(&Counts::left), of(&Counts::placed), of(&Counts::repeated));
+    std::string line = text;
+    bool any = false;
+    for (std::size_t index = 1; index < now.misses.size(); ++index) {
+        const auto count = now.misses[index] - before.misses[index];
+        if (count == 0u) continue;
+        line += any ? ", " : "; checks that missed ";
+        line += DrawChain::MissName(static_cast<DrawChain::Miss>(index));
+        line += ' ';
+        line += std::to_string(count);
+        any = true;
+    }
+    if (now.compared != before.compared || now.differed != before.differed) {
+        std::snprintf(text, sizeof(text), "; compared %llu, differed %llu", of(&Counts::compared), of(&Counts::differed));
+        line += text;
+    }
+    return line;
+}
+
+}

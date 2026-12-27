@@ -465,7 +465,7 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
             if (!rearm.empty()) protector.Apply(rearm);
         }
         if (takeDirty) {
-            for (const auto& range : watchedRanges) Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
+            for (const auto& range : watchedRanges) Events::Shared().NoteCpuFound(range.address, range.size, "CPU dirty ranges");
         } else if (!watchedRanges.empty()) {
             std::vector<ProtectionChange> dirtyChanges;
             std::vector<std::uint64_t> releasedPages;

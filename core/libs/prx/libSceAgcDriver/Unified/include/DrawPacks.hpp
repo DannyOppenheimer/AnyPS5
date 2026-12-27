@@ -1,0 +1,354 @@
+#ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_DRAWPACKS_HPP
+#define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_DRAWPACKS_HPP
+
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Touches.hpp"
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace AgcDriver::Unified::DrawPacks {
+
+[[nodiscard]] DrawChain::Mode Chosen();
+[[nodiscard]] std::uint32_t CompareEvery();
+
+void NoteCpuRelease();
+[[nodiscard]] std::uint64_t CpuReleases();
+
+inline constexpr std::uint32_t NoPlace = ~std::uint32_t{0};
+inline constexpr std::uint64_t Page = DrawChain::CheckedRanges::Page;
+inline constexpr std::uint64_t CopyLimitBytes = 4096;
+inline constexpr std::uint32_t KnownWords = 3;
+inline constexpr std::size_t MaxStages = 4;
+inline constexpr std::size_t MaxVertexBuffers = 32;
+inline constexpr std::size_t SetBlocks = 8;
+inline constexpr std::size_t MaxKnown = 64;
+inline constexpr std::size_t PushBytes = 256;
+inline constexpr std::size_t DrawDataBytes = 8192;
+
+struct BlockPlace {
+    std::uint32_t at = 0;
+    std::uint8_t set = 0;
+    std::uint8_t slot = 0;
+};
+
+struct StagePlace {
+    std::uint32_t slots = NoPlace;
+    std::uint32_t slotBytes = 0;
+    std::array<std::uint32_t, 2> known{NoPlace, NoPlace};
+};
+
+struct Layout {
+    std::uint32_t pushBytes = 0;
+    std::uint32_t wordsBegin = 0;
+    std::uint32_t wordBytes = 0;
+    std::uint32_t blockCount = 0;
+    std::uint64_t key = 0;
+    std::array<BlockPlace, 2 * SetBlocks> blocks{};
+    std::array<StagePlace, MaxStages> stages{};
+
+    [[nodiscard]] std::uint32_t Bytes() const { return wordsBegin + wordBytes; }
+};
+
+[[nodiscard]] bool LayOut(const Resolve::ResolvedDraw& draw, std::uint64_t alignment, Layout& out);
+void FillWords(const Resolve::ResolvedDraw& draw, const Layout& layout, std::span<std::byte> out);
+
+struct Chunk {
+    std::span<std::byte> bytes;
+    std::uint64_t device = 0;
+    std::uint64_t generation = 0;
+    std::uint32_t index = 0;
+};
+
+class Arena {
+public:
+    static constexpr std::size_t ChunkBytes = std::size_t{256} << 10u;
+    static constexpr std::size_t MaxChunks = 256;
+
+    struct Facts {
+        std::uint64_t generation = 0;
+        std::uint64_t alignment = 0;
+        std::uint64_t zero = 0;
+    };
+
+    struct alignas(64) Seat {
+        std::atomic<bool> busy{false};
+    };
+
+    class Visit {
+    public:
+        explicit Visit(Seat& seat) : seat(seat) { seat.busy.store(true, std::memory_order_seq_cst); }
+        ~Visit() { seat.busy.store(false, std::memory_order_release); }
+        Visit(const Visit&) = delete;
+        Visit& operator=(const Visit&) = delete;
+
+    private:
+        Seat& seat;
+    };
+
+    static Arena& Get();
+    void Attach(std::shared_ptr<void> owner, std::span<std::byte> bytes, std::uint64_t device, std::uint64_t alignment, std::uint64_t zero);
+    void Detach();
+    [[nodiscard]] std::shared_ptr<Seat> Join();
+    void Leave(const std::shared_ptr<Seat>& seat);
+    [[nodiscard]] std::uint64_t Generation() const { return generation.load(std::memory_order_seq_cst); }
+    [[nodiscard]] Facts Current() const;
+    [[nodiscard]] std::shared_ptr<const Chunk> Take();
+    [[nodiscard]] std::size_t Free() const;
+    [[nodiscard]] std::size_t Lowest() const;
+
+private:
+    void release(const Chunk& chunk);
+
+    mutable SrwMutex mutex;
+    std::atomic<std::uint64_t> generation{0};
+    std::vector<std::shared_ptr<Seat>> seats;
+    Facts facts;
+    std::shared_ptr<void> held;
+    std::span<std::byte> room;
+    std::uint64_t base = 0;
+    std::uint64_t generations = 0;
+    std::vector<std::uint32_t> spare;
+    std::size_t lowest = 0;
+};
+
+struct Span {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+};
+
+struct Read {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    DrawChain::Level level = DrawChain::Level::Ordered;
+    bool decode = false;
+};
+
+struct Constant {
+    std::uint64_t address = 0;
+    std::uint64_t device = 0;
+    std::uint32_t bytes = 0;
+    bool owned = false;
+    std::array<std::uint8_t, 2> pages{};
+};
+
+struct Input {
+    std::uint32_t span = 0;
+    std::uint32_t offset = 0;
+};
+
+struct KnownWord {
+    std::uint32_t at = 0;
+    std::uint32_t constant = 0;
+};
+
+struct Draw {
+    std::uint32_t spansEnd = 0;
+    std::uint32_t readsEnd = 0;
+    std::uint32_t pagesEnd = 0;
+    std::uint32_t constantsEnd = 0;
+    std::uint32_t chunksEnd = 0;
+    std::uint32_t inputsBegin = 0;
+    std::uint32_t knownBegin = 0;
+    std::uint32_t copiedBegin = 0;
+    std::uint32_t knownEnd = 0;
+    std::uint32_t dataBegin = 0;
+    std::uint32_t pushBytes = 0;
+    std::uint32_t wordBytes = 0;
+    std::uint64_t layout = 0;
+    std::uint32_t step = 0;
+    std::uint8_t vertexCount = 0;
+    bool indexed = false;
+    bool decodes = false;
+};
+
+struct Pack {
+    static constexpr std::size_t Draws = 16;
+    static constexpr std::size_t Spans = 256;
+    static constexpr std::size_t Reads = 768;
+    static constexpr std::size_t Pages = 256;
+    static constexpr std::size_t Constants = 768;
+    static constexpr std::size_t Inputs = Draws * (MaxVertexBuffers + 1);
+    static constexpr std::size_t Known = 1024;
+    static constexpr std::size_t DataBytes = std::size_t{48} << 10u;
+    static constexpr std::size_t Chunks = 8;
+    using ReadBits = std::array<std::uint64_t, Reads / 64>;
+
+    std::uint64_t id = 0;
+    std::uint64_t arena = 0;
+    std::uint64_t stamp = 0;
+    std::uint64_t releases = 0;
+    std::uint64_t allocations = 0;
+    std::atomic<std::uint32_t> ready{0};
+    std::array<Draw, Draws> draws;
+    std::array<ReadBits, Draws> readBits;
+    std::array<std::shared_ptr<const Chunk>, Chunks> chunks;
+    std::array<Span, Spans> spans;
+    std::array<Read, Reads> reads;
+    std::array<Span, Pages> pages;
+    std::array<Constant, Constants> constants;
+    std::array<Input, Inputs> inputs;
+    std::array<KnownWord, Known> known;
+    alignas(64) std::array<std::byte, DataBytes> data;
+};
+
+struct Reference {
+    std::shared_ptr<const Pack> pack;
+    std::uint32_t index = 0;
+
+    explicit operator bool() const { return pack != nullptr; }
+};
+
+enum class Refusal : std::uint8_t {
+    None,
+    Off,
+    Incomplete,
+    Indirect,
+    Writes,
+    Inputs,
+    Known,
+    Words,
+    Size,
+    Count,
+};
+
+[[nodiscard]] std::string_view RefusalName(Refusal refusal);
+
+struct Memory {
+    bool (*plain)(std::uint64_t address, std::uint64_t bytes) = nullptr;
+    std::uint64_t (*changes)() = nullptr;
+};
+
+[[nodiscard]] const Memory& GuestMemoryView();
+
+class Writer {
+public:
+    explicit Writer(Arena& arena = Arena::Get(), const Memory& memory = GuestMemoryView());
+    ~Writer();
+    Writer(const Writer&) = delete;
+    Writer& operator=(const Writer&) = delete;
+
+    [[nodiscard]] Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
+    void Close();
+
+private:
+    static constexpr std::size_t PageSlots = 512;
+    static constexpr std::size_t ConstantSlots = 1024;
+    static constexpr std::size_t MaxInputs = MaxVertexBuffers + 1;
+    static constexpr std::uint16_t NoRead = 0xffffu;
+
+    struct PageEntry {
+        std::uint64_t page = 0;
+        std::uint32_t stamp = 0;
+        std::uint16_t read = NoRead;
+        std::uint8_t level = 0;
+        std::uint8_t copies = 0;
+        std::uint8_t place = 0;
+        bool listed = false;
+    };
+    struct ConstantEntry {
+        std::uint64_t address = 0;
+        std::uint32_t bytes = 0;
+        std::uint32_t stamp = 0;
+        std::uint32_t index = 0;
+        std::array<std::uint16_t, 2> reads{NoRead, NoRead};
+        bool owned = false;
+    };
+    struct LargeRead {
+        Span span;
+        std::uint16_t read = NoRead;
+        DrawChain::Level level = DrawChain::Level::Ordered;
+    };
+    struct Wanted {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint32_t span = 0;
+    };
+
+    [[nodiscard]] Refusal inputsOf(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
+    [[nodiscard]] static Refusal knownOf(const Resolve::ResolvedDraw& draw, std::size_t& count);
+    [[nodiscard]] bool fits(const Resolve::ResolvedDraw& draw, std::size_t many) const;
+    void begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations);
+    void addInputs(Draw& entry);
+    std::uint16_t addRead(std::uint64_t address, std::uint64_t bytes, DrawChain::Level level, bool decode);
+    void markRead(std::uint16_t read);
+    void addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte* words);
+    [[nodiscard]] std::uint32_t constantFor(std::uint64_t address, std::uint32_t bytes, bool owned);
+    [[nodiscard]] std::uint32_t spanFor(std::uint64_t first, std::uint64_t last);
+    [[nodiscard]] bool copyable(std::uint64_t address, std::uint64_t bytes, std::array<std::uint16_t, 2>& reads, std::array<std::uint8_t, 2>& places);
+    [[nodiscard]] std::uint64_t copy(std::uint64_t address, std::uint64_t bytes);
+    [[nodiscard]] PageEntry& pageEntry(std::uint64_t page);
+
+    Arena& arena;
+    const Memory& memory;
+    std::shared_ptr<Arena::Seat> seat;
+    Arena::Facts facts;
+    std::shared_ptr<Pack> pack;
+    std::shared_ptr<const Graphics::State> state;
+    std::uint64_t submission = 0;
+    std::uint32_t queue = 0;
+    std::shared_ptr<const Chunk> chunk;
+    std::size_t chunkUsed = 0;
+    std::uint32_t stamp = 0;
+    std::uint32_t draws = 0;
+    std::uint32_t spans = 0;
+    std::uint32_t reads = 0;
+    std::uint32_t pages = 0;
+    std::uint32_t pagesFrom = 0;
+    std::uint32_t constants = 0;
+    std::uint32_t chunks = 0;
+    std::uint32_t inputs = 0;
+    std::uint32_t known = 0;
+    std::uint32_t data = 0;
+    bool copied = false;
+    bool full = false;
+    std::uint64_t copies = 0;
+    std::uint64_t copiedBytes = 0;
+    std::uint64_t large = 0;
+    std::uint64_t unplain = 0;
+    std::uint64_t refusedCopies = 0;
+    Layout layout;
+    std::uint32_t wantedCount = 0;
+    std::uint32_t vertexCount = 0;
+    std::array<Wanted, MaxInputs> wanted{};
+    std::vector<LargeRead> largeReads;
+    std::array<PageEntry, PageSlots> pageEntries{};
+    std::array<ConstantEntry, ConstantSlots> constantEntries{};
+};
+
+[[nodiscard]] Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
+void Close();
+void CollectTouches(const Reference& reference, Resolve::ResolvedDraw& draw);
+
+[[nodiscard]] std::string WriterLine();
+
+struct Counts {
+    std::uint64_t packed = 0;
+    std::uint64_t checks = 0;
+    std::uint64_t split = 0;
+    std::uint64_t alone = 0;
+    std::uint64_t stale = 0;
+    std::uint64_t changed = 0;
+    std::uint64_t remapped = 0;
+    std::uint64_t unusable = 0;
+    std::uint64_t left = 0;
+    std::uint64_t placed = 0;
+    std::uint64_t repeated = 0;
+    std::uint64_t compared = 0;
+    std::uint64_t differed = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(DrawChain::Miss::Count)> misses{};
+};
+
+[[nodiscard]] std::string Line(const Counts& now, const Counts& before);
+
+}
+
+#endif

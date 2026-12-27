@@ -1042,7 +1042,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     }
     for (const auto& range : notifyRanges) {
         Downgrades::WatchTouch("a CPU change found on consume", range.address, range.size);
-        Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
+        Events::Shared().NoteCpuFound(range.address, range.size, "CPU dirty ranges");
     }
     stage(6);
     storeHashes(changes);
@@ -1054,7 +1054,7 @@ void MemoryCore::FinishConsume(const DeferredConsumeWork& deferred) {
         const char* label = deferred.watchLabel != nullptr ? deferred.watchLabel : "a CPU change found on consume";
         for (const auto& range : deferred.notifyRanges) {
             Downgrades::WatchTouch(label, range.address, range.size);
-            Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
+            Events::Shared().NoteCpuFound(range.address, range.size, "CPU dirty ranges");
         }
     }
     if (!deferred.changes.empty()) {
@@ -1149,7 +1149,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
         if (!ranges.empty()) notifyRanges = ranges;
         narrowed = narrowShared(std::move(ranges));
     }
-    for (const auto& range : notifyRanges) Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
+    for (const auto& range : notifyRanges) Events::Shared().NoteCpuFound(range.address, range.size, "CPU dirty ranges");
     return narrowed;
 }
 
@@ -1334,7 +1334,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     }
     for (const auto& range : notifyRanges) {
         Downgrades::WatchTouch("a CPU change found on an operation's consume", range.address, range.size);
-        Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
+        Events::Shared().NoteCpuFound(range.address, range.size, "CPU dirty ranges");
     }
     if (!toHash.empty()) {
         const auto start = costs ? readCostNow() : 0;
@@ -1717,7 +1717,7 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
         writeFaultEpoch.fetch_add(1, std::memory_order_release);
         const auto page = address & ~(PageBytes - 1);
         Downgrades::WatchTouch("a CPU write fault", page, PageBytes);
-        Events::Shared().NoteCpu(page, PageBytes, "write faults");
+        Events::Shared().NoteCpuFound(page, PageBytes, "write faults");
         faultTableNanoseconds.fetch_add(since(entered), std::memory_order_relaxed);
         const auto grown = growsFaults() ? pages.GrowWriteFault(address, writeEpoch) : std::vector<DirtyRange>{};
         bool held = false;
@@ -1774,7 +1774,7 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
     }
     if (state != PageState::CpuClean) {
         staleFaults.fetch_add(1, std::memory_order_relaxed);
-        Events::Shared().NoteCpu(address & ~(PageBytes - 1), PageBytes, "write faults");
+        Events::Shared().NoteCpuFound(address & ~(PageBytes - 1), PageBytes, "write faults");
         const ProtectionChange reopen{address & ~(PageBytes - 1), PageBytes, Protection::ReadWrite};
         bool held = false;
         const bool applied = protector.Apply(std::span(&reopen, 1), &held) == 1;
@@ -1791,7 +1791,7 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
     consumeEpoch.fetch_add(1, std::memory_order_release);
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     Downgrades::WatchTouch("a CPU write fault", address & ~(PageBytes - 1), PageBytes);
-    Events::Shared().NoteCpu(address & ~(PageBytes - 1), PageBytes, "write faults");
+    Events::Shared().NoteCpuFound(address & ~(PageBytes - 1), PageBytes, "write faults");
     faultTableNanoseconds.fetch_add(since(tableStart), std::memory_order_relaxed);
     if (!sharedPages.empty()) {
         for (const auto& change : changes) {

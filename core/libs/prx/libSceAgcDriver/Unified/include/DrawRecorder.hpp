@@ -26,6 +26,10 @@ class Buffer;
 class Recorder;
 }
 
+namespace AgcDriver::Unified::DrawPacks {
+struct Pack;
+}
+
 namespace AgcDriver::Unified::Record {
 
 [[nodiscard]] bool RecordActive();
@@ -80,7 +84,7 @@ bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters
 bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason);
 bool RecordResolved(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason);
 bool RecordResolved(const Graphics::Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters, std::string& reason);
-bool RecordChained(const Graphics::Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters);
+bool RecordChained(const Graphics::Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters, const DrawPacks::Pack* pack = nullptr, std::uint32_t packDraw = 0);
 [[nodiscard]] bool DrawChainOpen();
 void BreakDrawChain();
 bool RecordColorMetadataPass(const Graphics::Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason);

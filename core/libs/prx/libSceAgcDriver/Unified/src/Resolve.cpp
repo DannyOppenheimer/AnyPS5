@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -1219,6 +1220,7 @@ private:
             const bool batched = !followers.empty();
             bool asks = run(job, batched);
             for (const auto& follower : followers) asks = run(follower, true) || asks;
+            DrawPacks::Close();
             if (asks && committed && workerCommits()) committed(resolvingQueue);
         }
     }
@@ -1440,6 +1442,7 @@ public:
 
     struct PlanAttempt {
         std::shared_ptr<const ResolvedDraw> resolved;
+        DrawPacks::Reference packed;
         bool verify = false;
         bool learn = false;
         std::vector<PatchWord> patch;
@@ -1530,13 +1533,15 @@ public:
         state.state = std::shared_ptr<const QueueState>(std::shared_ptr<const QueueState>{}, &job.queueState);
         state.submission = job.submission;
         state.patch = patch;
-        auto attempt = self.attemptReplay(job.operation, state, false);
+        auto attempt = self.attemptReplay(job.operation, state, false, false, job.item.parameters ? &*job.item.parameters : nullptr);
         if (attempt.resolved == nullptr || attempt.verify) {
             takeAttempt(job, std::move(attempt));
             return false;
         }
         if (job.item.parameters) job.item.offsetRefusal = ApplyDrawOffsets(*attempt.resolved, *job.item.parameters);
         job.item.resolved = std::move(attempt.resolved);
+        job.item.pack = std::move(attempt.packed.pack);
+        job.item.packDraw = attempt.packed.index;
         job.passthrough = true;
         job.replayed = true;
         return true;
@@ -2153,7 +2158,7 @@ private:
         return DriverDetail::ProgramSnapshot(*static_cast<const DriverDetail::ShaderRegistry*>(registry), address, {type});
     }
 
-    PlanAttempt attemptReplay(const Operation& operation, const ResolveInput& state, bool dispatch, bool repeated = false) {
+    PlanAttempt attemptReplay(const Operation& operation, const ResolveInput& state, bool dispatch, bool repeated = false, const Pm4::DrawParameters* packs = nullptr) {
         PlanAttempt attempt;
         const auto started = std::chrono::steady_clock::now();
         const auto frame = Plans::Frame();
@@ -2210,7 +2215,11 @@ private:
                             }
                             if (RecordPlans::Enabled()) out.lanePlan = found.plans[index];
                             if (!dispatch && DrawChain::AsksPages()) DrawChain::CollectReadPages(out);
-                            if (Touches::Enabled()) Touches::Collect(out);
+                            if (packs != nullptr) attempt.packed = DrawPacks::Add(out, *packs);
+                            if (Touches::Enabled()) {
+                                if (attempt.packed) DrawPacks::CollectTouches(attempt.packed, out);
+                                else Touches::Collect(out);
+                            }
                             attempt.resolved = std::make_shared<const ResolvedDraw>(std::move(out));
                             used = found.plans[index];
                             miss = Plans::Miss::None;

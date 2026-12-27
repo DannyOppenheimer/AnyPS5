@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ConsumePublishes.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
@@ -1495,7 +1496,7 @@ private:
         {
             EncoderBatchGuard encoderBatch(!parkable);
             stage("recording a chained draw");
-            if (!Record::RecordChained(context, item.resolved, *item.parameters)) return false;
+            if (!Record::RecordChained(context, item.resolved, *item.parameters, item.pack.get(), item.packDraw)) return false;
             totals().draws.fetch_add(1, std::memory_order_relaxed);
             drawnSinceSeal = true;
         }
@@ -2126,6 +2127,7 @@ private:
                 noteWait(operation, 'o', guest, started);
                 return true;
             }
+            DrawPacks::NoteCpuRelease();
             raiseCheckFloor();
             RouteMemory::ConsumeNow();
             noteWait(operation, 'g', guest, started);

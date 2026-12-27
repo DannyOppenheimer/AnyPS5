@@ -867,6 +867,30 @@ Optimisations have broken these before, so:
   settles before it reads or writes. The next shader copies the GDS in again.
   (c) A transfer is recorded also when the recorder is idle; on the CPU it would use the old host copy.
   Switch: `APS5_RECODE_DEVICE_GDS=0`. Check: `agc_driver_recode_gds_copy_order`; "copied in ... back out" in the loop's report.
+- **I53. A draw pack is used only while everything it was made from still holds.** No fault yet, a new path (27 Dec): a builder lays
+  out the words, push data, buffer places and small constants of up to 16 draws in advance (`DrawPacks`), and the recorder asks
+  once whether all of it still holds instead of building every draw. Each rule guards a case that would give a wrong picture
+  without any error.
+  (a) The first draw of a pack asks for all its draws at once (`askPack`): inputs, reads and the constants the builder left
+  open. While the open pass holds writes, only draws of the same step are asked together.
+  (b) The stamp and the number of waits released by the CPU are taken before the first constant is copied. After a release the
+  recorder places all constants of the pack itself; after a driver store, a GPU write or a pending write on a page, those on that
+  page. A write of the game that the driver only finds later came before the submission and does not count: it is noted with
+  `ChangeLog::NoteCpuFound`. Every real change must use `Note` or `NoteCpu`, or `StoredSince` misses it.
+  (c) When the joint question fails it is split in halves until the bad ranges are found. Only draws that use one of them take
+  the usual path.
+  (d) Ranges checked early belong to the pass: `chainOwed` goes into the next `ContinueDrawPass` and is cleared only when that
+  accepts it. When it refuses, the pack is asked draw by draw.
+  (e) An answer is good for one `chainRangesEpoch`. Whatever clears or removes checked ranges has to raise it.
+  (f) The memory a pack was copied into is kept by the batch that uses it (`recorder.Keep`), and nothing is written to it after
+  `Detach`, which waits for builders that still write.
+  (g) A pack holds consecutive draws of one job list. Draws that write, indirect draws, stream memory, setups with writes and
+  draws built the full way stay on the usual path; so does a draw whose layout key differs from the recorder's.
+  (h) The ranges belong to one memory map. After any change of it (`GuestAllocationsGeneration`) the pack is not used: a vertex
+  range without a limit ends where its allocation ends, and that end may have moved.
+  Switch: `APS5_RECODE_DRAW_PACK=0`. Check: `APS5_RECODE_DRAW_PACK=compare:16` builds every 16th packed draw both ways, draws the
+  usual one and prints `[recode-draw-pack-differs]`. Tests: `agc_unified_draw_packs` (3,000 random draws, two threads),
+  `agc_unified_events` (writes found late).
 
 **Checking a change against these rules**
 
@@ -1230,7 +1254,7 @@ switch, a compare mode that checks the marks against the old questions, unit tes
 
 | Item | State |
 |---|---|
-| Rarely used code out of the busy paths, by hand | the profile runs of 27 Dec say which lines never run there (`work/pack/linemap.py`); 11 % of the recorder's cycles wait for code |
+| Rarely used code out of the busy paths, by hand | the profile runs of 27 Dec say which lines never run there (`work/pack/coldmap.py`); 11 % of the recorder's cycles wait for code |
 | A whole core for the recorder (its second hardware thread kept free) | in since 27 Dec (`APS5_RECODE_RESERVE_CORE`): Astro Bot -0.9 ms a frame (two runs, errors 0.26 and 0.31), 007 and Age of Mythology nothing either way. Only with 8 cores or more; processors in a second cache domain stay open to the other threads |
 | `rc ahead` on that second hardware thread, to share the L2 cache | closed: +3.8 ms, with a shorter lead +5.8 ms. A lead of 32 operations instead of 192 on any core: +0.3 ms |
 | Fetching ahead (prefetch) | in (1.95 ms in Astro Bot). Each step above adds its own addresses to it |

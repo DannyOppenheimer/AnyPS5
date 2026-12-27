@@ -36,6 +36,10 @@ namespace AgcDriver::Unified::RecordAhead {
 class Feed;
 }
 
+namespace AgcDriver::Unified::DrawPacks {
+struct Pack;
+}
+
 namespace AgcDriver::Unified::Loop {
 
 struct Item {
@@ -52,6 +56,8 @@ struct Item {
     const char* offsetRefusal = nullptr;
     std::shared_ptr<const Graphics::DepthExpandPass> depthExpandPass;
     std::shared_ptr<Resolve::EarlyDispatch> early;
+    std::shared_ptr<const DrawPacks::Pack> pack;
+    std::uint32_t packDraw = 0;
     [[nodiscard]] bool ReplacesDraw() const { return colorMetadataPass != nullptr || depthExpandPass != nullptr; }
 };
 

@@ -1,10 +1,11 @@
 #include "prx/libc/include/StoryFrame.hpp"
-#include "prx/libSceAgcDriver/Unified/include/AllocationRanges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/BuildBudget.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawInputs.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawReadCosts.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
@@ -540,6 +541,12 @@ void noteFaultToken(const Context& context, Graphics::Recorder& recorder, VkComm
 
 constexpr std::uint64_t RingBytes = 128ull << 20u;
 constexpr std::uint64_t RingZeroBytes = 65536u;
+constexpr std::uint64_t PackArenaBytes = 32ull << 20u;
+
+struct PackedDraw {
+    const DrawPacks::Pack* pack = nullptr;
+    std::uint32_t index = 0;
+};
 constexpr std::uint64_t DynamicWordsRange = 65536u;
 constexpr std::uint32_t DynamicLayoutBit = 0x80000000u;
 constexpr std::uint64_t KnownReadableBytes = 32;
@@ -2323,20 +2330,9 @@ std::optional<DrawInput> mirrorInput(std::uint64_t address, std::uint64_t bytes)
     return DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle)), static_cast<VkDeviceSize>(span->offset)};
 }
 
-constexpr std::uint64_t InputCopyLimitBytes = 64ull << 10u;
-
 bool streamServes() {
     static const bool serves = StreamMemory::Enabled();
     return serves;
-}
-
-std::uint64_t writtenCopyLimit() {
-    return streamServes() ? std::max(InputCopyLimitBytes, StreamMemory::CopyLimitBytes) : InputCopyLimitBytes;
-}
-
-std::uint64_t streamClamped(std::uint64_t address, std::uint64_t end, std::uint64_t extended) {
-    if (!streamServes() || extended == end) return extended;
-    return MemoryCore::Get().Pages().StreamIn(address, extended - address) ? end : extended;
 }
 
 bool copiesInputs() {
@@ -2419,7 +2415,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         return input;
     }
     static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-    if (!quiet && quietFirst && !copiesSmall && !rehashEveryDraw && (!copiesInputs() || bytes > InputCopyLimitBytes)) {
+    if (!quiet && quietFirst && !copiesSmall && !rehashEveryDraw && (!copiesInputs() || bytes > DrawInputs::InputCopyLimitBytes)) {
         auto& core = MemoryCore::Get();
         const auto busyFloor = core.BusyCheckFloor();
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{address, bytes}}};
@@ -2438,7 +2434,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         }
     }
     const bool dirty = consumes && !gpu && !quiet && (quietFirst || !pages.CleanIn(address, bytes));
-    if (consumes && !gpu && (copiesSmall || dirty) && copiesInputs() && bytes <= InputCopyLimitBytes && !globalConsume) {
+    if (consumes && !gpu && (copiesSmall || dirty) && copiesInputs() && bytes <= DrawInputs::InputCopyLimitBytes && !globalConsume) {
         source = InputSource::Written;
         return input;
     }
@@ -2476,24 +2472,6 @@ struct InputRange {
     std::uint64_t end = 0;
     std::size_t merged = 0;
 };
-
-std::optional<AllocationSpan> registeredSpan(std::uint64_t address) {
-    const auto found = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
-    if (!found || found->bytes == 0u) return std::nullopt;
-    return AllocationSpan{found->address, found->address + found->bytes};
-}
-
-std::uint64_t unclampedInputEnd(const ShaderRecompiler::VertexAttribute& attribute, std::uint64_t address, std::uint64_t end) {
-    constexpr std::uint64_t Cap = 64ull << 20u;
-    static const bool extends = std::getenv("APS5_RECODE_NO_UNCLAMPED_INPUT_RANGES") == nullptr;
-    if (!extends || !mirrorMode() || Graphics::NullVertexDescriptor(attribute)) return end;
-    const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
-    if (stride == 0u || Graphics::VertexBufferOutOfBoundsSelect(attribute) > 1u) return end;
-    static FastTls<AllocationRanges<registeredSpan, GuestAllocations::GuestAllocationsChangesSince_nid_no_patch>> rangesTls;
-    const auto found = rangesTls.Get().Find(address, GuestAllocations::GuestAllocationsGeneration_nid_postfix());
-    if (!found) return end;
-    return std::max(end, std::min<std::uint64_t>(found->end, address + Cap));
-}
 
 bool mergesInputs() {
     static const bool merges = std::getenv("APS5_RECODE_NO_INPUT_MERGE") == nullptr;
@@ -2540,8 +2518,6 @@ void countInput(Totals& totals, InputSource source) {
     }
 }
 
-constexpr std::uint64_t KnownBufferLimitBytes = 1024ull << 20u;
-constexpr std::uint64_t KnownCopyLimitBytes = 64ull << 10u;
 constexpr std::uint64_t LargeKnownBytes = 16ull << 20u;
 constexpr std::uint64_t KnownWriteLimitBytes = 1ull << 20u;
 constexpr std::size_t ExtentsShown = 3;
@@ -2555,15 +2531,6 @@ std::uint32_t coldSmallWrites() {
     return limit;
 }
 constexpr std::uint32_t PagesPerChunk = static_cast<std::uint32_t>(ChunkBytes / PageBytes);
-
-bool shaderDataBinding(const Resolve::ResolvedStage& stage, std::uint32_t index) {
-    const auto& bindings = stage.program.result->bindings;
-    return index < bindings.size() && bindings[index].role == ShaderRecompiler::DescriptorRole::ShaderData;
-}
-
-bool hasShaderData(const ShaderRecompiler::RecompileResult& result) {
-    return std::ranges::any_of(result.bindings, [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ShaderData; });
-}
 
 bool writesStencil(const Graphics::State& state) {
     const auto keeps = [](const VkStencilOpState& face) {
@@ -2596,11 +2563,6 @@ std::optional<Graphics::State> maskedOutputs(const Graphics::State& state, std::
         masked->blends[index].colorWriteMask = 0;
     }
     return masked;
-}
-
-std::uint64_t vertexAddress(const ShaderRecompiler::VertexAttribute& attribute) {
-    const auto& fields = attribute.resource.fields;
-    return fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
 }
 
 bool frozenIndicesEnabled() {
@@ -2765,7 +2727,7 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
             reason = "vertex fetch index";
             return false;
         }
-        const auto address = vertexAddress(attribute);
+        const auto address = DrawInputs::VertexAddress(attribute);
         if (reads != nullptr) reads->emplace_back(address, address + Graphics::VertexBufferExtent(attribute));
     }
     if (parameters.indexed && parameters.indexSize != 2u && parameters.indexSize != 4u) {
@@ -3022,17 +2984,6 @@ bool dispatchPrecheck(const Resolve::ResolvedDraw& dispatch, std::string& reason
         }
     }
     return true;
-}
-
-std::span<const std::uint32_t> wordsOf(const decltype(Resolve::StageProgram::words)& stageWords, const Resolve::StageProgram& program, std::uint32_t index) {
-    for (const auto& [position, words] : stageWords.bindings) {
-        if (position == index) return words;
-    }
-    return program.result->bindings.at(index).guestDescriptor;
-}
-
-std::span<const std::uint32_t> wordsOf(const Resolve::ResolvedStage& stage, std::uint32_t index) {
-    return wordsOf(stage.program.words, stage.program, index);
 }
 
 void noteStages(const Resolve::ResolvedDraw& draw, Downgrades::Kind kind, std::string_view detail) {
@@ -3364,7 +3315,7 @@ public:
         if (!decodeReads.empty()) out.insert(out.end(), decodeReads.begin(), decodeReads.end());
         for (const auto& stage : stages) {
             forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool written) {
-                if (written || address == 0u || bytes <= KnownCopyLimitBytes) return;
+                if (written || address == 0u || bytes <= DrawInputs::KnownCopyLimitBytes) return;
                 out.emplace_back(address, bytes);
             });
         }
@@ -3580,7 +3531,7 @@ public:
         if (anyPatched) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     }
 
-    bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters) {
+    bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source) {
         std::lock_guard lock(mutex);
         const auto& draw = *offer;
         const auto started = TickClock::now();
@@ -3590,7 +3541,7 @@ public:
         chain->expecting = false;
         const auto notes = Events::ThreadNotes();
         try {
-            miss = recordChained(context, offer, parameters, emitted);
+            miss = recordChained(context, offer, parameters, source, emitted);
         } catch (const std::exception& error) {
             reason = std::string("chained draw failed: ") + error.what();
         }
@@ -4345,6 +4296,10 @@ public:
             std::fprintf(stderr, "%s\n", DrawChain::Line(chainCounts, chainCountsBefore).c_str());
             chainCountsBefore = chainCounts;
         }
+        if (DrawPacks::Chosen() != DrawChain::Mode::Off) {
+            std::fprintf(stderr, "%s\n%s\n", DrawPacks::Line(packCounts, packCountsBefore).c_str(), DrawPacks::WriterLine().c_str());
+            packCountsBefore = packCounts;
+        }
         if (const auto writes = HostWrites::CensusLine(); !writes.empty()) std::fputs(writes.c_str(), stderr);
         if (!totals.sampledCreations.empty()) {
             std::vector<std::pair<std::uint64_t, std::string>> top;
@@ -4731,6 +4686,9 @@ public:
         lineageMaps.clear();
         retiredMaps.clear();
         Tables::Uploads::Get().Detach();
+        DrawPacks::Arena::Get().Detach();
+        packArena = 0;
+        packUse.id = 0;
         mapUploadScratch.clear();
         deltaRunsScratch.clear();
         deltaWordsScratch.clear();
@@ -4803,7 +4761,7 @@ public:
         chain = &chains.front();
         chainNext = 0;
         chainScope = {};
-        chainRanges.Clear();
+        clearChainRanges();
         tapePass.Close();
         ++recordEpoch;
         flushRunNotes(RecordPlans::Flush::Frame);
@@ -4832,12 +4790,17 @@ private:
         cmdPushConstantsFn = context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants");
         cmdCopyBufferFn = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
         alignment = std::max<std::uint64_t>(context.limits.minStorageBufferOffsetAlignment, 16u);
-        const auto ringMemory = ResidencyService::ShaderReadMemory(context, RingBytes);
+        const auto packBytes = DrawPacks::Chosen() != DrawChain::Mode::Off && context.bufferDeviceAddress ? PackArenaBytes : 0u;
+        const auto ringMemory = ResidencyService::ShaderReadMemory(context, RingBytes + packBytes);
         const VkBufferUsageFlags addressable = context.bufferDeviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u;
-        ring = std::make_shared<Graphics::Buffer>(context, RingBytes + RingZeroBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | addressable, ringMemory);
+        ring = std::make_shared<Graphics::Buffer>(context, RingBytes + RingZeroBytes + packBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | addressable, ringMemory);
         std::memset(ring->Bytes().data() + RingBytes, 0, RingZeroBytes);
         ringAddress = addressable != 0u ? ring->DeviceAddress() : 0u;
         space.emplace(RingBytes, alignment);
+        if (packBytes != 0u && ringAddress != 0u) {
+            DrawPacks::Arena::Get().Attach(ring, ring->Bytes().subspan(RingBytes + RingZeroBytes, packBytes), ringAddress + RingBytes + RingZeroBytes, alignment, ringAddress + RingBytes);
+            packArena = DrawPacks::Arena::Get().Generation();
+        }
         Tables::Uploads::Get().Attach([context](std::size_t bytes) -> Tables::UploadBlock {
             auto buffer = makeMap(context, bytes);
             const auto view = buffer->Bytes();
@@ -5130,7 +5093,7 @@ private:
     }
 
     std::uint64_t mirrorKnownWrite(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t noteAddress, std::uint64_t noteBytes) {
-        if (bytes > KnownBufferLimitBytes) return 0u;
+        if (bytes > DrawInputs::KnownBufferLimitBytes) return 0u;
         if (noteAddress < address || noteAddress + noteBytes > address + bytes || noteBytes == 0u) {
             noteAddress = address;
             noteBytes = bytes;
@@ -5180,7 +5143,7 @@ private:
             openEntry = {range.address, range.size, serial};
             std::shared_ptr<const std::vector<std::byte>> before;
             const auto* view = Mirror::PatientView(range.address, static_cast<std::size_t>(range.size));
-            if (view != nullptr && range.size <= KnownBufferLimitBytes) {
+            if (view != nullptr && range.size <= DrawInputs::KnownBufferLimitBytes) {
                 before = std::make_shared<const std::vector<std::byte>>(view, view + range.size);
                 totals.edgeSnapshotBytes += range.size;
             }
@@ -6055,7 +6018,7 @@ private:
             static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
             static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
             auto& pageState = MemoryCore::Get().Pages();
-            const bool checkQuiet = preferOwned && dirtyCopies && bytes <= KnownCopyLimitBytes;
+            const bool checkQuiet = preferOwned && dirtyCopies && bytes <= DrawInputs::KnownCopyLimitBytes;
             const auto quietMark = serveTimers ? TickClock::now() : TickClock::time_point{};
             const bool quiet = checkQuiet ? pageState.QuietIn(address, bytes) : false;
             bool alreadyChecked = false;
@@ -6071,7 +6034,7 @@ private:
             const bool cpuDirty = checkQuiet && !quiet && !alreadyChecked;
             if (cpuDirty) totals.knownDirtyCopies++;
             const int quietHint = checkQuiet ? (quiet ? 1 : 0) : -1;
-            const bool checkedPending = knownPendingFromGuest() && bytes <= KnownCopyLimitBytes;
+            const bool checkedPending = knownPendingFromGuest() && bytes <= DrawInputs::KnownCopyLimitBytes;
             const bool pendingRead = checkedPending && gpuPending(address, bytes);
             const int pendingHint = checkedPending ? (pendingRead ? 1 : 0) : -1;
             bool copiedSawGpuWritten = false;
@@ -6085,7 +6048,7 @@ private:
                 return true;
             };
             if ((!preferOwned || cpuDirty || pendingRead) && copyReadOnly()) continue;
-            if (bytes > KnownCopyLimitBytes) {
+            if (bytes > DrawInputs::KnownCopyLimitBytes) {
                 const auto& mappedEntry = mappedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (mappedKnownCache.size() - 1u)];
                 if (mappedEntry.mapped != 0u && mappedEntry.gpuWritten && mappedEntry.address == address && mappedEntry.bytes == bytes && mappedEntry.removals == currentRemovals) {
                     totals.knownMapped++;
@@ -6116,10 +6079,10 @@ private:
             const auto reach = std::max(bytes, KnownReadableBytes);
             const auto currentGpuWrittenEpoch = pageState.GpuWrittenEpoch();
             bool gpuWritten = copiedSawGpuWritten;
-            const bool pendingOwned = !gpuWritten && bytes <= KnownBufferLimitBytes &&
+            const bool pendingOwned = !gpuWritten && bytes <= DrawInputs::KnownBufferLimitBytes &&
                 ((checkedPending ? pendingRead : gpuPending(address, bytes)) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes))));
             OwnedKnownEntry* ownedSlot = nullptr;
-            if (!gpuWritten && !pendingOwned && bytes <= KnownBufferLimitBytes) {
+            if (!gpuWritten && !pendingOwned && bytes <= DrawInputs::KnownBufferLimitBytes) {
                 ownedSlot = &ownedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
                 if (ownedSlot->mapped != 0u && ownedSlot->address == address && ownedSlot->bytes == bytes && ownedSlot->removals == currentRemovals && ownedSlot->frame == currentFrame) {
                     if (ownedSlot->gpuWrittenEpoch == currentGpuWrittenEpoch) {
@@ -6146,7 +6109,7 @@ private:
                     if (serveTimers) totals.serveSub[1] += elapsed(gpuMark);
                 }
             }
-            if (bytes <= KnownBufferLimitBytes && !gpuWritten && !pendingOwned) {
+            if (bytes <= DrawInputs::KnownBufferLimitBytes && !gpuWritten && !pendingOwned) {
                 const auto ownedMark = serveTimers ? TickClock::now() : TickClock::time_point{};
                 auto& ownedEntry = *ownedSlot;
                 RouteMemory::OwnedSpan span;
@@ -6174,7 +6137,7 @@ private:
                 } else {
                     mapped = ResidencyService::Get().TranslateMapped(address, reach);
                     if (mapped == 0u && reach != bytes) mapped = ResidencyService::Get().TranslateMapped(address, bytes);
-                    if (mapped == 0u && bytes <= KnownBufferLimitBytes && servesFaultPages()) {
+                    if (mapped == 0u && bytes <= DrawInputs::KnownBufferLimitBytes && servesFaultPages()) {
                         if (const auto pages = ResidencyService::Get().UnmappedPages(address, bytes); !pages.empty()) {
                             RouteMemory::ServeFaultPages(pages);
                             currentRemovals = ResidencyService::Get().Removals();
@@ -6921,7 +6884,7 @@ private:
         } else {
             if (!work.stages.empty()) {
                 for (const auto& attribute : work.stages.front().program.vertexAttributes) {
-                    if (const auto address = vertexAddress(attribute); address != 0u) inputs.emplace_back(address, Graphics::VertexBufferExtent(attribute));
+                    if (const auto address = DrawInputs::VertexAddress(attribute); address != 0u) inputs.emplace_back(address, Graphics::VertexBufferExtent(attribute));
                 }
             }
             if (parameters->indexed && parameters->indexAddress != 0u) inputs.emplace_back(parameters->indexAddress, static_cast<std::uint64_t>(parameters->indexCount) * parameters->indexSize);
@@ -7356,7 +7319,7 @@ private:
 
     [[nodiscard]] std::uint64_t mirroredWrite(std::uint64_t address, std::uint64_t bytes, std::uint64_t removals) const {
         static const bool notesEveryWrite = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
-        if (notesEveryWrite || address == 0u || bytes == 0u || bytes > KnownBufferLimitBytes || !mirrorPart("writes")) return 0u;
+        if (notesEveryWrite || address == 0u || bytes == 0u || bytes > DrawInputs::KnownBufferLimitBytes || !mirrorPart("writes")) return 0u;
         const auto& spanEntry = mirrorSpanCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (mirrorSpanCache.size() - 1u)];
         if (spanEntry.mapped == 0u || spanEntry.address != address || spanEntry.bytes != bytes || spanEntry.removals != removals) return 0u;
         return spanEntry.mapped;
@@ -7412,7 +7375,7 @@ private:
                 continue;
             }
             if (path == RecordPlans::KnownPath::Mapped) {
-                if (span.address == 0u || span.bytes <= KnownCopyLimitBytes || span.written) return KnownEmit::Derive;
+                if (span.address == 0u || span.bytes <= DrawInputs::KnownCopyLimitBytes || span.written) return KnownEmit::Derive;
                 if (anyStream && pages.StreamIn(span.address, span.bytes)) return KnownEmit::Derive;
                 if (pages.NoGpuOwnedIn(span.address, span.bytes) && !pages.QuietIn(span.address, span.bytes)) return KnownEmit::Derive;
                 std::uint64_t mapped = 0u;
@@ -7432,12 +7395,12 @@ private:
                 continue;
             }
             if (path == RecordPlans::KnownPath::Owned) {
-                if (span.address == 0u || span.bytes == 0u || span.written || span.pointer || span.bytes > KnownBufferLimitBytes) return KnownEmit::Derive;
+                if (span.address == 0u || span.bytes == 0u || span.written || span.pointer || span.bytes > DrawInputs::KnownBufferLimitBytes) return KnownEmit::Derive;
                 if (anyStream && pages.StreamIn(span.address, span.bytes)) return KnownEmit::Derive;
                 if (gpuPending(span.address, span.bytes) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(span.address, static_cast<std::size_t>(span.bytes)))) return KnownEmit::Derive;
                 auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
                 if (ownedEntry.mapped == 0u || ownedEntry.address != span.address || ownedEntry.bytes != span.bytes || ownedEntry.removals != currentRemovals || ownedEntry.frame != currentFrame) return KnownEmit::Derive;
-                if (span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) {
+                if (span.bytes <= DrawInputs::KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) {
                     static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
                     auto& core = MemoryCore::Get();
                     const auto busyFloor = rehashEveryDraw ? std::uint64_t{0} : core.BusyCheckFloor();
@@ -7458,7 +7421,7 @@ private:
             now.address = span.address;
             now.bytes = span.bytes;
             now.written = span.written;
-            now.copyLimit = KnownCopyLimitBytes;
+            now.copyLimit = DrawInputs::KnownCopyLimitBytes;
             now.streamLimit = StreamMemory::CopyLimitBytes;
             if (span.address != 0u && span.bytes != 0u && !span.written) {
                 now.stream = anyStream && pages.StreamIn(span.address, span.bytes);
@@ -7540,10 +7503,10 @@ private:
         auto& pages = MemoryCore::Get().Pages();
         RecordPlans::InputNow now;
         now.bytes = bytes;
-        now.copyLimit = copiesInputs() ? writtenCopyLimit() : 0u;
+        now.copyLimit = copiesInputs() ? DrawInputs::WrittenCopyLimit() : 0u;
         if (bytes != 0u && now.copyLimit != 0u) {
             now.stream = streamServes() && pages.StreamIn(address, bytes);
-            if (!now.stream) now.copyLimit = InputCopyLimitBytes;
+            if (!now.stream) now.copyLimit = DrawInputs::InputCopyLimitBytes;
             now.noGpuOwned = pages.NoGpuOwnedIn(address, bytes);
             now.gpuPending = gpuPending(address, bytes) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)));
             now.gpuWritten = !now.stream && pages.GpuWrittenIn(address, bytes);
@@ -7628,12 +7591,12 @@ private:
         auto& block = emitScratch;
         block.assign(writeSetBytes.size(), std::byte{0});
         if (dry) {
-            const auto words = wordsOf(stageWords(stageIndex, stage), stage.program, binding);
+            const auto words = DrawInputs::WordsOf(stageWords(stageIndex, stage), stage.program, binding);
             std::memcpy(block.data(), words.data(), std::min<std::size_t>(words.size_bytes(), block.size()));
         } else {
             std::memcpy(block.data(), writeSetBytes.data(), block.size());
         }
-        if (shaderDataBinding(stage, binding) && stage.program.variant != nullptr) {
+        if (DrawInputs::ShaderDataBinding(stage, binding) && stage.program.variant != nullptr) {
             const auto& layout = stage.program.variant->info.bindings;
             if (stage.knownBuffers.size() != layout.knownBufferCount) return 0u;
             std::array<RecordPlans::KnownWord, 1> known{};
@@ -7740,7 +7703,7 @@ private:
 
     std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, int quietHint = -1, bool* outGpuWritten = nullptr, int pendingHint = -1, bool knownNotOwned = false) {
         if (runNotes.Pending() && runNotes.Touches(address, bytes)) flushRunNotes(RecordPlans::Flush::Reader);
-        if (ringAddress == 0u || bytes > KnownCopyLimitBytes) return 0u;
+        if (ringAddress == 0u || bytes > DrawInputs::KnownCopyLimitBytes) return 0u;
         static const bool serveTimers = std::getenv("APS5_RECODE_SERVE_TIMERS") != nullptr;
         const auto copyStart = serveTimers ? TickClock::now() : TickClock::time_point{};
         struct CopyTimer {
@@ -7944,8 +7907,8 @@ private:
 
     bool writeWordsToRing(const Context& context, std::span<const Resolve::ResolvedStage> stages, const Bindings::Binding& binding, std::uint64_t serial, std::uint64_t completed, std::uint32_t& outOffset, std::string& reason) {
         const auto& stage = stages[binding.stage];
-        const auto words = wordsOf(stageWords(binding.stage, stage), stage.program, binding.index);
-        const bool shaderData = shaderDataBinding(stage, binding.index) && stage.program.variant != nullptr;
+        const auto words = DrawInputs::WordsOf(stageWords(binding.stage, stage), stage.program, binding.index);
+        const bool shaderData = DrawInputs::ShaderDataBinding(stage, binding.index) && stage.program.variant != nullptr;
         const auto dataBytes = shaderData ? static_cast<std::size_t>(stage.program.variant->info.bindings.ShaderDataDwords()) * sizeof(std::uint32_t) : 0u;
         auto& bytes = writeSetBytes;
         const auto totalBytes = std::max<std::size_t>({words.size_bytes(), dataBytes, 16u});
@@ -8773,7 +8736,7 @@ private:
             for (const auto& stage : operation.stages) streamKnownReads(stage, allowed);
             if (!dispatch && !isMesh() && !operation.stages.empty()) {
                 for (const auto& attribute : operation.stages.front().program.vertexAttributes) {
-                    if (const auto address = vertexAddress(attribute); address != 0u) allowed.emplace_back(address, Graphics::VertexBufferExtent(attribute));
+                    if (const auto address = DrawInputs::VertexAddress(attribute); address != 0u) allowed.emplace_back(address, Graphics::VertexBufferExtent(attribute));
                 }
             }
         };
@@ -12362,7 +12325,7 @@ private:
             drawReadRanges.clear();
             if (!draw.stages.empty()) {
                 for (const auto& attribute : draw.stages.front().program.vertexAttributes) {
-                    const auto address = vertexAddress(attribute);
+                    const auto address = DrawInputs::VertexAddress(attribute);
                     const auto extent = Graphics::VertexBufferExtent(attribute);
                     if (address != 0u && extent != 0u) drawReadRanges.emplace_back(address, extent);
                 }
@@ -12707,6 +12670,8 @@ private:
         std::array<std::array<const Bindings::Binding*, 8>, 2> words{};
         std::array<std::uint32_t, 2> wordCounts{};
         std::vector<std::vector<std::uint32_t>> slots;
+        DrawPacks::Layout packed;
+        bool packs = false;
         std::vector<std::shared_ptr<const Tables::Mirror>> tables;
         VkShaderStageFlags pushStages = 0;
         std::uint64_t passKey = 0;
@@ -12763,6 +12728,31 @@ private:
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
         std::uint64_t device = 0;
+    };
+
+    struct PackPlace {
+        std::uint64_t device = 0;
+        std::uint32_t ask = ChainNoAsk;
+        bool failed = false;
+    };
+
+    struct PackUse {
+        std::uint64_t id = 0;
+        std::uint64_t epoch = 0;
+        std::uint32_t draws = 0;
+        std::uint32_t pages = 0;
+        std::uint32_t chunks = 0;
+        bool stale = false;
+        bool changed = false;
+        bool alone = false;
+        bool failed = false;
+        std::array<std::uint64_t, DrawPacks::Pack::Pages / 64> changedPages{};
+        DrawPacks::Pack::ReadBits askedReads{};
+        DrawPacks::Pack::ReadBits failedReads{};
+        std::array<std::uint64_t, DrawPacks::Pack::Spans / 64> askedSpans{};
+        std::array<std::uint64_t, DrawPacks::Pack::Constants / 64> askedConstants{};
+        std::array<DrawChain::Served, DrawPacks::Pack::Spans> served{};
+        std::array<PackPlace, DrawPacks::Pack::Constants> places{};
     };
 
     static bool chainAllowed() {
@@ -12989,6 +12979,11 @@ private:
         for (const auto& stage : opener.stages) shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
         if (Graphics::UsesMeshWindow(shaders)) return false;
         chain->masked = maskedOutputs(*opener.state, fragmentOutputs(shaders));
+        chain->packs = packArena != 0u && chain->writes.empty() && DrawPacks::LayOut(opener, alignment, chain->packed) && chain->packed.blockCount == chain->wordCounts[0] + chain->wordCounts[1];
+        for (std::size_t stage = 0; chain->packs && stage < chain->slots.size(); ++stage) {
+            const auto& place = chain->packed.stages[stage];
+            chain->packs = chain->slots[stage].empty() || (place.slots != DrawPacks::NoPlace && chain->slots[stage].size() * sizeof(std::uint32_t) <= place.slotBytes);
+        }
         chain->prepared = true;
         return true;
     }
@@ -13348,6 +13343,12 @@ private:
         return pages.StreamGeneration() == generation ? DrawChain::Miss::None : DrawChain::Miss::Input;
     }
 
+    void clearChainRanges() {
+        chainRanges.Clear();
+        chainOwed.clear();
+        ++chainRangesEpoch;
+    }
+
     void openChainRanges(const Resolve::ResolvedDraw& draw, const Graphics::Recorder& recorder) {
         const ChainScope scope{chain->recorder, chain->generation, chain->serial, draw.operation.submission, chain->breaks, chain->creations, chain->retirements, chain->depthGeneration, chain->removals, chain->detaches, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), MemoryCore::Get().Pages().StreamGeneration(), passTargets.size(), draw.operation.queue, recorder.PassHoldsWrites() ? passStepOf(draw) : 0u};
         chainWrites.clear();
@@ -13359,7 +13360,7 @@ private:
         chainReusesCopies = DrawChain::ReusesCopies() && chain->writes.empty() && !recorder.PassHoldsWrites();
         if (scope == chainScope) return;
         chainScope = scope;
-        chainRanges.Clear();
+        clearChainRanges();
         chainCopies.Clear();
         ++chainCounts.cleared;
     }
@@ -13407,7 +13408,7 @@ private:
         wanted.bytes = size;
         wanted.level = level;
         wanted.input = input;
-        wanted.small = input && bytes <= writtenCopyLimit();
+        wanted.small = input && bytes <= DrawInputs::WrittenCopyLimit();
         wanted.decode = decode;
         return index;
     }
@@ -13426,10 +13427,10 @@ private:
         using DrawChain::Miss;
         for (const auto& attribute : draw.stages.front().program.vertexAttributes) {
             if (Graphics::NullVertexDescriptor(attribute) || Graphics::VertexFetchOutOfRange(attribute) || Graphics::VertexFetchUsesZeroBuffer(attribute) || attribute.fetchIndex > 1u) return Miss::Input;
-            const auto address = vertexAddress(attribute);
+            const auto address = DrawInputs::VertexAddress(attribute);
             const auto extent = Graphics::VertexBufferExtent(attribute);
             if (address == 0u || extent == 0u) return Miss::Input;
-            static_cast<void>(askChain(address, streamClamped(address, address + extent, unclampedInputEnd(attribute, address, address + extent)) - address, Level::Served, true));
+            static_cast<void>(askChain(address, DrawInputs::StreamClamped(address, address + extent, DrawInputs::UnclampedEnd(attribute, address, address + extent)) - address, Level::Served, true));
         }
         if (parameters.indexed) {
             const auto bytes = static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize;
@@ -13508,15 +13509,15 @@ private:
                     known.device = noted ? mirroredWrite(span.address, span.bytes, chain->removals) : 0u;
                     if (known.device == 0u) return Miss::Written;
                     countSkippedWrite(span.bytes);
-                } else if (span.bytes > KnownBufferLimitBytes || KnownReads::EndsInsideFixedReads(span.bytes, KnownReads::FixedBytes(infos, index))) {
+                } else if (span.bytes > DrawInputs::KnownBufferLimitBytes || KnownReads::EndsInsideFixedReads(span.bytes, KnownReads::FixedBytes(infos, index))) {
                     return Miss::Known;
-                } else if (const auto copied = chainReusesCopies && span.bytes <= KnownCopyLimitBytes ? chainCopies.Find(span.address, span.bytes) : 0u; copied != 0u) {
+                } else if (const auto copied = chainReusesCopies && span.bytes <= DrawInputs::KnownCopyLimitBytes ? chainCopies.Find(span.address, span.bytes) : 0u; copied != 0u) {
                     known.device = copied;
                     ++chainCounts.knownRepeated;
                 } else {
                     const bool owned = prefersOwned && !span.pointer;
                     DrawChain::Served served;
-                    if (span.bytes > KnownCopyLimitBytes || (owned && (chainRanges.Find(span.address, span.bytes, served) || chainClean(span.address, span.bytes)))) {
+                    if (span.bytes > DrawInputs::KnownCopyLimitBytes || (owned && (chainRanges.Find(span.address, span.bytes, served) || chainClean(span.address, span.bytes)))) {
                         known.ask = askChain(span.address, span.bytes, Level::Served);
                     } else {
                         known.copies = true;
@@ -13670,6 +13671,26 @@ private:
         return Miss::None;
     }
 
+    struct WordBlock {
+        std::span<const std::uint32_t> words;
+        std::size_t slotOffset = 0;
+        std::size_t slotEnd = 0;
+        std::size_t bytes = 0;
+        bool known = false;
+    };
+
+    [[nodiscard]] WordBlock wordBlockOf(const Resolve::ResolvedDraw& draw, const Bindings::Binding& binding) const {
+        const auto& program = draw.stages[binding.stage].program;
+        const bool data = DrawInputs::ShaderDataBinding(draw.stages[binding.stage], binding.index);
+        const auto& slots = chain->slots[binding.stage];
+        WordBlock block{DrawInputs::WordsOf(program.words, program, binding.index), static_cast<std::size_t>(program.result->directSlotDword) * sizeof(std::uint32_t)};
+        block.slotEnd = data && !slots.empty() ? block.slotOffset + slots.size() * sizeof(std::uint32_t) : 0u;
+        block.known = data && program.variant != nullptr;
+        const auto dataBytes = block.known ? static_cast<std::size_t>(program.variant->info.bindings.ShaderDataDwords()) * sizeof(std::uint32_t) : 0u;
+        block.bytes = std::max<std::size_t>({block.words.size_bytes(), block.slotEnd, dataBytes, 16u});
+        return block;
+    }
+
     DrawChain::Miss buildChain(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed) {
         using DrawChain::Miss;
         auto& next = chain->next;
@@ -13712,7 +13733,7 @@ private:
             if (program.pushOffset + push.size() > next.block.size()) return Miss::Layout;
             const auto block = std::span(next.block).subspan(program.pushOffset);
             std::memcpy(block.data(), push.data(), push.size());
-            if (const auto& slots = chain->slots[index]; !slots.empty() && !hasShaderData(*program.result)) {
+            if (const auto& slots = chain->slots[index]; !slots.empty() && !DrawInputs::HasShaderData(*program.result)) {
                 const auto offset = static_cast<std::size_t>(program.result->directSlotDword) * sizeof(std::uint32_t);
                 if (offset + slots.size() * sizeof(std::uint32_t) > push.size()) return Miss::Layout;
                 std::memcpy(block.data() + offset, slots.data(), slots.size() * sizeof(std::uint32_t));
@@ -13722,19 +13743,12 @@ private:
         for (std::uint32_t set = 0; set < (chain->split ? 2u : 1u); ++set) {
             for (std::uint32_t index = 0; index < chain->wordCounts[set]; ++index) {
                 const auto& binding = *chain->words[set][index];
-                const auto& program = draw.stages[binding.stage].program;
-                const auto words = wordsOf(program.words, program, binding.index);
-                const bool data = shaderDataBinding(draw.stages[binding.stage], binding.index);
-                const auto& slots = chain->slots[binding.stage];
-                const auto slotOffset = static_cast<std::size_t>(program.result->directSlotDword) * sizeof(std::uint32_t);
-                const auto slotEnd = data && !slots.empty() ? slotOffset + slots.size() * sizeof(std::uint32_t) : 0u;
-                const bool known = data && program.variant != nullptr;
-                const auto dataBytes = known ? static_cast<std::size_t>(program.variant->info.bindings.ShaderDataDwords()) * sizeof(std::uint32_t) : 0u;
+                const auto [words, slotOffset, slotEnd, blockBytes, known] = wordBlockOf(draw, binding);
                 auto& bytes = writeSetBytes;
-                bytes.resize(std::max<std::size_t>({words.size_bytes(), slotEnd, dataBytes, 16u}));
+                bytes.resize(blockBytes);
                 if (!words.empty()) std::memcpy(bytes.data(), words.data(), words.size_bytes());
                 if (bytes.size() > words.size_bytes()) std::memset(bytes.data() + words.size_bytes(), 0, bytes.size() - words.size_bytes());
-                if (slotEnd != 0u) std::memcpy(bytes.data() + slotOffset, slots.data(), slotEnd - slotOffset);
+                if (slotEnd != 0u) std::memcpy(bytes.data() + slotOffset, chain->slots[binding.stage].data(), slotEnd - slotOffset);
                 if (known) putChainKnown(draw, binding.stage, bytes);
                 const auto placed = placeWords(bytes, chain->serial, completed);
                 if (!placed.has_value()) return Miss::RingFull;
@@ -13742,6 +13756,328 @@ private:
             }
         }
         return Miss::None;
+    }
+
+    static bool takePackBit(std::span<std::uint64_t> bits, std::uint32_t index) {
+        auto& word = bits[index / 64u];
+        const auto bit = std::uint64_t{1} << (index % 64u);
+        return (std::exchange(word, word | bit) & bit) == 0u;
+    }
+
+    static bool packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp) {
+        const auto& pages = MemoryCore::Get().Pages();
+        return !gpuPending(page.address, page.bytes) && !recorder.PendingWriteOverlaps(page.address, static_cast<std::size_t>(page.bytes)) && pages.NoGpuOwnedIn(page.address, page.bytes) && !pages.GpuWrittenIn(page.address, page.bytes) &&
+            !Events::Shared().StoredSince(page.address, page.bytes, stamp);
+    }
+
+    [[nodiscard]] std::uint32_t packKnownEnd(const DrawPacks::Draw& entry) const { return packUse.stale || packUse.changed ? entry.knownEnd : entry.copiedBegin; }
+
+    [[nodiscard]] bool packCopyHolds(const DrawPacks::Constant& constant) const {
+        const auto changed = [&](std::uint8_t page) { return (packUse.changedPages[page / 64u] >> (page % 64u) & 1u) != 0u; };
+        return constant.device != 0u && !packUse.stale && !changed(constant.pages[0]) && !changed(constant.pages[1]);
+    }
+
+    void askPackConstant(const DrawPacks::Constant& constant, PackPlace& place) {
+        using DrawChain::Level;
+        place = {};
+        DrawChain::Served served;
+        if (constant.bytes > DrawInputs::KnownCopyLimitBytes || (constant.owned && (chainRanges.Find(constant.address, constant.bytes, served) || chainClean(constant.address, constant.bytes)))) place.ask = askChain(constant.address, constant.bytes, Level::Served);
+        else if (!chainRanges.Holds(constant.address, constant.bytes, Level::Ordered)) static_cast<void>(askChain(constant.address, constant.bytes, Level::Ordered));
+    }
+
+    void verifyPackPart(const Context& context, Graphics::Recorder& recorder, std::size_t begin, std::size_t end) {
+        if (end - begin < 2u) return;
+        const auto middle = begin + (end - begin) / 2u;
+        for (const auto& [from, to] : {std::pair{begin, middle}, std::pair{middle, end}}) {
+            chainWanted.assign(packWanted.begin() + static_cast<std::ptrdiff_t>(from), packWanted.begin() + static_cast<std::ptrdiff_t>(to));
+            chainPairs.clear();
+            if (verifyChain(context, recorder) == DrawChain::Miss::None) chainOwed.insert(chainOwed.end(), chainPairs.begin(), chainPairs.end());
+            else verifyPackPart(context, recorder, from, to);
+        }
+    }
+
+    void askPack(const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index) {
+        using DrawChain::Level;
+        using DrawChain::Miss;
+        auto& use = packUse;
+        const auto ready = pack.ready.load(std::memory_order_acquire);
+        const bool steps = recorder.PassHoldsWrites();
+        auto last = index;
+        while (!use.alone && last + 1u < ready && (!steps || pack.draws[last + 1u].step == pack.draws[index].step)) ++last;
+        ++packCounts.checks;
+        const auto& to = pack.draws[last];
+        for (auto at = use.pages; at < to.pagesEnd && !use.stale; ++at) {
+            if (packPageCurrent(recorder, pack.pages[at], pack.stamp)) continue;
+            use.changedPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
+            use.changed = true;
+            ++packCounts.changed;
+        }
+        use.pages = std::max(use.pages, to.pagesEnd);
+        packSpans.clear();
+        packConstants.clear();
+        for (auto at = pack.draws[index].inputsBegin; at < to.inputsBegin + to.vertexCount + (to.indexed ? 1u : 0u); ++at) {
+            const auto span = pack.inputs[at].span;
+            if (!takePackBit(use.askedSpans, span)) continue;
+            static_cast<void>(askChain(pack.spans[span].address, pack.spans[span].bytes, Level::Served, true));
+            packSpans.push_back(span);
+        }
+        DrawPacks::Pack::ReadBits reads{};
+        for (auto draw = index; draw <= last; ++draw) {
+            for (std::size_t word = 0; word < reads.size(); ++word) reads[word] |= pack.readBits[draw][word];
+        }
+        for (std::size_t word = 0; word < reads.size(); ++word) {
+            reads[word] &= ~use.askedReads[word];
+            use.askedReads[word] |= reads[word];
+            for (auto bits = reads[word]; bits != 0u; bits &= bits - 1u) {
+                const auto& read = pack.reads[word * 64u + static_cast<std::size_t>(std::countr_zero(bits))];
+                if (!chainRanges.Holds(read.address, read.bytes, read.level)) static_cast<void>(askChain(read.address, read.bytes, read.level, false, read.decode));
+            }
+        }
+        for (auto draw = index; draw <= last; ++draw) {
+            const auto& entry = pack.draws[draw];
+            for (auto at = entry.knownBegin; at < packKnownEnd(entry); ++at) {
+                const auto constant = pack.known[at].constant;
+                if (packCopyHolds(pack.constants[constant]) || !takePackBit(use.askedConstants, constant)) continue;
+                askPackConstant(pack.constants[constant], use.places[constant]);
+                packConstants.push_back(constant);
+            }
+        }
+        use.draws = last + 1u;
+        const auto miss = verifyChain(context, recorder);
+        const bool whole = miss == Miss::None;
+        if (whole) {
+            chainOwed.insert(chainOwed.end(), chainPairs.begin(), chainPairs.end());
+        } else {
+            ++packCounts.misses[static_cast<std::size_t>(miss)];
+            ++packCounts.split;
+            use.failed = true;
+            packAsks.swap(chainAsks);
+            packWanted.swap(chainWanted);
+            chainAsks.clear();
+            verifyPackPart(context, recorder, 0, packWanted.size());
+            packAsks.swap(chainAsks);
+        }
+        const auto served = [&](ChainAsk& ask) { return whole || ask.held || chainRanges.Find(ask.address, ask.bytes, ask.at); };
+        for (std::size_t at = 0; at < packSpans.size(); ++at) use.served[packSpans[at]] = served(chainAsks[at]) ? chainAsks[at].at : DrawChain::Served{};
+        for (const auto constant : packConstants) {
+            auto& place = use.places[constant];
+            if (place.ask == ChainNoAsk) {
+                place.failed = !whole && !chainRanges.Holds(pack.constants[constant].address, pack.constants[constant].bytes, Level::Ordered);
+            } else if (served(chainAsks[place.ask])) {
+                place.device = chainAsks[place.ask].at.device;
+                ++chainCounts.knownServed;
+            } else {
+                place.failed = true;
+            }
+        }
+        for (std::size_t word = 0; word < reads.size() && !whole; ++word) {
+            for (auto bits = reads[word]; bits != 0u; bits &= bits - 1u) {
+                const auto& read = pack.reads[word * 64u + static_cast<std::size_t>(std::countr_zero(bits))];
+                if (!chainRanges.Holds(read.address, read.bytes, read.level)) use.failedReads[word] |= bits & (~bits + 1u);
+            }
+        }
+        chainAsks.clear();
+        chainWanted.clear();
+        chainWantedPages.Clear();
+        chainPairs.clear();
+    }
+
+    bool packFails(const DrawPacks::Pack& pack, std::uint32_t index) {
+        auto& use = packUse;
+        if (!use.failed) return false;
+        const auto& entry = pack.draws[index];
+        for (std::size_t word = 0; word < use.failedReads.size(); ++word) {
+            for (auto bits = use.failedReads[word] & pack.readBits[index][word]; bits != 0u; bits &= bits - 1u) {
+                const auto& read = pack.reads[word * 64u + static_cast<std::size_t>(std::countr_zero(bits))];
+                if (!chainRanges.Holds(read.address, read.bytes, read.level)) return true;
+                use.failedReads[word] &= ~(bits & (~bits + 1u));
+            }
+        }
+        for (std::uint32_t input = 0; input < entry.vertexCount + (entry.indexed ? 1u : 0u); ++input) {
+            const auto span = pack.inputs[entry.inputsBegin + input].span;
+            if (use.served[span].handle == 0u && !chainRanges.Find(pack.spans[span].address, pack.spans[span].bytes, use.served[span])) return true;
+        }
+        for (auto at = entry.knownBegin; at < packKnownEnd(entry); ++at) {
+            const auto& constant = pack.constants[pack.known[at].constant];
+            auto& place = use.places[pack.known[at].constant];
+            if (packCopyHolds(constant) || !place.failed) continue;
+            DrawChain::Served served;
+            if (place.ask == ChainNoAsk ? !chainRanges.Holds(constant.address, constant.bytes, DrawChain::Level::Ordered) : !chainRanges.Find(constant.address, constant.bytes, served)) return true;
+            place.device = served.device;
+            place.failed = false;
+        }
+        return false;
+    }
+
+    const DrawPacks::Draw* packedDraw(const Context& context, Graphics::Recorder& recorder, const PackedDraw& source) {
+        if (source.pack == nullptr || chainStreams) return nullptr;
+        const auto& pack = *source.pack;
+        const auto& entry = pack.draws[source.index];
+        if (!chain->packs || pack.arena != packArena || entry.decodes != (chain->pageTable != VK_NULL_HANDLE) || entry.layout != chain->packed.key) {
+            ++packCounts.unusable;
+            return nullptr;
+        }
+        if (pack.allocations != chainScope.allocations) {
+            ++packCounts.remapped;
+            return nullptr;
+        }
+        auto& use = packUse;
+        if (use.id != pack.id || use.epoch != chainRangesEpoch) {
+            use.alone = use.alone && use.id == pack.id;
+            use.id = pack.id;
+            use.epoch = chainRangesEpoch;
+            use.draws = 0;
+            use.pages = 0;
+            use.chunks = 0;
+            use.failed = false;
+            use.changed = false;
+            use.changedPages = {};
+            use.stale = pack.releases != DrawPacks::CpuReleases();
+            use.askedReads = {};
+            use.failedReads = {};
+            use.askedSpans = {};
+            use.askedConstants = {};
+            if (use.stale) ++packCounts.stale;
+        }
+        if (source.index >= use.draws) askPack(context, recorder, pack, source.index);
+        if (!packFails(pack, source.index)) return &entry;
+        ++packCounts.left;
+        return nullptr;
+    }
+
+    std::uint64_t placePackConstant(const Context& context, const DrawPacks::Constant& constant, PackPlace& place, std::uint64_t completed) {
+        if (place.device != 0u) {
+            ++packCounts.repeated;
+            return place.device;
+        }
+        ChainKnown known{0u, 0u, ChainNoAsk, true, constant.owned, constant.address, constant.bytes, chainReusesCopies ? chainCopies.Find(constant.address, constant.bytes) : 0u};
+        if (known.device == 0u) known.device = copyChainKnown(context, known, completed);
+        if (known.device == 0u && mapChainKnown(*context.recorder, known) != DrawChain::Miss::None) return 0u;
+        ++packCounts.placed;
+        if (chainReusesCopies) place.device = known.device;
+        return known.device;
+    }
+
+    DrawChain::Miss buildPacked(const Context& context, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, const Pm4::DrawParameters& parameters, ChainDraw& next, std::uint64_t completed) {
+        using DrawChain::Miss;
+        auto& use = packUse;
+        const auto inputOf = [&](std::uint32_t index) {
+            const auto& input = pack.inputs[entry.inputsBegin + index];
+            const auto& at = use.served[input.span];
+            return DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(at.handle)), static_cast<VkDeviceSize>(at.offset + input.offset)};
+        };
+        next.vertexCount = entry.vertexCount;
+        for (std::uint32_t index = 0; index < next.vertexCount; ++index) {
+            const auto input = inputOf(index);
+            next.vertexBuffers[index] = input.buffer;
+            next.vertexOffsets[index] = input.offset;
+        }
+        next.index = entry.indexed ? inputOf(next.vertexCount) : DrawInput{};
+        next.indexType = !entry.indexed ? VK_INDEX_TYPE_MAX_ENUM : parameters.indexSize == 2u ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+        next.arguments = VK_NULL_HANDLE;
+        next.argumentOffset = 0;
+        next.argumentCopy = 0;
+        const auto& layout = chain->packed;
+        alignas(64) std::array<std::byte, DrawPacks::DrawDataBytes> bytes;
+        std::memcpy(bytes.data(), pack.data.data() + entry.dataBegin, layout.Bytes());
+        for (std::size_t stage = 0; stage < chain->slots.size(); ++stage) {
+            const auto& slots = chain->slots[stage];
+            if (!slots.empty()) std::memcpy(bytes.data() + layout.stages[stage].slots, slots.data(), slots.size() * sizeof(std::uint32_t));
+        }
+        for (auto at = entry.knownBegin; at < packKnownEnd(entry); ++at) {
+            const auto& word = pack.known[at];
+            if (packCopyHolds(pack.constants[word.constant])) continue;
+            const auto known = placePackConstant(context, pack.constants[word.constant], use.places[word.constant], completed);
+            if (known == 0u) return Miss::KnownCopy;
+            std::memcpy(bytes.data() + word.at, &known, sizeof(known));
+        }
+        std::memcpy(next.block.data(), bytes.data(), layout.pushBytes);
+        std::memset(next.block.data() + layout.pushBytes, 0, next.block.size() - layout.pushBytes);
+        if (layout.wordBytes != 0u) {
+            const auto placed = ringWrite(std::span<const std::byte>(bytes).subspan(layout.wordsBegin, layout.wordBytes), chain->serial, completed);
+            if (!placed.has_value()) return Miss::RingFull;
+            for (std::uint32_t index = 0; index < layout.blockCount; ++index) {
+                const auto& block = layout.blocks[index];
+                next.offsets[block.set][block.slot] = static_cast<std::uint32_t>(*placed + (block.at - layout.wordsBegin));
+            }
+        }
+        for (; !use.stale && use.chunks < entry.chunksEnd; ++use.chunks) context.recorder->Keep(std::const_pointer_cast<DrawPacks::Chunk>(pack.chunks[use.chunks]));
+        ++packCounts.packed;
+        return Miss::None;
+    }
+
+    [[nodiscard]] std::string packUncovered(const DrawPacks::Pack& pack, std::uint32_t index) const {
+        using DrawChain::Level;
+        const auto& entry = pack.draws[index];
+        const auto holds = [](std::uint64_t address, std::uint64_t bytes, std::uint64_t page) { return page + DrawPacks::Page > address && page < address + bytes; };
+        const auto covered = [&](std::uint64_t page, Level level) {
+            for (std::uint32_t input = 0; input < entry.vertexCount + (entry.indexed ? 1u : 0u); ++input) {
+                const auto& span = pack.spans[pack.inputs[entry.inputsBegin + input].span];
+                if (holds(span.address, span.bytes, page)) return true;
+            }
+            for (std::size_t at = 0; at < entry.readsEnd; ++at) {
+                const auto& read = pack.reads[at];
+                if ((pack.readBits[index][at / 64u] >> (at % 64u) & 1u) != 0u && read.level >= level && holds(read.address, read.bytes, page)) return true;
+            }
+            return std::any_of(pack.known.begin() + entry.knownBegin, pack.known.begin() + entry.knownEnd, [&](const auto& word) { return holds(pack.constants[word.constant].address, pack.constants[word.constant].bytes, page); });
+        };
+        for (const auto& wanted : chainWanted) {
+            for (auto page = wanted.first; page < wanted.first + wanted.bytes; page += DrawPacks::Page) {
+                if (covered(page, wanted.level)) continue;
+                char text[96];
+                std::snprintf(text, sizeof(text), "page 0x%llx at level %u isn't in the pack", static_cast<unsigned long long>(page), static_cast<unsigned>(wanted.level));
+                return text;
+            }
+        }
+        return {};
+    }
+
+    std::string packDifference(const Resolve::ResolvedDraw& draw, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, const ChainDraw& mine, const ChainDraw& usual) {
+        if (mine.vertexCount != usual.vertexCount) return "vertex buffer count";
+        for (std::uint32_t index = 0; index < mine.vertexCount; ++index) {
+            if (mine.vertexBuffers[index] != usual.vertexBuffers[index] || mine.vertexOffsets[index] != usual.vertexOffsets[index]) return "vertex buffer " + std::to_string(index);
+        }
+        if (mine.indexType != usual.indexType || mine.index.buffer != usual.index.buffer || mine.index.offset != usual.index.offset) return "index buffer";
+        if (usual.arguments != VK_NULL_HANDLE) return "indirect arguments";
+        const auto held = ring->Bytes();
+        std::array<std::vector<std::byte>, 2> copies;
+        const auto copyOf = [&](std::size_t which, std::uint32_t at, std::size_t bytes) {
+            const auto from = held.subspan(at, bytes);
+            copies[which].assign(from.begin(), from.end());
+            return std::span<const std::byte>(copies[which]);
+        };
+        for (std::uint32_t set = 0; set < (chain->split ? 2u : 1u); ++set) {
+            for (std::uint32_t index = 0; index < chain->wordCounts[set]; ++index) {
+                const auto& binding = *chain->words[set][index];
+                const auto block = wordBlockOf(draw, binding);
+                if (!chainBlockSame(draw, binding.stage, block.known, copyOf(0, mine.offsets[set][index], block.bytes), copyOf(1, usual.offsets[set][index], block.bytes))) return "words of binding " + std::to_string(binding.binding) + " in set " + std::to_string(set);
+            }
+        }
+        for (std::uint32_t stage = 0; stage < draw.stages.size(); ++stage) {
+            const auto& program = draw.stages[stage].program;
+            const bool known = program.variant != nullptr && program.variant->info.bindings.UsesPushData();
+            const auto knownBytes = known ? (std::size_t{program.variant->info.bindings.KnownBufferDword()} + std::size_t{program.variant->info.bindings.knownBufferCount} * ShaderRecompiler::KnownBufferDwords) * sizeof(std::uint32_t) : 0u;
+            const auto size = std::min(std::max(program.words.pushConstants.size(), knownBytes), mine.block.size() - program.pushOffset);
+            if (size != 0u && !chainBlockSame(draw, stage, known, std::span<const std::byte>(mine.block).subspan(program.pushOffset, size), std::span<const std::byte>(usual.block).subspan(program.pushOffset, size))) return "push data of stage " + std::to_string(stage);
+        }
+        for (auto at = entry.copiedBegin; at < entry.knownEnd; ++at) {
+            const auto& constant = pack.constants[pack.known[at].constant];
+            if (!packCopyHolds(constant) || std::memcmp(held.data() + (constant.device - ringAddress), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(constant.address)), constant.bytes) == 0) continue;
+            char text[96];
+            std::snprintf(text, sizeof(text), "constants 0x%llx+0x%x changed after their copy", static_cast<unsigned long long>(constant.address), constant.bytes);
+            return text;
+        }
+        return {};
+    }
+
+    void comparePacked(const Resolve::ResolvedDraw& draw, const PackedDraw& source, std::string difference) {
+        const auto& entry = source.pack->draws[source.index];
+        if (difference.empty()) difference = packDifference(draw, *source.pack, entry, packNext, chain->next);
+        ++packCounts.compared;
+        if (difference.empty()) return;
+        ++packCounts.differed;
+        if (packDifferences++ >= 64u) return;
+        std::fprintf(stderr, "[recode-draw-pack-differs] program %016llx, draw %u of pack %llu: %s\n", static_cast<unsigned long long>(Downgrades::ProgramHash(draw.stages.back().program.codeAddress)), source.index, static_cast<unsigned long long>(source.pack->id), difference.c_str());
     }
 
     void bindChainSet(PFN_vkCmdBindDescriptorSets bind, VkCommandBuffer commands, std::uint32_t first, VkDescriptorSet set, std::span<const std::uint32_t> offsets) {
@@ -13835,21 +14171,28 @@ private:
         noteUses(draw, "draw");
     }
 
-    DrawChain::Miss recordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, bool& emitted) {
+    DrawChain::Miss recordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool& emitted) {
         using DrawChain::Miss;
         auto shape = Miss::None;
         chain->verified = false;
         if (const auto miss = chainCurrent(context, *offer, shape); miss != Miss::None) return miss;
-        if (shape == Miss::None) return recordOnChain(context, *offer, parameters, false, emitted);
+        if (shape == Miss::None) return recordOnChain(context, *offer, parameters, source, false, emitted);
         auto* base = chain;
         if (const auto miss = openDirect(context, offer, parameters, shape); miss != Miss::None) return miss;
-        const auto miss = recordOnChain(context, *offer, parameters, true, emitted);
+        const auto miss = recordOnChain(context, *offer, parameters, source, true, emitted);
         if (miss != Miss::None) closeDirect(base);
         else ++chainCounts.direct;
         return miss;
     }
 
-    DrawChain::Miss recordOnChain(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, bool direct, bool& emitted) {
+    DrawChain::Miss askUsual(const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+        using DrawChain::Miss;
+        if (const auto miss = askChainInputs(draw, parameters); miss != Miss::None) return miss;
+        if (const auto miss = askChainKnown(draw); miss != Miss::None) return miss;
+        return verifyChain(context, recorder);
+    }
+
+    DrawChain::Miss recordOnChain(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool direct, bool& emitted) {
         using DrawChain::Miss;
         auto& recorder = *context.recorder;
         if (!chain->prepared && !prepareChain()) {
@@ -13862,12 +14205,17 @@ private:
         const auto notes = Events::ThreadNotes();
         if (const auto miss = guardChainStream(draw); miss != Miss::None) return miss;
         openChainRanges(draw, recorder);
-        if (const auto miss = askChainInputs(draw, parameters); miss != Miss::None) return miss;
-        if (const auto miss = askChainKnown(draw); miss != Miss::None) return miss;
-        if (const auto miss = verifyChain(context, recorder); miss != Miss::None) return miss;
+        const auto* const packed = packedDraw(context, recorder, source);
+        const bool usual = packed == nullptr || DrawPacks::Chosen() == DrawChain::Mode::Compare;
+        const bool compares = usual && packed != nullptr && packCompareTurn++ % DrawPacks::CompareEvery() == 0u && buildPacked(context, *source.pack, *packed, parameters, packNext, recorder.CompletedThrough()) == Miss::None;
+        std::string difference;
+        if (compares && askChainInputs(draw, parameters) == Miss::None && askChainKnown(draw) == Miss::None) difference = packUncovered(*source.pack, source.index);
+        if (compares) openChainRanges(draw, recorder);
+        if (const auto miss = usual ? askUsual(context, recorder, draw, parameters) : Miss::None; miss != Miss::None) return miss;
         if (const auto miss = direct ? verifyDirect(recorder) : Miss::None; miss != Miss::None) return miss;
         if (const auto miss = verifyUnnamed(recorder); miss != Miss::None) return miss;
-        if (const auto miss = buildChain(context, draw, parameters, recorder.CompletedThrough()); miss != Miss::None) return miss;
+        if (const auto miss = usual ? buildChain(context, draw, parameters, recorder.CompletedThrough()) : buildPacked(context, *source.pack, *packed, parameters, chain->next, recorder.CompletedThrough()); miss != Miss::None) return miss;
+        if (compares) comparePacked(draw, source, std::move(difference));
         const bool noted = Events::ThreadNotes() != notes;
         if (DrawChain::Chosen() == DrawChain::Mode::Compare) {
             if (chainCompareTurn++ % DrawChain::CompareEvery() != 0u) return Miss::None;
@@ -13876,11 +14224,20 @@ private:
             chain->noted = noted;
             return Miss::None;
         }
+        chainPairs.insert(chainPairs.end(), chainOwed.begin(), chainOwed.end());
         Graphics::PassAccess access{chainPairs, chainWrites, {}, {}};
         access.anyReads = chain->anyReads;
         access.step = passStepOf(draw);
         const auto commands = recorder.ContinueDrawPass(chain->passKey, chain->fenced, access);
-        if (commands == VK_NULL_HANDLE) return Miss::Pass;
+        if (commands == VK_NULL_HANDLE) {
+            if (!chainOwed.empty()) {
+                chainScope = {};
+                packUse.alone = true;
+                ++packCounts.alone;
+            }
+            return Miss::Pass;
+        }
+        chainOwed.clear();
         emitted = true;
         if (direct) keepDirect(recorder, draw);
         emitChain(context, recorder, commands, draw, parameters);
@@ -13891,7 +14248,7 @@ private:
 
     bool chainBlockSame(const Resolve::ResolvedDraw& draw, std::uint32_t stage, bool known, std::span<const std::byte> mine, std::span<const std::byte> theirs) {
         if (mine.size() != theirs.size()) return false;
-        const auto inRing = [&](std::uint64_t address) { return address >= ringAddress && address - ringAddress < RingBytes; };
+        const auto inRing = [&](std::uint64_t address) { return address >= ringAddress && address - ringAddress < ring->Bytes().size(); };
         const auto* variant = draw.stages[stage].program.variant.get();
         const auto first = variant != nullptr ? variant->info.bindings.KnownBufferDword() : 0u;
         const auto count = known && variant != nullptr ? variant->info.bindings.knownBufferCount : 0u;
@@ -13973,8 +14330,8 @@ private:
                 if (normal.offsets[set][index] == next.offsets[set][index]) continue;
                 const auto& binding = *chain->words[set][index];
                 const auto& stage = draw.stages[binding.stage];
-                const bool data = shaderDataBinding(stage, binding.index);
-                const auto bytes = std::max<std::size_t>({wordsOf(stageWords(binding.stage, stage), stage.program, binding.index).size_bytes(), data && stage.program.variant != nullptr ? stage.program.variant->info.bindings.ShaderDataDwords() * sizeof(std::uint32_t) : 0u, 16u});
+                const bool data = DrawInputs::ShaderDataBinding(stage, binding.index);
+                const auto bytes = std::max<std::size_t>({DrawInputs::WordsOf(stageWords(binding.stage, stage), stage.program, binding.index).size_bytes(), data && stage.program.variant != nullptr ? stage.program.variant->info.bindings.ShaderDataDwords() * sizeof(std::uint32_t) : 0u, 16u});
                 const auto held = ring->Bytes();
                 if (!chainBlockSame(draw, binding.stage, data, held.subspan(next.offsets[set][index], bytes), held.subspan(normal.offsets[set][index], bytes))) return "words of binding " + std::to_string(binding.binding) + " in set " + std::to_string(set);
             }
@@ -14129,7 +14486,7 @@ private:
                     for (std::size_t index = 0; index < attributes.size(); ++index) {
                         const auto align = cached.alignments[index];
                         if (align != 0u) {
-                            const auto addr = vertexAddress(attributes[index]);
+                            const auto addr = DrawInputs::VertexAddress(attributes[index]);
                             if (addr == 0u || (addr % align) != 0u) {
                                 aligned = false;
                                 break;
@@ -14189,9 +14546,9 @@ private:
             }
             for (std::size_t index = 0; index < attributes.size(); ++index) {
                 const auto& attribute = attributes[index];
-                const auto address = vertexAddress(attribute);
+                const auto address = DrawInputs::VertexAddress(attribute);
                 const auto extentEnd = address + Graphics::VertexBufferExtent(attribute);
-                inputRanges.push_back({address, streamClamped(address, extentEnd, unclampedInputEnd(attribute, address, extentEnd)), 0});
+                inputRanges.push_back({address, DrawInputs::StreamClamped(address, extentEnd, DrawInputs::UnclampedEnd(attribute, address, extentEnd)), 0});
                 if (static const char* listed = std::getenv("APS5_RECODE_TRACE_DRAW_STATE"); listed != nullptr && *listed != '\0' && Downgrades::ListedHash(listed, Downgrades::ProgramHash(stages.front().program.codeAddress))) {
                     static std::atomic<std::uint32_t> lines{0};
                     if (lines.fetch_add(1, std::memory_order_relaxed) < 400u) std::fprintf(stderr, "[recode-draw-input] program %016llx submission %llu attribute %zu address 0x%llx extent 0x%llx\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stages.front().program.codeAddress)), static_cast<unsigned long long>(draw.operation.submission), index, static_cast<unsigned long long>(address), static_cast<unsigned long long>(Graphics::VertexBufferExtent(attribute)));
@@ -14223,7 +14580,7 @@ private:
                     if (Downgrades::Active() && inputRefusalLines.fetch_add(1, std::memory_order_relaxed) < 16u) std::fprintf(stderr, "[recode-input] vertex buffer 0x%llx+0x%llx not imported: source %d, gpu pending %d, GPU-owned pages %zu, aliased %d, program %016llx\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), static_cast<int>(source), gpuPending(begin, end - begin) ? 1 : 0, MemoryCore::Get().Pages().GpuOwnedIn(begin, end - begin).size(), DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(end - begin)) ? 1 : 0, static_cast<unsigned long long>(Downgrades::ProgramHash(stages.back().program.codeAddress)));
                     return false;
                 }
-                if (source == InputSource::Written && copiesInputs() && end - begin <= writtenCopyLimit()) inputCopies.push_back({begin, end - begin, index});
+                if (source == InputSource::Written && copiesInputs() && end - begin <= DrawInputs::WrittenCopyLimit()) inputCopies.push_back({begin, end - begin, index});
                 if (source != InputSource::Written) compareInput(context, *recorder, begin, end - begin, *input, 0, stages.front().program.codeAddress);
                 recorder->NotePendingRead(begin, end - begin, Graphics::Recorder::ReadKind::DrawInput);
                 unionInputs.push_back(*input);
@@ -14903,7 +15260,7 @@ private:
             }
             countInput(totals, source);
             if (source != InputSource::Written && source != InputSource::Frozen) compareInput(context, *recorder, parameters.indexAddress, bytes, *indexInput, 1, stages.front().program.codeAddress);
-            if (!indexReplayed && source == InputSource::Written && copiesInputs() && bytes <= writtenCopyLimit()) {
+            if (!indexReplayed && source == InputSource::Written && copiesInputs() && bytes <= DrawInputs::WrittenCopyLimit()) {
                 if (const auto copied = copiedInput(copiedInputs, parameters.indexAddress, bytes, serial, completed)) {
                     indexInput = copied;
                     totals.inputsCopied++;
@@ -15742,6 +16099,7 @@ private:
         const bool knownWrites = !passWrites.empty() && stageStorageImages.empty() && !access.anyWrites && access.step != 0u && chainQuiet && recorder->OpenBatchSerial() == serial && apartFromImages(passWrites);
         if (knownWrites) {
             for (const auto& [begin, end] : passWrites) chainRanges.Remove(begin, end - begin);
+            ++chainRangesEpoch;
         } else if (!passWrites.empty() || !stageStorageImages.empty() || access.anyWrites) {
             drawChainBreaks().fetch_add(1u, std::memory_order_acq_rel);
         }
@@ -18936,6 +19294,19 @@ private:
     std::uint64_t recordTargetMemoEpoch = 0;
     ChainScope chainScope;
     DrawChain::CheckedRanges chainRanges;
+    std::uint64_t chainRangesEpoch = 1;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> chainOwed;
+    std::uint64_t packArena = 0;
+    PackUse packUse;
+    ChainDraw packNext;
+    std::vector<std::uint32_t> packSpans;
+    std::vector<std::uint32_t> packConstants;
+    std::vector<ChainAsk> packAsks;
+    std::vector<ChainWanted> packWanted;
+    DrawPacks::Counts packCounts;
+    DrawPacks::Counts packCountsBefore;
+    std::uint64_t packCompareTurn = 0;
+    std::uint32_t packDifferences = 0;
     DrawChain::Counts chainCounts;
     DrawChain::Counts chainCountsBefore;
     std::vector<ChainAsk> chainAsks;
@@ -20355,8 +20726,8 @@ bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters
     return shared().Precheck(draw, parameters, nullptr, reason);
 }
 
-bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters) {
-    return shared().RecordChained(context, draw, parameters);
+bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters, const DrawPacks::Pack* pack, std::uint32_t packDraw) {
+    return shared().RecordChained(context, draw, parameters, {pack, packDraw});
 }
 
 bool DrawChainOpen() {

@@ -137,7 +137,30 @@ void testChangesWithoutAnOwnerAreToldApart() {
     Expect(log.ChangedWithoutOwnerSince(0x71000000 + 20 * BucketBytes, 0x100, plain), "a wide note without an owner is found through its block");
 }
 
+void testWritesFoundLateAreToldApart() {
+    ChangeLog log;
+    const std::uint64_t base = 0x72000000;
+    const auto start = log.Serial();
+    static_cast<void>(log.NoteCpuFound(base, 0x2000, "found"));
+    Expect(log.ChangedSince(base, 0x100, start) && log.ChangedByCpuSince(base, 0x100, start), "a write that is found late is a change by the CPU");
+    Expect(!log.StoredSince(base, 0x100, start), "a write that is found late is no new store");
+    static_cast<void>(log.NoteCpuFound(base, 32 * BucketBytes, "found"));
+    Expect(!log.StoredSince(base, 32 * BucketBytes, start), "a wide one isn't either");
+    const auto found = log.Serial();
+    static_cast<void>(log.Note(base + 0x1000, 8, 0x1001));
+    Expect(log.StoredSince(base, 0x100, found) && !log.StoredSince(base + BucketBytes, 0x100, start), "a store counts in its bucket only");
+    const auto stored = log.Serial();
+    static_cast<void>(log.NoteCpuFound(base, 0x2000, "found"));
+    Expect(log.StoredSince(base, 0x100, found) && !log.StoredSince(base, 0x100, stored), "a later find doesn't hide or renew a store");
+    static_cast<void>(log.NoteCpu(base + 40 * BucketBytes, 64, "landed"));
+    Expect(log.StoredSince(base + 40 * BucketBytes, 64, stored), "a landed copy counts as a store");
+    static_cast<void>(log.Note(base + 64 * BucketBytes, 32 * BucketBytes));
+    Expect(log.StoredSince(base + 80 * BucketBytes, 0x100, stored), "a wide store is found through its block");
+    Expect(!log.StoredSince(base, 0, 0) && !log.StoredSince(base, 0x100, log.Serial()), "no bytes and no time hold no store");
+}
+
 int main() {
+    testWritesFoundLateAreToldApart();
     testChangesWithoutAnOwnerAreToldApart();
     testWriteMovesItsBucketOnly();
     testWriteSpanningBuckets();
