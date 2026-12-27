@@ -430,7 +430,8 @@ Optimisations have broken these before, so:
   reached is still dirty for every operation, and a whole check (`ConsumeNow`, the only kind the record
   thread may use) takes over what a walk has left. A walk is finished only when each of its pages was
   published by itself or by the check that took it over. Building the list again for every slice made
-  loading 40 % slower (first attempt, dropped).
+  loading 40 % slower (first attempt, dropped). A slice is 32 pages: in Astro Bot the lane of a compute queue held the locks 26 us at a
+  time with 128, 120 times a frame, and the recorder ran into it. 32 pages: 0.53 ms a frame less (error 0.14, two in-run switches).
   (d) The hash of a busy page taken before the locks settles the page only when it equals the stored
   one: then the GPU copy holds what the page held after the check began. Any other result is hashed again
   under the locks. Requiring that nothing else had changed meanwhile threw nearly all early hashes away.

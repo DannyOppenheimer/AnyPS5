@@ -146,7 +146,7 @@ ConsumePublishes::Cover recordingCover() {
 std::size_t consumeSlicePages() {
     static const std::size_t pages = [] {
         const char* value = RouteValue("APS5_RECODE_CONSUME_SLICE_PAGES");
-        return value != nullptr && *value != '\0' ? static_cast<std::size_t>(std::strtoull(value, nullptr, 10)) : std::size_t{128};
+        return value != nullptr && *value != '\0' ? static_cast<std::size_t>(std::strtoull(value, nullptr, 10)) : std::size_t{32};
     }();
     return pages;
 }
