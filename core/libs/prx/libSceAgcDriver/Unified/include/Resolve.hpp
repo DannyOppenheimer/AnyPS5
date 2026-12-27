@@ -96,6 +96,13 @@ struct DrawOffsets {
     std::uint32_t instanceWord = 0;
 };
 
+struct ReadPages {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> decode;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> others;
+    bool writes = false;
+    bool prepared = false;
+};
+
 struct ResolvedDraw {
     Operation operation;
     std::vector<ResolvedStage> stages;
@@ -112,6 +119,7 @@ struct ResolvedDraw {
     DrawOffsets offsets;
     RecordAhead::PipelineSlot aheadPipeline;
     KeptAnswer nonTargetWrite;
+    ReadPages readPages;
 };
 
 [[nodiscard]] DrawOffsets OffsetsOf(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> userData, std::uint32_t firstUserSgpr, std::uint32_t userDataBase, std::uint32_t hiddenUserWords);

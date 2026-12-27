@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -291,6 +292,84 @@ bool CopiesArguments() {
     return copies;
 }
 
+bool AsksPages() {
+    static const bool pages = DirectOf(std::getenv("APS5_RECODE_CHAIN_READ_PAGES"));
+    return pages;
+}
+
+namespace {
+
+using PageRuns = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+void joinPages(PageRuns& runs) {
+    constexpr auto Page = CheckedRanges::Page;
+    for (auto& [first, second] : runs) {
+        second = (first + second + Page - 1u) & ~(Page - 1u);
+        first &= ~(Page - 1u);
+    }
+    std::sort(runs.begin(), runs.end());
+    std::size_t kept = 0;
+    for (const auto& run : runs) {
+        if (kept != 0u && run.first <= runs[kept - 1u].second) runs[kept - 1u].second = std::max(runs[kept - 1u].second, run.second);
+        else runs[kept++] = run;
+    }
+    runs.resize(kept);
+}
+
+PageRuns splitPages(const PageRuns& runs) {
+    constexpr auto Piece = CheckedRanges::SmallPages * CheckedRanges::Page;
+    constexpr auto Largest = 4u * Piece;
+    PageRuns pieces;
+    pieces.reserve(runs.size() + 4u);
+    for (const auto& [first, last] : runs) {
+        if (last - first > Largest) {
+            pieces.emplace_back(first, last - first);
+            continue;
+        }
+        for (auto at = first; at < last;) {
+            const auto end = std::min((at & ~(Piece - 1u)) + Piece, last);
+            pieces.emplace_back(at, end - at);
+            at = end;
+        }
+    }
+    return pieces;
+}
+
+}
+
+void CollectReadPages(Resolve::ResolvedDraw& draw) {
+    static FastTls<std::array<PageRuns, 3>> scratch;
+    auto& [decode, others, rest] = scratch.Get();
+    decode.clear();
+    others.clear();
+    auto& pages = draw.readPages;
+    pages.writes = false;
+    for (const auto& [address, bytes] : draw.decodeReads) {
+        if (address != 0u && bytes != 0u) decode.emplace_back(address, bytes);
+    }
+    for (std::size_t index = 0; index < draw.imageBegin && index < draw.uses.size(); ++index) {
+        const auto& use = draw.uses[index];
+        if (use.size == 0u || (index >= draw.targetBegin && index < draw.targetEnd)) continue;
+        if (use.write) pages.writes = true;
+        else others.emplace_back(use.address, use.size);
+    }
+    joinPages(decode);
+    joinPages(others);
+    rest.clear();
+    auto held = decode.begin();
+    for (auto [first, last] : others) {
+        while (held != decode.end() && held->second <= first) ++held;
+        for (auto at = held; at != decode.end() && at->first < last; ++at) {
+            if (first < at->first) rest.emplace_back(first, at->first);
+            first = std::min(at->second, last);
+        }
+        if (first < last) rest.emplace_back(first, last);
+    }
+    pages.decode = splitPages(decode);
+    pages.others = splitPages(rest);
+    pages.prepared = true;
+}
+
 bool ReusesCopies() {
     static const bool reuses = DirectOf(std::getenv("APS5_RECODE_CHAIN_COPY_REUSE"));
     return reuses;
@@ -454,10 +533,10 @@ void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level,
 
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
-    char text[640];
+    char text[720];
     const auto chained = of(&Counts::chained);
     const auto missed = of(&Counts::missedNanoseconds);
-    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu by a draw on the short path, %llu draws with unnamed reads, %llu taken up again, kept over %llu writing draws, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::direct), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
+    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu by a draw on the short path, %llu draws with unnamed reads, %llu taken up again, kept over %llu writing draws, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu reads asked as %llu pages, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::direct), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::readsNamed), of(&Counts::readsAsked), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
     std::string line = text;
     const auto list = [&](const char* title, const auto& counts, const auto& earlier, const auto& name) {
         bool any = false;

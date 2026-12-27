@@ -324,6 +324,64 @@ void testSortedReads() {
     Expect(same, "reads added to a sorted list come out as a full sort leaves them");
 }
 
+void testReadPages() {
+    std::mt19937 random(11u);
+    bool covers = true;
+    bool within = true;
+    bool small = true;
+    bool once = true;
+    for (int round = 0; round < 2000; ++round) {
+        Resolve::ResolvedDraw draw;
+        std::set<std::uint64_t> decoded;
+        std::set<std::uint64_t> other;
+        const auto add = [](std::set<std::uint64_t>& pages, std::uint64_t address, std::uint64_t bytes) {
+            for (auto page = address & ~(Page - 1u); page < address + bytes; page += Page) pages.insert(page);
+        };
+        const auto place = [&] { return Base + (random() % 200u) * Page / 2u + random() % 64u; };
+        for (std::size_t index = random() % 30u; index != 0u; --index) {
+            const auto address = place();
+            const std::uint64_t bytes = 1u + random() % (index % 7u == 0u ? 40u * Page : 200u);
+            draw.decodeReads.emplace_back(address, bytes);
+            draw.uses.push_back({address, bytes, false});
+            add(decoded, address, bytes);
+        }
+        for (std::size_t index = random() % 10u; index != 0u; --index) {
+            const auto address = place();
+            const std::uint64_t bytes = 1u + random() % (3u * Page);
+            draw.uses.push_back({address, bytes, false});
+            add(other, address, bytes);
+        }
+        const bool writes = round % 4 == 0;
+        if (writes) draw.uses.push_back({Base + 900u * Page, 16u, true});
+        draw.targetBegin = draw.uses.size();
+        draw.uses.push_back({Base + 1000u * Page, Page, true});
+        draw.targetEnd = draw.imageBegin = draw.uses.size();
+        draw.uses.push_back({Base + 1100u * Page, Page, false});
+        DrawChain::CollectReadPages(draw);
+        const auto& read = draw.readPages;
+        std::set<std::uint64_t> heldDecode;
+        std::set<std::uint64_t> held;
+        const auto collect = [&](const auto& pieces, std::set<std::uint64_t>& pages) {
+            for (const auto& [first, bytes] : pieces) {
+                small = small && first % Page == 0u && bytes % Page == 0u && bytes != 0u && (bytes <= CheckedRanges::SmallPages * Page || bytes > 4u * CheckedRanges::SmallPages * Page);
+                const auto before = pages.size();
+                add(pages, first, bytes);
+                once = once && pages.size() == before + bytes / Page;
+            }
+        };
+        collect(read.decode, heldDecode);
+        collect(read.others, held);
+        covers = covers && read.prepared && read.writes == writes && heldDecode == decoded && std::ranges::none_of(held, [&](std::uint64_t page) { return decoded.contains(page); });
+        held.insert(heldDecode.begin(), heldDecode.end());
+        auto all = other;
+        all.insert(decoded.begin(), decoded.end());
+        within = within && held == all;
+    }
+    Expect(covers, "the pages of a draw's decode reads are listed exactly, and a written buffer is told apart");
+    Expect(within, "every page a draw reads is in one of its lists, and no other page is");
+    Expect(small && once, "the lists hold whole pages once, in pieces a page lookup can answer");
+}
+
 void testModeAndLine() {
     using DrawChain::Mode;
     Expect(DrawChain::ModeOf(nullptr) == Mode::On && DrawChain::ModeOf("") == Mode::On && DrawChain::ModeOf("1") == Mode::On, "the chain is on by default");
@@ -358,6 +416,7 @@ int main() {
     testCopiedRanges();
     testPageIndex();
     testSortedReads();
+    testReadPages();
     testModeAndLine();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

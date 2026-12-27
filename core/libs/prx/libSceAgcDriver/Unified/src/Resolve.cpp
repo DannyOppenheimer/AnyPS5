@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -2208,6 +2209,7 @@ private:
                                 }
                             }
                             if (RecordPlans::Enabled()) out.lanePlan = found.plans[index];
+                            if (!dispatch && DrawChain::AsksPages()) DrawChain::CollectReadPages(out);
                             attempt.resolved = std::make_shared<const ResolvedDraw>(std::move(out));
                             used = found.plans[index];
                             miss = Plans::Miss::None;
@@ -3300,6 +3302,7 @@ private:
         counts.uses += draw.uses.size();
         if (!draw.complete) counts.incomplete++;
         counts.resolved++;
+        if (draw.state != nullptr && DrawChain::AsksPages()) DrawChain::CollectReadPages(draw);
         return std::make_shared<const ResolvedDraw>(std::move(draw));
     }
 

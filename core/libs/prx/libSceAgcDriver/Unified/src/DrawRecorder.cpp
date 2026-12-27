@@ -13451,9 +13451,12 @@ private:
             else chain->next.argumentCopy = bytes;
             static_cast<void>(askChain(args.arguments, bytes, Level::Ordered));
         }
-        for (std::size_t index = 0; index < draw.imageBegin && index < draw.uses.size(); ++index) {
+        const auto& read = draw.readPages;
+        const std::size_t looked = read.prepared && !read.writes ? 0u : std::min(draw.imageBegin, draw.uses.size());
+        chainCounts.readsNamed += draw.imageBegin + draw.decodeReads.size();
+        for (std::size_t index = 0; index < looked; ++index) {
             const auto& use = draw.uses[index];
-            if (use.size == 0u || (index >= draw.targetBegin && index < draw.targetEnd)) continue;
+            if (use.size == 0u || (index >= draw.targetBegin && index < draw.targetEnd) || (read.prepared && !use.write)) continue;
             if (use.write) {
                 const std::pair range{use.address, use.address + use.size};
                 if (std::ranges::find(chain->writes, range) == chain->writes.end() || chain->writeAllocations != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return Miss::Written;
@@ -13461,6 +13464,19 @@ private:
             }
             static_cast<void>(askChain(use.address, use.size, Level::Ordered));
         }
+        if (read.prepared) {
+            chainCounts.readsAsked += read.others.size() + read.decode.size();
+            const bool decodes = chain->pageTable != VK_NULL_HANDLE;
+            const auto level = decodes ? Level::Current : Level::Ordered;
+            for (const auto& [address, bytes] : read.others) {
+                if (!chainRanges.Holds(address, bytes, Level::Ordered)) static_cast<void>(askChain(address, bytes, Level::Ordered));
+            }
+            for (const auto& [address, bytes] : read.decode) {
+                if (!chainRanges.Holds(address, bytes, level)) static_cast<void>(askChain(address, bytes, level, false, decodes));
+            }
+            return Miss::None;
+        }
+        chainCounts.readsAsked += draw.imageBegin + draw.decodeReads.size();
         if (chain->pageTable == VK_NULL_HANDLE) return Miss::None;
         for (const auto& [address, bytes] : draw.decodeReads) {
             if (address != 0u && bytes != 0u) static_cast<void>(askChain(address, bytes, Level::Current, false, true));

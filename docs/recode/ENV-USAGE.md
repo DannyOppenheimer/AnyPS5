@@ -105,6 +105,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_TABLE_PAGE_COMPARE` | `on` | `0`, `verify` | A descriptor table that was written again is compared in its written pages and patched, not built again. |
 | `APS5_RECODE_DEVICE_GDS` | `on` | `0` | The GDS counters shaders add to live in video memory, not in host memory. |
 | `APS5_RECODE_CHAIN_COPY_ARGUMENTS` | `on` | `0` | Indirect draws on the short draw path copy arguments the processor can read. |
+| `APS5_RECODE_CHAIN_READ_PAGES` | `on` | `0` | The short draw path asks once per page a draw reads, from a list the builders made. |
 | `APS5_RECODE_CHAIN_COPY_REUSE` | `on` | `0` | Draws on the short path share copies of known buffers within a submission and pass. |
 | `APS5_RECODE_CHAIN_DIRECT_OPEN` | `on` | `0` | The first draw of a setup in an open pass takes the short draw path itself. |
 | `APS5_RECODE_CHAIN_UNNAMED_READS` | `on` | `0` | Draws that read memory nobody can name take the short draw path while nothing waits to be written. |

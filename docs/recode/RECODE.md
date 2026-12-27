@@ -494,6 +494,10 @@ Optimisations have broken these before, so:
   (o) An indirect draw on the short path takes its arguments either from the copy made before the pass or from guest memory
   by the same function as the normal path (`argumentsReadable`, `snapshotArguments`, `APS5_RECODE_CHAIN_COPY_ARGUMENTS`).
   Arguments the GPU wrote or still writes, and counts read from memory, go down the normal path.
+  (p) The builder lists the pages a draw reads once (`CollectReadPages`, `APS5_RECODE_CHAIN_READ_PAGES`): the pages of its
+  decode reads and, apart from them, the pages of its other reads. Together they hold every page of `uses` and `decodeReads`
+  outside targets, writes and images, so the short path asks about the same memory as before (63 reads a draw become 10
+  asks in Astro Bot). Whoever adds a kind of read to a draw after it is built has to add it to the lists.
   Tests: `agc_unified_draw_chain_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the

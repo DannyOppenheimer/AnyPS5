@@ -97,6 +97,8 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool ReusesCopies();
 [[nodiscard]] bool UnnamedReads();
 [[nodiscard]] bool CopiesArguments();
+[[nodiscard]] bool AsksPages();
+void CollectReadPages(Resolve::ResolvedDraw& draw);
 [[nodiscard]] Miss SameKeyedShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);
 
 struct Served {
@@ -221,6 +223,8 @@ struct Counts {
     std::uint64_t cleared = 0;
     std::uint64_t checkedDraws = 0;
     std::uint64_t checkedRanges = 0;
+    std::uint64_t readsNamed = 0;
+    std::uint64_t readsAsked = 0;
     std::uint64_t consumed = 0;
     std::uint64_t knownServed = 0;
     std::uint64_t knownCopied = 0;
