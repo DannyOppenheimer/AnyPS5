@@ -990,6 +990,7 @@ thread in 007 (37 ms frames), stages that run one after another in Stray (33 to 
   first and then draws the panel into the same buffer; the console shows a buffer from the next refresh on and reads it
   live, the core shows a finished copy at once. Fix when wanted: hold a flip for at most one refresh, only while the game
   was seen drawing into a buffer after its flip. Place: `Runner::releaseFlip` in `RecordLoop.cpp`.
+- **Age of Mythology, in-game:** the building bar flickers lightly (reported 27 Dec, not known since when, not looked into).
 - **Astro Bot:** the cape is missing for single frames.
 - **Stray:** the background is slightly brighter than the reference. Beside one hanging vine a thin dark streak shows from some
   camera angles (seen with drivers from before the direct open too).
