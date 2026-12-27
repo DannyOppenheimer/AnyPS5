@@ -301,12 +301,22 @@ namespace {
 
 using PageRuns = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 
-void joinPages(PageRuns& runs) {
+void addPages(PageRuns& runs, std::uint64_t address, std::uint64_t bytes) {
     constexpr auto Page = CheckedRanges::Page;
-    for (auto& [first, second] : runs) {
-        second = (first + second + Page - 1u) & ~(Page - 1u);
-        first &= ~(Page - 1u);
+    constexpr std::size_t Looked = 16;
+    const auto first = address & ~(Page - 1u);
+    const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
+    const auto end = runs.size() - std::min(runs.size(), Looked);
+    for (auto at = runs.size(); at != end; --at) {
+        auto& held = runs[at - 1u];
+        if (first > held.second || last < held.first) continue;
+        held = {std::min(held.first, first), std::max(held.second, last)};
+        return;
     }
+    runs.emplace_back(first, last);
+}
+
+void joinPages(PageRuns& runs) {
     std::sort(runs.begin(), runs.end());
     std::size_t kept = 0;
     for (const auto& run : runs) {
@@ -345,13 +355,13 @@ void CollectReadPages(Resolve::ResolvedDraw& draw) {
     auto& pages = draw.readPages;
     pages.writes = false;
     for (const auto& [address, bytes] : draw.decodeReads) {
-        if (address != 0u && bytes != 0u) decode.emplace_back(address, bytes);
+        if (address != 0u && bytes != 0u) addPages(decode, address, bytes);
     }
     for (std::size_t index = 0; index < draw.imageBegin && index < draw.uses.size(); ++index) {
         const auto& use = draw.uses[index];
         if (use.size == 0u || (index >= draw.targetBegin && index < draw.targetEnd)) continue;
         if (use.write) pages.writes = true;
-        else others.emplace_back(use.address, use.size);
+        else addPages(others, use.address, use.size);
     }
     joinPages(decode);
     joinPages(others);

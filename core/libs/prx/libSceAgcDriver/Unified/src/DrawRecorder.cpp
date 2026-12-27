@@ -13956,7 +13956,8 @@ private:
         }
         if (normal.index.has_value() != (next.indexType != VK_INDEX_TYPE_MAX_ENUM) || (normal.index.has_value() && !input(normal.index->buffer, normal.index->offset, next.index))) return "index buffer";
         const auto argumentsAt = [&](VkDeviceSize offset) { return ring->Bytes().data() + offset; };
-        if (normal.arguments != next.arguments || (normal.argumentOffset != next.argumentOffset && (next.argumentCopy == 0u || std::memcmp(argumentsAt(normal.argumentOffset), argumentsAt(next.argumentOffset), next.argumentCopy) != 0))) return "indirect arguments";
+        if (normal.arguments != next.arguments) return "indirect arguments, the normal path reads them from another buffer";
+        if (normal.argumentOffset != next.argumentOffset && (next.argumentCopy == 0u || std::memcmp(argumentsAt(normal.argumentOffset), argumentsAt(next.argumentOffset), next.argumentCopy) != 0)) return next.argumentCopy == 0u ? "indirect arguments at another place" : "indirect arguments with other values";
         for (std::uint32_t set = 0; set < (chain->split ? 2u : 1u); ++set) {
             if (normal.sets[set] != chain->sets[set] && !chain->later) {
                 for (const auto& binding : draw.layout.bindings) {

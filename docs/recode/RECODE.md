@@ -498,6 +498,9 @@ Optimisations have broken these before, so:
   decode reads and, apart from them, the pages of its other reads. Together they hold every page of `uses` and `decodeReads`
   outside targets, writes and images, so the short path asks about the same memory as before (63 reads a draw become 10
   asks in Astro Bot). Whoever adds a kind of read to a draw after it is built has to add it to the lists.
+  The list is made where the draw is finished, and for many draws that is `rc commit`, one thread for all of them. A read
+  is therefore joined to the pages already listed before anything is sorted; sorting every read cost Age of Mythology 2.8 ms
+  of that thread a frame and starved the recorder. Work added to `finishBuiltDraw` has to be measured on `rc commit`.
   Tests: `agc_unified_draw_chain_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
