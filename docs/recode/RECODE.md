@@ -818,6 +818,18 @@ Optimisations have broken these before, so:
   Where: `Images::SameBlockTexels`, `keepsBlockTexels`, `holdsBlockTexels`, `ownedRecord` in `DrawRecorder.cpp`;
   `APS5_RECODE_BLOCK_TEXELS=0` turns it off.
   Tests: `agc_unified_images`.
+- **I44. A descriptor-list index clamped with max is known before the shader runs.** Symptom (Age of Mythology, 26 Dec):
+  buildings and watchtowers show only their roofs, other parts are collapsed to thin lines.
+  Cause: the game poses its models in compute and picks each source buffer from one global descriptor list, with the
+  entry index clamped by `s_max_i32(index, 0)`. The evaluators that work out descriptor addresses on the CPU knew min but
+  not max, so these buffers were never declared as read. Their pages were not in the GPU copy when the dispatch ran and
+  read as zero. The game poses a static building once, so the zeros stayed.
+  Rule: every evaluator of descriptor addresses knows both min and max, signed and unsigned: `SrtEvaluator`, `SrtTape`,
+  `IsRuntimeUniformOp` and the driver's `ReadLists`. An operation one of them lacks is a buffer uploaded too late.
+  Entry 0 of that list is filler, all ones, and absent textures land on it: an all-ones entry is an empty image for a
+  sampled read and names no buffer. An all-ones entry that is written stays an error.
+  Where: `unboundListSlot` in `ResourceMaterializer.cpp`, `Heap::NullImageWords`, `Resolve::KnownBufferSpan`.
+  Tests: `agc_shader_memory`, `agc_unified_replay`.
 
 **Checking a change against these rules**
 

@@ -1375,6 +1375,39 @@ void verifySignedMinimum() {
     }
 }
 
+void verifyClampedListIndex() {
+    using namespace ShaderRecompiler;
+    IrResourcePlan plan;
+    IrValue reg(IrOpcode::Void, IrType::ScalarReg, 0);
+    reg.SetRegister({RegisterBank::Scalar, 0});
+    IrValue input(IrOpcode::GetUserData, IrType::U32, 1);
+    input.AddArgument(&reg);
+    IrValue zero(IrOpcode::Void, IrType::U32, 2);
+    zero.SetImmediateU32(0);
+    IrValue four(IrOpcode::Void, IrType::U32, 3);
+    four.SetImmediateU32(4);
+    const auto offset = [&](IrOpcode opcode, std::uint32_t value) {
+        IrValue clamped(opcode, IrType::U32, 4);
+        clamped.AddArgument(&input);
+        clamped.AddArgument(&zero);
+        IrValue shifted(IrOpcode::ShiftLeftLogical32, IrType::U32, 5);
+        shifted.AddArgument(&clamped);
+        shifted.AddArgument(&four);
+        std::array<std::uint32_t, 1> data{value};
+        SrtRuntime runtime{data};
+        Detail::Evaluator evaluator(plan, runtime);
+        std::uint32_t result = 0;
+        require(evaluator.Evaluate(Detail::IrNode(&shifted), result), "a descriptor list index clamped with max must be known before the shader runs");
+        return result;
+    };
+    for (const auto opcode : {IrOpcode::SMax32, IrOpcode::UMax32}) {
+        require(Detail::IsRuntimeUniformOp(opcode), "maximum must be a runtime uniform operation");
+        require(offset(opcode, 0u) == 0u && offset(opcode, 0x4b86u) == 0x4b860u, "SRT maximum changed a positive list index");
+    }
+    require(offset(IrOpcode::SMax32, 0xffffffffu) == 0u, "SRT signed maximum used unsigned ordering");
+    require(offset(IrOpcode::UMax32, 0x80000000u) == 0u && offset(IrOpcode::UMax32, 0xffffffffu) == 0xfffffff0u, "SRT unsigned maximum used signed ordering");
+}
+
 void verifyWaterfallRuntimeValues() {
     using namespace ShaderRecompiler;
     IrResourcePlan plan;
@@ -3239,6 +3272,22 @@ void verifyUnsetFormatImageMaterialization() {
             require(rejected, atomic ? "an unset-format atomic image descriptor was accepted" : "an unset-format writable image descriptor was accepted");
         }
     }
+    std::array<std::uint32_t, 8> filler;
+    filler.fill(0xffffffffu);
+    const auto empty = materialize(filler, sampled);
+    require(empty.images.size() == 1u && empty.images[0].dwords == filler, "the all-ones filler of an unused descriptor list entry was rejected or altered during materialization");
+    auto partial = filler;
+    partial[7] = 0u;
+#if defined(ANYPS5_UNIFIED)
+    require(AgcDriver::Unified::Heap::NullImageWords(filler), "the all-ones filler of a descriptor list was bound as an image");
+    require(!AgcDriver::Unified::Heap::NullImageWords(partial), "a T# that is only partly all ones was bound as an empty slot");
+#endif
+    auto stored = sampled;
+    stored.resourceClass = ImageResourceClass::Storage;
+    stored.read = false;
+    stored.written = true;
+    expectFailure([&] { static_cast<void>(materialize(filler, stored)); }, "runtime image descriptor is invalid", "an all-ones writable image descriptor was accepted");
+    expectFailure([&] { static_cast<void>(materialize(partial, sampled)); }, "runtime image descriptor is invalid", "a T# that is only partly all ones was accepted as a null image");
     const auto expectInvalidType = [&](std::uint32_t type, const char* message) {
         auto words = measuredImage;
         words[1] &= ~(0x1ffu << 20u);
@@ -16513,6 +16562,7 @@ int main(int argc, char** argv) {
         verifyDescriptorWebLaneInvariantDword();
         verifyDescriptorWebLaneVariantRefusal();
         verifySignedMinimum();
+        verifyClampedListIndex();
         verifyMayEvaluate();
         verifyMayDecideSharedConditions();
         verifyPureFlatSlots();

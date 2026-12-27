@@ -59,6 +59,8 @@ enum class NodeOp : std::uint8_t {
     FUnordGreaterEqual32,
     SMin32,
     UMin32,
+    SMax32,
+    UMax32,
     Sar32,
     Sar64,
     SExtract,

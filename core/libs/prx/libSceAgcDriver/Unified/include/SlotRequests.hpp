@@ -3,6 +3,7 @@
 
 #include "IntermediateRepresentation/IrMetadata/CompiledShaderInfo.hpp"
 #include "IntermediateRepresentation/IrMetadata/ResourcePlan.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -39,7 +40,8 @@ struct SlotStatistics {
 };
 
 [[nodiscard]] inline bool NullImageWords(const std::array<std::uint32_t, 8>& words) {
-    return (words[0] == 0u && (words[1] & 0xffu) == 0u) || ((words[3] >> 28u) & 0xfu) <= 1u;
+    if ((words[0] == 0u && (words[1] & 0xffu) == 0u) || ((words[3] >> 28u) & 0xfu) <= 1u) return true;
+    return words[3] == 0xffffffffu && std::ranges::all_of(words, [](std::uint32_t word) { return word == 0xffffffffu; });
 }
 
 [[nodiscard]] std::uint32_t PointFilterWord(std::uint32_t filter);

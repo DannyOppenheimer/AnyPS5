@@ -446,6 +446,8 @@ private:
             case NodeOp::FUnordGreaterEqual32: result = !(float32(a) < float32(b)) ? 1u : 0u; return true;
             case NodeOp::SMin32: result = static_cast<std::uint32_t>(std::min(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
             case NodeOp::UMin32: result = std::min(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
+            case NodeOp::SMax32: result = static_cast<std::uint32_t>(std::max(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
+            case NodeOp::UMax32: result = std::max(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
             case NodeOp::Sar32: result = static_cast<std::uint32_t>(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) >> (b & 31u)); return true;
             case NodeOp::Sar64: result = static_cast<std::uint64_t>(std::bit_cast<std::int64_t>(a) >> (b & 63u)); return true;
             case NodeOp::SExtract: {
@@ -601,6 +603,8 @@ NodeOp opOf(ShaderRecompiler::Detail::SrtTape::Op op) {
         case Op::FPUnordGreaterThanEqual32: return NodeOp::FUnordGreaterEqual32;
         case Op::SMin32: return NodeOp::SMin32;
         case Op::UMin32: return NodeOp::UMin32;
+        case Op::SMax32: return NodeOp::SMax32;
+        case Op::UMax32: return NodeOp::UMax32;
         case Op::ShiftRightArithmetic32: return NodeOp::Sar32;
         case Op::ShiftRightArithmetic64: return NodeOp::Sar64;
         case Op::BitFieldSExtract: return NodeOp::SExtract;

@@ -1834,7 +1834,7 @@ std::pair<std::uint64_t, std::uint64_t> KnownBufferSpan(const ShaderRecompiler::
         if (value.dwordCount < 2u) return {0u, 0u};
         return {value.dwords[0] | (static_cast<std::uint64_t>(value.dwords[1]) << 32u), known.pointerBytes};
     }
-    if (value.dwordCount < 4u) return {0u, 0u};
+    if (value.dwordCount < 4u || (value.dwords[0] & value.dwords[1] & value.dwords[2] & value.dwords[3]) == 0xffffffffu) return {0u, 0u};
     const ShaderRecompiler::ShaderBufferResource descriptor{{value.dwords[0], value.dwords[1] & ~0x40000000u, value.dwords[2], value.dwords[3]}};
     return {descriptor.Base48(), descriptor.GetSize()};
 }

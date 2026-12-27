@@ -345,6 +345,18 @@ void testLearnThenHit() {
     Plans::Clear();
 }
 
+void testFillerBufferSpan() {
+    ShaderRecompiler::DescriptorValue buffer;
+    buffer.dwordCount = 4u;
+    std::fill_n(buffer.dwords.begin(), 4u, 0xffffffffu);
+    using Span = std::pair<std::uint64_t, std::uint64_t>;
+    Expect(KnownBufferSpan(ShaderRecompiler::KnownBuffer{}, buffer) == Span{0u, 0u}, "filler: an all-ones descriptor list entry names no buffer");
+    buffer.dwords[0] = 0x10000u;
+    buffer.dwords[1] = 0x00100004u;
+    buffer.dwords[2] = 8u;
+    Expect(KnownBufferSpan(ShaderRecompiler::KnownBuffer{}, buffer) == Span{0x400010000ull, 128u}, "filler: a real buffer entry keeps its span");
+}
+
 void testKeyChanges() {
     auto scene = MakeScene();
     if (scene == nullptr) return;
@@ -1388,6 +1400,7 @@ void benchmark() {
 }
 
 int main() {
+    testFillerBufferSpan();
     testLearnThenHit();
     testKeyChanges();
     testGpuWritten();
