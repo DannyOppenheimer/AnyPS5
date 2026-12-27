@@ -7185,7 +7185,7 @@ private:
         const auto miss = RecordPlans::Admit(plan, dispatch, place.matches, RecordPlans::PlansByContentEnabled(), planned.generations);
         if (miss != RecordPlans::Miss::None) {
             planned.miss = miss;
-            planned.learn = true;
+            planned.learn = plan != nullptr || !RecordPlans::LimitsNewKeys() || store.TakesKey(planned.key, frame);
             return;
         }
         planned.plan = plan;

@@ -125,6 +125,14 @@ bool PlansByContentEnabled() {
     return on;
 }
 
+bool LimitsNewKeys() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_RECORD_NEW_KEYS");
+        return value == nullptr || std::strcmp(value, "all") != 0;
+    }();
+    return on;
+}
+
 std::uint64_t TapeEpoch() {
     return tapeEpochs().load(std::memory_order_acquire);
 }
@@ -349,16 +357,55 @@ Plan* Store::Find(const Key& key, std::uint64_t frame) {
     return &*entry.plan;
 }
 
+bool Store::SeenBefore(const Key& key) {
+    if (seen.empty()) seen.resize(SeenKeys);
+    const auto hash = static_cast<std::uint64_t>(KeyHash{}(key)) | 1u;
+    return std::exchange(seen[static_cast<std::size_t>(hash >> 32u) & (SeenKeys - 1u)], hash) == hash;
+}
+
+bool Store::TakesKey(const Key& key, std::uint64_t frame) {
+    if (SeenBefore(key)) return true;
+    if (std::exchange(newKeysFrame, frame) != frame) newKeys = 0;
+    if (newKeys >= NewKeysAFrame) return false;
+    ++newKeys;
+    return true;
+}
+
+void Store::evict(std::uint64_t frame) {
+    std::array<Key, EvictBatch> idle;
+    std::array<Key, EvictBatch> recent;
+    std::size_t idleCount = 0;
+    std::size_t recentCount = 0;
+    const auto buckets = entries.bucket_count();
+    for (std::size_t step = 0; step < buckets && idleCount < EvictBatch && (step < 16u * EvictBatch || idleCount + recentCount == 0u); ++step) {
+        evictBucket = evictBucket + 1u < buckets ? evictBucket + 1u : 0u;
+        for (auto at = entries.cbegin(evictBucket); at != entries.cend(evictBucket); ++at) {
+            const auto& entry = at->second;
+            if (!entry.plan.has_value()) continue;
+            if (entry.plan->used + 1u < frame) {
+                if (idleCount < EvictBatch) idle[idleCount++] = at->first;
+            } else if (recentCount < EvictBatch) {
+                recent[recentCount++] = at->first;
+            }
+        }
+    }
+    const auto dropped = std::span<const Key>(idleCount != 0u ? idle : recent).first(idleCount != 0u ? idleCount : recentCount);
+    for (const auto& key : dropped) {
+        const auto at = entries.find(key);
+        at->second.plan.reset();
+        --live;
+        if (at->second.poisonedUntil <= frame) entries.erase(at);
+    }
+    if (!dropped.empty()) Note(Count::Dropped, dropped.size());
+}
+
 bool Store::Poisoned(const Key& key, std::uint64_t frame) const {
     const auto at = entries.find(key);
     return at != entries.end() && at->second.poisonedUntil > frame;
 }
 
 Plan& Store::Learn(Plan plan, std::uint64_t frame) {
-    if (live >= PlanCap) {
-        const auto dropped = EndFrame(frame + IdleFrames + 1u);
-        if (dropped == 0u) Clear();
-    }
+    if (live >= cap) evict(frame);
     plan.learned = frame;
     plan.used = frame;
     auto& entry = entries[plan.key];
@@ -382,7 +429,7 @@ std::size_t Store::EndFrame(std::uint64_t frame) {
     std::size_t dropped = 0;
     for (auto at = entries.begin(); at != entries.end();) {
         auto& entry = at->second;
-        if (entry.plan.has_value() && (!Live(*entry.plan) || entry.plan->used + IdleFrames < frame)) {
+        if (dropped < EndFrameBatch && entry.plan.has_value() && (!Live(*entry.plan) || entry.plan->used + IdleFrames < frame)) {
             entry.plan.reset();
             --live;
             ++dropped;

@@ -21,6 +21,10 @@ namespace AgcDriver::Unified::RecordPlans {
 inline constexpr std::uint64_t IdleFrames = 120;
 inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::size_t PlanCap = 65536;
+inline constexpr std::size_t SeenKeys = 65536;
+inline constexpr std::uint32_t NewKeysAFrame = 128;
+inline constexpr std::size_t EvictBatch = 16;
+inline constexpr std::size_t EndFrameBatch = 1024;
 inline constexpr std::size_t PrefixCap = 65536;
 inline constexpr std::uint64_t BatchAlignment = 256;
 inline constexpr std::uint64_t BatchLimitBytes = std::uint64_t{8} << 20u;
@@ -89,6 +93,7 @@ enum class Count : std::uint8_t {
 [[nodiscard]] bool TapeEnabled();
 [[nodiscard]] bool RunNotesEnabled();
 [[nodiscard]] bool PlansByContentEnabled();
+[[nodiscard]] bool LimitsNewKeys();
 [[nodiscard]] std::uint64_t TapeEpoch();
 void BumpTapeEpoch();
 [[nodiscard]] std::uint32_t VerifyEvery();
@@ -506,6 +511,9 @@ void Emit(const Plan& plan, Sink& sink);
 
 class Store {
 public:
+    explicit Store(std::size_t cap = PlanCap) : cap(cap) {}
+    [[nodiscard]] bool SeenBefore(const Key& key);
+    [[nodiscard]] bool TakesKey(const Key& key, std::uint64_t frame);
     [[nodiscard]] Plan* Find(const Key& key, std::uint64_t frame);
     [[nodiscard]] bool Poisoned(const Key& key, std::uint64_t frame) const;
     Plan& Learn(Plan plan, std::uint64_t frame);
@@ -520,8 +528,15 @@ private:
         std::uint64_t poisonedUntil = 0;
     };
 
+    void evict(std::uint64_t frame);
+
     std::unordered_map<Key, Entry, KeyHash> entries;
+    std::vector<std::uint64_t> seen;
+    std::size_t cap = PlanCap;
     std::size_t live = 0;
+    std::size_t evictBucket = 0;
+    std::uint64_t newKeysFrame = 0;
+    std::uint32_t newKeys = 0;
 };
 
 [[nodiscard]] Store& Shared();

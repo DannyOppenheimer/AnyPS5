@@ -87,6 +87,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_ENCODER_SUBMIT` | `on` | `0` | Queues command buffer begins, ends, and queue submissions into the `CommandEncoder` ring when the encoder thread is active instead of draining on `rc record`. |
 | `APS5_RECODE_STREAM_IDLE_DEMOTE` | `on` | `0` | Demotes idle stream-memory regions after 32 quiet frames (`StreamIdleMinBytes` 4 MiB floor). |
 | `APS5_RECODE_RECORD_PLANS_BY_CONTENT` | `on` | `0` | Keys record tape plans by run structural-key content instead of run ordinal. |
+| `APS5_RECODE_RECORD_NEW_KEYS` | limited | `all` learns every record plan at once; by default at most 128 new keys a frame. |
 | `APS5_RECODE_STREAM_FINAL_REFUSAL` | `on` | `0` | Skips stream-memory checks while no region is promoted or a candidate. |
 | `APS5_RECODE_GPU_IMAGE_PREPARE_ONCE` | `on` | `0` | Deduplicates `DeviceTable::Prepare` / `Directory::Bind` work per batch/change. |
 | `APS5_RECODE_NO_UNCHANGED_OPEN` | `off` (feature `on`) | presence | Disables keeping repeatedly unchanged GPU-owned fault pages open (`unchangedOpen`) for diff landing instead of `PAGE_NOACCESS`. |

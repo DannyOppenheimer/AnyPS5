@@ -777,6 +777,16 @@ Optimisations have broken these before, so:
   (e) A replay that fails falls through to the full build in the same job, so the place in the queue stays the same.
   Test: `agc_unified_replay` (`testHeldBatch`, `testOrder`).
 
+- **I49. The store of record plans gives up a few plans at a time.** Symptom (Astro Bot, 27 Dec): in the flight one frame of
+  about 100 ms every 2.5 to 3 s. Cause: 880 plans a frame were learned under keys that never came back, and at the limit
+  of 65,536 `Store::Learn` threw all of them out at once on the recorder.
+  (a) At the limit `Store::evict` drops at most `EvictBatch` plans, idle ones first; the end of a frame drops at most
+  `EndFrameBatch`. Nothing on the recorder frees a whole store at once, except when the device goes away.
+  (b) A frame learns at most `NewKeysAFrame` plans under keys not seen before; the others are learned when they come back
+  (`Store::TakesKey`, off with `APS5_RECODE_RECORD_NEW_KEYS=all`). Learning everything a frame later costs hits instead:
+  in Stray 62 instead of 76 % served.
+  Tests: `agc_unified_record_replay` (`testStoreAtItsLimit`, `testSeenKeys`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

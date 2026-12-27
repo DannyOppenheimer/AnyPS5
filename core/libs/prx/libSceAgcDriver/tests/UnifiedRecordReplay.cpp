@@ -1707,6 +1707,39 @@ void testContentAlternatingRuns() {
     Expect(Admit(nullptr, dispatch, true, true, generations) == Miss::NoRecordPlan, "alternate: no plan is a miss");
 }
 
+void testStoreAtItsLimit() {
+    constexpr std::size_t Cap = 256;
+    Store store(Cap);
+    const auto lane = std::make_shared<const Lane>(Lane{20});
+    const Generations generations{1u, 1u};
+    for (std::uint32_t position = 0; position < Cap; ++position) static_cast<void>(store.Learn(makePlan(lane, position, generations), position < Cap / 2u ? 1u : 10u));
+    Expect(store.Size() == Cap, "limit: the store fills up");
+    static_cast<void>(store.Learn(makePlan(lane, Cap, generations), 10u));
+    Expect(store.Size() <= Cap && store.Size() + 2u * EvictBatch >= Cap, "limit: one more plan drops a few, never all");
+    std::size_t kept = 0;
+    for (std::uint32_t position = Cap / 2u; position < Cap; ++position) kept += store.Find(makePlan(lane, position, generations).key, 10u) != nullptr ? 1u : 0u;
+    Expect(kept == Cap / 2u, "limit: plans in use stay while idle ones are left");
+    for (std::uint32_t position = Cap + 1u; position < 4u * Cap; ++position) {
+        auto& learned = store.Learn(makePlan(lane, position, generations), 10u);
+        Expect(learned.key.position == position && store.Size() <= Cap, "limit: a new plan always fits");
+    }
+}
+
+void testSeenKeys() {
+    Store store;
+    const auto lane = std::make_shared<const Lane>(Lane{20});
+    const auto first = makePlan(lane, 1u, {1u, 1u}).key;
+    const auto second = makePlan(lane, 2u, {1u, 1u}).key;
+    Expect(!store.SeenBefore(first) && !store.SeenBefore(second), "seen keys: a new key is not known");
+    Expect(store.SeenBefore(first) && store.SeenBefore(second), "seen keys: it is known the second time");
+    const auto keyAt = [&](std::uint32_t position) { return makePlan(lane, position, {1u, 1u}).key; };
+    std::uint32_t taken = 0;
+    for (std::uint32_t position = 10u; position < 10u + 2u * NewKeysAFrame; ++position) taken += store.TakesKey(keyAt(position), 5u) ? 1u : 0u;
+    Expect(taken == NewKeysAFrame, "seen keys: a frame takes a limited number of new keys");
+    Expect(store.TakesKey(keyAt(9u + 2u * NewKeysAFrame), 5u), "seen keys: a refused key is taken when it comes back");
+    Expect(store.TakesKey(keyAt(5000u), 6u), "seen keys: the next frame takes new keys again");
+}
+
 void testContentSharedPlans() {
     Runs runs(true);
     Store store;
@@ -1769,6 +1802,8 @@ int main() {
     setenv("APS5_RECODE_RECORD_EMIT", "0", 1);
 #endif
     testLearnThenReplay();
+    testStoreAtItsLimit();
+    testSeenKeys();
     testGenerationFallback();
     testPassOrTargetChange();
     testStreamBatch();
