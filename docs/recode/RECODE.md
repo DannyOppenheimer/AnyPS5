@@ -982,7 +982,10 @@ Zen 5 only.
 Measured 27 Dec, the thread that limits each game: recorder in GTA 5 (18.7 ms a frame at the heavy spot after gather
 plans, 52 to 73 ms before), recorder in Age of Mythology (22 to 26 ms after moving table entries, about 40 ms before),
 recorder and lane 0 together in Astro Bot's flight into Sky Garden (about 68 ms each, 13 fps), the game's own render
-thread in 007 (37 ms frames), stages that run one after another in Stray (33 to 37 ms). Astro Bot is next.
+thread in 007 (37 ms frames), stages that run one after another in Stray (33 to 37 ms).
+
+Later on 27 Dec: Age of Mythology 17.2 ms, Astro Bot's flight 37 to 41 ms with the recorder at 38. That recorder is the largest cost of
+all games; its plan is 6.2.
 
 ### 6.0.1 Known minor faults (parked by the user)
 
@@ -1159,6 +1162,75 @@ lands at 45 to 55 fps, and the plan is revised then.
 
 **Not part of the plan:** a lower output resolution, generated frames, skipped work, per-title patches.
 
+### 6.2 The recorder overhaul: 60 fps with one recorder thread (plan, 27 Dec)
+
+User, 27 Dec: "We're very limited on one thread. Create a plan/overhaul of that thread if needed that could reach 60fps. If you believe
+1 thread can reach the goal with enough work keep going." and "Don't forget there's still CPU architecure that may be of use when planning."
+
+**Where the time goes now.** Astro Bot, flight into Sky Garden, the most expensive scene of all games: 40 ms a frame, all of it on `rc record`
+(run `20261227-133551`, tool `work/ab/classes.py`). "Setup" means pipeline, descriptor sets and image slots of a draw.
+
+| Operation | a frame | us each | ms a frame |
+|---|---|---|---|
+| draw with the setup of the draw before it | 3,793 | 2.8 | 10.7 |
+| draw that opens a setup on the short path | 839 | 10.6 | 8.9 |
+| draw on the long path inside a pass | 401 | 17 | 6.8 |
+| draw that begins a pass | 135 | 32 | 4.3 |
+| dispatch | 269 | 11.6 | 3.1 |
+| draw back on a setup still held | 709 | 3.5 | 2.5 |
+| copies, labels, markers, waits, flip | 2,381 | 1.0 | 2.5 |
+| waiting | | | 1.2 |
+
+**What was measured about it**
+- *The same setups come back.* Of 839 opened setups a frame, 838 were opened before (308 in the same frame, 381 in the frame before, the rest
+  earlier), 99.9 % with exactly the same images. All that finding and checking (13 images each) is repeated work.
+- *Two thirds of the time is waiting for memory.* 1.4 instructions a cycle at 5.1 GHz, about 24 of 35.5 ms beyond what the work itself needs. The
+  thread touches too much memory too thinly, it does not compute too much.
+- *Saved work gives back only part of what it is counted for.* Dropping 3,877 cheap draws (11 ms by the table) gave 6.2 ms (error 0.7). Every
+  target below is counted time; expect half to two thirds of it until it is measured.
+- *Grouping equal draws gives nothing* (-0.11 ms, error 0.14), and draws finished by the builder threads can give 6.4 ms at most. Neither is the way in.
+
+**Can one thread do it?** Probably, but only if it stops asking. It decides the same things anew for each of 6,000 draws; almost nothing changed.
+The thread stays the only one that decides; what it does per draw is rebuilt around three rules:
+1. *Decided once, kept until something changes.* A setup is an object that lives across passes and frames.
+2. *Changes are pushed.* Whoever changes an image or a memory block marks it. The recorder looks at one small mark, never at the thing itself.
+3. *Small, dense data.* What a draw needs lies together in a few cache lines and is fetched ahead; shared tables fit into the 1 MB L2 cache.
+
+**Steps.** Each begins with a ceiling test (drop or skip the work inside one run, picture may be wrong) and ends with the switch test, an off
+switch, a compare mode that checks the marks against the old questions, unit tests and an entry in 3.1.
+
+| Step | What is built | Counted now | Target |
+|---|---|---|---|
+| R1 | **Kept setups.** Found by the number `rc ahead` already gives. Image state in one dense table: a version per image slot that every change raises (retired, rewritten, cleared, new layout, guest write under it). A kept setup compares 13 versions instead of asking 13 images | 8.9 | 2.5 |
+| R2 | **The long path inside a pass** uses the same kept setups: draws that write buffers, mesh draws, reads under a render target record, changed pass state | 6.8 | 2.0 |
+| R3 | **Attention map for memory.** One bit per 64 KiB block: "nothing to do here". Set by dirty pages, uploads, unsaved images, GPU writes. The 52,000 page questions a frame become a test of a 32 KiB table | in all draws, about 5 | 1 |
+| R4 | **Passes and dispatches** kept the same way (targets, barriers, load operations) | 7.4 | 4.0 |
+| R5 | **Draws as prepared records.** The builders write the final words of a draw into one compact block, the recorder adds addresses and passes it on | 13.2 | 5 |
+| all | with copies, labels and waits | 40 | 15 |
+
+**Processor side** (found at run time, every item has a fallback for AMD and Intel processors of any age)
+
+| Item | State |
+|---|---|
+| Profile-guided build | gave 8 to 10 % in 007 (2.5 ms), missing from today's libraries. Back in as the last step of each batch |
+| A whole core for the recorder (its second hardware thread kept free) | nothing in 007 (-0.17 ms, error 0.17), but there the processor was not full. In Astro Bot all eight cores are busy: tested again |
+| Fetching ahead (prefetch) | in (1.95 ms in Astro Bot). Each step above adds its own addresses to it |
+| L2 cache as the budget | the recorder's shared tables are larger than its 1 MB L2; R1 and R3 replace them by tables of 32 to 64 KiB |
+| Fewer locks and shared pointers | about 1.9 ms in locks, 0.5 ms in reference counts; kept setups are held once per batch, not image by image |
+| AVX2 compares | for the version compare of R1 and the block test of R3, plain loop as fallback |
+| Large pages | not possible on Windows: they need the right "lock pages in memory", which no account has by default. On Linux free to try |
+
+**What limits after the recorder.** Lane 0 takes 23 to 25 ms and the GPU 23 to 24 ms in the same scene, so the recorder alone brings about 42 fps.
+All threads together need 323 ms of processor time a frame, of which about 105 are the game's own; sixteen hardware threads give 267 ms in
+16.7 ms. So the work has to shrink, not only move: builders (78 ms, 40 to 50 % of it inside Windows), `rc ahead` (23), `rc commit` (17), encoder (12).
+Order after R3: lane 0, GPU (tiling conversions, uploads, the largest shaders), then the builders' time inside Windows.
+
+**Checkpoint after R3.** If the recorder is not below 25 ms by then, one thread will not reach it by this way. The overhaul is not lost in that
+case: draws whose setup and memory need nothing change no shared state, which is exactly what was missing when the recorder was split on 26 Dec
+(6.1 S2). Whole groups of such draws can then go to a second thread.
+
+**Not known yet:** how often setups come back in 007 (its render targets move every frame), Stray, GTA 5 and Age of Mythology.
+
 ## 7. Not done, and closed ideas
 
 **Not in this design:** GPU reads of CPU-written data straight from the mirror; completions released before the GPU
@@ -1171,7 +1243,9 @@ host queues.
 
 - Recorder: two threads or two halves; several threads for single draws; a core of its own; a memory stage in front;
   whole-block replay; a short path for repeated dispatches; draw shapes; more plan coverage alone; skipping its own
-  memory check; extending `rc ahead`; a longer decode queue.
+  memory check; extending `rc ahead`; a longer decode queue; recording runs of equal draws as one job (built and switched
+  inside one run in Astro Bot, 3,080 draws a frame took it: frame -0.10 ms, error 0.14; a draw that repeats the setup before it is
+  already cheap, the expensive ones change it).
 - Lookups: Vulkan names, image records by address, a cheaper hash for image tables, "unchanged" checks for image tables,
   sharing resolved image tables or template builds, large pages, prefetching, 32-bit address halves.
 - GPU: image clears, grouped clears, merged or narrowed barriers, direct image copies, skipped image unpacks, constants
