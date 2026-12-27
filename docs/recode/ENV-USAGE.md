@@ -80,6 +80,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_CPU_CACHE_OPT` | `on` | `0` | Master switch for runtime CPU cache & ISA capability probe (`[recode-cpu-cache]`). |
 | `APS5_RECODE_CACHE_LOCALITY` | `on` | `0` | L3-proportional `LanePlans` budget, 64 B atomic alignment, and `PREFETCHT0` command emit prefetch. |
 | `APS5_RECODE_STAGE_PIN` | `on` | `0` | Adaptive pinning of `rc record`, `rc lane 0`, and `rc encoder` onto distinct physical cores in the largest L3 domain (`>= 6` physical cores). |
+| `APS5_RECODE_RESERVE_CORE` | `on` | `0` | Leaves the physical core of `rc record` to it alone (Windows, `>= 8` physical cores). |
 | `APS5_RECODE_NT_UPLOAD` | `on` | `0` | Runtime-dispatched non-temporal (`AVX2`/`SSE2`) staging buffer uploads above the L2/L3 threshold. |
 | `APS5_RECODE_SIMD` | `on` | `0` | Runtime-dispatched AVX2 SIMD scans (`AllBytesEqual`, `AnyBitSet64`) in `PageTable`. |
 | `APS5_RECODE_WRITE_WATCH` | `on` | `0` | Windows `MEM_WRITE_WATCH` (`GetWriteWatch`) dirty tracking in `MemoryCore` instead of `VirtualProtect` page-fault storms on private guest pages. |

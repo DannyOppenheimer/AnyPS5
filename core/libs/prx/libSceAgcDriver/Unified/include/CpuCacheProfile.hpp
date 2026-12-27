@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace AgcDriver::Unified::CpuCacheProfile {
@@ -55,6 +56,8 @@ struct Profile {
 [[nodiscard]] bool OptEnabled();
 [[nodiscard]] bool CacheLocalityEnabled();
 [[nodiscard]] bool StagePinEnabled();
+[[nodiscard]] bool ReserveCoreEnabled();
+[[nodiscard]] std::optional<CpuTopology::CoreReservation> RecorderCore(const Profile& profile, const std::vector<CpuTopology::CpuSet>& sets);
 [[nodiscard]] bool NtUploadEnabled();
 [[nodiscard]] bool SimdEnabled();
 std::uint64_t PinStageThread(StageThread role, const char* name);

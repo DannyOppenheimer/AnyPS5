@@ -126,6 +126,44 @@ bool testDisabledFlag() {
            expect(profile.prefetchDistance == 0u, "disabled disables prefetch");
 }
 
+Profile profileOf(std::uint32_t cores, std::uint32_t threadsPerCore, bool enabled = true) {
+    ProbeInput input{};
+    input.physicalCores = cores;
+    input.logicalCores = cores * threadsPerCore;
+    input.smt = threadsPerCore > 1u;
+    input.l3Bytes = std::uint64_t{96} << 20u;
+    input.isa = {true, true, true};
+    input.cpuSets = makeTopology(cores, threadsPerCore);
+    input.domains = {{0, input.l3Bytes, cores}};
+    return Derive(input, enabled);
+}
+
+std::vector<CpuTopology::CpuSet> withSystemIds(std::vector<CpuTopology::CpuSet> sets) {
+    for (auto& set : sets) set.id += 256u;
+    return sets;
+}
+
+bool testRecorderCore() {
+    const auto profile = profileOf(8, 2);
+    const auto kept = RecorderCore(profile, withSystemIds(makeTopology(8, 2)));
+    if (!expect(kept.has_value(), "8 cores with two threads each keep one for the recorder")) return false;
+    if (!expect(kept->chosen.logical == 14u && kept->chosen.id == 270u, "the recorder keeps the processor it is pinned to, by its system id")) return false;
+    if (!expect(kept->others.size() == 14u, "the other threads keep seven whole cores")) return false;
+    for (const auto id : kept->others) {
+        if (!expect(id >= 256u && id != 270u && id != 271u, "neither thread of the recorder's core is left to the others")) return false;
+    }
+    const auto single = RecorderCore(profileOf(8, 1), withSystemIds(makeTopology(8, 1)));
+    if (!expect(single.has_value() && single->others.size() == 7u, "8 cores with one thread each keep one for the recorder")) return false;
+    auto wide = makeTopology(8, 2);
+    const auto second = makeTopology(8, 2, 1, 0, 8, 16);
+    wide.insert(wide.end(), second.begin(), second.end());
+    const auto large = RecorderCore(profile, withSystemIds(wide));
+    return expect(large.has_value() && large->others.size() == 30u, "processors outside the recorder's cache domain stay open to the others") &&
+           expect(!RecorderCore(profileOf(6, 2), withSystemIds(makeTopology(6, 2))).has_value(), "6 cores share all of them") &&
+           expect(!RecorderCore(profileOf(8, 2, false), withSystemIds(makeTopology(8, 2))).has_value(), "nothing is kept with the processor options off") &&
+           expect(!RecorderCore(profile, {}).has_value(), "nothing is kept when the system names no processors");
+}
+
 bool testNonTemporalCopy() {
     constexpr std::size_t bytes = (std::size_t{256} << 10u) + 77u;
     std::vector<std::uint8_t> src(bytes + 64u);
@@ -187,6 +225,7 @@ int main() {
     if (!testDualCcdAsymmetric()) return 1;
     if (!testIntelHybrid()) return 1;
     if (!testDisabledFlag()) return 1;
+    if (!testRecorderCore()) return 1;
     if (!testNonTemporalCopy()) return 1;
     if (!testSimdScans()) return 1;
     return 0;

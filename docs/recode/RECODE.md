@@ -884,10 +884,11 @@ Optimisations have broken these before, so:
 
 ```
 game threads --submit (copy only)--> lane, one per queue
-   lane: decode -> structural key -> plan hit? --yes--> replay item
-                                              --no---> builders (resolve, capture) -> commit
+   lane: decode -> structural key
+            draws      --16 at a time--> builders (plan replayed, or resolve and capture) --+
+            dispatches --plan replayed on the lane, else--> builders ----------------------+--> commit, in order
    rc ahead: looks at queued operations before the recorder (memory taken, pipelines found)
-   rc record: one thread, all queues, guest order
+   rc record: one thread, all queues, guest order, a core of its own
    rc encoder (Vulkan calls) -> GPU -> completion -> host copy (landings) -> release of labels and flips
 ```
 
@@ -1189,12 +1190,31 @@ User, 27 Dec: "We're very limited on one thread. Create a plan/overhaul of that 
 - *Saved work gives back only part of what it is counted for.* Dropping 3,877 cheap draws (11 ms by the table) gave 6.2 ms (error 0.7). Every
   target below is counted time; expect half to two thirds of it until it is measured.
 - *Grouping equal draws gives nothing* (-0.11 ms, error 0.14), and draws finished by the builder threads can give 6.4 ms at most. Neither is the way in.
+- *Where the cycles go* (`scripts/zen5.py`, run `20261227-142835` and the two after it): 29 % working, 59 % waiting for data (23 of 40 ms),
+  11 % without code to run (320 million instruction lines a second come from L2). Lane 0, `rc ahead` and `rc commit` look the same (46, 61 and 55 % waiting).
+- *What is waited for:* 541,000 cache lines a frame from main memory. Two thirds of them are copied in order, which is cheap; about 200,000, 26 for
+  each operation, lie scattered. 313,000 walks through the page tables a frame come on top: too many separate pages. No function stands out,
+  hundreds take a little each. So the data has to lie together; tuning single functions will not do it.
+- *Asking and building everything a second time costs only 1.4 ms* (error 0.17): the work is cheap once its data is in the cache.
+
+| Step of the short path, 5,350 draws a frame | ms a frame |
+|---|---|
+| a draw that follows: ask about its memory (1.8), its constants (1.8), compare with the setup (1.7) | 5.3 |
+| build its words: copy constants (2.9), copy words (0.4), place addresses and slots (0.8), rest (0.6) | 4.7 |
+| emit | 1.5 |
+| note what it wrote, once per draw though the targets are the same for a whole pass | 2.0 |
+| open a setup: images (2.6), rest (1.8) | 4.4 |
+| take the operation from the queue, one lock each | 1.3 |
 
 **Can one thread do it?** Probably, but only if it stops asking. It decides the same things anew for each of 6,000 draws; almost nothing changed.
 The thread stays the only one that decides; what it does per draw is rebuilt around three rules:
 1. *Decided once, kept until something changes.* A setup is an object that lives across passes and frames.
 2. *Changes are pushed.* Whoever changes an image or a memory block marks it. The recorder looks at one small mark, never at the thing itself.
 3. *Small, dense data.* What a draw needs lies together in a few cache lines and is fetched ahead; shared tables fit into the 1 MB L2 cache.
+
+**Order (27 Dec, evening): R5 first, then R3, R1, R2, R4.** The measurements above say that the draws that merely follow are the largest group
+and that their time is waiting, not deciding. A record in one piece, written by the builders, is what removes the waiting; R3 and R1 then
+become small additions to it.
 
 **Steps.** Each begins with a ceiling test (drop or skip the work inside one run, picture may be wrong) and ends with the switch test, an off
 switch, a compare mode that checks the marks against the old questions, unit tests and an entry in 3.1.
@@ -1205,7 +1225,7 @@ switch, a compare mode that checks the marks against the old questions, unit tes
 | R2 | **The long path inside a pass** uses the same kept setups: draws that write buffers, mesh draws, reads under a render target record, changed pass state | 6.8 | 2.0 |
 | R3 | **Attention map for memory.** One bit per 64 KiB block: "nothing to do here". Set by dirty pages, uploads, unsaved images, GPU writes. The 52,000 page questions a frame become a test of a 32 KiB table | in all draws, about 5 | 1 |
 | R4 | **Passes and dispatches** kept the same way (targets, barriers, load operations) | 7.4 | 4.0 |
-| R5 | **Draws as prepared records.** The builders write the final words of a draw into one compact block, the recorder adds addresses and passes it on | 13.2 | 5 |
+| R5 | **Draws as prepared records.** The builders write one contiguous block per draw: the memory it reads as blocks to check, its constants already copied, its final words, the few places where an address or an image slot goes in, the draw's own numbers. The recorder checks, fills in and passes on. Constants are copied early only when no wait for the CPU lies open before the draw | 13.2 | 5 |
 | all | with copies, labels and waits | 40 | 15 |
 
 **Processor side** (found at run time, every item has a fallback for AMD and Intel processors of any age)
@@ -1213,7 +1233,8 @@ switch, a compare mode that checks the marks against the old questions, unit tes
 | Item | State |
 |---|---|
 | Profile-guided build | gave 8 to 10 % in 007 (2.5 ms), missing from today's libraries. Back in as the last step of each batch |
-| A whole core for the recorder (its second hardware thread kept free) | nothing in 007 (-0.17 ms, error 0.17), but there the processor was not full. In Astro Bot all eight cores are busy: tested again |
+| A whole core for the recorder (its second hardware thread kept free) | in since 27 Dec (`APS5_RECODE_RESERVE_CORE`): Astro Bot -0.9 ms a frame (two runs, errors 0.26 and 0.31), 007 and Age of Mythology nothing either way. Only with 8 cores or more; processors in a second cache domain stay open to the other threads |
+| `rc ahead` on that second hardware thread, to share the L2 cache | closed: +3.8 ms, with a shorter lead +5.8 ms. A lead of 32 operations instead of 192 on any core: +0.3 ms |
 | Fetching ahead (prefetch) | in (1.95 ms in Astro Bot). Each step above adds its own addresses to it |
 | L2 cache as the budget | the recorder's shared tables are larger than its 1 MB L2; R1 and R3 replace them by tables of 32 to 64 KiB |
 | Fewer locks and shared pointers | about 1.9 ms in locks, 0.5 ms in reference counts; kept setups are held once per batch, not image by image |
@@ -1241,13 +1262,14 @@ host queues.
 
 **Closed, do not repeat without new evidence** (details in the archive):
 
-- Recorder: two threads or two halves; several threads for single draws; a core of its own; a memory stage in front;
+- Recorder: two threads or two halves; several threads for single draws; a memory stage in front; `rc ahead` beside the recorder on one core;
+  a shorter lead for `rc ahead`; copying constants once a frame (only 4 % of them repeat);
   whole-block replay; a short path for repeated dispatches; draw shapes; more plan coverage alone; skipping its own
   memory check; extending `rc ahead`; a longer decode queue; recording runs of equal draws as one job (built and switched
   inside one run in Astro Bot, 3,080 draws a frame took it: frame -0.10 ms, error 0.14; a draw that repeats the setup before it is
   already cheap, the expensive ones change it).
 - Lookups: Vulkan names, image records by address, a cheaper hash for image tables, "unchanged" checks for image tables,
-  sharing resolved image tables or template builds, large pages, prefetching, 32-bit address halves.
+  sharing resolved image tables or template builds, large pages, 32-bit address halves.
 - GPU: image clears, grouped clears, merged or narrowed barriers, direct image copies, skipped image unpacks, constants
   for fog and reflections, uniform control flow, merged vertex and pixel helpers.
 - Builds: linker order, `-O2`, x86-64-v3, link-time optimisation, `spirv-opt -O`.

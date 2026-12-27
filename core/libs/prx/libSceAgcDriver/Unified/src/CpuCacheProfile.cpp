@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,8 @@ namespace {
 #ifdef __linux__
 std::atomic<std::uint64_t> pinnedStages{0};
 #endif
+
+constexpr std::uint32_t ReserveCoreMinimum = 8;
 
 bool envOn(const char* name) {
     const char* value = std::getenv(name);
@@ -442,6 +445,11 @@ bool StagePinEnabled() {
     return on;
 }
 
+bool ReserveCoreEnabled() {
+    static const bool on = StagePinEnabled() && envOn("APS5_RECODE_RESERVE_CORE");
+    return on;
+}
+
 bool NtUploadEnabled() {
     static const bool on = OptEnabled() && envOn("APS5_RECODE_NT_UPLOAD");
     return on;
@@ -480,6 +488,53 @@ const Profile& Current() {
     return profile;
 }
 
+std::optional<CpuTopology::CoreReservation> RecorderCore(const Profile& profile, const std::vector<CpuTopology::CpuSet>& sets) {
+    const auto mask = profile.stageMasks[static_cast<std::size_t>(StageThread::Record)];
+    if (!profile.canPinStages || !std::has_single_bit(mask) || profile.hardware.physicalCores < ReserveCoreMinimum) return std::nullopt;
+    return CpuTopology::ChooseReservedCore(sets, {}, static_cast<unsigned>(std::countr_zero(mask)));
+}
+
+#ifdef _WIN32
+namespace {
+
+std::vector<CpuTopology::CpuSet> systemCpuSets() {
+    using GetInformation = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+    const auto getInformation = ThreadName::Resolve<GetInformation>("GetSystemCpuSetInformation");
+    std::vector<CpuTopology::CpuSet> sets;
+    if (getInformation == nullptr) return sets;
+    ULONG bytes = 0;
+    getInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0);
+    std::vector<unsigned char> buffer(bytes);
+    if (bytes == 0u || !getInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), bytes, &bytes, GetCurrentProcess(), 0)) return sets;
+    const auto process = CpuTopology::Get().process;
+    for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= bytes;) {
+        const auto* entry = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+        if (entry->Size == 0u || offset + entry->Size > bytes) break;
+        offset += entry->Size;
+        if (entry->Type != CpuSetInformation) continue;
+        const auto& set = entry->CpuSet;
+        if (set.Group == 0u && process != 0u && (set.LogicalProcessorIndex >= 64u || ((process >> set.LogicalProcessorIndex) & 1u) == 0u)) continue;
+        sets.push_back({set.Id, set.Group, set.LogicalProcessorIndex, set.CoreIndex, set.EfficiencyClass, set.LastLevelCacheIndex, set.Parked != 0});
+    }
+    return sets;
+}
+
+void reserveCore(const Profile& profile, const char* name) {
+    using SetCpuSets = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+    const auto setDefault = ThreadName::Resolve<SetCpuSets>("SetProcessDefaultCpuSets");
+    const auto setSelected = ThreadName::Resolve<SetCpuSets>("SetThreadSelectedCpuSets");
+    if (setDefault == nullptr || setSelected == nullptr) return;
+    const auto reservation = RecorderCore(profile, systemCpuSets());
+    if (!reservation.has_value()) return;
+    const ULONG own = reservation->chosen.id;
+    const std::vector<ULONG> others(reservation->others.begin(), reservation->others.end());
+    const bool kept = setSelected(GetCurrentThread(), &own, 1u) != 0 && setDefault(GetCurrentProcess(), others.data(), static_cast<ULONG>(others.size())) != 0;
+    std::fprintf(stderr, "[recode-cpu-cache] %s keeps the core of logical processor %u to itself, %zu processors for the other threads%s\n", name, static_cast<unsigned>(reservation->chosen.logical), others.size(), kept ? "" : " (refused)");
+}
+
+}
+#endif
+
 std::uint64_t PinStageThread(StageThread role, const char* name) {
     if (!StagePinEnabled()) return 0u;
     const auto& profile = Current();
@@ -489,6 +544,8 @@ std::uint64_t PinStageThread(StageThread role, const char* name) {
     const auto applied = CpuTopology::PinTraced(name, nullptr, profile.stageMasks[index]);
 #ifdef __linux__
     if (applied) pinnedStages.fetch_or(applied, std::memory_order_release);
+#elif defined(_WIN32)
+    if (applied != 0u && role == StageThread::Record && ReserveCoreEnabled()) reserveCore(profile, name);
 #endif
     return applied;
 }
