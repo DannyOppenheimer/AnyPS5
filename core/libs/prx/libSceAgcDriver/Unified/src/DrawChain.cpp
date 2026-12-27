@@ -197,6 +197,10 @@ std::string_view RefusalName(Refusal refusal) {
     return "?";
 }
 
+bool LeavesSetups(Refusal refusal) {
+    return refusal == Refusal::Shape || refusal == Refusal::Pipeline || refusal == Refusal::GpuImages;
+}
+
 Miss SameShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next) {
     if (opener.operation.queue != next.operation.queue || opener.operation.submission != next.operation.submission) return Miss::Submission;
     if (!next.complete || next.state == nullptr || opener.state == nullptr || next.stages.empty() || next.stages.size() != opener.stages.size()) return Miss::Stages;
@@ -293,9 +297,34 @@ bool Tessellates() {
     return allowed;
 }
 
+bool Meshes() {
+    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_MESH"));
+    return allowed;
+}
+
 bool PlainStages(const Graphics::State& state) {
     const auto& stages = state.stages;
-    return !stages.mesh.has_value() && !stages.tessellationGeometry.has_value() && state.tessellationCapture == nullptr && (!stages.tessellation.has_value() || Tessellates());
+    return (!stages.mesh.has_value() || Meshes()) && !stages.tessellationGeometry.has_value() && state.tessellationCapture == nullptr && (!stages.tessellation.has_value() || Tessellates());
+}
+
+std::uint32_t MeshInputSize(const ShaderRecompiler::MeshConfiguration& mesh) {
+    return mesh.inputPrimitive == 1u ? 1u : mesh.inputPrimitive == 2u ? 2u : 3u;
+}
+
+std::uint32_t MeshInputStep(const ShaderRecompiler::MeshConfiguration& mesh) {
+    return mesh.inputPrimitive == 5u || mesh.inputPrimitive == 6u ? 1u : MeshInputSize(mesh);
+}
+
+bool MeshFits(const Graphics::State& state, const Pm4::DrawParameters& parameters) {
+    const auto& mesh = state.stages.mesh;
+    if (!mesh.has_value()) return true;
+    const bool restarts = parameters.indexed && state.primitiveRestart && (mesh->inputPrimitive == 5u || mesh->inputPrimitive == 6u);
+    return !parameters.indirect.has_value() && !restarts && parameters.instanceCount != 0u && parameters.indexCount >= MeshInputSize(*mesh);
+}
+
+bool KeepsSetups() {
+    static const bool keeps = DirectOf(std::getenv("APS5_RECODE_CHAIN_KEEP_SETUPS"));
+    return keeps;
 }
 
 bool CopiesArguments() {
@@ -557,7 +586,7 @@ std::string Line(const Counts& now, const Counts& before) {
     char text[800];
     const auto chained = of(&Counts::chained);
     const auto missed = of(&Counts::missedNanoseconds);
-    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu by a draw on the short path (%llu with an image table), %llu draws with unnamed reads, %llu taken up again, kept over %llu writing draws, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu reads asked as %llu pages, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::direct), of(&Counts::directTables), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::readsNamed), of(&Counts::readsAsked), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
+    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu by a draw on the short path (%llu with an image table), %llu draws with unnamed reads, %llu taken up again, kept over %llu draws on the normal path, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu reads asked as %llu pages, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::direct), of(&Counts::directTables), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::readsNamed), of(&Counts::readsAsked), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
     std::string line = text;
     const auto list = [&](const char* title, const auto& counts, const auto& earlier, const auto& name) {
         bool any = false;

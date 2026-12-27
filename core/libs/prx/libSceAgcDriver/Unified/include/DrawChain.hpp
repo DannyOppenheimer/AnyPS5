@@ -88,6 +88,7 @@ enum class Refusal : std::uint8_t {
 };
 
 [[nodiscard]] std::string_view RefusalName(Refusal refusal);
+[[nodiscard]] bool LeavesSetups(Refusal refusal);
 
 [[nodiscard]] Miss SameShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);
 [[nodiscard]] std::uint64_t ShapeOf(const Resolve::ResolvedDraw& draw);
@@ -99,7 +100,12 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool OpensTables();
 [[nodiscard]] bool Tessellates();
 [[nodiscard]] bool PlainStages(const Graphics::State& state);
+[[nodiscard]] bool Meshes();
+[[nodiscard]] std::uint32_t MeshInputSize(const ShaderRecompiler::MeshConfiguration& mesh);
+[[nodiscard]] std::uint32_t MeshInputStep(const ShaderRecompiler::MeshConfiguration& mesh);
+[[nodiscard]] bool MeshFits(const Graphics::State& state, const Pm4::DrawParameters& parameters);
 [[nodiscard]] bool CopiesArguments();
+[[nodiscard]] bool KeepsSetups();
 [[nodiscard]] bool AsksPages();
 void CollectReadPages(Resolve::ResolvedDraw& draw);
 [[nodiscard]] Miss SameKeyedShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);

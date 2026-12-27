@@ -110,6 +110,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_TABLE_TAILS` | `on` | `0`, `compare` | The slots of a bound image table are patched into a copy of the last ones instead of written again. |
 | `APS5_RECODE_DEVICE_GDS` | `on` | `0` | The GDS counters shaders add to live in video memory, not in host memory. |
 | `APS5_RECODE_CHAIN_COPY_ARGUMENTS` | `on` | `0` | Indirect draws on the short draw path copy arguments the processor can read. |
+| `APS5_RECODE_CHAIN_KEEP_SETUPS` | `on` | `0` | Draws the short path has no form for leave the setups of the pass open. |
+| `APS5_RECODE_CHAIN_MESH` | `on` | `0` | Direct mesh shader draws take the short draw path. |
 | `APS5_RECODE_CHAIN_READ_PAGES` | `on` | `0` | The short draw path asks once per page a draw reads, from a list the builders made. |
 | `APS5_RECODE_DRAW_PACK` | `on` | `0`, `compare:N` | Builders prepare up to 16 draws as one pack; the short draw path asks about them at once. |
 | `APS5_RECODE_NO_COPIES_IN_MIRROR` | `off` | `1` | Makes the memory copies of the command stream on the processor, after waiting for the GPU. |

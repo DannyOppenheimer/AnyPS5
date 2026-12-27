@@ -2000,6 +2000,26 @@ std::atomic<std::uint32_t> meshTraceLines{0};
 std::atomic<std::uint32_t> layeredTraceLines{0};
 std::atomic<std::uint32_t> inputRefusalLines{0};
 
+std::optional<Graphics::MeshGrid> meshGridOf(const Graphics::Context& context, const ShaderRecompiler::MeshConfiguration& mesh, const Pm4::DrawParameters& parameters) {
+    const auto primitives = (parameters.indexCount - DrawChain::MeshInputSize(mesh)) / DrawChain::MeshInputStep(mesh) + 1u;
+    return Graphics::MeshGridFor(context, (primitives - 1u) / mesh.primitivesPerGroup + 1u, parameters.instanceCount);
+}
+
+void placeMeshWords(const Pm4::DrawParameters& parameters, std::uint32_t layerStride, bool restarts, VkDeviceAddress arguments, std::span<std::byte> block) {
+    const auto firstVertex = parameters.indirect ? parameters.indirect->vertexConstant : parameters.firstVertex;
+    const auto firstInstance = parameters.indirect ? parameters.indirect->instanceConstant : parameters.firstInstance;
+    const auto indexWord = parameters.indexed ? parameters.indexSize | (restarts ? ShaderRecompiler::MeshIndexRestartTable : 0u) : 0u;
+    const std::array<std::uint32_t, ShaderRecompiler::MeshDrawPushBytes / 4> words{parameters.indexCount, firstVertex, firstInstance, indexWord | layerStride << ShaderRecompiler::MeshLayerStrideShift, static_cast<std::uint32_t>(arguments), static_cast<std::uint32_t>(arguments >> 32u)};
+    std::memcpy(block.data() + ShaderRecompiler::MeshDrawPushOffsetBytes, words.data(), sizeof(words));
+}
+
+bool meshWordsFit(std::span<const Resolve::ResolvedStage> stages) {
+    return std::ranges::none_of(stages, [](const auto& stage) {
+        const auto bytes = stage.program.result->pushConstants.size();
+        return bytes != 0u && stage.program.pushOffset < Graphics::PipelinePushSlotBytes && stage.program.pushOffset + bytes > ShaderRecompiler::MeshDrawPushOffsetBytes;
+    });
+}
+
 bool meshDrawsSkipped() {
     static const bool skipped = std::getenv("APS5_RECODE_MESH_SKIP_DRAW") != nullptr;
     return skipped;
@@ -3633,6 +3653,7 @@ public:
         const auto waitStarted = TickClock::now();
         std::lock_guard lock(mutex);
         chainOffer = offer;
+        chain->bound = false;
         const auto started = TickClock::now();
         totals.drawLockNanoseconds += elapsed(waitStarted) - elapsed(started);
         if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 4u);
@@ -12762,6 +12783,7 @@ private:
         VkBuffer arguments = VK_NULL_HANDLE;
         VkDeviceSize argumentOffset = 0;
         std::size_t argumentCopy = 0;
+        std::optional<Graphics::MeshGrid> mesh;
     };
 
     struct Chain {
@@ -12778,6 +12800,7 @@ private:
         bool unnamedReads = false;
         bool unnamedImages = false;
         bool split = false;
+        bool meshWindow = false;
         std::shared_ptr<const Resolve::ResolvedDraw> opener;
         std::shared_ptr<Graphics::Pipeline> pipeline;
         std::uint64_t recorder = 0;
@@ -13043,7 +13066,7 @@ private:
             return;
         }
         if (const auto refusal = chainRefusal(draw, stages, recorder, start.pipeline, start.depthRecord, start.forced, start.anyWrites, start.knownWrites); refusal != DrawChain::Refusal::None) {
-            if (start.knownWrites) keepChains(recorder);
+            if (start.knownWrites || (DrawChain::KeepsSetups() && DrawChain::LeavesSetups(refusal))) keepChains(recorder);
             else dropChains();
             ++chainCounts.refusals[static_cast<std::size_t>(refusal)];
             return;
@@ -13095,7 +13118,7 @@ private:
         ++chainCounts.opened;
     }
 
-    bool prepareChain() {
+    bool prepareChain(const Context& context) {
         const auto& opener = *chain->opener;
         chain->wordCounts = {};
         for (const auto& binding : opener.layout.bindings) {
@@ -13108,7 +13131,8 @@ private:
         auto& shaders = shadersScratch;
         shaders.clear();
         for (const auto& stage : opener.stages) shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
-        if (Graphics::UsesMeshWindow(shaders)) return false;
+        chain->meshWindow = Graphics::UsesMeshWindow(shaders);
+        if (chain->meshWindow) Graphics::PrepareMeshWindow(context);
         chain->masked = maskedOutputs(*opener.state, fragmentOutputs(shaders));
         chain->packs = packArena != 0u && chain->writes.empty() && DrawPacks::LayOut(opener, alignment, chain->packed) && chain->packed.blockCount == chain->wordCounts[0] + chain->wordCounts[1];
         for (std::size_t stage = 0; chain->packs && stage < chain->slots.size(); ++stage) {
@@ -13446,7 +13470,7 @@ private:
             shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
             if (held.timedProgram == 0u || stage.program.stage == ShaderRecompiler::ShaderStage::Fragment) held.timedProgram = stage.program.codeAddress;
         }
-        held.pushStages = Graphics::PushConstantStages(shaders);
+        held.pushStages = Graphics::PushConstantStages(shaders) | (draw.state->stages.mesh.has_value() ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : VkShaderStageFlags{0});
         held.slots.resize(draw.stages.size());
         held.tables.assign(draw.stages.size(), nullptr);
         for (std::size_t index = 0; index < draw.stages.size(); ++index) {
@@ -13662,7 +13686,8 @@ private:
         if (parameters.indexed) {
             const auto bytes = static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize;
             if ((parameters.indexSize != 2u && parameters.indexSize != 4u) || parameters.indexAddress == 0u || bytes == 0u) return Miss::Index;
-            static_cast<void>(askChain(parameters.indexAddress, bytes, Level::Served, true));
+            const bool binds = !draw.state->stages.mesh.has_value();
+            static_cast<void>(askChain(parameters.indexAddress, bytes, binds ? Level::Served : Level::Ordered, binds));
         }
         chain->next.arguments = VK_NULL_HANDLE;
         chain->next.argumentOffset = 0;
@@ -13931,6 +13956,18 @@ private:
         return true;
     }
 
+    [[nodiscard]] bool placeChainMesh(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+        auto& next = chain->next;
+        next.mesh.reset();
+        const auto& mesh = draw.state->stages.mesh;
+        if (!mesh.has_value()) return true;
+        next.mesh = meshGridOf(context, *mesh, parameters);
+        if (!next.mesh.has_value() || !meshWordsFit(draw.stages)) return false;
+        placeMeshWords(parameters, next.mesh->layerStride, false, 0u, next.block);
+        totals.meshDraws++;
+        return true;
+    }
+
     DrawChain::Miss buildChain(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed) {
         using DrawChain::Miss;
         auto& next = chain->next;
@@ -13944,8 +13981,9 @@ private:
             next.vertexBuffers[index] = input.buffer;
             next.vertexOffsets[index] = input.offset;
         }
-        next.index = parameters.indexed ? inputOf(next.vertexCount) : DrawInput{};
-        next.indexType = !parameters.indexed ? VK_INDEX_TYPE_MAX_ENUM : parameters.indexSize == 2u ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+        const bool bindsIndices = parameters.indexed && !draw.state->stages.mesh.has_value();
+        next.index = bindsIndices ? inputOf(next.vertexCount) : DrawInput{};
+        next.indexType = !bindsIndices ? VK_INDEX_TYPE_MAX_ENUM : parameters.indexSize == 2u ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
         for (auto& known : chainKnown) {
             if (known.ask != ChainNoAsk) {
                 known.device = chainAsks[known.ask].at.device;
@@ -14339,21 +14377,25 @@ private:
             bindChainSet(bind, commands, set == 0u ? ShaderRecompiler::RuntimeAbi::DescriptorSet : ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, chain->sets[set], offsets);
         }
         bindChainSet(bind, commands, ShaderRecompiler::RuntimeAbi::DirectHeapSet, chain->heap->Set(), {});
+        if (chain->meshWindow && !bound) Graphics::BindMeshWindow(context, commands, chain->pipeline->Layout());
         if (!bound || next.block != last.block) chain->pipeline->PushConstants(commands, chain->pushStages, next.block);
         if (next.vertexCount != 0u && !(bound && std::equal(next.vertexBuffers.begin(), next.vertexBuffers.begin() + next.vertexCount, last.vertexBuffers.begin()) && std::equal(next.vertexOffsets.begin(), next.vertexOffsets.begin() + next.vertexCount, last.vertexOffsets.begin()))) {
             context.Resolved(&Graphics::DeviceFunctions::cmdBindVertexBuffers, "vkCmdBindVertexBuffers")(commands, 0, next.vertexCount, next.vertexBuffers.data(), next.vertexOffsets.data());
         }
-        if (parameters.indexed && !(bound && next.indexType == last.indexType && next.index.buffer == last.index.buffer && next.index.offset == last.index.offset)) {
+        const bool bindsIndices = next.indexType != VK_INDEX_TYPE_MAX_ENUM;
+        if (bindsIndices && !(bound && next.indexType == last.indexType && next.index.buffer == last.index.buffer && next.index.offset == last.index.offset)) {
             context.Resolved(&Graphics::DeviceFunctions::cmdBindIndexBuffer, "vkCmdBindIndexBuffer")(commands, next.index.buffer, next.index.offset, next.indexType);
         }
-        if (!parameters.indexed && bound) {
+        if (!bindsIndices && bound) {
             next.index = last.index;
             next.indexType = last.indexType;
         }
         noteFaultToken(context, recorder, commands, draw.stages, FaultStage::graphics, parameters.indirect ? "indirect" : (parameters.indexed ? "indexed" : "draw"), parameters.indexCount, parameters.instanceCount);
         if (countsSamples()) recorder.NoteSampledDraw(commands);
         const auto timing = recorder.BeginInPassGpuTiming(DrawTimingKey | (std::uint64_t{0x7ec} << 48u) | (chain->timedProgram & 0xffffffffffffull));
-        if (parameters.indirect.has_value()) {
+        if (next.mesh.has_value()) {
+            if (!meshDrawsSkipped()) context.Function<PFN_vkCmdDrawMeshTasksEXT>("vkCmdDrawMeshTasksEXT")(commands, next.mesh->groups, parameters.instanceCount, next.mesh->layers);
+        } else if (parameters.indirect.has_value()) {
             const auto& args = *parameters.indirect;
             if (parameters.indexed) context.Resolved(&Graphics::DeviceFunctions::cmdDrawIndexedIndirect, "vkCmdDrawIndexedIndirect")(commands, next.arguments, next.argumentOffset, args.count, args.stride);
             else context.Resolved(&Graphics::DeviceFunctions::cmdDrawIndirect, "vkCmdDrawIndirect")(commands, next.arguments, next.argumentOffset, args.count, args.stride);
@@ -14415,6 +14457,7 @@ private:
         using DrawChain::Miss;
         auto shape = Miss::None;
         chain->verified = false;
+        if (offer->state != nullptr && !DrawChain::MeshFits(*offer->state, parameters)) return Miss::Stages;
         if (const auto miss = chainCurrent(context, *offer, shape); miss != Miss::None) return miss;
         if (shape == Miss::None) return recordOnChain(context, *offer, parameters, source, false, emitted);
         auto* base = chain;
@@ -14435,7 +14478,7 @@ private:
     DrawChain::Miss recordOnChain(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool direct, bool& emitted) {
         using DrawChain::Miss;
         auto& recorder = *context.recorder;
-        if (!chain->prepared && !prepareChain()) {
+        if (!chain->prepared && !prepareChain(context)) {
             ++chainCounts.refusals[static_cast<std::size_t>(DrawChain::Refusal::Bindings)];
             chain->open = false;
             return Miss::NotOpen;
@@ -14456,7 +14499,7 @@ private:
         if (const auto miss = verifyUnnamed(recorder); miss != Miss::None) return miss;
         if (const auto miss = usual ? buildChain(context, draw, parameters, recorder.CompletedThrough()) : buildPacked(context, *source.pack, *packed, parameters, chain->next, recorder.CompletedThrough()); miss != Miss::None) return miss;
         if (compares) comparePacked(draw, source, std::move(difference));
-        if (!placeTessellationLevels(*draw.state, draw.stages, chain->next.block)) return Miss::Layout;
+        if (!placeTessellationLevels(*draw.state, draw.stages, chain->next.block) || !placeChainMesh(context, draw, parameters)) return Miss::Layout;
         const bool noted = Events::ThreadNotes() != notes;
         if (DrawChain::Chosen() == DrawChain::Mode::Compare) {
             if (chainCompareTurn++ % DrawChain::CompareEvery() != 0u) return Miss::None;
@@ -14579,6 +14622,8 @@ private:
         }
         constexpr std::size_t LevelsBegin = ShaderRecompiler::TessellationLevelPushOffsetBytes;
         if (draw.state->stages.tessellation.has_value() && std::memcmp(next.block.data() + LevelsBegin, normal.block.data() + LevelsBegin, ShaderRecompiler::TessellationLevelPushBytes) != 0) return "tessellation levels";
+        constexpr std::size_t MeshWordsBegin = ShaderRecompiler::MeshDrawPushOffsetBytes;
+        if (draw.state->stages.mesh.has_value() && std::memcmp(next.block.data() + MeshWordsBegin, normal.block.data() + MeshWordsBegin, ShaderRecompiler::MeshDrawPushBytes) != 0) return "mesh draw words";
         for (std::uint32_t stage = 0; stage < draw.stages.size(); ++stage) {
             const auto& program = draw.stages[stage].program;
             const auto size = program.words.pushConstants.size();
@@ -14640,14 +14685,11 @@ private:
         std::optional<Graphics::MeshGrid> meshGrid;
         if (isMesh && !meshIndirect) {
             const auto& mesh = *state.stages.mesh;
-            const auto inputSize = mesh.inputPrimitive == 1u ? 1u : mesh.inputPrimitive == 2u ? 2u : 3u;
-            if (parameters.indexCount < inputSize || parameters.instanceCount == 0u) {
+            if (parameters.indexCount < DrawChain::MeshInputSize(mesh) || parameters.instanceCount == 0u) {
                 totals.meshEmpty++;
                 return true;
             }
-            const auto step = mesh.inputPrimitive == 5u || mesh.inputPrimitive == 6u ? 1u : inputSize;
-            const auto primitives = (parameters.indexCount - inputSize) / step + 1u;
-            meshGrid = Graphics::MeshGridFor(context, (primitives - 1u) / mesh.primitivesPerGroup + 1u, parameters.instanceCount);
+            meshGrid = meshGridOf(context, mesh, parameters);
             if (!meshGrid) {
                 reason = "mesh: workgroup count past the device limits";
                 return false;
@@ -15202,12 +15244,9 @@ private:
             return false;
         }
         if (isMesh) {
-            for (const auto& shader : shaders) {
-                const auto bytes = shader.program->pushConstants.size();
-                if (bytes != 0u && shader.pushConstantOffset < Graphics::PipelinePushSlotBytes && shader.pushConstantOffset + bytes > ShaderRecompiler::MeshDrawPushOffsetBytes) {
-                    reason = "mesh: stage push data overlaps the mesh draw words";
-                    return false;
-                }
+            if (!meshWordsFit(stages)) {
+                reason = "mesh: stage push data overlaps the mesh draw words";
+                return false;
             }
             totals.meshDraws++;
         }
@@ -15440,11 +15479,7 @@ private:
             }
         }
         if (isMesh) {
-            const auto firstVertex = parameters.indirect ? parameters.indirect->vertexConstant : parameters.firstVertex;
-            const auto firstInstance = parameters.indirect ? parameters.indirect->instanceConstant : parameters.firstInstance;
-            const std::uint32_t layerStride = meshGrid ? meshGrid->layerStride : 0u;
-            const std::array<std::uint32_t, ShaderRecompiler::MeshDrawPushBytes / 4> words{parameters.indexCount, firstVertex, firstInstance, (parameters.indexed ? parameters.indexSize | (meshRestartActive ? ShaderRecompiler::MeshIndexRestartTable : 0u) : 0u) | layerStride << ShaderRecompiler::MeshLayerStrideShift, static_cast<std::uint32_t>(meshArgDeviceAddress), static_cast<std::uint32_t>(meshArgDeviceAddress >> 32u)};
-            std::memcpy(block.data() + ShaderRecompiler::MeshDrawPushOffsetBytes, words.data(), sizeof(words));
+            placeMeshWords(parameters, meshGrid ? meshGrid->layerStride : 0u, meshRestartActive, meshArgDeviceAddress, block);
             pushStages |= VK_SHADER_STAGE_MESH_BIT_EXT;
         }
         std::optional<DrawInput> indexInput;

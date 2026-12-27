@@ -521,6 +521,18 @@ Optimisations have broken these before, so:
   (t) Tessellated draws take the short path too (`PlainStages`, `APS5_RECODE_CHAIN_TESSELLATION`), except with a geometry stage or while
   their output is captured. Each draw brings its own lowest and highest level (`placeTessellationLevels`); two draws of one setup may
   differ in them. Control points and partitioning are part of the pipeline, which a setup shares anyway.
+  (u) A draw that the short path has no form for leaves the setups of the pass open (`LeavesSetups`, `APS5_RECODE_CHAIN_KEEP_SETUPS`):
+  one whose pipeline is not the one prepared ahead, whose images are resolved on the GPU, or whose stages do not fit. It is a draw like
+  any other: it noted no written memory (e) and wrote only its targets, and whatever else it may have changed (pass, batch, records,
+  clears, breaks) is compared before a setup is taken up again. All other refusals still close every setup. Before that each such draw
+  sent the next one down the normal path as well.
+  After any draw on the normal path nothing of a setup counts as bound (`Record`). Without that rule a setup kept over a writing draw (i)
+  could draw with the vertex buffers and constants of that draw; Astro Bot had about 20 such places a second, no picture fault is tied to it.
+  (v) Direct draws with a mesh shader take the short path and join packs (`MeshFits`, `APS5_RECODE_CHAIN_MESH`). The shader reads its
+  indices as a buffer, so no index buffer is bound and the index range is asked for like any other read. Count, first vertex, first
+  instance and index size stand in the last 24 bytes of the first push slot (`placeMeshWords`, one function for both paths), and the
+  number of groups comes from each draw (`meshGridOf`). Indirect draws need resolved arguments and strips that restart need a table made
+  for the draw: both stay on the normal path.
   Test: `agc_unified_residency_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the

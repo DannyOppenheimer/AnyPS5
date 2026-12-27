@@ -416,11 +416,12 @@ Refusal Writer::inputsOf(const Resolve::ResolvedDraw& draw, const Pm4::DrawParam
     vertexCount = wantedCount;
     if (!parameters.indexed) return Refusal::None;
     if (parameters.indexSize != 2u && parameters.indexSize != 4u) return Refusal::Inputs;
+    if (draw.state->stages.mesh.has_value()) return parameters.indexAddress != 0u && parameters.indexCount != 0u ? Refusal::None : Refusal::Inputs;
     return add(parameters.indexAddress, parameters.indexAddress + std::uint64_t{parameters.indexCount} * parameters.indexSize) ? Refusal::None : Refusal::Inputs;
 }
 
 bool Writer::fits(const Resolve::ResolvedDraw& draw, std::size_t many) const {
-    return draws < Pack::Draws && spans + wantedCount <= Pack::Spans && reads + draw.readPages.others.size() + draw.readPages.decode.size() + 2u * many <= Pack::Reads &&
+    return draws < Pack::Draws && spans + wantedCount <= Pack::Spans && reads + draw.readPages.others.size() + draw.readPages.decode.size() + 2u * many + 1u <= Pack::Reads &&
         pages + 2u * many <= Pack::Pages && constants + many <= Pack::Constants && inputs + wantedCount <= Pack::Inputs && known + 2u * many <= Pack::Known && data + layout.Bytes() <= Pack::DataBytes;
 }
 
@@ -653,6 +654,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     if (!draw.complete || draw.state == nullptr || draw.stages.empty() || draw.stages.size() > MaxStages || !draw.readPages.prepared) return refuse(Refusal::Incomplete);
     if (parameters.indirect.has_value()) return refuse(Refusal::Indirect);
     if (draw.readPages.writes) return refuse(Refusal::Writes);
+    if (!DrawChain::MeshFits(*draw.state, parameters)) return refuse(Refusal::Inputs);
     const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     std::size_t many = 0;
     if (const auto why = knownOf(draw, many); why != Refusal::None) return refuse(why);
@@ -674,6 +676,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     pagesFrom = pages;
     addInputs(entry);
     entry.decodes = readsPageTable(draw);
+    if (parameters.indexed && draw.state->stages.mesh.has_value()) addRead(parameters.indexAddress, std::uint64_t{parameters.indexCount} * parameters.indexSize, DrawChain::Level::Ordered, false);
     for (const auto& [address, bytes] : draw.readPages.others) addRead(address, bytes, DrawChain::Level::Ordered, false);
     for (const auto& [address, bytes] : draw.readPages.decode) addRead(address, bytes, entry.decodes ? DrawChain::Level::Current : DrawChain::Level::Ordered, entry.decodes);
     auto* const words = pack->data.data() + data;

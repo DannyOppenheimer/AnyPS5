@@ -291,12 +291,41 @@ void testStagesOfTheShortPath() {
     };
     Expect(takes([](auto&) {}), "a draw with a vertex and a pixel stage takes the short path");
     Expect(takes([](auto& state) { state.stages.tessellation.emplace(); }), "a tessellated draw takes it");
-    Expect(!takes([](auto& state) { state.stages.mesh.emplace(); }), "a mesh draw does not");
+    Expect(takes([](auto& state) { state.stages.mesh.emplace(); }), "a mesh draw takes it");
+    Expect(!takes([](auto& state) {
+        state.stages.mesh.emplace();
+        state.stages.tessellationGeometry.emplace();
+    }), "a mesh draw after a tessellation does not");
     Expect(!takes([](auto& state) {
         state.stages.tessellation.emplace();
         state.stages.tessellationGeometry.emplace();
     }), "a tessellated draw with a geometry stage does not");
     Expect(!takes([](auto& state) { state.tessellationCapture = std::make_shared<Graphics::TessellationCapture>(); }), "a draw whose tessellation is captured does not");
+}
+
+void testMeshDrawsOfTheShortPath() {
+    Graphics::State state;
+    Pm4::DrawParameters parameters{};
+    Expect(DrawChain::MeshFits(state, parameters), "a draw without a mesh shader is not asked about it");
+    auto& mesh = state.stages.mesh.emplace();
+    mesh.inputPrimitive = 4u;
+    parameters.indexed = true;
+    parameters.indexCount = 3u;
+    parameters.instanceCount = 1u;
+    state.primitiveRestart = true;
+    Expect(DrawChain::MeshInputSize(mesh) == 3u && DrawChain::MeshInputStep(mesh) == 3u && DrawChain::MeshFits(state, parameters), "a triangle list fits, restart or not");
+    parameters.indexCount = 2u;
+    Expect(!DrawChain::MeshFits(state, parameters), "a draw without a whole primitive does not");
+    parameters.indexCount = 4u;
+    parameters.instanceCount = 0u;
+    Expect(!DrawChain::MeshFits(state, parameters), "nor one without an instance");
+    parameters.instanceCount = 2u;
+    mesh.inputPrimitive = 6u;
+    Expect(DrawChain::MeshInputStep(mesh) == 1u && !DrawChain::MeshFits(state, parameters), "a strip that restarts needs its table");
+    parameters.indexed = false;
+    Expect(DrawChain::MeshFits(state, parameters), "a strip without indices needs none");
+    parameters.indirect.emplace();
+    Expect(!DrawChain::MeshFits(state, parameters), "indirect mesh arguments are resolved on the normal path");
 }
 
 void testCopiedRanges() {
@@ -471,9 +500,20 @@ void testModeAndLine() {
 
 }
 
+void testOnlyHarmlessRefusalsLeaveTheSetups() {
+    using DrawChain::Refusal;
+    for (std::size_t index = 0; index < static_cast<std::size_t>(Refusal::Count); ++index) {
+        const auto refusal = static_cast<Refusal>(index);
+        const bool leaves = refusal == Refusal::Shape || refusal == Refusal::Pipeline || refusal == Refusal::GpuImages;
+        Expect(DrawChain::LeavesSetups(refusal) == leaves, "a draw that wrote, noted memory or began a pass of its own closes the setups of the pass");
+    }
+}
+
 int main() {
+    testOnlyHarmlessRefusalsLeaveTheSetups();
     testSameShape();
     testStagesOfTheShortPath();
+    testMeshDrawsOfTheShortPath();
     testRangeLevels();
     testServedPlaces();
     testUnchecked();
