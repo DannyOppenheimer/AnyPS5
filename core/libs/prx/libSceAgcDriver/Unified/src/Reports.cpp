@@ -19,6 +19,8 @@
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
+#include "Optimization/ResourceMaterializer.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordVerify.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordDraw.hpp"
@@ -227,6 +229,11 @@ void Report() {
     }
     if (Resolve::Active()) std::fputs((Resolve::Line() + "\n").c_str(), stderr);
     if (Record::RecordActive()) std::fputs((Record::RecordLine() + "\n").c_str(), stderr);
+    if (Resolve::Active()) {
+        const auto pages = ShaderMemory::PageCompares();
+        const auto reuse = ShaderRecompiler::ResourceMaterializer::TableReuse();
+        std::fprintf(stderr, "[recode-table-pages] %llu tables held after comparing only their written pages, %llu changed, %llu words compared, %llu mismatches; %llu tables patched, %llu patches refused\n", static_cast<unsigned long long>(pages.held), static_cast<unsigned long long>(pages.changed), static_cast<unsigned long long>(pages.words), static_cast<unsigned long long>(pages.mismatches), static_cast<unsigned long long>(reuse.patched), static_cast<unsigned long long>(reuse.patchesRefused));
+    }
     if (Resolve::Active() && TableUpdates::Enabled()) std::fputs((TableUpdates::Line() + "\n").c_str(), stderr);
     if (Resolve::Active() && EarlyResolve::Enabled()) std::fputs((EarlyResolve::Line() + "\n").c_str(), stderr);
     if (!Intake::Active()) {

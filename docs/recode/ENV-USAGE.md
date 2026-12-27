@@ -102,6 +102,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_TABLE_MAP_DELTA` | `off` | `1` | Experimental opt-in for persistent per-lineage GPU `TableMaps` delta patching via ring `vkCmdCopyBuffer`. |
 | `APS5_RECODE_GATHER_PLANS` | `on` | `0` | Keeps a list of which depth record feeds which layer of a depth array instead of comparing all of them before each operation. |
 | `APS5_RECODE_DRAW_CHAIN_HELD` | `64` | `1` | How many draw setups of the open pass the short draw path keeps (up to 64). |
+| `APS5_RECODE_TABLE_PAGE_COMPARE` | `on` | `0`, `verify` | A descriptor table that was written again is compared in its written pages and patched, not built again. |
 | `APS5_RECODE_CHAIN_COPY_ARGUMENTS` | `on` | `0` | Indirect draws on the short draw path copy arguments the processor can read. |
 | `APS5_RECODE_CHAIN_COPY_REUSE` | `on` | `0` | Draws on the short path share copies of known buffers within a submission and pass. |
 | `APS5_RECODE_CHAIN_DIRECT_OPEN` | `on` | `0` | The first draw of a setup in an open pass takes the short draw path itself. |

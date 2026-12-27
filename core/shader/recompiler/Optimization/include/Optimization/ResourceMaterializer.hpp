@@ -67,6 +67,8 @@ struct ImageTableReuseCounts {
     std::uint64_t resolutionsShared = 0;
     std::uint64_t resolutionCalls = 0;
     std::uint64_t layoutShared = 0;
+    std::uint64_t patched = 0;
+    std::uint64_t patchesRefused = 0;
 };
 
 struct RuntimeImageModeMatch {

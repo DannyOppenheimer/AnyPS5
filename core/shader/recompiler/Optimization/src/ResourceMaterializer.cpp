@@ -551,6 +551,8 @@ struct TableReuseTotals {
     std::atomic<std::uint64_t> resolutionsShared{0};
     std::atomic<std::uint64_t> resolutionCalls{0};
     std::atomic<std::uint64_t> layoutShared{0};
+    std::atomic<std::uint64_t> patched{0};
+    std::atomic<std::uint64_t> patchesRefused{0};
 };
 
 TableReuseTotals& tableReuseTotals() {
@@ -1586,7 +1588,7 @@ private:
                 if (!StampRead(found != memos.end() ? found->read.get() : nullptr) && !column.address) StampWalk(column, records);
             }
         }
-        if (memoized && Reuse(key, column, records, true, stamped)) return;
+        if (memoized && (Reuse(key, column, records, true, stamped) || Patched(key, column, records))) return;
         unread();
         auto walk = WalkColumn(column, records, nullptr);
         std::vector<std::uint32_t> read;
@@ -1627,6 +1629,7 @@ private:
     }
 
     static constexpr auto Untaken = std::numeric_limits<std::uint32_t>::max();
+    static constexpr std::size_t PatchedRecords = 64;
 
     struct ColumnWalk {
         std::vector<std::uint32_t> whole;
@@ -1876,7 +1879,123 @@ private:
         return runtime.supplyWords(runtime.userContext, memo.read);
     }
 
+    bool RefreshWritten(const ColumnMemo& memo) {
+        refreshed = {};
+        if (runtime.refreshWords == nullptr || runtime.supplyWords == nullptr || stamp.generation == 0u || memo.read->low < stampLow || stampHigh < memo.read->high) return false;
+        const auto vouched = LoadStamp(*memo.read);
+        return vouched.generation != 0u && vouched.layout == stamp.layout && runtime.refreshWords(runtime.userContext, *memo.read, vouched, refreshed);
+    }
+
+    static DescriptorValue recordValue(const TableColumn& column, std::span<const std::uint32_t> words, std::uint32_t record) {
+        DescriptorValue value;
+        value.dwordCount = column.sampler || column.buffer ? 4u : 8u;
+        value.availableDwordMask = static_cast<std::uint8_t>((1u << column.dwordCount) - 1u);
+        std::copy_n(words.begin() + static_cast<std::ptrdiff_t>(record) * column.dwordCount, column.dwordCount, value.dwords.begin());
+        return value;
+    }
+
+    static bool patchHolds(const TableColumn& column, std::span<const std::uint32_t> read, std::span<const std::uint32_t> codes, std::span<const DescriptorValue> words) {
+        std::vector<bool> used(words.size(), false);
+        for (std::uint32_t record = 0; record < codes.size(); ++record) {
+            if (codes[record] >= words.size() || !(words[codes[record]] == recordValue(column, read, record))) return false;
+            used[codes[record]] = true;
+        }
+        std::set<std::array<std::uint32_t, 8>> seen;
+        for (const auto& value : words) seen.insert(value.dwords);
+        return seen.size() == words.size() && std::ranges::find(used, false) == used.end();
+    }
+
+    bool Patched(const ColumnKey& key, const TableColumn& column, ColumnRecords& records) {
+        const auto memo = std::exchange(comparing, nullptr);
+        auto refresh = std::exchange(refreshed, {});
+        if (memo == nullptr || refresh.changed.empty() || !sharedColumnMemoEnabled()) return false;
+        const auto& held = memo->contents;
+        if (held.poisoned != 0u || held.codes.size() != records.keys || refresh.words.size() != static_cast<std::size_t>(records.keys) * column.dwordCount) return false;
+        std::vector<std::uint32_t> changed;
+        for (const auto word : refresh.changed) {
+            const auto record = static_cast<std::uint32_t>(word / column.dwordCount);
+            if (!changed.empty() && changed.back() == record) continue;
+            if (changed.size() == PatchedRecords) return false;
+            changed.push_back(record);
+        }
+        auto codes = held.codes.Copy();
+        auto words = held.words.Copy();
+        std::vector<std::uint32_t> uses(words.size(), 0u);
+        for (const auto code : codes) {
+            if (code >= uses.size()) return false;
+            uses[code]++;
+        }
+        std::vector<std::uint32_t> freed;
+        bool renumbered = false;
+        for (const auto record : changed) {
+            const auto value = recordValue(column, refresh.words, record);
+            const auto old = codes[record];
+            if (words[old] == value) continue;
+            uses[old]--;
+            const auto known = std::ranges::find(words, value);
+            auto code = static_cast<std::uint32_t>(known - words.begin());
+            if (known == words.end()) {
+                if (uses[old] == 0u) {
+                    code = old;
+                } else {
+                    while (!freed.empty() && uses[freed.back()] != 0u) freed.pop_back();
+                    if (!freed.empty()) {
+                        code = freed.back();
+                        freed.pop_back();
+                    } else {
+                        words.emplace_back();
+                        uses.push_back(0u);
+                    }
+                }
+                words[code] = value;
+            }
+            uses[code]++;
+            codes[record] = code;
+            renumbered |= code != old;
+            if (uses[old] == 0u) freed.push_back(old);
+        }
+        for (const auto hole : freed) {
+            while (!uses.empty() && uses.back() == 0u) {
+                uses.pop_back();
+                words.pop_back();
+            }
+            if (hole >= uses.size() || uses[hole] != 0u) continue;
+            std::ranges::replace(codes, static_cast<std::uint32_t>(uses.size() - 1u), hole);
+            words[hole] = words.back();
+            uses[hole] = uses.back();
+            uses.pop_back();
+            words.pop_back();
+            renumbered = true;
+        }
+        if (runtime.checksPatchedTables && !patchHolds(column, refresh.words, codes, words)) {
+            std::fprintf(stderr, "[table-page-compare] a table of %u records patched in %zu does not hold its words\n", records.keys, changed.size());
+            tableReuseTotals().patchesRefused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const auto read = std::make_shared<const SrtGuestWords>(SrtGuestWords{memo->read->runs, std::move(refresh.words), std::make_shared<SrtStampCell>(), memo->read->low, memo->read->high, memo->read->ordered});
+        KeepStamp(*read);
+        if (!runtime.supplyWords(runtime.userContext, read)) return false;
+        auto next = std::make_shared<ColumnMemo>();
+        next->key = key;
+        next->read = read;
+        next->contents = held;
+        if (renumbered) next->contents.codes = SharedValues<std::uint32_t>(std::move(codes));
+        next->contents.words = SharedValues<DescriptorValue>(std::move(words));
+        next->low = memo->low;
+        next->high = memo->high;
+        Apply(column, records, *next);
+        sharedColumnMemos().store(std::move(next));
+        tableReuseTotals().patched.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
     bool Compared(const TableColumn& column, const ColumnRecords& records, const ColumnMemo& memo) {
+        if (RefreshWritten(memo)) {
+            if (!refreshed.changed.empty() || !runtime.supplyWords(runtime.userContext, memo.read)) return false;
+            KeepStamp(*memo.read);
+            return true;
+        }
+        refreshed = {};
         const auto end = records.base + records.size;
         for (const auto& [address, count] : memo.read->runs) {
             const auto past = address + static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
@@ -1906,6 +2025,7 @@ private:
         if (sharedColumnMemoEnabled()) {
             const auto found = stamped != nullptr ? stamped : sharedColumnMemos().find(key);
             if (found == nullptr) return false;
+            comparing = compare ? found : nullptr;
             auto& counters = tableCounters();
             auto& totals = tableReuseTotals();
             if (!compare && Unwritten(*found)) {
@@ -2103,6 +2223,8 @@ private:
     std::uint64_t stampHigh = 0;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> comparedRuns;
     std::vector<std::uint32_t> comparedWords;
+    std::shared_ptr<const ColumnMemo> comparing;
+    SrtRefreshedWords refreshed;
     std::vector<std::uint32_t> keyWords;
 };
 
@@ -4857,7 +4979,7 @@ std::uint64_t ResourceMaterializer::SpecializationNanoseconds() {
 
 ImageTableReuseCounts ResourceMaterializer::TableReuse() {
     auto& totals = tableReuseTotals();
-    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed)};
+    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed), totals.patched.load(std::memory_order_relaxed), totals.patchesRefused.load(std::memory_order_relaxed)};
 }
 
 std::uint64_t ResourceMaterializer::EvaluateNanoseconds() {

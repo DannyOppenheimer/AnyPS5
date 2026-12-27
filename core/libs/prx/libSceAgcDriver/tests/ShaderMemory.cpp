@@ -5552,6 +5552,114 @@ void verifyTableStampRace() {
     std::cout << "table stamp race with write watching passed\n";
 }
 
+void verifyTablePageCompare() {
+    using namespace ShaderRecompiler;
+    using AgcDriver::ShaderMemory;
+    constexpr std::uint32_t Records = 4096;
+    constexpr std::size_t Bytes = static_cast<std::size_t>(Records) * 32u;
+    constexpr std::size_t PageWords = 1024;
+    auto* heap = AllocateWatchedTable(Bytes);
+    for (std::uint32_t record = 0; record < Records; record++) {
+        const auto words = TableT(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x100000000ull + record % 1024u * 256ull)), TableFormat8888UNorm, TableType2D, 1u + record % 5u);
+        std::copy(words.begin(), words.end(), heap + record * 8u);
+    }
+    if (AgcDriver::GuestMemory::CollectWrites(reinterpret_cast<std::uintptr_t>(heap), Bytes) == 0) {
+        std::cout << "table page compare without write watching skipped\n";
+        return;
+    }
+    alignas(4096) static TableGuest guest;
+    FillTableSrt(guest, heap, 32u, Records);
+    const auto userData = TableUserData(guest);
+    const auto request = TableRequest(TableWholeCode, userData);
+    struct Result {
+        ImageTableReuseCounts reuse;
+        ShaderMemory::PageCompareCounts pages;
+        ImageTableSnapshot tables;
+        std::vector<std::uint32_t> words;
+    };
+    const auto capture = [&] {
+        const auto before = ResourceMaterializer::TableReuse();
+        const auto pagesBefore = ShaderMemory::PageCompares();
+        ShaderMemory memory({});
+        Result result;
+        result.tables = memory.Capture(request)->snapshot.tables;
+        for (const auto& region : memory.TakeRecentRegions()) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(heap);
+            if (region.guestAddress < begin || region.guestAddress >= begin + Bytes) continue;
+            const auto at = result.words.size();
+            result.words.resize(at + region.bytes.size() / sizeof(std::uint32_t));
+            std::memcpy(result.words.data() + at, region.bytes.data(), region.bytes.size());
+        }
+        const auto after = ResourceMaterializer::TableReuse();
+        const auto pages = ShaderMemory::PageCompares();
+        result.reuse = {after.unwritten - before.unwritten, after.compared - before.compared, after.wordsRead - before.wordsRead, after.shared - before.shared, after.columns - before.columns};
+        result.reuse.patched = after.patched - before.patched;
+        result.reuse.patchesRefused = after.patchesRefused - before.patchesRefused;
+        result.pages = {pages.held - pagesBefore.held, pages.changed - pagesBefore.changed, pages.words - pagesBefore.words, pages.mismatches - pagesBefore.mismatches};
+        return result;
+    };
+    const auto holds = [&](const Result& result) {
+        if (result.words.size() != Records * 8u || !std::equal(result.words.begin(), result.words.end(), heap)) return false;
+        const auto& table = result.tables.tables.at(0);
+        std::vector<bool> used(table.words.size(), false);
+        std::set<std::array<std::uint32_t, 8>> seen;
+        for (const auto& value : table.words) seen.insert(value.dwords);
+        for (std::uint32_t record = 0; record < Records; ++record) {
+            const auto code = table.codes.at(record);
+            if (!std::equal(heap + record * 8u, heap + record * 8u + 8u, table.words.at(code).dwords.begin())) return false;
+            used[code] = true;
+        }
+        return seen.size() == table.words.size() && std::ranges::find(used, false) == used.end();
+    };
+    ShaderMemory::SetPageCompare(ShaderMemory::PageCompare::On);
+    require(holds(capture()), "table page compare: the first capture does not hold the table");
+    const auto rewrite = [&](std::size_t word) { *const_cast<volatile std::uint32_t*>(heap + word) = heap[word]; };
+    rewrite(3u * PageWords + 7u);
+    rewrite(20u * PageWords);
+    const auto same = capture();
+    require(same.reuse.compared == 1u && same.reuse.wordsRead == 0u && same.pages.held == 1u && same.pages.words == 2u * PageWords && holds(same), "table page compare: a table stored over with its own words was not held by its two written pages");
+    const auto unwritten = capture();
+    require(unwritten.reuse.unwritten == 1u && unwritten.pages.words == 0u && holds(unwritten), "table page compare: the held table did not take the new stamp");
+    heap[9u * PageWords + 8u] = heap[9u * PageWords + 16u];
+    const auto changed = capture();
+    require(changed.reuse.compared == 0u && changed.pages.changed == 1u && changed.reuse.wordsRead == 0u && changed.reuse.patched == 1u && changed.reuse.columns == 0u && holds(changed), "table page compare: a changed word was not patched into the held table");
+    require(capture().reuse.unwritten == 1u, "table page compare: the patched table did not take the new stamp");
+    require(holds(unwritten) == false && unwritten.tables.tables.at(0).words.size() == same.tables.tables.at(0).words.size(), "table page compare: patching changed the table held before");
+    ShaderMemory::SetPageCompare(ShaderMemory::PageCompare::Verify);
+    std::uint32_t random = 12345u;
+    const auto next = [&](std::uint32_t limit) {
+        random = random * 1664525u + 1013904223u;
+        return (random >> 8u) % limit;
+    };
+    std::uint32_t patched = 0;
+    for (std::uint32_t round = 0; round < 300u; ++round) {
+        const auto count = round % 50u == 49u ? 200u : 1u + next(6u);
+        for (std::uint32_t change = 0; change < count; ++change) {
+            const auto record = next(Records);
+            if (next(3u) == 0u) {
+                std::copy_n(heap + next(Records) * 8u, 8u, heap + record * 8u);
+            } else {
+                const auto words = TableT(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x200000000ull + next(2000u) * 256ull)), TableFormat8888UNorm, TableType2D, 1u + next(5u));
+                std::copy(words.begin(), words.end(), heap + record * 8u);
+            }
+        }
+        const auto result = capture();
+        require(holds(result) && result.reuse.patchesRefused == 0u && result.pages.mismatches == 0u, "table page compare: a patched table differs from guest memory");
+        patched += static_cast<std::uint32_t>(result.reuse.patched);
+    }
+    require(patched >= 280u && patched < 300u, "table page compare: small changes were not patched, or large ones were");
+    ShaderMemory::SetPageCompare(ShaderMemory::PageCompare::On);
+    rewrite(5u);
+    ShaderMemory::SetPageCompare(ShaderMemory::PageCompare::Verify);
+    const auto verified = capture();
+    require(verified.pages.held == 1u && verified.pages.mismatches == 0u && holds(verified), "table page compare: the check refused a held table");
+    ShaderMemory::SetPageCompare(ShaderMemory::PageCompare::Off);
+    rewrite(5u);
+    const auto off = capture();
+    require(off.reuse.compared == 1u && off.reuse.wordsRead >= Records * 8u && off.pages.words == 0u, "table page compare: switched off, the table was not read whole");
+    std::cout << "table page compare passed\n";
+}
+
 void verifyTableVouch() {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Records = 4096;
@@ -16491,6 +16599,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--nested-parent-scan-budget") {
             verifyNestedParentScanBudget();
             std::cout << "Nested parent records are charged once per scan, other heaps still share the budget\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--table-page-compare") {
+            verifyTablePageCompare();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-snapshot-reuse") {

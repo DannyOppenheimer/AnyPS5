@@ -645,6 +645,47 @@ bool BranchesSkipPendingWords() {
 
 std::atomic<ShaderMemory::WaitedMsProvider> waitedMsProvider{nullptr};
 std::atomic<bool> sharedSupplies{false};
+std::atomic<ShaderMemory::PageCompare> pageCompare{ShaderMemory::PageCompare::Off};
+
+struct PageCompareTotals {
+    std::atomic<std::uint64_t> held{0};
+    std::atomic<std::uint64_t> changed{0};
+    std::atomic<std::uint64_t> words{0};
+    std::atomic<std::uint64_t> mismatches{0};
+};
+
+PageCompareTotals& pageCompareTotals() {
+    static PageCompareTotals totals;
+    return totals;
+}
+
+template<typename Visit>
+bool visitWords(const ShaderRecompiler::SrtGuestWords& held, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const Visit& visit) {
+    constexpr std::uint64_t PieceBytes = 65536;
+    auto range = ranges.begin();
+    std::size_t at = 0;
+    for (const auto& [address, count] : held.runs) {
+        const auto past = address + static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
+        while (range != ranges.end() && range->second <= address) ++range;
+        if (range == ranges.end()) return true;
+        for (auto each = range; each != ranges.end() && each->first < past; ++each) {
+            const auto end = std::min(past, (each->second + 3u) & ~std::uint64_t{3});
+            for (auto from = std::max(address, each->first & ~std::uint64_t{3}); from < end;) {
+                const auto to = std::min(end, (from / PieceBytes + 1u) * PieceBytes);
+                if (!visit(from, at + static_cast<std::size_t>((from - address) / sizeof(std::uint32_t)), static_cast<std::size_t>((to - from) / sizeof(std::uint32_t)))) return false;
+                from = to;
+            }
+        }
+        at += count;
+    }
+    return true;
+}
+
+bool wordsHeld(const ShaderRecompiler::SrtGuestWords& held, std::span<const std::uint32_t> words, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    return visitWords(held, ranges, [&](std::uint64_t address, std::size_t at, std::size_t count) {
+        return GuestMemory::CompareMapped(address, std::as_bytes(words.subspan(at, count))) == GuestMemory::Compare::Equal;
+    });
+}
 
 double WaitedMs() {
     const auto provider = waitedMsProvider.load(std::memory_order_acquire);
@@ -707,6 +748,15 @@ void ShaderMemory::SetWaitedMsProvider(WaitedMsProvider provider) {
 
 void ShaderMemory::SetSharedSupplies(bool shared) {
     sharedSupplies.store(shared, std::memory_order_release);
+}
+
+void ShaderMemory::SetPageCompare(PageCompare mode) {
+    pageCompare.store(mode, std::memory_order_release);
+}
+
+ShaderMemory::PageCompareCounts ShaderMemory::PageCompares() {
+    const auto& totals = pageCompareTotals();
+    return {totals.held.load(std::memory_order_relaxed), totals.changed.load(std::memory_order_relaxed), totals.words.load(std::memory_order_relaxed), totals.mismatches.load(std::memory_order_relaxed)};
 }
 
 namespace {
@@ -1444,6 +1494,46 @@ bool ShaderMemory::unchangedSince(void* context, std::uint64_t address, std::uin
     return Vouched(static_cast<const ShaderMemory*>(context)->pendingSpan, address, bytes, stamp);
 }
 
+bool ShaderMemory::refreshWords(void* context, const ShaderRecompiler::SrtGuestWords& held, const ShaderRecompiler::SrtWriteStamp& stamp, ShaderRecompiler::SrtRefreshedWords& refreshed) {
+    constexpr std::size_t MaxChangedWords = 4096;
+    const auto& self = *static_cast<const ShaderMemory*>(context);
+    refreshed.words.clear();
+    refreshed.changed.clear();
+    if (!held.ordered || held.low >= held.high || stamp.generation == 0 || stamp.layout != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return false;
+    const auto bytes = static_cast<std::size_t>(held.high - held.low);
+    if (self.overlapsInitial(held.low, held.high) || tracksKnown(held.low, bytes)) return false;
+    if (self.pendingSpan != nullptr && self.pendingSpan(held.low, bytes, {}) != PendingWrite::None) return false;
+    GuestMemory::FlushGpuWrites(held.low, bytes);
+    if (GuestMemory::CollectWrites(held.low, bytes) == 0) return false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    if (!GuestMemory::PagesWrittenSince(held.low, bytes, stamp.generation, written)) return false;
+    auto& totals = pageCompareTotals();
+    std::uint64_t compared = 0;
+    const bool read = visitWords(held, written, [&](std::uint64_t address, std::size_t at, std::size_t count) {
+        compared += count;
+        const auto before = std::span(held.words).subspan(at, count);
+        const auto same = GuestMemory::CompareMapped(address, std::as_bytes(before));
+        if (same != GuestMemory::Compare::Differs) return same == GuestMemory::Compare::Equal;
+        if (refreshed.words.empty()) refreshed.words = held.words;
+        const auto now = std::span(refreshed.words).subspan(at, count);
+        if (GuestMemory::CopyMapped(address, std::as_writable_bytes(now)) != GuestMemory::Compare::Equal) return false;
+        for (std::size_t word = 0; word < count; ++word) {
+            if (now[word] != before[word]) refreshed.changed.push_back(at + word);
+        }
+        return refreshed.changed.size() <= MaxChangedWords;
+    });
+    totals.words.fetch_add(compared, std::memory_order_relaxed);
+    if (!read) return false;
+    (refreshed.changed.empty() ? totals.held : totals.changed).fetch_add(1, std::memory_order_relaxed);
+    if (pageCompare.load(std::memory_order_acquire) != PageCompare::Verify) return true;
+    const std::span<const std::uint32_t> now = refreshed.words.empty() ? held.words : refreshed.words;
+    const std::pair whole{held.low, held.high};
+    if (wordsHeld(held, now, std::span(&whole, 1))) return true;
+    if (GuestMemory::CollectWrites(held.low, bytes) == 0 || !GuestMemory::PagesWrittenSince(held.low, bytes, stamp.generation, written) || !wordsHeld(held, now, written)) return false;
+    if (totals.mismatches.fetch_add(1, std::memory_order_relaxed) < 16u) std::fprintf(stderr, "[table-page-compare] 0x%llx+0x%zx holds other words than its written pages say\n", static_cast<unsigned long long>(held.low), bytes);
+    return false;
+}
+
 bool ShaderMemory::place(std::uint64_t address, const std::uint32_t* values, std::uint64_t count, bool overwrite, bool recent) {
     while (count != 0) {
         const auto base = address & ~static_cast<std::uint64_t>(PageBytes - 1);
@@ -1650,6 +1740,10 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.stampWrites = &stampWrites;
     runtime.unchangedSince = &unchangedSince;
     runtime.supplyWords = &supplyWords;
+    if (const auto mode = pageCompare.load(std::memory_order_acquire); mode != PageCompare::Off) {
+        runtime.refreshWords = &refreshWords;
+        runtime.checksPatchedTables = mode == PageCompare::Verify;
+    }
     runtime.descriptorScope = &descriptorScope;
     runtime.normalizeImageView = &normalizeImageView;
     runtime.imageViewGeneration = &imageViewGeneration;

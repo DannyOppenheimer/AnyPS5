@@ -828,6 +828,18 @@ Optimisations have broken these before, so:
   Tests: `agc_unified_table_mirror` (`testListedChangesBuildTheSameMirror`, `testEveryChainHasItsLineage`,
   `testMirrorsListWhatChangedSinceTheOneBefore`, `testSharedColumnsMatchPlainVectors`, `testOwnerRunsMatchTheirElements`),
   `agc_shader_memory` (every changed element is listed).
+- **I51. A descriptor table that was written again costs its changed records.** Symptom (Age of Mythology, 27 Dec): the game writes
+  a table of 65,000 descriptors whole, about four times a frame, for a few new entries or none. One builder read, walked and
+  indexed all of it again (2.4 ms) while the others waited on it (25 ms of builder time a frame). Frame 21.6 -> 17.2 ms.
+  (a) `ShaderMemory::refreshWords` compares only the pages written since the table's stamp, in place. The new stamp is taken
+  before that question; taken after it, a write in between would be hidden. No answer (pending GPU writes, refused stores, another
+  allocation layout, a table followed by `TableUpdates`) means the whole table is read as before.
+  (b) `TableSnapshotter::Patched` changes at most 64 records of a copy. The version before is shared and never written.
+  (c) Every descriptor in a table is used by a record and is there once. A slot nobody uses is taken again or closed by the
+  last one: a descriptor left behind would bind an image the game has freed.
+  (d) Only for tables without poisoned records: there a record's place in the words is its number.
+  Check: `APS5_RECODE_TABLE_PAGE_COMPARE=verify` (`mismatches` and `patches refused` in `[recode-table-pages]` stay 0).
+  Test: `agc_shader_table_page_compare` (300 random changes against guest memory).
 
 **Checking a change against these rules**
 

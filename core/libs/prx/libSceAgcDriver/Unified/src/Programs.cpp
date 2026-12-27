@@ -2009,8 +2009,20 @@ void shareSupplies() {
     static_cast<void>(shared);
 }
 
+void comparesWrittenPages() {
+    static const auto mode = [] {
+        const char* value = std::getenv("APS5_RECODE_TABLE_PAGE_COMPARE");
+        const std::string_view text = value != nullptr ? value : "";
+        const auto chosen = text == "0" ? ShaderMemory::PageCompare::Off : text == "verify" ? ShaderMemory::PageCompare::Verify : ShaderMemory::PageCompare::On;
+        ShaderMemory::SetPageCompare(chosen);
+        return chosen;
+    }();
+    static_cast<void>(mode);
+}
+
 bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramSet& out, std::string& reason) try {
     shareSupplies();
+    comparesWrittenPages();
     out.stages.clear();
     out.memory.clear();
     out.decodeReads.clear();
@@ -2121,6 +2133,7 @@ bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramS
 
 bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts, ProgramSet& out, std::string& reason) try {
     shareSupplies();
+    comparesWrittenPages();
     out.stages.clear();
     out.memory.clear();
     out.decodeReads.clear();

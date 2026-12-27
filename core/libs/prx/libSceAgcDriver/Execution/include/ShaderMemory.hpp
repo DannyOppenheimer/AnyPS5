@@ -22,6 +22,7 @@ struct SourceHandle;
 class PreparedShaderInvocation;
 struct SrtWriteStamp;
 struct SrtGuestWords;
+struct SrtRefreshedWords;
 }
 
 namespace AgcDriver {
@@ -89,6 +90,12 @@ public:
     using WaitedMsProvider = double (*)();
     static void SetWaitedMsProvider(WaitedMsProvider provider);
     static void SetSharedSupplies(bool shared);
+    enum class PageCompare : std::uint8_t { Off, On, Verify };
+    static void SetPageCompare(PageCompare mode);
+    struct PageCompareCounts {
+        std::uint64_t held, changed, words, mismatches;
+    };
+    static PageCompareCounts PageCompares();
     explicit ShaderMemory(std::span<const ShaderRecompiler::MemoryRegion> initial, PendingWriteQuery pendingWrite = nullptr, PendingWriteObserver observe = nullptr, HookWaitCounter hookWaits = nullptr, PendingWriteQuery pendingSpan = nullptr);
     ~ShaderMemory();
     static constexpr std::size_t KeepBytes = 256;
@@ -187,6 +194,7 @@ private:
     static ShaderRecompiler::SrtWriteStamp stampWrites(void* context, std::uint64_t address, std::uint64_t bytes);
     static bool unchangedSince(void* context, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp);
     static bool supplyWords(void* context, const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>& words);
+    static bool refreshWords(void* context, const ShaderRecompiler::SrtGuestWords& held, const ShaderRecompiler::SrtWriteStamp& stamp, ShaderRecompiler::SrtRefreshedWords& refreshed);
     bool invalidateRawPages();
     bool pagesCurrent();
     static bool snapshotCurrent(void* context, std::span<const ShaderRecompiler::RegisteredImageView> views);

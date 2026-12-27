@@ -3428,6 +3428,29 @@ bool UnchangedSinceAll(std::span<const UnchangedQuery> queries) {
     return true;
 }
 
+bool PagesWrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    ranges.clear();
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    const auto end = address + bytes;
+    if (!tracker.watched || generation == 0 || !tracker.covers(address, bytes) || tracker.refusedSince(address, end, generation)) return false;
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1); ++block) {
+        if (tracker.stampOf(block) <= generation) continue;
+        const auto begin = tracker.blockBegin(block);
+        const auto past = std::min<std::uint64_t>(end, begin + WriteBlockBytes);
+        for (auto page = begin; page < past; page += WritePageBytes) {
+            const auto from = std::max<std::uint64_t>(address, page);
+            const auto to = std::min<std::uint64_t>(past, page + WritePageBytes);
+            if (from >= to || !tracker.storedOver(from, to, generation, true)) continue;
+            if (!ranges.empty() && ranges.back().second == from) ranges.back().second = to;
+            else ranges.emplace_back(from, to);
+        }
+    }
+    return true;
+}
+
 std::uint64_t CollectCommittedWrites(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
     ranges.clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || !WriteWatched()) return 0;
