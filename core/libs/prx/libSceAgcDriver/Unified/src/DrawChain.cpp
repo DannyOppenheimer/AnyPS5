@@ -66,10 +66,6 @@ bool writesDepth(const Graphics::State& state) {
     return state.depth.has_value() && (state.depthWrite || (state.stencilTest && (!keeps(state.stencilFront) || !keeps(state.stencilBack))));
 }
 
-bool plainStages(const Graphics::State& state) {
-    return !state.stages.mesh.has_value() && !state.stages.tessellation.has_value() && !state.stages.tessellationGeometry.has_value() && state.tessellationCapture == nullptr;
-}
-
 Miss samePipeline(const RecordAhead::PipelineSlot& left, const RecordAhead::PipelineSlot& right) {
     const auto* a = left.Get();
     const auto* b = right.Get();
@@ -79,8 +75,8 @@ Miss samePipeline(const RecordAhead::PipelineSlot& left, const RecordAhead::Pipe
 }
 
 Miss sameState(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next) {
-    if (opener.state == next.state) return plainStages(*next.state) ? Miss::None : Miss::State;
-    if (!plainStages(*next.state) || !plainStages(*opener.state)) return Miss::State;
+    if (opener.state == next.state) return PlainStages(*next.state) ? Miss::None : Miss::State;
+    if (!PlainStages(*next.state) || !PlainStages(*opener.state)) return Miss::State;
     if (!sameTargets(*opener.state, *next.state)) return Miss::Targets;
     return samePassState(*opener.state, *next.state) ? Miss::None : Miss::State;
 }
@@ -264,7 +260,7 @@ std::uint64_t ShapeOf(const Resolve::ResolvedDraw& draw) {
 }
 
 Miss SamePass(const Graphics::State& open, const Graphics::State& next) {
-    if (!plainStages(open) || !plainStages(next)) return Miss::State;
+    if (!PlainStages(open) || !PlainStages(next)) return Miss::State;
     if (!sameTargets(open, next) || open.blends.size() != next.blends.size()) return Miss::Targets;
     if (open.renderExtent.width != next.renderExtent.width || open.renderExtent.height != next.renderExtent.height || open.renderLayers != next.renderLayers) return Miss::Targets;
     const bool same = open.samples == next.samples && open.mergedCoverage == next.mergedCoverage && open.truncatedCoverage == next.truncatedCoverage &&
@@ -285,6 +281,21 @@ bool Direct() {
 bool UnnamedReads() {
     static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_UNNAMED_READS"));
     return allowed;
+}
+
+bool OpensTables() {
+    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_TABLES"));
+    return allowed;
+}
+
+bool Tessellates() {
+    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_TESSELLATION"));
+    return allowed;
+}
+
+bool PlainStages(const Graphics::State& state) {
+    const auto& stages = state.stages;
+    return !stages.mesh.has_value() && !stages.tessellationGeometry.has_value() && state.tessellationCapture == nullptr && (!stages.tessellation.has_value() || Tessellates());
 }
 
 bool CopiesArguments() {
@@ -543,10 +554,10 @@ void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level,
 
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
-    char text[720];
+    char text[800];
     const auto chained = of(&Counts::chained);
     const auto missed = of(&Counts::missedNanoseconds);
-    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu by a draw on the short path, %llu draws with unnamed reads, %llu taken up again, kept over %llu writing draws, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu reads asked as %llu pages, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::direct), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::readsNamed), of(&Counts::readsAsked), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
+    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu by a draw on the short path (%llu with an image table), %llu draws with unnamed reads, %llu taken up again, kept over %llu writing draws, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu reads asked as %llu pages, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::direct), of(&Counts::directTables), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::readsNamed), of(&Counts::readsAsked), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
     std::string line = text;
     const auto list = [&](const char* title, const auto& counts, const auto& earlier, const auto& name) {
         bool any = false;

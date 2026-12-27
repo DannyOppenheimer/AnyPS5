@@ -283,6 +283,22 @@ void testSamePass() {
     Expect(DrawChain::DirectOf(nullptr) && DrawChain::DirectOf("1") && !DrawChain::DirectOf("0"), "a first draw opens its setup itself unless the switch says no");
 }
 
+void testStagesOfTheShortPath() {
+    const auto takes = [](const auto& change) {
+        Graphics::State state;
+        change(state);
+        return DrawChain::PlainStages(state);
+    };
+    Expect(takes([](auto&) {}), "a draw with a vertex and a pixel stage takes the short path");
+    Expect(takes([](auto& state) { state.stages.tessellation.emplace(); }), "a tessellated draw takes it");
+    Expect(!takes([](auto& state) { state.stages.mesh.emplace(); }), "a mesh draw does not");
+    Expect(!takes([](auto& state) {
+        state.stages.tessellation.emplace();
+        state.stages.tessellationGeometry.emplace();
+    }), "a tessellated draw with a geometry stage does not");
+    Expect(!takes([](auto& state) { state.tessellationCapture = std::make_shared<Graphics::TessellationCapture>(); }), "a draw whose tessellation is captured does not");
+}
+
 void testCopiedRanges() {
     DrawChain::CopiedRanges copied;
     copied.Add(Base + 64u, 256u, 0x1000u);
@@ -457,6 +473,7 @@ void testModeAndLine() {
 
 int main() {
     testSameShape();
+    testStagesOfTheShortPath();
     testRangeLevels();
     testServedPlaces();
     testUnchecked();

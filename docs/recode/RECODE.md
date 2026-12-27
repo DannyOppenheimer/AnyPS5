@@ -512,6 +512,15 @@ Optimisations have broken these before, so:
   2.8 % of its time. The bits of a range are set as soon as the upload lock is held, before anything is copied, and are only cleared
   when all pending uploads are taken; a set bit asks under the lock as before. Whoever adds a way to queue an upload has to add it to
   the filter first. In-run switch in Astro Bot: 0.40 ms a frame less (error 0.09).
+  (s) The first draw with an image table opens its setup on the short path as well (`directTables`, `APS5_RECODE_CHAIN_TABLES`). The
+  table is bound first, by the same code as on the normal path. The normal path still records the draw if that ended the pass, made or
+  retired an image, left tiling work, or if an image waits to leave the layout of a target. A table with written images never takes it.
+  The bound map is kept for the batch, and a new descriptor set is written only into a set nobody uses yet.
+  A table can hold the depth image that is being drawn to. `directDepthFits` asks what layout the draw needs, as the normal path does;
+  the first build did not, and the self-check found it in Age of Mythology (45 of 38,262 draws).
+  (t) Tessellated draws take the short path too (`PlainStages`, `APS5_RECODE_CHAIN_TESSELLATION`), except with a geometry stage or while
+  their output is captured. Each draw brings its own lowest and highest level (`placeTessellationLevels`); two draws of one setup may
+  differ in them. Control points and partitioning are part of the pipeline, which a setup shares anyway.
   Test: `agc_unified_residency_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the

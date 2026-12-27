@@ -96,6 +96,9 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool Direct();
 [[nodiscard]] bool ReusesCopies();
 [[nodiscard]] bool UnnamedReads();
+[[nodiscard]] bool OpensTables();
+[[nodiscard]] bool Tessellates();
+[[nodiscard]] bool PlainStages(const Graphics::State& state);
 [[nodiscard]] bool CopiesArguments();
 [[nodiscard]] bool AsksPages();
 void CollectReadPages(Resolve::ResolvedDraw& draw);
@@ -217,6 +220,7 @@ struct Counts {
     std::uint64_t chained = 0;
     std::uint64_t opened = 0;
     std::uint64_t direct = 0;
+    std::uint64_t directTables = 0;
     std::uint64_t unnamed = 0;
     std::uint64_t switched = 0;
     std::uint64_t keptOver = 0;

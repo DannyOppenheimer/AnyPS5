@@ -8889,6 +8889,32 @@ private:
         std::vector<std::uint32_t> slots;
     };
 
+    class StageOverrideScope {
+    public:
+        StageOverrideScope(DrawRecorder& recorder, std::size_t stages) : recorder(recorder), stages(stages) {
+            if (recorder.stageOverridesScratch.size() < stages) recorder.stageOverridesScratch.resize(stages);
+            clear();
+            recorder.hasStageOverrides = true;
+        }
+        ~StageOverrideScope() {
+            recorder.hasStageOverrides = false;
+            clear();
+        }
+        StageOverrideScope(const StageOverrideScope&) = delete;
+        StageOverrideScope& operator=(const StageOverrideScope&) = delete;
+
+    private:
+        void clear() {
+            for (std::size_t index = 0; index < stages; ++index) {
+                recorder.stageOverridesScratch[index].tableMap.reset();
+                recorder.stageOverridesScratch[index].hasWords = false;
+            }
+        }
+
+        DrawRecorder& recorder;
+        std::size_t stages;
+    };
+
     bool recordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
         recordingProgram = dispatch.stages.empty() ? 0u : dispatch.stages.back().program.codeAddress;
         traceQueue("dispatch", recordingProgram, static_cast<std::uint32_t>(dispatch.operation.queue), dispatch.operation.submission);
@@ -8942,21 +8968,7 @@ private:
             return recordBound(context, dispatch, dispatch.stages, groups, {}, reason);
         }
         if (splitTimers) dMark = TickClock::now();
-        if (stageOverridesScratch.size() < 1u) stageOverridesScratch.resize(1u);
-        stageOverridesScratch[0].tableMap.reset();
-        stageOverridesScratch[0].hasWords = false;
-        hasStageOverrides = true;
-        struct ClearStageOverrides {
-            bool& active;
-            std::vector<StageOverride>& overrides;
-            ~ClearStageOverrides() {
-                active = false;
-                if (!overrides.empty()) {
-                    overrides[0].tableMap.reset();
-                    overrides[0].hasWords = false;
-                }
-            }
-        } clearOverrides{hasStageOverrides, stageOverridesScratch};
+        const StageOverrideScope overrides(*this, 1u);
         if (splitTimers) totals.hotSplit[4] += elapsed(dMark);
         auto& written = writtenTexturesScratch;
         written.clear();
@@ -9594,6 +9606,7 @@ private:
             auto* table = Resolve::Surfaces();
             bool refreshed = false;
             for (const auto& [position, notedAt] : touched) {
+                if (staleInit && stale[position]) continue;
                 const auto& record = prev.records[position];
                 if (record == nullptr && prev.owners[position] != nullptr) {
                     totals.tableImageDepthKept++;
@@ -12581,24 +12594,7 @@ private:
         }
         preMark = TickClock::now();
         emitDerived(RecordPlans::Piece::Images);
-        if (stageOverridesScratch.size() < draw.stages.size()) stageOverridesScratch.resize(draw.stages.size());
-        for (std::size_t index = 0; index < draw.stages.size(); ++index) {
-            stageOverridesScratch[index].tableMap.reset();
-            stageOverridesScratch[index].hasWords = false;
-        }
-        hasStageOverrides = true;
-        struct ClearStageOverrides {
-            bool& active;
-            std::size_t count;
-            std::vector<StageOverride>& overrides;
-            ~ClearStageOverrides() {
-                active = false;
-                for (std::size_t index = 0; index < count; ++index) {
-                    overrides[index].tableMap.reset();
-                    overrides[index].hasWords = false;
-                }
-            }
-        } clearOverrides{hasStageOverrides, draw.stages.size(), stageOverridesScratch};
+        const StageOverrideScope overrides(*this, draw.stages.size());
         auto& written = writtenTexturesScratch;
         written.clear();
         struct ClearWrittenTextures {
@@ -12608,21 +12604,7 @@ private:
         auto& writtenRanges = writtenRangesScratch;
         writtenRanges.clear();
         constexpr auto storageWrite = Heap::RequestFlag::Storage | Heap::RequestFlag::Written;
-        std::uint64_t feedbackDepthAddress = 0;
-        std::uint64_t feedbackStencilAddress = 0;
-        if (Images::DepthOptimalLayoutEnabled() && draw.state != nullptr && draw.state->depth.has_value()) {
-            bool activeDepthWritable = draw.state->depthWrite || (draw.state->stencilTest && writesStencil(*draw.state));
-            if (!activeDepthWritable && Images::DepthRecordsOn()) {
-                bool stencilPlane = false;
-                if (auto liveDepth = Images::Depths().At(draw.state->depth->address, stencilPlane); liveDepth != nullptr && liveDepth->PendingClear()) {
-                    activeDepthWritable = true;
-                }
-            }
-            if (activeDepthWritable) {
-                feedbackDepthAddress = draw.state->depth->address;
-                feedbackStencilAddress = draw.state->depth->stencilAddress;
-            }
-        }
+        const auto [feedbackDepthAddress, feedbackStencilAddress] = depthFeedbackOf(draw);
         for (std::size_t index = 0; index < draw.stages.size(); ++index) {
             const auto& stage = draw.stages[index];
             if (stage.deferredImages.empty()) continue;
@@ -13009,7 +12991,7 @@ private:
         if (anyWrites || (!knownWrites && !passWritesScratch.empty()) || !stageStorageImages.empty() || !residentsScratch.empty()) return DrawChain::Refusal::Writes;
         const auto& state = *draw.state;
         if (!draw.complete) return DrawChain::Refusal::Incomplete;
-        if (state.stages.mesh.has_value() || state.stages.tessellation.has_value() || state.stages.tessellationGeometry.has_value() || state.tessellationCapture != nullptr || layoutUsesGds(draw.layout) || ringAddress == 0u) return DrawChain::Refusal::Shape;
+        if (!DrawChain::PlainStages(state) || layoutUsesGds(draw.layout) || ringAddress == 0u) return DrawChain::Refusal::Shape;
         if (gpuImagesProgram(draw) != nullptr) return DrawChain::Refusal::GpuImages;
         const auto* ahead = draw.aheadPipeline.Get();
         if (ahead == nullptr || ahead->pipeline.lock().get() != static_cast<const void*>(pipeline.get())) return DrawChain::Refusal::Pipeline;
@@ -13249,6 +13231,28 @@ private:
         return Miss::None;
     }
 
+    [[nodiscard]] static bool readsDepth(const Images::DepthRecord& record, const std::pair<std::uint64_t, std::uint64_t>& read) {
+        return std::ranges::any_of(planeRangesOf(record), [&](const auto& plane) { return plane.first != 0u && plane.second != 0u && read.first < plane.first + plane.second && plane.first < read.second; });
+    }
+
+    [[nodiscard]] static VkImageLayout depthLayoutFor(const Images::DepthRecord& record, bool sampled, bool writable) {
+        if (sampled) return writable ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        if (writable) return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        return record.CurrentLayout() == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    }
+
+    [[nodiscard]] bool directDepthFits(const Resolve::ResolvedDraw& draw) const {
+        const auto& record = recordTargetMemo.depthRecord;
+        if (record == nullptr || record->CurrentLayout() == VK_IMAGE_LAYOUT_GENERAL || !Images::DepthOptimalLayoutEnabled()) return true;
+        bool sampled = false;
+        for (std::size_t index = 0; index < draw.uses.size() && !sampled; ++index) {
+            const auto& use = draw.uses[index];
+            if (use.size != 0u && !use.write && (index < draw.targetBegin || index >= draw.targetEnd)) sampled = readsDepth(*record, {use.address, use.address + use.size});
+        }
+        const auto& state = *draw.state;
+        return record->CurrentLayout() == depthLayoutFor(*record, sampled, state.depthWrite || (state.stencilTest && writesStencil(state)) || record->PendingClear());
+    }
+
     [[nodiscard]] DrawChain::Miss directUses(const Resolve::ResolvedDraw& draw) {
         using DrawChain::Miss;
         chainImages.clear();
@@ -13271,7 +13275,8 @@ private:
                 (!depthWritten && !stencilWritten && state.depth->htileAddress != 0u && range.first == state.depth->htileAddress));
             if (!readOnlyDepth && std::ranges::find(passTargets, range) == passTargets.end()) return Miss::Targets;
         }
-        return RecordPlans::PassFeedback(true, chainImages, passTargets) || RecordPlans::PassFeedback(true, chainImages, directTargets) ? Miss::Feedback : Miss::None;
+        if (RecordPlans::PassFeedback(true, chainImages, passTargets) || RecordPlans::PassFeedback(true, chainImages, directTargets)) return Miss::Feedback;
+        return state.depth.has_value() && !directDepthFits(draw) ? Miss::Feedback : Miss::None;
     }
 
     [[nodiscard]] DrawChain::Miss directPlace(const Resolve::ResolvedDraw& draw, const Chain*& base) const {
@@ -13288,6 +13293,74 @@ private:
         return miss;
     }
 
+    [[nodiscard]] static std::pair<std::uint64_t, std::uint64_t> depthFeedbackOf(const Resolve::ResolvedDraw& draw) {
+        if (!Images::DepthOptimalLayoutEnabled() || draw.state == nullptr || !draw.state->depth.has_value()) return {};
+        const auto& state = *draw.state;
+        bool writable = state.depthWrite || (state.stencilTest && writesStencil(state));
+        if (!writable && Images::DepthRecordsOn()) {
+            bool stencilPlane = false;
+            const auto live = Images::Depths().At(state.depth->address, stencilPlane);
+            writable = live != nullptr && live->PendingClear();
+        }
+        return writable ? std::pair{state.depth->address, state.depth->stencilAddress} : std::pair<std::uint64_t, std::uint64_t>{};
+    }
+
+    [[nodiscard]] bool depthWaitsForSampling(const Images::DepthRecord* keep) const {
+        return Images::DepthOptimalLayoutEnabled() && std::ranges::any_of(depthsInAttachmentLayout, [&](const auto& held) {
+            return held != nullptr && !held->Retired() && held.get() != keep && held->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && held->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        });
+    }
+
+    [[nodiscard]] bool colorWaitsForSampling(std::span<const std::shared_ptr<Images::Surface>> targets) const {
+        return Images::ColorOptimalLayoutEnabled() && std::ranges::any_of(colorsInAttachmentLayout, [&](const auto& held) {
+            if (held == nullptr || held->retired || held->device == nullptr) return false;
+            const auto* vulkan = dynamic_cast<Images::VulkanSurface*>(held->device.get());
+            if (vulkan == nullptr || !vulkan->OptimalLayout() || vulkan->CurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
+            return std::ranges::none_of(targets, [&](const auto& target) { return target == held; });
+        });
+    }
+
+    [[nodiscard]] DrawChain::Miss directTables(const Context& context, const Resolve::ResolvedDraw& draw) {
+        using DrawChain::Miss;
+        if (std::ranges::none_of(draw.stages, tableImagesDeferred)) return Miss::None;
+        auto& recorder = *context.recorder;
+        if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Reader);
+        const auto [feedbackDepth, feedbackStencil] = depthFeedbackOf(draw);
+        recordingProgram = draw.stages.back().program.codeAddress;
+        std::string reason;
+        for (std::size_t index = 0; index < draw.stages.size(); ++index) {
+            const auto& stage = draw.stages[index];
+            if (!tableImagesDeferred(stage)) continue;
+            if (!bindTableImages(context, stage, stageOverridesScratch[index].tableMap, reason, feedbackDepth, feedbackStencil)) return Miss::Tables;
+            if (lastTableEntry == nullptr || !lastTableEntry->storagePositions.empty()) return Miss::Written;
+        }
+        if (!recorder.RenderPassOpen() || recorder.RenderPassGeneration() != chain->generation || recorder.OpenBatchSerial() != chain->serial) return Miss::Pass;
+        const auto* table = Resolve::Surfaces();
+        if (table == nullptr || table->Creations() != chain->creations || table->Retirements() != chain->retirements) return Miss::Surfaces;
+        if (table->HasWork() || table->HasEvicted() || !pendingTableStores.empty()) return Miss::Work;
+        if (Images::DepthRecordsOn() && Images::Depths().Generation() != chain->depthGeneration) return Miss::Depths;
+        if (depthWaitsForSampling(recordTargetMemo.depthRecord.get()) || colorWaitsForSampling(recordTargetMemo.targetRecords)) return Miss::ImageNotReady;
+        ++chainCounts.directTables;
+        return Miss::None;
+    }
+
+    [[nodiscard]] bool directSet(const Context& context, const Resolve::ResolvedDraw& draw, std::uint32_t set, VkDescriptorSetLayout layout, VkBuffer& pageTable, VkBuffer& fault, VkDescriptorSet& target) {
+        const auto completed = context.recorder->CompletedThrough();
+        StaticSetEntry* place = nullptr;
+        StaticSetEntry key;
+        if (tryReuseStaticSet(context, draw, draw.stages, set, layout, chain->serial, completed, pageTable, fault, target, place, key)) return true;
+        if (!key.hasTableMap || place == nullptr) return false;
+        bool cached = false;
+        std::string reason;
+        target = allocateStaticSet(context, layout, true, chain->serial, completed, cached);
+        if (!writeSet(context, draw, draw.stages, set, target, chain->serial, completed, pageTable, reason, true, true, &fault)) return false;
+        if (!cached) return true;
+        key.mapRetireEpoch = tableMapStaticEpoch;
+        key.set = target;
+        *place = key;
+        return true;
+    }
+
     DrawChain::Miss openDirect(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, DrawChain::Miss shape) {
         using DrawChain::Miss;
         const auto& draw = *offer;
@@ -13302,11 +13375,9 @@ private:
         if (made->device != handleBits(context.device) || made->heap != handleBits(chain->heap->Layout())) return Miss::Pipeline;
         if (!memoizesSampled() || !targetTraceList().empty() || Downgrades::Watching() || sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u) return shape;
         if (gpuImagesProgram(draw) != nullptr) return Miss::Images;
-        for (const auto& binding : draw.layout.bindings) {
-            if (binding.source == Bindings::Source::TableMap) return Miss::Tables;
-        }
+        if (!DrawChain::OpensTables() && std::ranges::any_of(draw.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::TableMap; })) return Miss::Tables;
         for (const auto& stage : draw.stages) {
-            if (stage.tableMap != nullptr) return Miss::Tables;
+            if (stage.tableMap != nullptr && !DrawChain::OpensTables()) return Miss::Tables;
             const auto access = shaderUnattributedBdaAccess(stage);
             if (access.stores || ((access.reads || access.bindlessRead) && !DrawChain::UnnamedReads()) || shaderStoresThroughAddresses(stage.program.result.get()) || watchesReadsOf(stage.program.codeAddress)) return Miss::Written;
         }
@@ -13315,13 +13386,13 @@ private:
         if (const auto miss = directUses(draw); miss != Miss::None) return miss;
         const auto pipeline = Graphics::TouchCachedPipeline(context, made->hash, std::static_pointer_cast<Graphics::Pipeline>(made->pipeline.lock()));
         if (pipeline == nullptr) return Miss::Pipeline;
+        const StageOverrideScope overrides(*this, draw.stages.size());
+        if (const auto miss = directTables(context, draw); miss != Miss::None) return miss;
         std::array<VkDescriptorSet, 2> sets{};
         VkBuffer pageTable = VK_NULL_HANDLE;
         VkBuffer fault = VK_NULL_HANDLE;
         for (std::uint32_t set = 0; set < (draw.layout.split ? 2u : 1u); ++set) {
-            StaticSetEntry* place = nullptr;
-            StaticSetEntry key;
-            if (!tryReuseStaticSet(context, draw, draw.stages, set, handleFrom<VkDescriptorSetLayout>(set == 0u ? made->mainLayout : made->fragmentLayout), chain->serial, recorder.CompletedThrough(), pageTable, fault, sets[set], place, key)) return Miss::Set;
+            if (!directSet(context, draw, set, handleFrom<VkDescriptorSetLayout>(set == 0u ? made->mainLayout : made->fragmentLayout), pageTable, fault, sets[set])) return Miss::Set;
         }
         if (const auto miss = directImages(recorder, draw); miss != Miss::None) return miss;
         auto next = chainsUsed < limit ? chainsUsed : (chainNext + 1u) % limit;
@@ -13341,11 +13412,11 @@ private:
             held.clearGeneration = from->clearGeneration;
             held.removals = from->removals;
             held.detaches = from->detaches;
-            held.mapRetireEpoch = from->mapRetireEpoch;
             held.targetEpoch = from->targetEpoch;
             held.targets = from->targets;
             held.heap = from->heap;
         }
+        held.mapRetireEpoch = mapRetireEpoch;
         held.prepared = false;
         held.bound = false;
         held.matched = false;
@@ -13373,7 +13444,13 @@ private:
         held.pushStages = Graphics::PushConstantStages(shaders);
         held.slots.resize(draw.stages.size());
         held.tables.assign(draw.stages.size(), nullptr);
-        for (std::size_t index = 0; index < draw.stages.size(); ++index) held.slots[index] = directSlots[index];
+        for (std::size_t index = 0; index < draw.stages.size(); ++index) {
+            held.slots[index] = directSlots[index];
+            const auto& map = stageTableMap(index, draw.stages[index]);
+            if (map == nullptr) continue;
+            recorder.Keep(std::const_pointer_cast<Tables::Mirror>(map));
+            if (DrawChain::Chosen() == DrawChain::Mode::Compare) held.tables[index] = map;
+        }
         held.open = true;
         chainShapes[next] = made->shape;
         chainsUsed = std::max(chainsUsed, next + 1u);
@@ -13834,6 +13911,19 @@ private:
         const auto dataBytes = block.known ? static_cast<std::size_t>(program.variant->info.bindings.ShaderDataDwords()) * sizeof(std::uint32_t) : 0u;
         block.bytes = std::max<std::size_t>({block.words.size_bytes(), block.slotEnd, dataBytes, 16u});
         return block;
+    }
+
+    [[nodiscard]] bool placeTessellationLevels(const Graphics::State& state, std::span<const Resolve::ResolvedStage> stages, std::span<std::byte> block) {
+        if (!state.stages.tessellation.has_value()) return true;
+        const auto overlaps = [](const Resolve::ResolvedStage& stage) {
+            const auto bytes = stage.program.result->pushConstants.size();
+            return bytes != 0u && stage.program.pushOffset < Graphics::PipelinePushSlotBytes && stage.program.pushOffset + bytes > ShaderRecompiler::TessellationLevelPushOffsetBytes;
+        };
+        if (std::ranges::any_of(stages, overlaps)) return false;
+        const std::array<float, ShaderRecompiler::TessellationLevelPushBytes / sizeof(float)> levels{state.stages.minTessellationLevel, state.stages.maxTessellationLevel};
+        std::memcpy(block.data() + ShaderRecompiler::TessellationLevelPushOffsetBytes, levels.data(), sizeof(levels));
+        totals.tessellationDraws++;
+        return true;
     }
 
     DrawChain::Miss buildChain(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed) {
@@ -14361,6 +14451,7 @@ private:
         if (const auto miss = verifyUnnamed(recorder); miss != Miss::None) return miss;
         if (const auto miss = usual ? buildChain(context, draw, parameters, recorder.CompletedThrough()) : buildPacked(context, *source.pack, *packed, parameters, chain->next, recorder.CompletedThrough()); miss != Miss::None) return miss;
         if (compares) comparePacked(draw, source, std::move(difference));
+        if (!placeTessellationLevels(*draw.state, draw.stages, chain->next.block)) return Miss::Layout;
         const bool noted = Events::ThreadNotes() != notes;
         if (DrawChain::Chosen() == DrawChain::Mode::Compare) {
             if (chainCompareTurn++ % DrawChain::CompareEvery() != 0u) return Miss::None;
@@ -14481,6 +14572,8 @@ private:
                 if (!chainBlockSame(draw, binding.stage, data, held.subspan(next.offsets[set][index], bytes), held.subspan(normal.offsets[set][index], bytes))) return "words of binding " + std::to_string(binding.binding) + " in set " + std::to_string(set);
             }
         }
+        constexpr std::size_t LevelsBegin = ShaderRecompiler::TessellationLevelPushOffsetBytes;
+        if (draw.state->stages.tessellation.has_value() && std::memcmp(next.block.data() + LevelsBegin, normal.block.data() + LevelsBegin, ShaderRecompiler::TessellationLevelPushBytes) != 0) return "tessellation levels";
         for (std::uint32_t stage = 0; stage < draw.stages.size(); ++stage) {
             const auto& program = draw.stages[stage].program;
             const auto size = program.words.pushConstants.size();
@@ -15099,17 +15192,9 @@ private:
             servePushKnownBuffers(context, stages[index], std::span(block).subspan(shaders[index].pushConstantOffset), serial, completed);
         }
         VkShaderStageFlags pushStages = Graphics::PushConstantStages(shaders);
-        if (draw.state->stages.tessellation) {
-            for (const auto& shader : shaders) {
-                const auto bytes = shader.program->pushConstants.size();
-                if (bytes != 0u && shader.pushConstantOffset < Graphics::PipelinePushSlotBytes && shader.pushConstantOffset + bytes > ShaderRecompiler::TessellationLevelPushOffsetBytes) {
-                    reason = "tessellation: stage push data overlaps the tessellation levels";
-                    return false;
-                }
-            }
-            const std::array<float, ShaderRecompiler::TessellationLevelPushBytes / 4> levels{draw.state->stages.minTessellationLevel, draw.state->stages.maxTessellationLevel};
-            std::memcpy(block.data() + ShaderRecompiler::TessellationLevelPushOffsetBytes, levels.data(), sizeof(levels));
-            totals.tessellationDraws++;
+        if (!placeTessellationLevels(*draw.state, stages, block)) {
+            reason = "tessellation: stage push data overlaps the tessellation levels";
+            return false;
         }
         if (isMesh) {
             for (const auto& shader : shaders) {
@@ -15640,10 +15725,7 @@ private:
         }
         if (!passWrites.empty()) RouteMemory::NoteGpuWrites(passWrites);
         const bool useOptimalDepth = Images::DepthOptimalLayoutEnabled() && depthRecord != nullptr && pipeline->DynamicRendering();
-        const bool depthSampledExplicit = useOptimalDepth && std::ranges::any_of(passReads, [&](const auto& r) {
-            return (depthRecord->PlaneBytes() != 0u && r.first < depthRecord->Key().address + depthRecord->PlaneBytes() && depthRecord->Key().address < r.second) ||
-                   (depthRecord->Key().stencilAddress != 0u && depthRecord->StencilBytes() != 0u && r.first < depthRecord->Key().stencilAddress + depthRecord->StencilBytes() && depthRecord->Key().stencilAddress < r.second);
-        });
+        const bool depthSampledExplicit = useOptimalDepth && std::ranges::any_of(passReads, [&](const auto& read) { return readsDepth(*depthRecord, read); });
         const bool depthWritable = depthWritten || stencilWritten || (depthRecord != nullptr && depthRecord->PendingClear());
         bool depthSampledBindless = false;
         if (useOptimalDepth && !depthWritable && !depthSampledExplicit && gpuImagesProgram(draw) != nullptr) {
@@ -15653,11 +15735,7 @@ private:
             }
         }
         const bool depthSampled = depthSampledExplicit || depthSampledBindless;
-        const VkImageLayout desiredDepthLayout = !useOptimalDepth ? VK_IMAGE_LAYOUT_GENERAL
-            : (depthSampled && depthWritable) ? VK_IMAGE_LAYOUT_GENERAL
-            : depthSampled ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-            : depthWritable ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-            : (depthRecord->CurrentLayout() == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        const VkImageLayout desiredDepthLayout = useOptimalDepth ? depthLayoutFor(*depthRecord, depthSampled, depthWritable) : VK_IMAGE_LAYOUT_GENERAL;
         const bool depthLayoutMismatch = useOptimalDepth && depthRecord->CurrentLayout() != desiredDepthLayout;
         const bool useOptimalColor = Images::ColorOptimalLayoutEnabled() && pipeline->DynamicRendering() && !targetRecords.empty();
         std::array<VkImageLayout, 8> desiredColorLayouts{};
@@ -15741,30 +15819,8 @@ private:
                 }
             }
         }
-        bool hasPendingDepthSamplingTransition = false;
-        if (Images::DepthOptimalLayoutEnabled() && !depthsInAttachmentLayout.empty()) {
-            const auto* keepDepth = desiredDepthLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? depthRecord.get() : nullptr;
-            for (const auto& heldDepth : depthsInAttachmentLayout) {
-                if (heldDepth == nullptr || heldDepth->Retired() || heldDepth.get() == keepDepth) continue;
-                if (heldDepth->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && heldDepth->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
-                    hasPendingDepthSamplingTransition = true;
-                    break;
-                }
-            }
-        }
-        bool hasPendingColorSamplingTransition = false;
-        if (Images::ColorOptimalLayoutEnabled() && !colorsInAttachmentLayout.empty()) {
-            for (const auto& heldColor : colorsInAttachmentLayout) {
-                if (heldColor == nullptr || heldColor->retired || heldColor->device == nullptr) continue;
-                auto* vulkan = dynamic_cast<Images::VulkanSurface*>(heldColor->device.get());
-                if (vulkan == nullptr || !vulkan->OptimalLayout() || vulkan->CurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) continue;
-                const bool isTarget = std::ranges::any_of(targetRecords, [&](const std::shared_ptr<Images::Surface>& target) { return target.get() == heldColor.get(); });
-                if (!isTarget) {
-                    hasPendingColorSamplingTransition = true;
-                    break;
-                }
-            }
-        }
+        const bool hasPendingDepthSamplingTransition = depthWaitsForSampling(desiredDepthLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? depthRecord.get() : nullptr);
+        const bool hasPendingColorSamplingTransition = colorWaitsForSampling(targetRecords);
         if (chain->expecting) chainKeepsGeneral = depthLayoutMismatch && depthRecord->CurrentLayout() == VK_IMAGE_LAYOUT_GENERAL && !(forced || hasPendingTargetClear || colorLayoutMismatch || hasPendingDepthSamplingTransition || hasPendingColorSamplingTransition);
         if (chain->expecting && !forced) {
             if (hasPendingTargetClear) chainForcedBy += " for a clear that waits,";

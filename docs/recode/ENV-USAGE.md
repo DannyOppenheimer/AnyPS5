@@ -115,6 +115,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_PREFETCH_DRAWS` | `on` | `0` | The recorder prefetches what the next draws touch. |
 | `APS5_RECODE_CHAIN_COPY_REUSE` | `on` | `0` | Draws on the short path share copies of known buffers within a submission and pass. |
 | `APS5_RECODE_CHAIN_DIRECT_OPEN` | `on` | `0` | The first draw of a setup in an open pass takes the short draw path itself. |
+| `APS5_RECODE_CHAIN_TABLES` | `on` | `0` | Draws with an image table open their setup on the short draw path. |
+| `APS5_RECODE_CHAIN_TESSELLATION` | `on` | `0` | Tessellated draws take the short draw path. |
 | `APS5_RECODE_CHAIN_UNNAMED_READS` | `on` | `0` | Draws that read memory nobody can name take the short draw path while nothing waits to be written. |
 | `APS5_RECODE_CHAIN_KNOWN_MAPPED` | `on` | `0` | The short draw path reads known buffers the GPU wrote from their GPU copy. |
 | `APS5_RECODE_PASS_STEPS` | `on` | `0` | Buffer writes of draws end the render pass only for draws after the game's next synchronisation. |
