@@ -2511,7 +2511,7 @@ VkCommandBuffer Recorder::ContinueDrawPass(std::uint64_t key, bool fenced, const
     if (access.anyWrites || (access.step == 0u && !access.writes.empty()) || !access.writeOnly.empty() || !access.images.empty() || !access.attachments.empty()) return VK_NULL_HANDLE;
     if (open->passHazards.HoldsWrites() && (access.step == 0u || open->passHazards.Check(access, true) != PassHazard::None)) return VK_NULL_HANDLE;
     open->passHazards.Add(access);
-    PerformanceTrace::Amount("Graphics.RenderPass.Continued", 1);
+    ++pass.continued;
     return open->commands;
 }
 
@@ -2555,6 +2555,7 @@ void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     EndGpuTiming(pass.timing);
     open->coveredAccess = barrier ? PassEndBarrier.dstAccess : 0;
     open->hostReadOwed = true;
+    if (pass.continued != 0u) PerformanceTrace::Amount("Graphics.RenderPass.Continued", pass.continued);
     auto after = std::move(pass.afterEnd);
     pass = {};
     pass.closedBy = by;

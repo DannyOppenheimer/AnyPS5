@@ -1054,6 +1054,7 @@ private:
             std::function<void(CommandState&)> afterPass;
             std::vector<std::function<void(Recorder&)>> afterEnd;
             PassBreak closedBy = PassBreak::NewBatch;
+            std::uint64_t continued = 0;
         } renderPass;
         PassHazards passHazards;
         // A pass ended in this batch: Submit records the host-read barrier its draws left out.
