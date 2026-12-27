@@ -19,6 +19,8 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include <chrono>
@@ -126,6 +128,9 @@ alignas(256) Triangle Vertices{{
 constexpr float Raise = 0.25f;
 alignas(256) Triangle RaisedVertices{{
     {-1.0f, -1.0f, Raise, 1.0f}, {3.0f, -1.0f, Raise + XSlope, 1.0f}, {-1.0f, 3.0f, Raise + YSlope, 1.0f},
+}};
+alignas(256) Triangle RaisedHalf{{
+    {-1.0f, -1.0f, Raise, 1.0f}, {1.0f, -1.0f, Raise + XSlope / 2.0f, 1.0f}, {-1.0f, 1.0f, Raise + YSlope / 2.0f, 1.0f},
 }};
 
 struct RegisteredShader {
@@ -602,6 +607,98 @@ void UnifiedDepth(std::string_view mode) {
     const auto guest = Compare(DetileRaw(surfaces.written, GuestBytes(surfaces.written, PlaneBytes())), expected, "destination guest after readers");
     Require(early == Texels && guest == Texels, "DB expand did not populate the destination");
 }
+
+void SubmitMemoryCopy(std::uint64_t from, std::uint64_t to, std::uint32_t bytes, const std::string& what) {
+    std::vector<std::uint32_t> words{0xc0055000u, 0u, static_cast<std::uint32_t>(from), static_cast<std::uint32_t>(from >> 32u), static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(to >> 32u), bytes};
+    const Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&packet) == 0, what + ": submission failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(AgcDriver::Unified::Loop::WaitCaughtUp(std::chrono::seconds(20)), what + ": recorder did not catch up");
+}
+
+void UnifiedReused() {
+    Require(AgcDriver::Unified::Loop::OwnsLoop(), "Unified recording required");
+    TexelReader reader;
+    constexpr auto Half = static_cast<std::uint32_t>(Block);
+    Require(PlaneBytes() == 2u * Block, "depth expand: the plane is not two blocks");
+    const auto drawnPlane = [] {
+        const auto surfaces = NewSurfaces();
+        Fill(surfaces.htile, Block, 0xffffffffu);
+        Submit(DepthDraw(surfaces, false, false), "depth draw into memory that is reused");
+        return surfaces.depth;
+    };
+    bool good = true;
+    const auto check = [&](std::uint64_t address, std::uint32_t value, const char* what) {
+        const auto raw = GuestBytes(address, Block);
+        std::uint32_t wrong = 0;
+        std::uint32_t first = 0;
+        for (std::uint32_t word = Half / 4u; word-- != 0u;) {
+            std::uint32_t held = 0;
+            std::memcpy(&held, raw.data() + word * 4u, sizeof(held));
+            if (held == value) continue;
+            ++wrong;
+            first = held;
+        }
+        std::printf("%s: %u of %u words are wrong%s%s\n", what, wrong, Half / 4u, wrong != 0u ? ", the first is " : "", wrong != 0u ? Hex(first).c_str() : "");
+        std::fflush(stdout);
+        good = good && wrong == 0u;
+    };
+    const auto read = Address(NewBlock(PlaneBytes()));
+    const auto shaderPlane = drawnPlane();
+    Fill(shaderPlane + Block, Block, 0x11111111u);
+    reader.CopyBuffer(shaderPlane + Block, read, Half, false, "shader read of reused memory");
+    check(read, 0x11111111u, "a shader reads CPU bytes over a drawn depth plane");
+    const auto copiedPlane = drawnPlane();
+    const auto copied = Address(NewBlock(Block));
+    Fill(copiedPlane + Block, Block, 0x22222222u);
+    SubmitMemoryCopy(copiedPlane + Block, copied, Half, "copy out of reused memory");
+    check(copied, 0x22222222u, "a copy takes CPU bytes over a drawn depth plane");
+    const auto filledPlane = drawnPlane();
+    const auto input = Address(NewBlock(Block));
+    Fill(input, Block, 0x33333333u);
+    Fill(filledPlane + Block, Block, 0x44444444u);
+    SubmitMemoryCopy(input, filledPlane, Half, "copy into reused memory");
+    reader.CopyBuffer(filledPlane, read, 2u * Half, false, "shader read after the copy");
+    check(read, 0x33333333u, "a copy into the memory of a drawn depth plane");
+    check(read + Block, 0x44444444u, "CPU bytes beside that copy");
+    for (const std::uint32_t round : {0u, 1u, 2u, 3u}) {
+        const bool replaced = (round & 1u) != 0u;
+        const bool often = (round & 2u) != 0u;
+        auto surfaces = NewSurfaces();
+        Fill(surfaces.htile, Block, 0xffffffffu);
+        for (std::uint32_t write = 0; often && write < 6u; ++write) {
+            AgcDriver::Unified::RouteMemory::AdvanceFrame();
+            Fill(surfaces.depth, PlaneBytes(), std::bit_cast<std::uint32_t>(0.0625f / static_cast<float>(write + 1u)));
+            Submit(DepthDraw(surfaces, false, false), "depth draw into memory the CPU writes often");
+        }
+        Submit(DepthDraw(surfaces, false, false), "depth draw before CPU bytes");
+        Require(AgcDriver::Unified::MemoryCore::Get().Pages().HasBusyIn(surfaces.depth, PlaneBytes()) == often, "the plane's pages are not in the state the case needs");
+        constexpr float Stored = 0.125f;
+        Fill(surfaces.depth, PlaneBytes(), std::bit_cast<std::uint32_t>(Stored));
+        if (replaced) {
+            const auto depth = std::exchange(surfaces, NewSurfaces()).depth;
+            surfaces.depth = depth;
+            Fill(surfaces.htile, Block, 0xffffffffu);
+        }
+        Submit(DepthDraw(surfaces, false, false, {}, 1.0f, RaisedHalf), "depth draw over CPU bytes");
+        reader.CopyBuffer(surfaces.depth, read, static_cast<std::uint32_t>(PlaneBytes()), false, "shader read of depth over CPU bytes");
+        const auto texels = DetileRaw(surfaces.depth, GuestBytes(read, PlaneBytes()));
+        std::uint32_t drawn = 0;
+        std::uint32_t stored = 0;
+        std::uint32_t old = 0;
+        for (std::uint32_t texel = 0; texel < Texels; ++texel) {
+            const auto held = std::bit_cast<float>(texels[texel]);
+            const auto gradient = Expected(texel % Width, texel / Width);
+            if (held == Stored) ++stored;
+            else if (std::fabs(held - (Raise + gradient)) <= 0.5f / 65536.0f) ++drawn;
+            else if (std::fabs(held - gradient) <= 0.5f / 65536.0f) ++old;
+        }
+        std::printf("a depth draw over CPU bytes%s%s: %u texels drawn, %u hold the CPU bytes, %u the depth from before them, %u something else\n", often ? " in memory the CPU writes often" : "", replaced ? " into a record that replaces an older one" : "", drawn, stored, old, Texels - drawn - stored - old);
+        std::fflush(stdout);
+        good = good && drawn + stored == Texels && drawn > Texels / 3u && stored > Texels / 3u;
+    }
+    Require(good, "old depth was written over memory in use");
+}
 #endif
 
 std::vector<std::uint32_t> DrawnDepth(TexelReader& reader, const Surfaces& surfaces, const std::string& name, float raise = 0.0f) {
@@ -1028,7 +1125,7 @@ int main(int argc, char** argv) {
     try {
 #ifdef ANYPS5_UNIFIED
         const auto mode = argc == 2 ? std::string_view(argv[1]) : std::string_view();
-        unifiedProbe = mode == "unified-reference" || mode == "unified-expand" || mode == "unified-drawn";
+        unifiedProbe = mode == "unified-reference" || mode == "unified-expand" || mode == "unified-drawn" || mode == "unified-reused";
 #endif
         if (!unifiedProbe) {
 #ifdef _WIN32
@@ -1042,7 +1139,8 @@ int main(int argc, char** argv) {
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
 #ifdef ANYPS5_UNIFIED
         if (unifiedProbe) {
-            UnifiedDepth(mode);
+            if (mode == "unified-reused") UnifiedReused();
+            else UnifiedDepth(mode);
             AgcDriverShutdown_nid_postfix();
             return 0;
         }

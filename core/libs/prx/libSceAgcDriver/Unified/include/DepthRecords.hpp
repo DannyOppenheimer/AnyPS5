@@ -47,6 +47,10 @@ class DrawnPlanes {
 public:
     void Mark(VkImageAspectFlags planes) { held.fetch_or(planes, std::memory_order_relaxed); }
     [[nodiscard]] VkImageAspectFlags Held(VkImageAspectFlags planes) const { return held.load(std::memory_order_relaxed) & planes; }
+    VkImageAspectFlags KeepUnwritten(VkImageAspectFlags planes, VkImageAspectFlags written) {
+        static_cast<void>(Take(planes & written));
+        return Held(planes);
+    }
     [[nodiscard]] VkImageAspectFlags Take(VkImageAspectFlags planes) { return held.fetch_and(~planes, std::memory_order_relaxed) & planes; }
 
 private:
@@ -107,6 +111,7 @@ public:
     [[nodiscard]] VkImageAspectFlags DrawnIn(VkImageAspectFlags planes) const { return drawn.Held(planes & aspects); }
     [[nodiscard]] VkImageAspectFlags TakeDrawn() { return drawn.Take(aspects); }
     [[nodiscard]] VkImageAspectFlags TakeDrawnIn(VkImageAspectFlags planes) { return drawn.Take(planes & aspects); }
+    [[nodiscard]] VkImageAspectFlags UnsavedIn(VkImageAspectFlags planes) { return drawn.KeepUnwritten(planes & aspects, writtenAspects.load(std::memory_order_acquire)); }
     [[nodiscard]] bool ReusedImage() const { return reusedImage; }
     [[nodiscard]] bool TakeReusedImage() { return std::exchange(reusedImage, false); }
     void SetInitialized() {
@@ -143,6 +148,7 @@ public:
     [[nodiscard]] std::uint64_t StencilBytes() const;
     [[nodiscard]] std::uint64_t HtileBytes() const { return HtileBlockBytes(key.width, key.height); }
     void SetPredecessors(std::vector<std::shared_ptr<DepthRecord>> records) { predecessors = std::move(records); }
+    [[nodiscard]] std::span<const std::shared_ptr<DepthRecord>> Predecessors() const { return predecessors; }
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> TakePredecessors() { return std::exchange(predecessors, {}); }
     void MarkRetired() { retired.store(true, std::memory_order_release); }
     [[nodiscard]] bool Retired() const { return retired.load(std::memory_order_acquire); }

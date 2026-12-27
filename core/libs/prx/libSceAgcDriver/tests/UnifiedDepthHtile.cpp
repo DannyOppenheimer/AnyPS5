@@ -105,6 +105,11 @@ void testEachDrawnPlaneIsSavedOnce() {
     planes.Mark(depth);
     Expect(planes.Take(depth | stencil) == (depth | stencil), "drawing again makes the depth plane unsaved again");
     Expect(planes.Held(depth | stencil) == 0u, "both planes are saved");
+    planes.Mark(depth | stencil);
+    Expect(planes.KeepUnwritten(depth, depth) == 0u, "a plane whose memory was written after its last draw is not saved");
+    Expect(planes.KeepUnwritten(depth | stencil, depth) == stencil, "the plane beside it still is");
+    planes.Mark(depth);
+    Expect(planes.KeepUnwritten(depth | stencil, 0u) == (depth | stencil), "a plane drawn again without a later write is saved again");
 }
 
 }

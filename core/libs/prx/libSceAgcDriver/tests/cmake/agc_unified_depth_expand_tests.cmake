@@ -1,5 +1,5 @@
 if(ANYPS5_GPU_BACKEND STREQUAL "unified")
-    foreach(mode reference expand drawn)
+    foreach(mode reference expand drawn reused)
         add_test(NAME agc_driver_unified_depth_${mode} COMMAND agc_driver_depth_expand_out_of_place_tests unified-${mode})
         set_tests_properties(agc_driver_unified_depth_${mode} PROPERTIES
             TIMEOUT 90 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

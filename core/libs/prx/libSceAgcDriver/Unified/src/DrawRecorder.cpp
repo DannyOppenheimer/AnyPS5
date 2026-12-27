@@ -1074,6 +1074,7 @@ struct Totals {
     std::uint64_t writeBacksUnserved = 0;
     std::uint64_t depthBufferReads = 0;
     std::uint64_t depthWriteBacks = 0;
+    std::uint64_t depthPlanesReplaced = 0;
     std::uint64_t depthWriteBackRefusals = 0;
     std::uint64_t depthSeeds = 0;
     std::uint64_t depthSeedRefusals = 0;
@@ -4453,7 +4454,7 @@ public:
             line.pop_back();
         }
         line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write, " + std::to_string(totals.readSizesKeptOverWrites) + " GPU-written records kept beside a read of another size, " + std::to_string(totals.blockTexelViews) + " handed over between block-compressed and texel views, " + std::to_string(totals.readOffsetsKeptOverWrites) + " beside a read at another base address)" + "; widebuffer writes that kept their images " + std::to_string(totals.wideWritesKept) + "; float records zeroed instead of filled from memory " + std::to_string(totals.floatsZeroed) + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
-        line += "; records handed to another shape " + std::to_string(totals.shapesHandedOver) + " (" + std::to_string(totals.writeBacks) + " written back into the mirror, " + std::to_string(totals.writeBackBytes >> 20u) + " MiB, " + writeBacksByAskText() + ", " + std::to_string(totals.writeBackRefusals) + " refused, " + std::to_string(totals.staleShapes) + " not written back: memory changed since their GPU write, " + std::to_string(totals.writeBacksUnserved) + " retired unwritten: the write-back was refused); draws with a recode depth record " + std::to_string(totals.depthRecordDraws) + " (" + std::to_string(Images::Depths().Size()) + " records, " + std::to_string(Images::Depths().Counts().cleared) + " started from their clear value, " + std::to_string(Images::Depths().Counts().refused) + " refused, " + std::to_string(Images::Depths().Counts().superseded) + " superseded by a record over their memory, " + std::to_string(Images::Depths().Counts().retired) + " retired by colour or storage writes, " + std::to_string(Images::Depths().Counts().stencilMoves) + " storage writes of only their stencil, " + std::to_string(Images::ReusedDepthImages()) + " built on a reused image, " + std::to_string(Images::Depths().Counts().htileWrites) + " driver writes over HTILE, " + std::to_string(totals.depthRecordsSampled) + " sampled reads of them (" + std::to_string(totals.depthArraysSampled) + " as layer arrays, " + std::to_string(totals.depthArrayGathers) + " array gathers, " + std::to_string(totals.depthLayersSampled) + " of a later layer), " + std::to_string(totals.depthBufferReads) + " buffer reads of their memory, " + std::to_string(totals.depthWriteBacks) + " depth write-backs into the mirror for them, " + std::to_string(totals.depthWriteBackRefusals) + " refused; " + std::to_string(totals.depthSeeds) + " started from memory (" + std::to_string(totals.depthSeedRefusals) + " refused), HTILE writes re-cleared " + std::to_string(totals.depthHtileClears) + ", HTILE writes without a clear " + std::to_string(totals.depthHtileOther) + "; CPU writes over their planes " + std::to_string(Images::Depths().Counts().cpuPlaneWrites) + ", seeded again from memory " + std::to_string(totals.depthReseeds) + ", seeded from a superseded record " + std::to_string(totals.depthSupersedeSeeds) + "; GPU writes over HTILE " + std::to_string(Images::Depths().Counts().gpuHtileWrites) +", checked for a clear on the GPU " + std::to_string(totals.depthGpuHtileClears) + " (" + std::to_string(totals.depthGpuHtileRefusals) + " refused), HTILE set to expanded after a clear " + std::to_string(totals.depthHtileExpanded) + " (" + std::to_string(totals.depthHtileExpandRefusals) + " refused)); targets and sampled views served as layers of a containing record " + std::to_string(totals.layerTargets) + ", records copied in as layers of a new record " + std::to_string(totals.layersAbsorbed) + " (" + std::to_string(totals.layersAbsorbedOverChanges) + " over a change note); CPU-content records detiled again after their memory changed " + std::to_string(totals.recordsRefreshed);
+        line += "; records handed to another shape " + std::to_string(totals.shapesHandedOver) + " (" + std::to_string(totals.writeBacks) + " written back into the mirror, " + std::to_string(totals.writeBackBytes >> 20u) + " MiB, " + writeBacksByAskText() + ", " + std::to_string(totals.writeBackRefusals) + " refused, " + std::to_string(totals.staleShapes) + " not written back: memory changed since their GPU write, " + std::to_string(totals.writeBacksUnserved) + " retired unwritten: the write-back was refused); draws with a recode depth record " + std::to_string(totals.depthRecordDraws) + " (" + std::to_string(Images::Depths().Size()) + " records, " + std::to_string(Images::Depths().Counts().cleared) + " started from their clear value, " + std::to_string(Images::Depths().Counts().refused) + " refused, " + std::to_string(Images::Depths().Counts().superseded) + " superseded by a record over their memory, " + std::to_string(Images::Depths().Counts().retired) + " retired by colour or storage writes, " + std::to_string(Images::Depths().Counts().stencilMoves) + " storage writes of only their stencil, " + std::to_string(Images::ReusedDepthImages()) + " built on a reused image, " + std::to_string(Images::Depths().Counts().htileWrites) + " driver writes over HTILE, " + std::to_string(totals.depthRecordsSampled) + " sampled reads of them (" + std::to_string(totals.depthArraysSampled) + " as layer arrays, " + std::to_string(totals.depthArrayGathers) + " array gathers, " + std::to_string(totals.depthLayersSampled) + " of a later layer), " + std::to_string(totals.depthBufferReads) + " buffer reads of their memory, " + std::to_string(totals.depthWriteBacks) + " depth write-backs into the mirror for them, " + std::to_string(totals.depthWriteBackRefusals) + " refused, " + std::to_string(totals.depthPlanesReplaced) + " drawn planes not saved over newer memory; " + std::to_string(totals.depthSeeds) + " started from memory (" + std::to_string(totals.depthSeedRefusals) + " refused), HTILE writes re-cleared " + std::to_string(totals.depthHtileClears) + ", HTILE writes without a clear " + std::to_string(totals.depthHtileOther) + "; CPU writes over their planes " + std::to_string(Images::Depths().Counts().cpuPlaneWrites) + ", seeded again from memory " + std::to_string(totals.depthReseeds) + ", seeded from a superseded record " + std::to_string(totals.depthSupersedeSeeds) + "; GPU writes over HTILE " + std::to_string(Images::Depths().Counts().gpuHtileWrites) +", checked for a clear on the GPU " + std::to_string(totals.depthGpuHtileClears) + " (" + std::to_string(totals.depthGpuHtileRefusals) + " refused), HTILE set to expanded after a clear " + std::to_string(totals.depthHtileExpanded) + " (" + std::to_string(totals.depthHtileExpandRefusals) + " refused)); targets and sampled views served as layers of a containing record " + std::to_string(totals.layerTargets) + ", records copied in as layers of a new record " + std::to_string(totals.layersAbsorbed) + " (" + std::to_string(totals.layersAbsorbedOverChanges) + " over a change note); CPU-content records detiled again after their memory changed " + std::to_string(totals.recordsRefreshed);
         line += "; flips from a GPU-written record " + std::to_string(flipsFromNewRecords.load(std::memory_order_relaxed)) + ", over a record not GPU-written " + std::to_string(flipsFromOldRecords.load(std::memory_order_relaxed)) + ", with no record " + std::to_string(flipsWithoutRecords.load(std::memory_order_relaxed)) + ", presented straight from the record " + std::to_string(flipsPresentedFromRecords.load(std::memory_order_relaxed)) + " (" + std::to_string(presentCatchUpTimeouts.load(std::memory_order_relaxed)) + " before the record loop caught up)";
         {
             auto& landings = batchLandings();
@@ -11701,7 +11702,7 @@ private:
         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
         std::string reason;
         for (const auto& previous : predecessors) {
-            const auto unsaved = previous->TakeDrawn();
+            const auto unsaved = previous->TakeDrawnIn(unsavedPlanes(*previous, previous->Aspects()));
             if (unsaved == 0u) continue;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
             if (!surfaceDetiler->WriteBackDepth(recorder, previous, written, reason, unsaved)) {
@@ -11820,9 +11821,24 @@ private:
         RouteMemory::StartGpuContent(planeRangesOf(record));
     }
 
+    static void takePlaneWrites(Images::DepthRecord& record) {
+        constexpr std::array<VkImageAspectFlags, 2> planes{VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT};
+        const auto ranges = planeRangesOf(record);
+        for (std::size_t plane = 0; plane < ranges.size(); ++plane) {
+            const auto [address, bytes] = ranges[plane];
+            if (bytes == 0u || chainClean(address, bytes)) continue;
+            if (RouteMemory::TakeCpuWritesIn(address, bytes)) record.NotePlaneWrites(planes[plane]);
+        }
+    }
+
     void startDepth(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record, const Graphics::DepthTarget& target, std::uint64_t program) {
         const bool fresh = !record->Initialized();
-        if (fresh) startPlaneContent(*record);
+        if (fresh) {
+            for (const auto& previous : record->Predecessors()) takePlaneWrites(*previous);
+            startPlaneContent(*record);
+        } else {
+            takePlaneWrites(*record);
+        }
         if (fresh && seedFromPredecessors(context, recorder, record)) return;
         const bool htileWritten = record->TakeHtileWrite();
         const bool stencilReturns = record->StencilMoved();
@@ -11893,13 +11909,22 @@ private:
         retireSurfacesUnderDepthWrite(context, *record, record->Aspects());
     }
 
+    VkImageAspectFlags unsavedPlanes(Images::DepthRecord& record, VkImageAspectFlags planes) {
+        const auto drawn = record.Initialized() ? record.DrawnIn(planes) : VkImageAspectFlags{0};
+        if (drawn == 0u) return 0u;
+        takePlaneWrites(record);
+        const auto unsaved = record.UnsavedIn(planes);
+        if (unsaved != drawn) totals.depthPlanesReplaced++;
+        return unsaved;
+    }
+
     void writeBackDepthRecords(const Context& context, const std::vector<std::shared_ptr<Images::DepthRecord>>& records, std::uint64_t address, std::uint64_t bytes) {
         if (records.empty()) return;
         totals.depthBufferReads++;
         if (seen.insert("depth buffer read").second) std::fprintf(stderr, "[recode-depth] first buffer read of depth record memory: 0x%llx+0x%llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
         if (!writesBackDepth()) return;
         for (const auto& record : records) {
-            const auto unsaved = record->Initialized() ? record->TakeDrawn() : VkImageAspectFlags{0};
+            const auto unsaved = record->TakeDrawnIn(unsavedPlanes(*record, record->Aspects()));
             if (unsaved == 0u) continue;
             if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
             std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
@@ -12172,7 +12197,7 @@ private:
             const auto depthRecords = Images::Depths().OverlappingAspectsIn(writerRanges);
             if (!depthRecords.empty()) {
                 for (const auto& [record, aspectMask] : depthRecords) {
-                    const auto unsaved = writesBackDepth() && record->Initialized() ? record->DrawnIn(aspectMask) : VkImageAspectFlags{0};
+                    const auto unsaved = writesBackDepth() ? unsavedPlanes(*record, aspectMask) : VkImageAspectFlags{0};
                     if (unsaved != 0u) {
                         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
                         std::vector<std::pair<std::uint64_t, std::uint64_t>> written;

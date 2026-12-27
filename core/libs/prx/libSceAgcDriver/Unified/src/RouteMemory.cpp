@@ -774,7 +774,7 @@ void ConsumeInSlices() {
     if (Active()) consumeMemory(consumeSlicePages());
 }
 
-std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, std::uint64_t busyFloor) {
+static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, std::uint64_t busyFloor, bool* written) {
     if (!Active() || !Installed() || !Mirror::WritesEnabled()) return 0;
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
@@ -799,6 +799,7 @@ std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> s
         }
         if (!ranges.empty()) {
             const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
+            if (written != nullptr) *written = !upload.empty();
             UploadClash::CheckUploads(upload);
             if (Images::DepthRecordsOn()) {
                 for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
@@ -811,6 +812,17 @@ std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> s
     }
     if (!deferred.changes.empty() || !deferred.notifyRanges.empty()) MemoryCore::Get().FinishConsume(deferred);
     return ranges.size();
+}
+
+std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, std::uint64_t busyFloor) {
+    return consumeIn(spans, skipQuietCheck, vertex, busyFloor, nullptr);
+}
+
+bool TakeCpuWritesIn(std::uint64_t address, std::uint64_t bytes) {
+    const std::array span{std::pair{address, bytes}};
+    bool written = false;
+    static_cast<void>(consumeIn(span, true, nullptr, MemoryCore::Get().BusyCheckFloor(), &written));
+    return written;
 }
 
 void StartGpuContent(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {

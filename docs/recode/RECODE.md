@@ -891,6 +891,24 @@ Optimisations have broken these before, so:
   Switch: `APS5_RECODE_DRAW_PACK=0`. Check: `APS5_RECODE_DRAW_PACK=compare:16` builds every 16th packed draw both ways, draws the
   usual one and prints `[recode-draw-pack-differs]`. Tests: `agc_unified_draw_packs` (3,000 random draws, two threads),
   `agc_unified_events` (writes found late).
+- **I55. Old depth is never saved over memory that was written after its last draw.** Symptom (Stray, 27 Dec, seen once in about 20
+  runs, with the first build of I54): the level stays blown out to white and cyan for the whole run. The fault below is proven by its
+  test; that it caused this run is likely, not proven: the save of a freed shadow map fell together with the start of the fault.
+  Cause: the game frees the shadow maps of one scene and moves textures of the next into their memory. Before anything reads or writes
+  memory under a depth record, the record's drawn planes are saved whole. Nobody asked whether that memory had been written since,
+  so 2 MB of old shadow map went over new textures. Colour records always asked (`ChangedSinceWrite`). It is no rare case: with the
+  rule in place, one Stray run of two minutes held back 5 such saves.
+  Rule: (a) whoever saves a depth plane asks `unsavedPlanes`. It takes the CPU changes of the plane's memory first and drops the planes
+  whose memory was written after their last draw (`DepthRecord::UnsavedIn`).
+  (b) "After" holds only if earlier writes were seen before the draw. A page the game writes often stays open and is compared once a
+  frame or when something reads it, so `startDepth` looks (`takePlaneWrites`) before a depth target is used. Without it a write from
+  before the draw is found at the save, and the new depth is thrown away.
+  (c) A record that another one replaces is no longer told about CPU writes. `startDepth` looks for them on its behalf before the new
+  content starts, since `StartGpuContent` uses them up.
+  Where: `writeBackDepthRecords`, `handOverForWriters`, `seedFromPredecessors`, `startDepth` in `DrawRecorder.cpp`; the save at a
+  device change (`WriteBackAll`) always did (a). Counter: "drawn planes not saved over newer memory" in the `[recode-record]` report.
+  Tests: `agc_driver_unified_depth_reused` (needs a GPU: shader read, copy out, copy in, and draws over CPU bytes with the page often
+  written or not and the record replaced or not), `agc_unified_depth_htile`.
 
 **Checking a change against these rules**
 
