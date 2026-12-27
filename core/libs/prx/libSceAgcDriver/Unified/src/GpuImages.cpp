@@ -574,10 +574,11 @@ std::shared_ptr<const KeySet> StageKeys(const ShaderRecompiler::IrResourcePlan& 
         std::uint64_t hash = 0xcbf29ce484222325ull;
         for (const auto word : signature) hash = (hash ^ word) * 0x100000001b3ull;
         auto& memos = keyMemos();
+        const auto latest = Events::Shared().Serial();
         const auto serial = Events::Shared().SettledSerial();
         {
             std::lock_guard lock(memos.mutex);
-            if (const auto found = memos.entries.find(hash); found != memos.entries.end() && found->second.signature == signature && memoCurrent(found->second, serial)) {
+            if (const auto found = memos.entries.find(hash); found != memos.entries.end() && found->second.signature == signature && memoCurrent(found->second, latest)) {
                 found->second.serial = serial;
                 set = found->second.set;
                 tally.memoHits.fetch_add(1u, std::memory_order_relaxed);
@@ -1163,7 +1164,7 @@ bool Directory::SetCurrent(const KeySet& set, std::uint64_t events) {
     if (set.keys.empty()) return true;
     const auto known = checkedSets.find(set.id);
     if (known == checkedSets.end() || known->second.epoch != epoch) return false;
-    if (known->second.events == events) return true;
+    if (known->second.events == events && events == Events::Shared().Serial()) return true;
     if (known->second.hasUnrangedRefresh || Events::Shared().RegionsChangedSince(known->second.regions, known->second.events)) return false;
     known->second.events = events;
     return true;

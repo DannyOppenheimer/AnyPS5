@@ -950,14 +950,38 @@ Optimisations have broken these before, so:
   was looked into. The change log gave a note its number first and marked the memory afterwards. A reader that took the number in between
   looked, found nothing, remembered the number and never heard of the change: an image kept its old content until something else changed
   it. In the stress test about 36,000 of 40,000 notes were lost, because a look overlapped nearly all of them; in a game it takes a coincidence of about 0.1 us.
-  Rule: (a) Whoever looks for changes and remembers where it stood takes `SettledSerial()` before the look: the number at a moment when
-  no note is being written. If a writer is held up for more than a few microseconds it gives 0, "not known", and the next look checks
-  everything. It must not give an older number: many places skip their look when the number is the one they remember.
+  Rule: (a) Whoever looks for changes and remembers where it stood takes `SettledSerial()` before the look: the number just below the
+  lowest note that is still being written. Every writer announces a lower bound of its number in its own slot (`writing`) before it takes
+  the number, so the answer is exact without waiting. A shortcut that says "nothing new at all" compares with `Serial()` and stores
+  `SettledSerial()`. Waiting for the writers and answering 0, "not known", when that takes too long is no way out: the asker then looks
+  at everything again.
   (b) Content the GPU has just drawn is stamped with `Serial()`. An older number would make the driver's own earlier notes look newer than
   the picture and throw it away.
   (c) The list of recent notes shows a note only after its marks are written, and `ChangeFeed::Pull` stops at an unfinished one.
+  (d) A mark never goes back: a writer that was held up and comes after a newer note doesn't lower its number (`noteBucket`).
   Where: `ChangeLog` in `Events.cpp`. Users: image refresh, sampled image memos, held tables, table mirror, read lists, captures, draw
   packs, tiling. Test: `agc_unified_events` (`testALookNeverPassesANote`).
+- **I57. The marks of the change log answer exactly, and places far apart never share one.** No picture fault behind it. A mark covers 64 KiB,
+  so a small image next to memory that changes all the time looked changed at every check, and the exact answer came from walking back
+  through the list of recent notes: 1.5 ms a frame in Astro Bot. The marks also folded all addresses into 16 GiB. The games spread their
+  memory wider than that (Astro Bot over 3 such ranges, 007 and Stray over 5), so writes in one range looked like changes in another. The list
+  knows full addresses and hid it from the images; the first exact marks trusted the folded place and loaded 10,000 to 24,000 images per
+  10 s again for nothing (2,000 before), 1.5 ms a frame on the recorder and 2 ms on the GPU.
+  Rule: (a) Every GiB of address space that is written or watched gets marks of its own (`Window`, up to 256, made at the first note;
+  later ones share the last place, which is safe but coarse). `windowOf` gives the place, also for the region numbers of `AppendRegions`.
+  A note wider than 16 GiB counts everywhere (`widest`).
+  (b) Each mark keeps its last 8 notes with their parts in steps of 256 bytes, their number and a tag of their owner (`ChangeLog::Parts`).
+  They are written and read inside the version window of the mark.
+  (c) They answer only what they know: "unchanged" needs one kept note that is not newer than the question, or fewer than 8 notes ever.
+  "Changed" needs a newer note in a step that the question covers whole. A newer note with the asker's own tag proves nothing, since tags
+  collide. In all other cases the list decides as before.
+  (d) A note that covers a whole block of 1 MiB is kept at the block alone and always counts as a change. A block that a note covers only
+  in part must be marked piece by piece: the block mark used to stand for those too, and a neighbour of the note then looked changed.
+  Before a change to the marks counts as right, `APS5_RECODE_CHANGE_PARTS=compare` has to report 0 missed and 0 invented changes in a
+  game (`[recode-events]`). Astro Bot's first 78 s on 27 Dec: 0 and 0 of 35,254; with the folded marks 103,423 of 136,193 were invented.
+  Where: `ChangeLog` in `Events.cpp`. Switches: `APS5_RECODE_CHANGE_PARTS=0`, `APS5_RECODE_CHANGE_WINDOWS=0` (folds as before). Test:
+  `agc_unified_events` (`testPartsAnswerLikeAllNotes`, 80,000 random notes and questions over three ranges against a search through all
+  notes; `testPlacesFarApartAreToldApart`; `testMoreWindowsThanPlaces`).
 
 **Checking a change against these rules**
 

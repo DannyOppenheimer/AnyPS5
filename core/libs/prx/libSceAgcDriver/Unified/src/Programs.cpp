@@ -1411,10 +1411,11 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 const auto& pages = core.Pages();
                 const bool anyWritten = !written.Empty();
                 const auto& events = Events::Shared();
+                const auto latestShared = events.Serial();
                 currentShared = events.SettledSerial();
-                const bool noPendingFaults = currentShared != 0u && !pages.HasPendingFaults();
+                const bool noPendingFaults = latestShared != 0u && !pages.HasPendingFaults();
                 const auto verifiedSerial = entry.verifiedSerial.load(std::memory_order_relaxed);
-                const bool sameSerial = noPendingFaults && verifiedSerial == currentShared;
+                const bool sameSerial = noPendingFaults && verifiedSerial == latestShared;
                 for (std::size_t index = 0; index < entry.watched.size(); ++index) {
                     const auto& span = entry.watched[index];
                     auto& seen = entry.marks[index];

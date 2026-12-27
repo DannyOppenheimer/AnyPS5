@@ -3,20 +3,53 @@
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace AgcDriver::Unified::Events {
 
 namespace {
 
+constexpr std::size_t WindowNumbers = std::size_t{1} << 18u;
+
 FastTlsScalar threadNotesTls;
+std::array<std::atomic<std::uint16_t>, WindowNumbers> windowSlots{};
+
+bool isSwitchedOn(const char* name) {
+    const char* value = std::getenv(name);
+    return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+}
 
 bool fastChangelogEnabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_FAST_CHANGELOG");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
+    static const bool on = isSwitchedOn("APS5_RECODE_FAST_CHANGELOG");
     return on;
+}
+
+std::atomic<std::uint16_t>& heldSlot(std::uint64_t address) {
+    return windowSlots[address / WindowBytes % WindowNumbers];
+}
+
+std::size_t takeWindow(std::uint64_t address) {
+    constexpr std::uint64_t FoldedWindows = 16;
+    static const bool separate = isSwitchedOn("APS5_RECODE_CHANGE_WINDOWS");
+    static std::mutex taking;
+    static std::size_t taken = 0;
+    auto& held = heldSlot(address);
+    std::lock_guard lock(taking);
+    if (const auto slot = held.load(std::memory_order_relaxed); slot != 0u) return slot - 1u;
+    const auto slot = separate ? std::min(taken++, WindowCount - 1u) : static_cast<std::size_t>(address / WindowBytes % FoldedWindows);
+    held.store(static_cast<std::uint16_t>(slot + 1u), std::memory_order_release);
+    return slot;
+}
+
+std::size_t windowOf(std::uint64_t address) {
+    const auto slot = heldSlot(address).load(std::memory_order_acquire);
+    return slot != 0u ? slot - 1u : takeWindow(address);
+}
+
+std::size_t regionOf(std::uint64_t address) {
+    return windowOf(address) * WindowRegions + address / RegionBytes % WindowRegions;
 }
 
 }
@@ -31,15 +64,75 @@ std::uint64_t StripedCount::Sum() const noexcept {
     return total;
 }
 
-ChangeLog::ChangeLog() : buckets(new Bucket[BucketCount]), blocks(new Bucket[BlockCount]), regions(new std::atomic<std::uint64_t>[RegionCount]) {
+ChangeLog::ChangeLog(bool answersExactly) : regions(new std::atomic<std::uint64_t>[RegionCount]) {
     for (std::size_t region = 0; region < RegionCount; ++region) regions[region].store(0, std::memory_order_relaxed);
     static const bool precise = std::getenv("APS5_RECODE_COARSE_CHANGES") == nullptr;
     if (precise) recent.reset(new Recent[RecentCount]);
-    static const bool tracksSources = std::getenv("APS5_RECODE_NOTE_SOURCES") != nullptr;
-    if (tracksSources) {
-        sources.reset(new std::atomic<const char*>[BucketCount]);
-        for (std::size_t bucket = 0; bucket < BucketCount; ++bucket) sources[bucket].store(nullptr, std::memory_order_relaxed);
+    static const auto mode = [] {
+        if (!isSwitchedOn("APS5_RECODE_CHANGE_PARTS")) return PartsMode::Off;
+        const char* value = std::getenv("APS5_RECODE_CHANGE_PARTS");
+        return value != nullptr && std::strcmp(value, "compare") == 0 ? PartsMode::Compare : PartsMode::On;
+    }();
+    if (precise && answersExactly) partsMode = mode;
+    tracksSources = std::getenv("APS5_RECODE_NOTE_SOURCES") != nullptr;
+}
+
+ChangeLog::~ChangeLog() {
+    for (auto& window : windows) delete window.load(std::memory_order_acquire);
+}
+
+ChangeLog::Window::Window(bool keepsParts, bool tracksSources) {
+    if (keepsParts) parts.reset(new Parts[WindowBuckets]);
+    if (tracksSources) sources.reset(new std::atomic<const char*>[WindowBuckets]());
+}
+
+ChangeLog::Window& ChangeLog::windowAt(std::size_t slot) {
+    if (auto* held = windows[slot].load(std::memory_order_acquire)) return *held;
+    std::lock_guard lock(makingWindows);
+    if (auto* held = windows[slot].load(std::memory_order_acquire)) return *held;
+    auto* made = new Window(partsMode != PartsMode::Off, tracksSources);
+    windows[slot].store(made, std::memory_order_release);
+    return *made;
+}
+
+template <typename Look>
+bool ChangeLog::anyIn(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, Look&& look) const {
+    if (widest.load(std::memory_order_acquire) > stamp) return true;
+    const auto last = (address + bytes - 1u) / BucketBytes;
+    for (auto index = address / BucketBytes; index <= last;) {
+        const auto regionLast = std::min(last, index | (BucketsPerRegion - 1u));
+        const std::size_t slot = heldSlot(index * BucketBytes).load(std::memory_order_acquire);
+        if (slot != 0u && regions[(slot - 1u) * WindowRegions + index / BucketsPerRegion % WindowRegions].load(std::memory_order_acquire) > stamp) {
+            const auto* window = windows[slot - 1u].load(std::memory_order_acquire);
+            if (window == nullptr) return true;
+            for (auto at = index; at <= regionLast; ++at) {
+                const auto place = at % WindowBuckets;
+                if ((at == index || at % BucketsPerBlock == 0u) && look(Mark{*window, window->blocks[place / BucketsPerBlock], at, true})) return true;
+                if (look(Mark{*window, window->buckets[place], at, false})) return true;
+            }
+        }
+        index = regionLast + 1u;
     }
+    return false;
+}
+
+template <typename Visit>
+ChangeLog::Walk ChangeLog::walkNotes(std::uint64_t next, std::uint64_t stamp, Visit&& visit) const {
+    const auto count = std::min<std::uint64_t>(next, RecentCount);
+    std::uint32_t older = 0;
+    RecentEntry entry;
+    for (std::uint64_t step = 1; step <= count; ++step) {
+        const auto read = readRecent(next - step, entry);
+        if (read == RecentRead::Busy) continue;
+        if (read == RecentRead::Overwritten) return Walk::Lost;
+        if (entry.epoch <= stamp) {
+            if (++older == (fastChangelogEnabled() ? 16u : 64u)) return Walk::Ended;
+            continue;
+        }
+        older = 0;
+        if (visit(entry)) return Walk::Stopped;
+    }
+    return next <= RecentCount ? Walk::Ended : Walk::Lost;
 }
 
 bool ChangeLog::ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::uintptr_t* changedOwner) const {
@@ -49,92 +142,171 @@ bool ChangeLog::ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, 
         return true;
     };
     if (!recent) return coarse();
-    const auto end = address + bytes;
-    const auto next = recentNext.load(std::memory_order_acquire);
-    const auto count = std::min<std::uint64_t>(next, RecentCount);
-    std::uint32_t older = 0;
-    RecentEntry entry;
-    for (std::uint64_t step = 1; step <= count; ++step) {
-        const auto read = readRecent(next - step, entry);
-        if (read == RecentRead::Busy) continue;
-        if (read == RecentRead::Overwritten) return coarse();
-        if (entry.epoch <= stamp) {
-            if (++older == (fastChangelogEnabled() ? 16u : 64u)) return false;
-            continue;
-        }
-        older = 0;
-        if (entry.begin >= end || entry.end <= address || (owner != 0u && entry.owner == owner)) continue;
+    const auto before = recentNext.load(std::memory_order_acquire);
+    if (const auto exact = exactSince(address, bytes, stamp, owner); exact == Exact::Unchanged || (exact == Exact::Changed && changedOwner == nullptr)) {
+        knownExactly.Add();
+        if (partsMode == PartsMode::Compare) compareWithNotes(address, bytes, stamp, owner, exact == Exact::Changed, before);
+        return exact == Exact::Changed;
+    }
+    searched.Add();
+    const auto walk = walkNotes(recentNext.load(std::memory_order_acquire), stamp, [&](const RecentEntry& entry) {
+        if (entry.begin >= address + bytes || entry.end <= address || (owner != 0u && entry.owner == owner)) return false;
         if (changedOwner != nullptr) *changedOwner = entry.owner;
         return true;
+    });
+    return walk == Walk::Lost ? coarse() : walk == Walk::Stopped;
+}
+
+void ChangeLog::compareWithNotes(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool answer, std::uint64_t before) const {
+    constexpr std::uint64_t Printed = 8;
+    const auto now = recentNext.load(std::memory_order_acquire);
+    for (auto position = before; answer && position < now; ++position) {
+        RecentEntry entry;
+        if (readRecent(position, entry) != RecentRead::Read) return;
     }
-    if (next <= RecentCount) return false;
-    return coarse();
+    RecentEntry found;
+    const auto walk = walkNotes(answer ? now : before, stamp, [&](const RecentEntry& entry) {
+        if (entry.begin >= address + bytes || entry.end <= address || (owner != 0u && entry.owner == owner)) return false;
+        found = entry;
+        return true;
+    });
+    if (walk == Walk::Lost) return;
+    compared.Add();
+    if ((walk == Walk::Stopped) == answer) return;
+    auto& differs = answer ? inventedChanges : missedChanges;
+    differs.Add();
+    if (differs.Sum() > Printed) return;
+    std::fprintf(stderr, "[recode-events-compare] 0x%llx+0x%llx since %llu: the marks say %s, the list %s (0x%llx-0x%llx note %llu)\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(stamp), answer ? "changed" : "unchanged", answer ? "knows no change" : "has a change", static_cast<unsigned long long>(found.begin), static_cast<unsigned long long>(found.end), static_cast<unsigned long long>(found.epoch));
 }
 
 bool ChangeLog::ChangedRangesSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
     if (!recent || bytes == 0u) return false;
     const auto end = address + bytes;
-    const auto next = recentNext.load(std::memory_order_acquire);
-    const auto count = std::min<std::uint64_t>(next, RecentCount);
-    std::uint32_t older = 0;
-    RecentEntry entry;
-    for (std::uint64_t step = 1; step <= count; ++step) {
-        const auto read = readRecent(next - step, entry);
-        if (read == RecentRead::Busy) continue;
-        if (read == RecentRead::Overwritten) return false;
-        if (entry.epoch <= stamp) {
-            if (++older == (fastChangelogEnabled() ? 16u : 64u)) return true;
-            continue;
-        }
-        older = 0;
-        if (entry.begin >= end || entry.end <= address || (owner != 0u && entry.owner == owner)) continue;
-        ranges.emplace_back(std::max(entry.begin, address), std::min(entry.end, end));
-    }
-    return next <= RecentCount;
+    const auto walk = walkNotes(recentNext.load(std::memory_order_acquire), stamp, [&](const RecentEntry& entry) {
+        if (entry.begin < end && entry.end > address && (owner == 0u || entry.owner != owner)) ranges.emplace_back(std::max(entry.begin, address), std::min(entry.end, end));
+        return false;
+    });
+    return walk != Walk::Lost;
 }
 
 const char* ChangeLog::SourceWithoutOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
-    if (!sources || bytes == 0) return nullptr;
-    const auto first = address / BucketBytes;
-    const auto last = std::min<std::uint64_t>((address + bytes - 1) / BucketBytes, first + BucketCount - 1);
-    for (auto index = first; index <= last; ++index) {
-        const auto bucket = bucketOf(index * BucketBytes);
-        if (buckets[bucket].epochWithoutOwner.load(std::memory_order_acquire) > stamp || blocks[blockOf(index)].epochWithoutOwner.load(std::memory_order_acquire) > stamp) {
-            const auto* source = sources[bucket].load(std::memory_order_relaxed);
-            return source != nullptr ? source : "untagged";
+    if (!tracksSources || bytes == 0 || isWide(address, bytes)) return nullptr;
+    bool blockMoved = false;
+    const char* found = nullptr;
+    static_cast<void>(anyIn(address, bytes, stamp, [&](const Mark& mark) {
+        const bool noted = mark.bucket.epochWithoutOwner.load(std::memory_order_acquire) > stamp;
+        if (mark.isBlock) {
+            blockMoved = noted;
+            return false;
         }
-    }
-    return nullptr;
+        if (!noted && !blockMoved) return false;
+        const auto* source = mark.window.sources[mark.index % WindowBuckets].load(std::memory_order_relaxed);
+        found = source != nullptr ? source : "untagged";
+        return true;
+    }));
+    return found;
 }
 
-void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu, bool found) {
-    if (fastChangelogEnabled()) {
-        const auto version = bucket.version.load(std::memory_order_relaxed);
+ChangeLog::Part ChangeLog::partIn(std::uint64_t bucket, std::uint64_t begin, std::uint64_t end) {
+    const auto start = bucket * BucketBytes;
+    const auto from = std::max(begin, start) - start;
+    const auto to = std::min(end, start + BucketBytes) - start;
+    return {0u, static_cast<std::uint32_t>(from / PartBytes), static_cast<std::uint32_t>((to - 1u) / PartBytes), 0u};
+}
+
+ChangeLog::Wanted ChangeLog::wantedIn(std::uint64_t bucket, std::uint64_t begin, std::uint64_t end, std::uintptr_t owner) {
+    const auto start = bucket * BucketBytes;
+    const auto from = std::max(begin, start) - start;
+    const auto to = std::min(end, start + BucketBytes) - start;
+    return {static_cast<std::uint32_t>(from / PartBytes), static_cast<std::uint32_t>((to - 1u) / PartBytes), static_cast<std::uint32_t>((from + PartBytes - 1u) / PartBytes), static_cast<std::uint32_t>(to / PartBytes), ownerTag(owner)};
+}
+
+void ChangeLog::keepPart(Parts& held, const Part& part) {
+    auto* oldest = &held.notes[0];
+    auto least = oldest->load(std::memory_order_relaxed);
+    for (std::size_t index = 1; index < held.notes.size(); ++index) {
+        const auto word = held.notes[index].load(std::memory_order_relaxed);
+        if (word >= least) continue;
+        least = word;
+        oldest = &held.notes[index];
+    }
+    oldest->store(packed(part), std::memory_order_relaxed);
+}
+
+ChangeLog::Exact ChangeLog::exactIn(const Bucket& bucket, const Parts& held, const Wanted& wanted, std::uint64_t stamp) const {
+    constexpr int Tries = 4;
+    for (int attempt = 0; attempt < Tries; ++attempt) {
+        const auto before = bucket.version.load(std::memory_order_acquire);
+        if ((before & 1u) != 0u) continue;
+        auto oldest = ~std::uint64_t{0};
+        bool certain = false;
+        bool possible = false;
+        for (const auto& note : held.notes) {
+            const auto part = unpacked(note.load(std::memory_order_relaxed));
+            oldest = std::min(oldest, part.epoch);
+            if (part.epoch <= stamp || part.last < wanted.first || wanted.last < part.first) continue;
+            const bool overlaps = std::max(part.first, wanted.wholeBegin) < std::min(part.last + 1u, wanted.wholeEnd);
+            (overlaps && (wanted.owner == 0u || part.owner != wanted.owner) ? certain : possible) = true;
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (bucket.version.load(std::memory_order_relaxed) != before) continue;
+        return certain ? Exact::Changed : possible || oldest > stamp ? Exact::Unknown : Exact::Unchanged;
+    }
+    return Exact::Unknown;
+}
+
+ChangeLog::Exact ChangeLog::exactSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner) const {
+    if (partsMode == PartsMode::Off || bytes > ExactBytes || widest.load(std::memory_order_acquire) > stamp) return Exact::Unknown;
+    bool unknown = false;
+    bool exempted = false;
+    const bool isChanged = anyIn(address, bytes, stamp, [&](const Mark& mark) {
+        if (mark.bucket.epoch.load(std::memory_order_acquire) <= stamp) return false;
+        if (mark.isBlock) return moved(read(mark.bucket), stamp, owner, exempted);
+        const auto exact = exactIn(mark.bucket, mark.window.parts[mark.index % WindowBuckets], wantedIn(mark.index, address, address + bytes, owner), stamp);
+        unknown = unknown || exact == Exact::Unknown;
+        return exact == Exact::Changed;
+    });
+    return isChanged ? Exact::Changed : unknown ? Exact::Unknown : Exact::Unchanged;
+}
+
+void ChangeLog::raise(std::atomic<std::uint64_t>& held, std::uint64_t epoch) {
+    auto seen = held.load(std::memory_order_relaxed);
+    while (seen < epoch && !held.compare_exchange_weak(seen, epoch, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+}
+
+void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu, bool found, Parts* parts, const Part& part) {
+    const bool fast = fastChangelogEnabled();
+    const auto version = bucket.version.load(std::memory_order_relaxed);
+    if (fast) {
         bucket.version.store(version + 1u, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
-        const auto previousOwner = bucket.owner.load(std::memory_order_relaxed);
-        if (previousOwner != owner) {
-            bucket.epochByOthers.store(bucket.epoch.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    } else {
+        bucket.version.fetch_add(1, std::memory_order_acq_rel);
+    }
+    const auto advance = [epoch](std::atomic<std::uint64_t>& held) {
+        if (held.load(std::memory_order_relaxed) < epoch) held.store(epoch, std::memory_order_release);
+    };
+    const auto newest = bucket.epoch.load(std::memory_order_relaxed);
+    const bool isNewest = newest < epoch;
+    if (bucket.owner.load(std::memory_order_relaxed) != owner) {
+        if (isNewest) {
+            bucket.epochByOthers.store(newest, std::memory_order_relaxed);
             bucket.owner.store(owner, std::memory_order_relaxed);
+        } else {
+            advance(bucket.epochByOthers);
         }
-        bucket.epoch.store(epoch, std::memory_order_relaxed);
-        if (owner == 0) bucket.epochWithoutOwner.store(epoch, std::memory_order_relaxed);
-        if (isCpu) bucket.epochCpu.store(epoch, std::memory_order_release);
-        if (!found) bucket.epochStored.store(epoch, std::memory_order_release);
+    }
+    advance(bucket.epoch);
+    if (owner == 0) advance(bucket.epochWithoutOwner);
+    if (isCpu) advance(bucket.epochCpu);
+    if (!found) advance(bucket.epochStored);
+    if (parts != nullptr) keepPart(*parts, part);
+    if (fast) {
         bucket.version.store(version + 2u, std::memory_order_release);
-        return;
+    } else {
+        bucket.version.fetch_add(1, std::memory_order_release);
     }
-    bucket.version.fetch_add(1, std::memory_order_acq_rel);
-    const auto previousOwner = bucket.owner.load(std::memory_order_relaxed);
-    if (previousOwner != owner) {
-        bucket.epochByOthers.store(bucket.epoch.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        bucket.owner.store(owner, std::memory_order_relaxed);
-    }
-    bucket.epoch.store(epoch, std::memory_order_relaxed);
-    if (owner == 0) bucket.epochWithoutOwner.store(epoch, std::memory_order_relaxed);
-    if (isCpu) bucket.epochCpu.store(epoch, std::memory_order_release);
-    if (!found) bucket.epochStored.store(epoch, std::memory_order_release);
-    bucket.version.fetch_add(1, std::memory_order_release);
 }
 
 bool ChangeLog::moved(const Seen& seen, std::uint64_t stamp, std::uintptr_t owner, bool& exempted) {
@@ -152,15 +324,14 @@ std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::u
 
 std::uint64_t ChangeLog::noteImpl(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source, bool isCpu, bool found) {
     if (bytes == 0) return Serial();
+    const auto slot = writerSlot();
+    std::unique_lock late(lateWriters, std::defer_lock);
+    if (slot == WriterSlots - 1u) late.lock();
+    writing[slot].store(Serial() + 1u, std::memory_order_relaxed);
     const auto epoch = (state.fetch_add(OneNote + 1u, std::memory_order_acq_rel) >> WriterBits) + 1u;
     notes.Add();
     ++threadNotesTls.Get();
-    const auto first = address / BucketBytes;
     const auto last = (address + bytes - 1) / BucketBytes;
-    const auto end = first + std::min<std::uint64_t>(last - first + 1, BucketCount);
-    if (sources && owner == 0u) {
-        for (auto index = first; index < end; ++index) sources[bucketOf(index * BucketBytes)].store(source != nullptr ? source : "untagged", std::memory_order_relaxed);
-    }
     const auto position = recent ? recentNext.fetch_add(1, std::memory_order_acq_rel) : 0u;
     auto* const kept = recent ? &recent[position & (RecentCount - 1)] : nullptr;
     if (kept != nullptr) {
@@ -171,41 +342,60 @@ std::uint64_t ChangeLog::noteImpl(std::uint64_t address, std::uint64_t bytes, st
         kept->epoch.store(epoch, std::memory_order_relaxed);
         kept->owner.store(owner, std::memory_order_relaxed);
     }
-    for (auto index = first; index < end;) {
-        if (index % BucketsPerBlock == 0 && end - index >= BucketsPerBlock) {
-            const auto block = blockOf(index);
-            std::lock_guard lock(blockStripes[block % WriterStripes]);
-            noteBucket(blocks[block], epoch, owner, isCpu, found);
-            index += BucketsPerBlock;
-            continue;
+    if (isWide(address, bytes)) {
+        raise(widest, epoch);
+        for (std::size_t region = 0; region < RegionCount; ++region) raise(regions[region], epoch);
+    } else {
+        for (auto index = address / BucketBytes; index <= last;) {
+            auto& window = windowAt(windowOf(index * BucketBytes));
+            const auto windowLast = std::min(last, index | (WindowBuckets - 1u));
+            while (index <= windowLast) {
+                const auto place = index % WindowBuckets;
+                if (index % BucketsPerBlock == 0 && index * BucketBytes >= address && (index + BucketsPerBlock) * BucketBytes - address <= bytes) {
+                    std::lock_guard lock(blockStripes[index / BucketsPerBlock % WriterStripes]);
+                    noteBucket(window.blocks[place / BucketsPerBlock], epoch, owner, isCpu, found, nullptr, {});
+                    if (window.sources && owner == 0u) {
+                        for (std::uint64_t step = 0; step < BucketsPerBlock; ++step) window.sources[place + step].store(source, std::memory_order_relaxed);
+                    }
+                    index += BucketsPerBlock;
+                    continue;
+                }
+                if (window.sources && owner == 0u) window.sources[place].store(source, std::memory_order_relaxed);
+                auto part = partIn(index, address, address + bytes);
+                part.epoch = epoch;
+                part.owner = ownerTag(owner);
+                std::lock_guard lock(stripes[index % WriterStripes]);
+                noteBucket(window.buckets[place], epoch, owner, isCpu, found, window.parts ? &window.parts[place] : nullptr, part);
+                ++index;
+            }
         }
-        const auto bucket = bucketOf(index * BucketBytes);
-        std::lock_guard lock(stripes[bucket % WriterStripes]);
-        noteBucket(buckets[bucket], epoch, owner, isCpu, found);
-        ++index;
-    }
-    const auto firstRegion = address / RegionBytes;
-    const auto lastRegion = (address + bytes - 1) / RegionBytes;
-    const auto regionSpan = std::min<std::uint64_t>(lastRegion - firstRegion + 1, RegionCount);
-    for (std::uint64_t step = 0; step < regionSpan; ++step) {
-        auto& region = regions[regionOf((firstRegion + step) * RegionBytes)];
-        auto seen = region.load(std::memory_order_relaxed);
-        while (seen < epoch && !region.compare_exchange_weak(seen, epoch, std::memory_order_release, std::memory_order_relaxed)) {
-        }
+        for (auto region = address / RegionBytes; region <= (address + bytes - 1) / RegionBytes; ++region) raise(regions[regionOf(region * RegionBytes)], epoch);
     }
     if (kept != nullptr) kept->sequence.store(position * 2u + 2u, std::memory_order_release);
+    writing[slot].store(0u, std::memory_order_release);
     state.fetch_sub(1u, std::memory_order_release);
     return epoch;
 }
 
+std::size_t ChangeLog::writerSlot() {
+    constexpr std::size_t LineSlots = 64u / sizeof(std::uint64_t);
+    constexpr std::size_t Lines = WriterSlots / LineSlots;
+    static std::atomic<std::uint64_t> next{0};
+    static FastTlsScalar cached;
+    auto& held = cached.Get();
+    if (held == 0u) held = std::min<std::uint64_t>(next.fetch_add(1u, std::memory_order_relaxed), WriterSlots - 1u) + 1u;
+    const auto writer = static_cast<std::size_t>(held - 1u);
+    return writer % Lines * LineSlots + writer / Lines;
+}
+
 std::uint64_t ChangeLog::SettledSerial() const {
-    constexpr std::uint32_t Spins = 128;
-    for (std::uint32_t spin = 0; spin < Spins; ++spin) {
-        const auto seen = state.load(std::memory_order_acquire);
-        if ((seen & (OneNote - 1u)) == 0u) return seen >> WriterBits;
-        __builtin_ia32_pause();
+    const auto seen = state.load(std::memory_order_acquire);
+    auto settled = seen >> WriterBits;
+    if ((seen & (OneNote - 1u)) == 0u) return settled;
+    for (const auto& slot : writing) {
+        if (const auto from = slot.load(std::memory_order_acquire); from != 0u) settled = std::min(settled, from - 1u);
     }
-    return 0u;
+    return settled;
 }
 
 ChangeLog::RecentRead ChangeLog::readRecent(std::uint64_t index, RecentEntry& out) const {
@@ -234,56 +424,22 @@ ChangeLog::Seen ChangeLog::read(const Bucket& bucket) const {
 bool ChangeLog::ChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool* exemptedOut) const {
     if (bytes == 0) return false;
     const auto stripe = StripedCount::Stripe();
+    queries.Add(stripe);
     if (stamp >= Serial()) {
-        queries.Add(stripe);
         regionSkips.Add(stripe);
         if (exemptedOut != nullptr) *exemptedOut = false;
         return false;
     }
-    queries.Add(stripe);
-    const auto firstRegion = address / RegionBytes;
-    const auto lastRegion = (address + bytes - 1) / RegionBytes;
-    bool regionMoved = lastRegion - firstRegion + 1 >= RegionCount;
-    for (auto region = firstRegion; !regionMoved && region <= lastRegion; ++region) regionMoved = regions[regionOf(region * RegionBytes)].load(std::memory_order_acquire) > stamp;
-    if (!regionMoved) {
-        regionSkips.Add(stripe);
-        return false;
-    }
-    const auto first = address / BucketBytes;
-    const auto last = (address + bytes - 1) / BucketBytes;
-    if (last - first + 1 >= BucketCount) {
-        changed.Add(stripe);
-        return true;
-    }
-    if (owner == 0u) {
-        for (auto index = first; index <= last; ++index) {
-            if (index == first || index % BucketsPerBlock == 0) {
-                if (blocks[blockOf(index)].epoch.load(std::memory_order_acquire) > stamp) {
-                    changed.Add(stripe);
-                    return true;
-                }
-            }
-            if (buckets[bucketOf(index * BucketBytes)].epoch.load(std::memory_order_acquire) > stamp) {
-                changed.Add(stripe);
-                return true;
-            }
-        }
-        return false;
-    }
+    bool looked = false;
     bool exempted = false;
-    for (auto index = first; index <= last; ++index) {
-        if (index == first || index % BucketsPerBlock == 0) {
-            const auto& blk = blocks[blockOf(index)];
-            if (blk.epoch.load(std::memory_order_acquire) > stamp && moved(read(blk), stamp, owner, exempted)) {
-                changed.Add(stripe);
-                return true;
-            }
-        }
-        const auto& bkt = buckets[bucketOf(index * BucketBytes)];
-        if (bkt.epoch.load(std::memory_order_acquire) <= stamp || !moved(read(bkt), stamp, owner, exempted)) continue;
+    if (isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) {
+            looked = true;
+            return mark.bucket.epoch.load(std::memory_order_acquire) > stamp && (owner == 0u || moved(read(mark.bucket), stamp, owner, exempted));
+        })) {
         changed.Add(stripe);
         return true;
     }
+    if (!looked) regionSkips.Add(stripe);
     if (exempted) {
         ownerExempt.Add(stripe);
         if (exemptedOut != nullptr) *exemptedOut = true;
@@ -292,28 +448,24 @@ bool ChangeLog::ChangedSince(std::uint64_t address, std::uint64_t bytes, std::ui
 }
 
 std::uintptr_t ChangeLog::ChangedOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
-    if (bytes == 0) return 0;
-    const auto first = address / BucketBytes;
-    const auto last = std::min<std::uint64_t>((address + bytes - 1) / BucketBytes, first + BucketCount - 1);
-    for (auto index = first; index <= last; ++index) {
-        const auto seen = read(buckets[bucketOf(index * BucketBytes)]);
-        const auto block = read(blocks[blockOf(index)]);
-        const auto& latest = block.epoch > seen.epoch ? block : seen;
-        if (latest.epoch > stamp) return latest.owner;
-    }
-    return 0;
+    if (bytes == 0 || isWide(address, bytes)) return 0;
+    Seen block;
+    Seen latest;
+    const bool found = anyIn(address, bytes, stamp, [&](const Mark& mark) {
+        const auto seen = read(mark.bucket);
+        if (mark.isBlock) {
+            block = seen;
+            return false;
+        }
+        latest = block.epoch > seen.epoch ? block : seen;
+        return latest.epoch > stamp;
+    });
+    return found ? latest.owner : 0;
 }
 
 bool ChangeLog::ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
     if (bytes == 0) return false;
-    const auto first = address / BucketBytes;
-    const auto last = (address + bytes - 1) / BucketBytes;
-    if (last - first + 1 >= BucketCount) return true;
-    for (auto index = first; index <= last; ++index) {
-        if (blocks[blockOf(index)].epochWithoutOwner.load(std::memory_order_acquire) > stamp) return true;
-        if (buckets[bucketOf(index * BucketBytes)].epochWithoutOwner.load(std::memory_order_acquire) > stamp) return true;
-    }
-    return false;
+    return isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return mark.bucket.epochWithoutOwner.load(std::memory_order_acquire) > stamp; });
 }
 
 std::uint64_t ChangeLog::NoteCpu(std::uint64_t address, std::uint64_t bytes, const char* source) {
@@ -326,34 +478,16 @@ std::uint64_t ChangeLog::NoteCpuFound(std::uint64_t address, std::uint64_t bytes
 
 bool ChangeLog::StoredSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
     if (bytes == 0 || stamp >= Serial()) return false;
-    const auto lastRegion = (address + bytes - 1) / RegionBytes;
-    bool moved = lastRegion - address / RegionBytes + 1 >= RegionCount;
-    for (auto region = address / RegionBytes; !moved && region <= lastRegion; ++region) moved = regions[regionOf(region * RegionBytes)].load(std::memory_order_acquire) > stamp;
-    if (!moved) return false;
-    const auto first = address / BucketBytes;
-    const auto last = (address + bytes - 1) / BucketBytes;
-    if (last - first + 1 >= BucketCount) return true;
-    for (auto index = first; index <= last; ++index) {
-        if (blocks[blockOf(index)].epochStored.load(std::memory_order_acquire) > stamp) return true;
-        if (buckets[bucketOf(index * BucketBytes)].epochStored.load(std::memory_order_acquire) > stamp) return true;
-    }
-    return false;
+    return isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return mark.bucket.epochStored.load(std::memory_order_acquire) > stamp; });
 }
 
 bool ChangeLog::ChangedByCpuSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
     if (bytes == 0) return false;
-    const auto first = address / BucketBytes;
-    const auto last = (address + bytes - 1) / BucketBytes;
-    if (last - first + 1 >= BucketCount) return true;
-    for (auto index = first; index <= last; ++index) {
-        if (blocks[blockOf(index)].epochCpu.load(std::memory_order_acquire) > stamp) return true;
-        if (buckets[bucketOf(index * BucketBytes)].epochCpu.load(std::memory_order_acquire) > stamp) return true;
-    }
-    return false;
+    return isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return mark.bucket.epochCpu.load(std::memory_order_acquire) > stamp; });
 }
 
 bool ChangeLog::RegionsChangedSince(std::span<const std::uint32_t> regionIndices, std::uint64_t stamp) const {
-    return std::ranges::any_of(regionIndices, [&](std::uint32_t region) { return regions[region].load(std::memory_order_acquire) > stamp; });
+    return std::ranges::any_of(regionIndices, [&](std::uint32_t region) { return RegionChangedSince(region, stamp); });
 }
 
 ChangeLog::NoteRead ChangeLog::NoteAt(std::uint64_t position, Noted& note) const {
@@ -366,14 +500,16 @@ ChangeLog::NoteRead ChangeLog::NoteAt(std::uint64_t position, Noted& note) const
 
 void ChangeLog::AppendRegions(std::uint64_t address, std::uint64_t bytes, std::vector<std::uint32_t>& regionIndices) {
     if (bytes == 0) return;
-    const auto firstRegion = address / RegionBytes;
-    const auto lastRegion = (address + bytes - 1) / RegionBytes;
-    const auto span = std::min<std::uint64_t>(lastRegion - firstRegion + 1, RegionCount);
-    for (std::uint64_t step = 0; step < span; ++step) regionIndices.push_back(static_cast<std::uint32_t>(regionOf((firstRegion + step) * RegionBytes)));
+    if (isWide(address, bytes)) {
+        for (std::uint32_t region = 0; region < RegionCount; ++region) regionIndices.push_back(region);
+        return;
+    }
+    for (auto region = address / RegionBytes; region <= (address + bytes - 1) / RegionBytes; ++region) regionIndices.push_back(static_cast<std::uint32_t>(regionOf(region * RegionBytes)));
 }
 
 ChangeLogCounts ChangeLog::Counts() const {
-    return {notes.Sum(), queries.Sum(), regionSkips.Sum(), changed.Sum(), ownerExempt.Sum()};
+    const auto held = static_cast<std::uint64_t>(std::ranges::count_if(windows, [](const auto& window) { return window.load(std::memory_order_relaxed) != nullptr; }));
+    return {knownExactly.Sum(), searched.Sum(), compared.Sum(), missedChanges.Sum(), inventedChanges.Sum(), held, notes.Sum(), queries.Sum(), regionSkips.Sum(), changed.Sum(), ownerExempt.Sum()};
 }
 
 namespace {
@@ -406,7 +542,7 @@ ChangeLog& Shared() {
 }
 
 ChangeLog& Images() {
-    static ChangeLog& log = *new ChangeLog();
+    static ChangeLog& log = *new ChangeLog(false);
     return log;
 }
 

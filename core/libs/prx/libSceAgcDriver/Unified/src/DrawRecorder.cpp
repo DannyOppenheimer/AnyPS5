@@ -2167,6 +2167,7 @@ struct SampledHoist {
     bool anyMetadataClears = false;
     std::uint64_t depthGeneration = 0;
     std::uint64_t currentFrame = 0;
+    std::uint64_t latestShared = 0;
     std::uint64_t currentShared = 0;
     const Heap::VulkanHeapDevice* currentHeap = nullptr;
     std::uint64_t batchSerial = 0;
@@ -7781,6 +7782,7 @@ private:
         const auto currentGpuWrittenEpoch = pages.GpuWrittenEpoch();
         const std::size_t cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (copiedKnownCache.size() - 1u);
         const auto& events = Events::Shared();
+        const auto latestShared = events.Serial();
         const auto currentShared = events.SettledSerial();
         const bool isQuiet = !pending && (quietHint >= 0 ? (quietHint != 0) : pages.QuietIn(address, bytes));
         const auto cacheGpuClean = [&](CopiedKnownEntry& cached) -> bool {
@@ -7796,7 +7798,7 @@ private:
         if (!pending && isQuiet) {
             auto& cached = copiedKnownCache[cacheSlot];
             if (cached.serial == serial && cached.address == address && cached.bytes == bytes && cached.deviceAddress != 0u &&
-                (cached.sharedStamp == currentShared || (cached.sharedStamp != 0u && !events.ChangedSince(address, bytes, cached.sharedStamp)))) {
+                (cached.sharedStamp == latestShared || (cached.sharedStamp != 0u && !events.ChangedSince(address, bytes, cached.sharedStamp)))) {
                 if (!cacheGpuClean(cached)) return 0u;
                 cached.sharedStamp = currentShared;
                 if (cached.hasDigest) noteTapCopy(cached.deviceAddress, bytes, {cached.digestLo, cached.digestHi});
@@ -9017,6 +9019,7 @@ private:
             hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
             hoist.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
             hoist.currentFrame = ResidencyService::Get().Frame();
+            hoist.latestShared = Events::Shared().Serial();
             hoist.currentShared = Events::Shared().SettledSerial();
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
@@ -9887,6 +9890,7 @@ private:
             hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
             hoist.depthGeneration = depthGeneration;
             hoist.currentFrame = ResidencyService::Get().Frame();
+            hoist.latestShared = Events::Shared().Serial();
             hoist.currentShared = sharedStamp;
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
@@ -13183,10 +13187,11 @@ private:
         const auto* vulkan = memo.vulkan;
         if (vulkan == nullptr || vulkan->PendingClear()) return false;
         if (Images::ColorOptimalLayoutEnabled() && vulkan->OptimalLayout() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
+        const auto latest = Events::Shared().Serial();
         const auto shared = Events::Shared().SettledSerial();
         if (record->gpuNewer || record->mirrorStale) {
             memo.cleanStamp = 0u;
-        } else if (refreshesRecords() && memo.sharedStamp != shared) {
+        } else if (refreshesRecords() && memo.sharedStamp != latest) {
             if ((memo.cleanStamp == 0u || Events::Shared().ChangedSince(record->key.address, record->key.bytes, memo.cleanStamp, Images::OwnerOf(*record))) && table.RefreshIfChanged(record)) {
                 totals.recordsRefreshed++;
                 return false;
@@ -17154,9 +17159,10 @@ private:
                         table->Touch(*held);
                         memoEntry->touchedFrame = currentFrame;
                     }
+                    const auto latestShared = hoist != nullptr ? hoist->latestShared : Events::Shared().Serial();
                     const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
                     const bool refreshes = hoist != nullptr ? hoist->refreshes : refreshesRecords();
-                    if (refreshes && !held->gpuNewer && !held->mirrorStale && memoEntry->sharedStamp != currentShared) {
+                    if (refreshes && !held->gpuNewer && !held->mirrorStale && memoEntry->sharedStamp != latestShared) {
                         if (memoEntry->cleanStamp != 0u && !Events::Shared().ChangedSince(held->key.address, held->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*held))) {
                             memoEntry->cleanStamp = currentShared;
                         } else if (table->RefreshIfChanged(held)) {
@@ -17477,6 +17483,7 @@ private:
             hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
             hoist.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
             hoist.currentFrame = ResidencyService::Get().Frame();
+            hoist.latestShared = Events::Shared().Serial();
             hoist.currentShared = Events::Shared().SettledSerial();
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder->OpenBatchSerial();
@@ -17636,9 +17643,10 @@ private:
                     table->Touch(*record);
                     memoEntry->touchedFrame = currentFrame;
                 }
+                const auto latestShared = hoist != nullptr ? hoist->latestShared : Events::Shared().Serial();
                 const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
                 const bool refreshes = hoist != nullptr ? hoist->refreshes : refreshesRecords();
-                if (refreshes && !record->gpuNewer && !record->mirrorStale && memoEntry->sharedStamp != currentShared) {
+                if (refreshes && !record->gpuNewer && !record->mirrorStale && memoEntry->sharedStamp != latestShared) {
                     if (memoEntry->cleanStamp != 0u && !Events::Shared().ChangedSince(record->key.address, record->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*record))) {
                         memoEntry->cleanStamp = currentShared;
                     } else if (table->RefreshIfChanged(record)) {

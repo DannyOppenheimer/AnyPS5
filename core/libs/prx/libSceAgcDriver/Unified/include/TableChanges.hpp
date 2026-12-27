@@ -18,7 +18,7 @@ struct ChangeFeedCounts {
 class ChangeFeed {
 public:
     static constexpr std::uint64_t BlockBytes = 0x10000;
-    static constexpr std::size_t Blocks = std::size_t{1} << 18u;
+    static constexpr std::size_t Blocks = std::size_t{1} << 22u;
     static constexpr std::size_t Capacity = 4096;
 
     explicit ChangeFeed(const Events::ChangeLog& log);

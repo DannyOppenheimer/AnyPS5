@@ -104,6 +104,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_GATHER_PLANS` | `on` | `0` | Keeps a list of which depth record feeds which layer of a depth array instead of comparing all of them before each operation. |
 | `APS5_RECODE_DRAW_CHAIN_HELD` | `64` | `1` | How many draw setups of the open pass the short draw path keeps (up to 64). |
 | `APS5_RECODE_TABLE_PAGE_COMPARE` | `on` | `0`, `verify` | A descriptor table that was written again is compared in its written pages and patched, not built again. |
+| `APS5_RECODE_CHANGE_PARTS` | `on` | `0`, `compare` | The change log keeps the exact parts of the last 8 changes per 64 KiB, so images are checked without walking the list of changes; `compare` checks every answer against the list. |
+| `APS5_RECODE_CHANGE_WINDOWS` | `on` | `0` | Every used GiB of address space has its own change marks; `0` lets places 16 GiB apart share them. |
 | `APS5_RECODE_TABLE_CHANGES` | `on` | `0`, `compare:N` | The recorder reads the change log once and asks an image table only about memory that changed since its last bind. |
 | `APS5_RECODE_TABLE_TAILS` | `on` | `0`, `compare` | The slots of a bound image table are patched into a copy of the last ones instead of written again. |
 | `APS5_RECODE_DEVICE_GDS` | `on` | `0` | The GDS counters shaders add to live in video memory, not in host memory. |

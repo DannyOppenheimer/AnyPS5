@@ -1272,6 +1272,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
         const auto& written = core.Written();
         const auto& pages = core.Pages();
         const auto& events = Events::Shared();
+        const auto latestSerial = events.Serial();
         const auto nowSerial = events.SettledSerial();
         const auto prevSerial = tv.validSerial.load(std::memory_order_acquire);
         const bool anyWritten = !written.Empty();
@@ -1279,7 +1280,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
             if (bytes == 0u) continue;
             if (TableUpdates::Tracks(addr, bytes)) return Outcome::GpuOwned;
             if (anyWritten && written.Any(addr, bytes)) return Outcome::GpuOwned;
-            if (nowSerial != prevSerial && events.ChangedSince(addr, bytes, prevSerial)) return Outcome::KeyChanged;
+            if (latestSerial != prevSerial && events.ChangedSince(addr, bytes, prevSerial)) return Outcome::KeyChanged;
             if (!pages.QuietIn(addr, bytes)) return Outcome::KeyChanged;
         }
         if (!tv.learnedSources.empty()) {

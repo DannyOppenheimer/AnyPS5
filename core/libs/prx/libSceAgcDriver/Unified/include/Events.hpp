@@ -15,11 +15,15 @@
 namespace AgcDriver::Unified::Events {
 
 inline constexpr std::uint64_t BucketBytes = 0x10000;
-inline constexpr std::size_t BucketCount = std::size_t{1} << 18u;
 inline constexpr std::uint64_t BucketsPerBlock = 16;
-inline constexpr std::size_t BlockCount = BucketCount / BucketsPerBlock;
 inline constexpr std::uint64_t RegionBytes = 0x400000;
-inline constexpr std::size_t RegionCount = std::size_t{1} << 12u;
+inline constexpr std::uint64_t BucketsPerRegion = RegionBytes / BucketBytes;
+inline constexpr std::uint64_t WindowBytes = std::uint64_t{1} << 30u;
+inline constexpr std::size_t WindowBuckets = WindowBytes / BucketBytes;
+inline constexpr std::size_t WindowRegions = WindowBytes / RegionBytes;
+inline constexpr std::size_t WindowCount = 256;
+inline constexpr std::size_t RegionCount = WindowRegions * WindowCount;
+inline constexpr std::uint64_t WidestLook = std::uint64_t{1} << 34u;
 inline constexpr std::size_t WriterStripes = 256;
 
 class alignas(64) StripeLock {
@@ -68,6 +72,12 @@ private:
 };
 
 struct ChangeLogCounts {
+    std::uint64_t knownExactly = 0;
+    std::uint64_t searched = 0;
+    std::uint64_t compared = 0;
+    std::uint64_t missedChanges = 0;
+    std::uint64_t inventedChanges = 0;
+    std::uint64_t windows = 0;
     std::uint64_t notes = 0;
     std::uint64_t queries = 0;
     std::uint64_t regionSkips = 0;
@@ -77,7 +87,10 @@ struct ChangeLogCounts {
 
 class ChangeLog {
 public:
-    ChangeLog();
+    explicit ChangeLog(bool answersExactly = true);
+    ~ChangeLog();
+    ChangeLog(const ChangeLog&) = delete;
+    ChangeLog& operator=(const ChangeLog&) = delete;
 
     [[nodiscard]] std::uint64_t Serial() const { return state.load(std::memory_order_acquire) >> WriterBits; }
     [[nodiscard]] std::uint64_t SettledSerial() const;
@@ -118,15 +131,60 @@ private:
         std::atomic<std::uint64_t> epochCpu{0};
         std::atomic<std::uint64_t> epochStored{0};
     };
+    struct alignas(64) Parts {
+        std::array<std::atomic<std::uint64_t>, 8> notes{};
+    };
+    struct Part {
+        std::uint64_t epoch = 0;
+        std::uint32_t first = 0;
+        std::uint32_t last = 0;
+        std::uint32_t owner = 0;
+    };
+    struct Wanted {
+        std::uint32_t first = 0;
+        std::uint32_t last = 0;
+        std::uint32_t wholeBegin = 0;
+        std::uint32_t wholeEnd = 0;
+        std::uint32_t owner = 0;
+    };
+    struct Window {
+        Window(bool keepsParts, bool tracksSources);
+
+        std::array<Bucket, WindowBuckets> buckets;
+        std::array<Bucket, WindowBuckets / BucketsPerBlock> blocks;
+        std::unique_ptr<Parts[]> parts;
+        std::unique_ptr<std::atomic<const char*>[]> sources;
+    };
+    struct Mark {
+        const Window& window;
+        const Bucket& bucket;
+        std::uint64_t index = 0;
+        bool isBlock = false;
+    };
+    enum class Exact { Unchanged, Changed, Unknown };
+    enum class PartsMode { Off, On, Compare };
+    static constexpr std::uint64_t PartBytes = BucketBytes / 256u;
+    static constexpr std::uint64_t ExactBytes = std::uint64_t{64} << 20u;
     struct Seen {
         std::uint64_t epoch = 0;
         std::uintptr_t owner = 0;
         std::uint64_t epochByOthers = 0;
     };
-    static std::size_t bucketOf(std::uint64_t address) { return static_cast<std::size_t>(address / BucketBytes) & (BucketCount - 1); }
-    static std::size_t blockOf(std::uint64_t bucket) { return static_cast<std::size_t>(bucket / BucketsPerBlock) & (BlockCount - 1); }
-    static std::size_t regionOf(std::uint64_t address) { return static_cast<std::size_t>(address / RegionBytes) & (RegionCount - 1); }
-    static void noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu, bool found);
+    static bool isWide(std::uint64_t address, std::uint64_t bytes) { return (address + bytes - 1u) / BucketBytes - address / BucketBytes >= WidestLook / BucketBytes; }
+    static std::uint32_t ownerTag(std::uintptr_t owner) { return owner == 0u ? 0u : static_cast<std::uint32_t>((owner * 0x9e3779b97f4a7c15ull) >> 32u) % 255u + 1u; }
+    static std::uint64_t packed(const Part& part) { return part.epoch << 24u | part.first << 16u | part.last << 8u | part.owner; }
+    static Part unpacked(std::uint64_t word) { return {word >> 24u, static_cast<std::uint32_t>(word >> 16u & 0xffu), static_cast<std::uint32_t>(word >> 8u & 0xffu), static_cast<std::uint32_t>(word & 0xffu)}; }
+    static Part partIn(std::uint64_t bucket, std::uint64_t begin, std::uint64_t end);
+    static Wanted wantedIn(std::uint64_t bucket, std::uint64_t begin, std::uint64_t end, std::uintptr_t owner);
+    static void keepPart(Parts& held, const Part& part);
+    static void noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu, bool found, Parts* parts, const Part& part);
+    static void raise(std::atomic<std::uint64_t>& held, std::uint64_t epoch);
+    [[nodiscard]] Window& windowAt(std::size_t slot);
+    template <typename Look>
+    bool anyIn(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, Look&& look) const;
+    [[nodiscard]] Exact exactIn(const Bucket& bucket, const Parts& held, const Wanted& wanted, std::uint64_t stamp) const;
+    [[nodiscard]] Exact exactSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner) const;
+    void compareWithNotes(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool answer, std::uint64_t before) const;
     std::uint64_t noteImpl(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source, bool isCpu, bool found = false);
     static bool moved(const Seen& seen, std::uint64_t stamp, std::uintptr_t owner, bool& exempted);
     Seen read(const Bucket& bucket) const;
@@ -134,11 +192,18 @@ private:
     static constexpr std::uint32_t WriterBits = 12;
     static constexpr std::uint64_t OneNote = std::uint64_t{1} << WriterBits;
 
+    static constexpr std::size_t WriterSlots = 256;
+    static std::size_t writerSlot();
+
     alignas(64) std::atomic<std::uint64_t> state{0};
-    std::unique_ptr<Bucket[]> buckets;
-    std::unique_ptr<Bucket[]> blocks;
+    alignas(64) std::array<std::atomic<std::uint64_t>, WriterSlots> writing{};
+    StripeLock lateWriters;
+    PartsMode partsMode = PartsMode::Off;
+    bool tracksSources = false;
+    std::array<std::atomic<Window*>, WindowCount> windows{};
+    std::mutex makingWindows;
+    std::atomic<std::uint64_t> widest{0};
     std::unique_ptr<std::atomic<std::uint64_t>[]> regions;
-    std::unique_ptr<std::atomic<const char*>[]> sources;
     struct alignas(64) Recent {
         std::atomic<std::uint64_t> sequence{0};
         std::atomic<std::uint64_t> begin{0};
@@ -153,7 +218,10 @@ private:
         std::uintptr_t owner = 0;
     };
     enum class RecentRead { Read, Busy, Overwritten };
+    enum class Walk { Stopped, Ended, Lost };
     RecentRead readRecent(std::uint64_t index, RecentEntry& out) const;
+    template <typename Visit>
+    Walk walkNotes(std::uint64_t next, std::uint64_t stamp, Visit&& visit) const;
     static constexpr std::size_t RecentCount = NotesKept;
     std::unique_ptr<Recent[]> recent;
     std::atomic<std::uint64_t> recentNext{0};
@@ -164,6 +232,11 @@ private:
     mutable StripedCount regionSkips;
     mutable StripedCount changed;
     mutable StripedCount ownerExempt;
+    mutable StripedCount knownExactly;
+    mutable StripedCount searched;
+    mutable StripedCount compared;
+    mutable StripedCount missedChanges;
+    mutable StripedCount inventedChanges;
 };
 
 inline constexpr std::uintptr_t ImageSetOwner = 2;

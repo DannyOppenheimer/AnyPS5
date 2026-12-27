@@ -2,6 +2,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -57,15 +59,40 @@ void testOwnerRule() {
     Expect(log.ChangedSince(Base, 0x1000, later, image), "a CPU write is never exempt for an image");
 }
 
-void testAliasingIsConservative() {
+void testPlacesFarApartAreToldApart() {
     ChangeLog log;
     const auto stamp = log.Serial();
-    const auto alias = Base + RegionBytes * RegionCount;
-    log.Note(alias, 0x10);
-    Expect(log.ChangedSince(alias, 0x10, stamp), "the written address itself is changed");
-    Expect(log.ChangedSince(Base, 0x10, stamp), "an address sharing the written bucket and region reads as changed, never as unchanged");
-    Expect(!log.ChangedSince(alias + BucketBytes, 0x10, stamp), "another bucket of the written region is unchanged");
-    Expect(log.ChangedSince(Base, BucketBytes * (BucketCount + 1), stamp), "a range wider than the table is changed whenever anything moved");
+    std::vector<std::uint32_t> regions;
+    ChangeLog::AppendRegions(Base, 0x10, regions);
+    for (const auto distance : {WindowBytes, WidestLook, WidestLook * 3u, WidestLook * 31u}) {
+        static_cast<void>(log.Note(Base + distance, 0x10));
+        Expect(log.ChangedSince(Base + distance, 0x10, stamp), "the written address itself is changed");
+        Expect(!log.ChangedSince(Base, RegionBytes, stamp) && !log.RegionsChangedSince(regions, stamp), "a write at a distance that once shared the bucket is no change here");
+        Expect(!log.ChangedSince(Base + distance + BucketBytes, 0x10, stamp), "another bucket of the written region is unchanged");
+    }
+    Expect(log.ChangedSince(Base + WindowBytes - BucketBytes, BucketBytes * 2u, stamp), "a range over the edge of a window sees a write behind the edge");
+    static_cast<void>(log.Note(Base + 3u * WindowBytes - BucketBytes, 40u * BucketBytes, 0x40));
+    Expect(log.ChangedSince(Base + 3u * WindowBytes - 4u, 4, stamp) && log.ChangedSince(Base + 3u * WindowBytes + 38u * BucketBytes, 4, stamp) && !log.ChangedSince(Base + 3u * WindowBytes + 39u * BucketBytes, 4, stamp), "a write over the edge of a window counts on both sides and ends where it ends");
+    Expect(log.ChangedSince(Base, WidestLook + BucketBytes, stamp) && !log.ChangedSince(Base, WidestLook + BucketBytes, log.Serial()), "a very wide range is changed whenever anything moved");
+    const auto later = log.Serial();
+    static_cast<void>(log.Note(0x1000, WidestLook * 2u));
+    Expect(log.ChangedSince(Base, 4, later) && log.ChangedSincePrecise(Base, 4, later, 0u) && log.RegionsChangedSince(regions, later), "a very wide write counts everywhere");
+    Expect(!log.ChangedSincePrecise(Base + WidestLook * 5u, 4, later, 0u), "and the list of notes still knows where it ended");
+}
+
+void testMoreWindowsThanPlaces() {
+    ChangeLog log;
+    constexpr std::uint64_t Far = 0x200000000000ull;
+    constexpr std::uint64_t Used = WindowCount + 40u;
+    bool good = true;
+    for (std::uint64_t window = 0; window < Used; ++window) {
+        const auto stamp = log.Serial();
+        const auto address = Far + window * WindowBytes + (window % 7u) * BucketBytes;
+        static_cast<void>(log.Note(address, 0x100, 0x40));
+        good = good && log.ChangedSince(address, 0x100, stamp) && !log.ChangedSince(address, 0x100, stamp, 0x40) && !log.ChangedSince(address, 0x100, log.Serial());
+    }
+    Expect(good, "windows that no longer get marks of their own share marks and lose no write");
+    Expect(log.Counts().windows <= WindowCount, "the number of windows is bounded");
 }
 
 void testLargeWritesStampBlocks() {
@@ -159,6 +186,52 @@ void testWritesFoundLateAreToldApart() {
     Expect(!log.StoredSince(base, 0, 0) && !log.StoredSince(base, 0x100, log.Serial()), "no bytes and no time hold no store");
 }
 
+void testPartsAnswerLikeAllNotes() {
+    struct Kept {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t epoch = 0;
+        std::uintptr_t owner = 0;
+    };
+    constexpr std::uint64_t Unit = 256;
+    constexpr int Rounds = 80000;
+    std::mt19937 random(57u);
+    auto log = std::make_unique<ChangeLog>();
+    std::vector<Kept> notes;
+    std::size_t asked = 0;
+    std::size_t changedAnswers = 0;
+    std::size_t closeCalls = 0;
+    bool good = true;
+    for (int round = 0; round < Rounds && good; ++round) {
+        if (round % (Rounds / 4) == 0) {
+            log = std::make_unique<ChangeLog>();
+            notes.clear();
+        }
+        auto& changes = *log;
+        const bool isAligned = random() % 4u != 0u;
+        const auto place = Base + (random() % 3u) * WidestLook + (random() % 24u) * 0x8000u + (random() % 128u) * Unit + (isAligned ? 0u : random() % Unit);
+        const auto length = random() % 40u == 0u ? 0x180000u : (1u + random() % (random() % 8u == 0u ? 400u : 12u)) * static_cast<std::uint32_t>(Unit) - (isAligned ? 0u : static_cast<std::uint32_t>(random() % Unit));
+        const std::uintptr_t owner = random() % 3u == 0u ? 0u : 1000u + random() % 5u;
+        if (random() % 2u == 0u) {
+            const auto epoch = changes.Note(place, length, owner);
+            notes.push_back({place, place + length, epoch, owner});
+            continue;
+        }
+        const auto now = changes.Serial();
+        const auto stamp = now - std::min<std::uint64_t>(now, random() % (random() % 4u == 0u ? 3000u : 40u));
+        bool wanted = false;
+        for (auto note = notes.rbegin(); note != notes.rend() && note->epoch > stamp; ++note) wanted = wanted || (note->begin < place + length && place < note->end && (owner == 0u || note->owner != owner));
+        const bool answer = changes.ChangedSincePrecise(place, length, stamp, owner);
+        good = answer == wanted && (!wanted || changes.ChangedSince(place, length, stamp, owner));
+        ++asked;
+        if (wanted) ++changedAnswers;
+        else if (changes.ChangedSince(place, length, stamp, owner)) ++closeCalls;
+    }
+    Expect(good, "the exact parts answer like a search through all notes");
+    Expect(asked > 20000u && changedAnswers > 5000u && closeCalls > 500u, "the search covers changed ranges and ranges with a change right beside them");
+    Expect(log->Counts().knownExactly > log->Counts().searched, "most answers come from the parts");
+}
+
 void testALookNeverPassesANote() {
     constexpr std::uint64_t Watched = 0x100000000ull;
     constexpr std::uint64_t WatchedBytes = 0x1000;
@@ -172,13 +245,16 @@ void testALookNeverPassesANote() {
         while (!stop.load(std::memory_order_acquire)) {
             const auto now = changes.SettledSerial();
             if (changes.ChangedSince(Watched, WatchedBytes, stamp)) seen.store(true, std::memory_order_release);
-            if (now != 0u) stamp = now;
+            stamp = now;
             looks.fetch_add(1u, std::memory_order_acq_rel);
         }
     });
-    std::thread other([&] {
-        for (std::uint64_t step = 0; !stop.load(std::memory_order_acquire); ++step) static_cast<void>(changes.Note(0x900000000ull + (step % 64u) * 0x100000u, 0x200000u));
-    });
+    std::vector<std::thread> others;
+    for (std::uint64_t writer = 0; writer < 3u; ++writer) {
+        others.emplace_back([&, writer] {
+            for (std::uint64_t step = 0; !stop.load(std::memory_order_acquire); ++step) static_cast<void>(changes.Note(0x900000000ull + writer * 0x40000000u + (step % 64u) * 0x100000u, writer == 0u ? 0x8000000u : 0x200000u));
+        });
+    }
     const auto awaitLooks = [&] {
         const auto from = looks.load(std::memory_order_acquire);
         while (looks.load(std::memory_order_acquire) < from + 2u) __builtin_ia32_pause();
@@ -195,21 +271,23 @@ void testALookNeverPassesANote() {
     }
     stop.store(true, std::memory_order_release);
     reader.join();
-    other.join();
+    for (auto& other : others) other.join();
     if (lost != 0u) std::printf("%u of %u notes were never seen\n", lost, Notes);
     Expect(lost == 0u, "a reader that looks and remembers where it stood sees every note");
 }
 
 int main() {
     testALookNeverPassesANote();
+    testPartsAnswerLikeAllNotes();
     testWritesFoundLateAreToldApart();
     testChangesWithoutAnOwnerAreToldApart();
     testWriteMovesItsBucketOnly();
     testWriteSpanningBuckets();
     testOwnerRule();
-    testAliasingIsConservative();
+    testPlacesFarApartAreToldApart();
     testLargeWritesStampBlocks();
     testConcurrentWritersAndReaders();
+    testMoreWindowsThanPlaces();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
