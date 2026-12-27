@@ -461,7 +461,7 @@ Optimisations have broken these before, so:
   (g) `APS5_RECODE_DRAW_CHAIN=compare` must report next to no difference after any change to either path
   (at most 0.1 % of compared draws). Passes the normal path ended for an upload or an image refresh that
   arrived after the first draw belong to a later submission; they are listed as memory written later.
-  (h) Up to 16 setups of the open pass are kept at once (`APS5_RECODE_DRAW_CHAIN_HELD`), because games
+  (h) Up to 64 setups of the open pass are kept at once (`APS5_RECODE_DRAW_CHAIN_HELD`), because games
   alternate between materials. What (a) to (f) ask for holds against the first draw of the setup that is
   taken up again. Everything that ended the one chain ends them all: a pass change, a raised break, a
   refusal, written memory that was noted, also in a try that then failed. The target state of a kept setup
@@ -471,6 +471,12 @@ Optimisations have broken these before, so:
   draw writes exactly ranges the first one wrote and registered in the same batch. Any other writing draw raises
   `BreakDrawChain`, as in (a). While the pass holds writes, what was checked is dropped at every new step (I47), so
   that the pass sees every read of that step.
+  (j) A held setup is found by one number (`ShapeOf`, taken when the draw's pipeline is found, after its slots are final).
+  Every field `SameShape` compares before the pipeline has to be part of it; pipeline and pass state are still compared.
+  A field left out binds another draw's images. The compare mode checks each hit against `SameShape`.
+  (k) A known buffer that cannot be copied because the GPU wrote its page is read from its GPU copy (`mapChainKnown`), after
+  the processor's writes to it were taken over under the conditions of the normal path; if that queues an upload, the draw
+  goes down the normal path.
   Tests: `agc_unified_draw_chain_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the

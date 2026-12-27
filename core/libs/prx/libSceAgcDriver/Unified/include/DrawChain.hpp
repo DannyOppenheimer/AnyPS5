@@ -20,7 +20,7 @@ enum class Mode : std::uint8_t { Off, On, Compare };
 [[nodiscard]] std::uint32_t CompareEveryOf(const char* value);
 [[nodiscard]] std::uint32_t CompareEvery();
 
-inline constexpr std::size_t MaxHeld = 32;
+inline constexpr std::size_t MaxHeld = 64;
 [[nodiscard]] std::size_t HeldOf(const char* value);
 [[nodiscard]] std::size_t Held();
 
@@ -86,6 +86,8 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] std::string_view RefusalName(Refusal refusal);
 
 [[nodiscard]] Miss SameShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);
+[[nodiscard]] std::uint64_t ShapeOf(const Resolve::ResolvedDraw& draw);
+[[nodiscard]] Miss SameKeyedShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);
 
 struct Served {
     std::uint64_t device = 0;
@@ -150,6 +152,7 @@ struct Counts {
     std::uint64_t consumed = 0;
     std::uint64_t knownServed = 0;
     std::uint64_t knownCopied = 0;
+    std::uint64_t knownMapped = 0;
     std::uint64_t compared = 0;
     std::uint64_t compareCopies = 0;
     std::uint64_t compareLater = 0;

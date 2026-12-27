@@ -70,6 +70,28 @@ Miss samePipeline(const RecordAhead::PipelineSlot& left, const RecordAhead::Pipe
     return a->pipeline.owner_before(b->pipeline) || b->pipeline.owner_before(a->pipeline) ? Miss::Pipeline : Miss::None;
 }
 
+Miss sameState(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next) {
+    if (opener.state == next.state) return plainStages(*next.state) ? Miss::None : Miss::State;
+    if (!plainStages(*next.state) || !plainStages(*opener.state)) return Miss::State;
+    if (!sameTargets(*opener.state, *next.state)) return Miss::Targets;
+    return samePassState(*opener.state, *next.state) ? Miss::None : Miss::State;
+}
+
+class ShapeHash {
+public:
+    void Add(std::uint64_t value) {
+        value *= 0x9e3779b97f4a7c15ull;
+        value ^= value >> 32u;
+        state = (state ^ value) * 0xd6e8feb86659fd93ull;
+        state ^= state >> 29u;
+    }
+    void Add(const void* pointer) { Add(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer))); }
+    [[nodiscard]] std::uint64_t Value() const { return state != 0u ? state : 1u; }
+
+private:
+    std::uint64_t state = 0x2545f4914f6cdd1dull;
+};
+
 }
 
 Mode ModeOf(const char* value) {
@@ -89,7 +111,7 @@ std::uint32_t CompareEvery() {
 }
 
 std::size_t HeldOf(const char* value) {
-    constexpr std::size_t Usual = 16;
+    constexpr std::size_t Usual = 64;
     if (value == nullptr || *value == '\0') return Usual;
     return std::clamp<std::size_t>(std::strtoul(value, nullptr, 10), 1u, MaxHeld);
 }
@@ -181,10 +203,62 @@ Miss SameShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw&
     }
     if (!sameBindings(opener.layout, next.layout)) return Miss::Layout;
     if (const auto miss = samePipeline(opener.aheadPipeline, next.aheadPipeline); miss != Miss::None) return miss;
-    if (opener.state == next.state) return plainStages(*next.state) ? Miss::None : Miss::State;
-    if (!plainStages(*next.state) || !plainStages(*opener.state)) return Miss::State;
-    if (!sameTargets(*opener.state, *next.state)) return Miss::Targets;
-    return samePassState(*opener.state, *next.state) ? Miss::None : Miss::State;
+    return sameState(opener, next);
+}
+
+std::uint64_t ShapeOf(const Resolve::ResolvedDraw& draw) {
+    if (!draw.complete || draw.state == nullptr || draw.stages.empty()) return 0u;
+    ShapeHash hash;
+    hash.Add(draw.stages.size());
+    for (const auto& stage : draw.stages) {
+        const auto& program = stage.program;
+        hash.Add(static_cast<std::uint64_t>(program.stage));
+        hash.Add(program.result.get());
+        hash.Add(program.variant.get());
+        hash.Add(program.pushOffset);
+        hash.Add(program.vertexKey);
+        hash.Add(program.vertexAttributes.size());
+        hash.Add(stage.knownBuffers.size());
+        hash.Add(stage.tableMap.get());
+        hash.Add(stage.slots.size());
+        for (const auto slot : stage.slots) hash.Add(slot);
+        hash.Add(stage.deferredImages.size());
+        for (const auto& image : stage.deferredImages) {
+            hash.Add(image.index);
+            hash.Add(static_cast<std::uint64_t>(image.request.kind));
+            hash.Add(static_cast<std::uint64_t>(image.request.flags));
+            hash.Add(static_cast<std::uint64_t>(image.request.resource));
+            for (const auto word : image.request.words) hash.Add(static_cast<std::uint64_t>(word));
+        }
+        hash.Add(program.words.pushConstants.size());
+        hash.Add(program.words.bindings.size());
+        for (const auto& [binding, words] : program.words.bindings) {
+            hash.Add(binding);
+            hash.Add(words.size());
+        }
+    }
+    hash.Add(draw.layout.split ? 1u : 0u);
+    hash.Add(draw.layout.bindings.size());
+    for (const auto& binding : draw.layout.bindings) {
+        hash.Add(static_cast<std::uint64_t>(binding.set));
+        hash.Add(static_cast<std::uint64_t>(binding.binding));
+        hash.Add(static_cast<std::uint64_t>(binding.count));
+        hash.Add(static_cast<std::uint64_t>(binding.stages));
+        hash.Add(static_cast<std::uint64_t>(binding.stage));
+        hash.Add(static_cast<std::uint64_t>(binding.index));
+        hash.Add(static_cast<std::uint64_t>(binding.source));
+    }
+    return hash.Value();
+}
+
+Miss SameKeyedShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next) {
+    if (opener.operation.queue != next.operation.queue || opener.operation.submission != next.operation.submission) return Miss::Submission;
+    const auto* was = opener.aheadPipeline.Get();
+    const auto* now = next.aheadPipeline.Get();
+    if (was == nullptr || now == nullptr || was->shape == 0u) return Miss::Pipeline;
+    if (was->shape != now->shape) return Miss::Program;
+    if (const auto miss = samePipeline(opener.aheadPipeline, next.aheadPipeline); miss != Miss::None) return miss;
+    return sameState(opener, next);
 }
 
 void SortReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::size_t sorted) {
@@ -322,10 +396,10 @@ void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level,
 
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
-    char text[448];
+    char text[512];
     const auto chained = of(&Counts::chained);
     const auto missed = of(&Counts::missedNanoseconds);
-    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu taken up again, kept over %llu writing draws, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu consumed, known buffers %llu in place %llu copied; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), static_cast<double>(missed) / 1e6);
+    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu taken up again, kept over %llu writing draws, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu consumed, known buffers %llu in place %llu copied %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
     std::string line = text;
     const auto list = [&](const char* title, const auto& counts, const auto& earlier, const auto& name) {
         bool any = false;

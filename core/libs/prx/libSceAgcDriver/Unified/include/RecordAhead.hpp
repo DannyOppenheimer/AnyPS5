@@ -68,6 +68,7 @@ struct FoundPipeline {
     std::uint64_t fragmentLayout = 0;
     std::uint64_t hash = 0;
     std::weak_ptr<void> pipeline;
+    std::uint64_t shape = 0;
 };
 
 class PipelineSlot {

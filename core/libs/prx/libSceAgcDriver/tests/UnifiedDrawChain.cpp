@@ -70,6 +70,14 @@ std::unique_ptr<Resolve::ResolvedDraw> makeDraw(const DrawParts& parts, std::uin
     return draw;
 }
 
+Resolve::ResolvedDraw keyed(const Resolve::ResolvedDraw& draw) {
+    Resolve::ResolvedDraw copy = draw;
+    auto found = std::make_unique<RecordAhead::FoundPipeline>(*draw.aheadPipeline.Get());
+    found->shape = DrawChain::ShapeOf(draw);
+    copy.aheadPipeline.Publish(std::move(found));
+    return copy;
+}
+
 void testSameShape() {
     const DrawParts parts;
     const auto opener = makeDraw(parts);
@@ -77,6 +85,9 @@ void testSameShape() {
         const auto next = makeDraw(parts);
         change(*next);
         Expect(DrawChain::SameShape(*opener, *next) == miss, what);
+        const auto byKey = DrawChain::SameKeyedShape(keyed(*opener), keyed(*next));
+        Expect((byKey == Miss::None) == (miss == Miss::None), what);
+        Expect((miss != Miss::Targets && miss != Miss::State && miss != Miss::Submission) || byKey == miss, what);
     };
     expect(Miss::None, "an equal draw continues the chain", [](auto&) {});
     expect(Miss::None, "other constants and buffers continue the chain", [](auto& draw) {
@@ -95,6 +106,10 @@ void testSameShape() {
     expect(Miss::Program, "another known buffer count ends the chain", [](auto& draw) { draw.stages[0].knownBuffers.emplace_back(); });
     expect(Miss::Images, "another image slot ends the chain", [](auto& draw) { draw.stages[1].slots.push_back(4); });
     expect(Miss::Images, "another image request ends the chain", [](auto& draw) { draw.stages[1].deferredImages.emplace_back(); });
+    expect(Miss::Images, "another image descriptor ends the chain", [&](auto& draw) {
+        draw.stages[0].slots.push_back(1);
+        draw.stages[1].deferredImages.emplace_back().request.words[0] = 7u;
+    });
     expect(Miss::Layout, "another word size ends the chain", [](auto& draw) { draw.stages[1].program.words.bindings[0].second.resize(8); });
     expect(Miss::Layout, "another binding ends the chain", [](auto& draw) { draw.layout.bindings[0].binding = 3; });
     expect(Miss::Targets, "another target ends the chain", [](auto& draw) {
@@ -116,6 +131,8 @@ void testSameShape() {
     Expect(DrawChain::SameShape(*opener, *otherPipeline) == Miss::Pipeline, "another pipeline ends the chain");
     const Resolve::ResolvedDraw copied = *makeDraw(parts);
     Expect(DrawChain::SameShape(*opener, copied) == Miss::Pipeline, "a draw whose pipeline is not found yet ends the chain");
+    Expect(DrawChain::SameKeyedShape(keyed(*opener), copied) == Miss::Pipeline, "a draw without a key ends the chain");
+    Expect(DrawChain::SameKeyedShape(keyed(*opener), keyed(*otherPipeline)) == Miss::Pipeline, "another pipeline ends the chain with equal keys");
 }
 
 Served servedAt(std::uint64_t address, std::uint64_t handle = 5) {
@@ -259,7 +276,7 @@ void testModeAndLine() {
     Expect(DrawChain::ModeOf(nullptr) == Mode::On && DrawChain::ModeOf("") == Mode::On && DrawChain::ModeOf("1") == Mode::On, "the chain is on by default");
     Expect(DrawChain::ModeOf("0") == Mode::Off && DrawChain::ModeOf("compare") == Mode::Compare, "the switch turns it off or compares");
     Expect(DrawChain::ModeOf("compare:64") == Mode::Compare && DrawChain::CompareEveryOf("compare:64") == 64u && DrawChain::CompareEveryOf("compare") == 1u && DrawChain::CompareEveryOf(nullptr) == 1u, "compare takes every nth draw when asked");
-    Expect(DrawChain::HeldOf(nullptr) == 16u && DrawChain::HeldOf("") == 16u && DrawChain::HeldOf("1") == 1u, "sixteen chains are kept unless the switch says one");
+    Expect(DrawChain::HeldOf(nullptr) == 64u && DrawChain::HeldOf("") == 64u && DrawChain::HeldOf("1") == 1u, "sixty-four chains are kept unless the switch says one");
     Expect(DrawChain::HeldOf("0") == 1u && DrawChain::HeldOf("900") == DrawChain::MaxHeld, "the number of kept chains stays in range");
     for (std::size_t index = 1; index < static_cast<std::size_t>(Miss::Count); ++index) Expect(DrawChain::MissName(static_cast<Miss>(index)) != "?", "every miss has a name");
     for (std::size_t index = 1; index < static_cast<std::size_t>(DrawChain::Refusal::Count); ++index) Expect(DrawChain::RefusalName(static_cast<DrawChain::Refusal>(index)) != "?", "every refusal has a name");

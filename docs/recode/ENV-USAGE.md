@@ -101,7 +101,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_TABLE_READ_LISTS` | `off` | `1` | Experimental opt-in for Table-Aware `ReadLists` (`Role::TableSource`) on quiet CPU tables (`APS5_RECODE_NO_TABLE_READ_LISTS` overrides off). |
 | `APS5_RECODE_TABLE_MAP_DELTA` | `off` | `1` | Experimental opt-in for persistent per-lineage GPU `TableMaps` delta patching via ring `vkCmdCopyBuffer`. |
 | `APS5_RECODE_GATHER_PLANS` | `on` | `0` | Keeps a list of which depth record feeds which layer of a depth array instead of comparing all of them before each operation. |
-| `APS5_RECODE_DRAW_CHAIN_HELD` | `16` | `1` | How many draw setups of the open pass the short draw path keeps (up to 32). |
+| `APS5_RECODE_DRAW_CHAIN_HELD` | `64` | `1` | How many draw setups of the open pass the short draw path keeps (up to 64). |
+| `APS5_RECODE_CHAIN_KNOWN_MAPPED` | `on` | `0` | The short draw path reads known buffers the GPU wrote from their GPU copy. |
 | `APS5_RECODE_PASS_STEPS` | `on` | `0` | Buffer writes of draws end the render pass only for draws after the game's next synchronisation. |
 | `APS5_RECODE_KEY_DATA_WORDS` | `on` | `0` | Clear colours and the base vertex of a draw are data: they no longer make a new key or a new plan. |
 | `APS5_RECODE_TABLE_FOLLOW` | `on` | `0` | Bound images and the element index of an image table move with entries that only change position. |

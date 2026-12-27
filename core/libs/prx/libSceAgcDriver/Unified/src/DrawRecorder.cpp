@@ -3408,7 +3408,7 @@ public:
         auto& cache = cacheTls.Get();
         const auto publish = [&](VkDescriptorSetLayout main, VkDescriptorSetLayout fragment, std::uint64_t hash, const std::shared_ptr<Graphics::Pipeline>& pipeline) {
             auto made = std::make_unique<RecordAhead::FoundPipeline>();
-            *made = {handleBits(context.device), handleBits(heap->Layout()), handleBits(main), handleBits(fragment), hash, pipeline};
+            *made = {handleBits(context.device), handleBits(heap->Layout()), handleBits(main), handleBits(fragment), hash, pipeline, DrawChain::ShapeOf(draw)};
             draw.aheadPipeline.Publish(std::move(made));
             return true;
         };
@@ -4796,6 +4796,8 @@ public:
         wordsRingCache = {};
         dropChains();
         chains = {};
+        chainShapes = {};
+        chainsUsed = 0;
         chain = &chains.front();
         chainNext = 0;
         chainScope = {};
@@ -6186,7 +6188,7 @@ private:
                 const bool needsMirrorMerge = cpuDirty || (gpuWritten && !quiet && !alreadyChecked && (checkQuiet || !pageState.QuietIn(address, bytes)));
                 if (needsMirrorMerge && pageState.NoGpuOwnedIn(address, bytes) && !gpuPending(address, bytes) && (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
                     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> dirtySpan{{{address, bytes}}};
-                    if (!pageState.NoDirtyIn(dirtySpan, 32768u) && RouteMemory::ConsumeIn(dirtySpan, true, nullptr, MemoryCore::Get().BusyCheckFloor()) != 0u && context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
+                    if (!pageState.NoDirtyIn(dirtySpan, KnownMergePageLimit) && RouteMemory::ConsumeIn(dirtySpan, true, nullptr, MemoryCore::Get().BusyCheckFloor()) != 0u && context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
                         std::vector<std::shared_ptr<void>> kept;
                         static_cast<void>(RouteMemory::RecordUploads(context.recorder->Commands(), kept));
                         for (auto& object : kept) context.recorder->Keep(std::move(object));
@@ -12776,12 +12778,15 @@ private:
 
     void dropChains() {
         pauseChains();
-        for (auto& held : chains) {
-            if (!held.open) continue;
+        if (chainsUsed == 0u) return;
+        for (std::size_t index = 0; index < chainsUsed; ++index) {
+            auto& held = chains[index];
+            chainShapes[index] = 0u;
             held.open = false;
             held.opener.reset();
             held.pipeline.reset();
         }
+        chainsUsed = 0u;
     }
 
     [[nodiscard]] bool apartFromImages(Graphics::GuestRangeList writes) {
@@ -12809,21 +12814,44 @@ private:
         return held.recorder == recorder.Id() && held.generation == recorder.RenderPassGeneration() && held.serial == recorder.OpenBatchSerial() && held.breaks == drawChainBreaks().load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] DrawChain::Miss sameChain(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& draw) {
+        const auto miss = DrawChain::SameKeyedShape(opener, draw);
+        if (DrawChain::Chosen() != DrawChain::Mode::Compare) return miss;
+        const auto whole = DrawChain::SameShape(opener, draw);
+        if (miss == DrawChain::Miss::None && whole != DrawChain::Miss::None) {
+            ++chainCounts.differed;
+            std::fprintf(stderr, "[recode-draw-chain-differs] program %016llx: the shape key hides another %s\n", static_cast<unsigned long long>(Downgrades::ProgramHash(draw.stages.back().program.codeAddress)), std::string(DrawChain::MissName(whole)).c_str());
+        }
+        return whole;
+    }
+
     void takeChainSlot(const Resolve::ResolvedDraw& draw, Graphics::Recorder& recorder) {
         if (chain->open && !inOpenPass(*chain, recorder)) dropChains();
+        if (chainsUsed == 0u) {
+            chain = &chains.front();
+            chainNext = 0u;
+            return;
+        }
         const auto limit = DrawChain::Held();
-        if (limit < 2u || !chain->open || DrawChain::SameShape(*chain->opener, draw) == DrawChain::Miss::None) return;
-        chainNext = (chainNext + 1u) % limit;
+        if (limit < 2u || !chain->open || sameChain(*chain->opener, draw) == DrawChain::Miss::None) return;
+        chainNext = chainsUsed < limit ? chainsUsed : (chainNext + 1u) % limit;
         chain = &chains[chainNext];
     }
 
     DrawChain::Miss findChain(const Resolve::ResolvedDraw& draw) {
-        const auto miss = chain->open ? DrawChain::SameShape(*chain->opener, draw) : DrawChain::Miss::NotOpen;
+        auto miss = chain->open ? sameChain(*chain->opener, draw) : DrawChain::Miss::NotOpen;
         const auto limit = DrawChain::Held();
         if (limit < 2u || miss == DrawChain::Miss::None) return miss;
-        for (std::size_t index = 0; index < limit; ++index) {
+        const auto* found = draw.aheadPipeline.Get();
+        if (found == nullptr || found->shape == 0u) return miss;
+        for (std::size_t index = 0; index < chainsUsed; ++index) {
+            if (chainShapes[index] != found->shape) continue;
             auto& held = chains[index];
-            if (&held == chain || !held.open || DrawChain::SameShape(*held.opener, draw) != DrawChain::Miss::None) continue;
+            if (&held == chain || !held.open) continue;
+            if (const auto differs = sameChain(*held.opener, draw); differs != DrawChain::Miss::None) {
+                miss = std::max(miss, differs);
+                continue;
+            }
             chain = &held;
             chain->bound = false;
             chain->matched = false;
@@ -12900,6 +12928,9 @@ private:
         chain->anyReads = start.anyReads;
         chain->split = start.split;
         chain->opener = *chainOffer;
+        const auto slot = static_cast<std::size_t>(chain - chains.data());
+        chainShapes[slot] = draw.aheadPipeline.Get()->shape;
+        chainsUsed = std::max(chainsUsed, slot + 1u);
         if (start.knownWrites) chain->writes.assign(passWritesScratch.begin(), passWritesScratch.end());
         else chain->writes.clear();
         chain->writeAllocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -13221,6 +13252,32 @@ private:
         }
     }
 
+    DrawChain::Miss mapChainKnown(const Graphics::Recorder& recorder, ChainKnown& known) {
+        using DrawChain::Miss;
+        static const bool enabled = [] {
+            const char* value = std::getenv("APS5_RECODE_CHAIN_KNOWN_MAPPED");
+            return value == nullptr || std::string_view(value) != "0";
+        }();
+        const auto& pages = MemoryCore::Get().Pages();
+        if (!enabled || !pages.GpuWrittenIn(known.address, known.bytes)) return Miss::KnownCopy;
+        auto& entry = mappedKnownCache[static_cast<std::size_t>(((known.address * 11400714819323198485ull) ^ (known.bytes * 14029467366897019727ull)) >> 51u) & (mappedKnownCache.size() - 1u)];
+        auto mapped = entry.mapped != 0u && entry.address == known.address && entry.bytes == known.bytes && entry.removals == chain->removals ? entry.mapped : 0u;
+        if (mapped == 0u) {
+            mapped = ResidencyService::Get().TranslateMapped(known.address, known.bytes);
+            if (mapped == 0u) return Miss::KnownCopy;
+            entry = {known.address, known.bytes, chain->removals, mapped, true};
+        }
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{known.address, known.bytes}}};
+        if (!chainClean(known.address, known.bytes) && !pages.NoDirtyIn(span, KnownMergePageLimit) && pages.NoGpuOwnedIn(known.address, known.bytes) && !gpuPending(known.address, known.bytes) && !recorder.PendingWriteOverlaps(known.address, static_cast<std::size_t>(known.bytes))) {
+            static_cast<void>(RouteMemory::ConsumeIn(span, true, nullptr, MemoryCore::Get().BusyCheckFloor()));
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{known.address, known.address + known.bytes}}};
+            if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(range)) return Miss::Uploads;
+        }
+        known.device = mapped;
+        ++chainCounts.knownMapped;
+        return Miss::None;
+    }
+
     DrawChain::Miss buildChain(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed) {
         using DrawChain::Miss;
         auto& next = chain->next;
@@ -13242,8 +13299,11 @@ private:
                 ++chainCounts.knownServed;
             } else if (known.copies) {
                 known.device = copyKnownBuffer(context, known.address, known.bytes, chain->serial, completed, known.changed ? 0 : -1);
-                if (known.device == 0u) return Miss::KnownCopy;
-                ++chainCounts.knownCopied;
+                if (known.device != 0u) {
+                    ++chainCounts.knownCopied;
+                } else if (const auto miss = mapChainKnown(*context.recorder, known); miss != Miss::None) {
+                    return miss;
+                }
             }
         }
         next.block.fill(std::byte{0});
@@ -17124,6 +17184,7 @@ private:
         std::uint64_t gpuWrittenEpoch = 0;
     };
     static constexpr std::uint64_t CleanConsumePageLimit = 262144u;
+    static constexpr std::uint64_t KnownMergePageLimit = 32768u;
     std::size_t consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t submission = 0u, bool alreadyFiltered = false) {
         static_cast<void>(submission);
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
@@ -18441,6 +18502,8 @@ private:
     };
     std::array<WordsRingCacheEntry, 64> wordsRingCache{};
     std::array<Chain, DrawChain::MaxHeld> chains;
+    std::array<std::uint64_t, DrawChain::MaxHeld> chainShapes{};
+    std::size_t chainsUsed = 0;
     Chain* chain = &chains.front();
     std::size_t chainNext = 0;
     std::uint64_t chainCompareTurn = 0;
