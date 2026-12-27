@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawReadCosts.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/GdsMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/HelperMerges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SpillCheck.hpp"
@@ -8087,14 +8088,12 @@ private:
                 }
                 case Bindings::Source::Gds: {
                     const auto gds = Pm4::GdsAddress();
-                    MemoryCore::Get().Protection().NeverArm(gds, Pm4::GdsBytes);
-                    static_cast<void>(MemoryCore::Get().OpenCleanForImport(gds, Pm4::GdsBytes));
-                    const auto* import = Graphics::HostImportFor(context, gds, Pm4::GdsBytes);
-                    if (import == nullptr) {
+                    const auto memory = Gds::ForGpu(context, context.recorder);
+                    if (!memory) {
                         reason = "GDS not imported";
                         return false;
                     }
-                    info = {import->buffer, Graphics::HostImportOffset(*import, gds), Pm4::GdsBytes};
+                    info = {memory->buffer, memory->offset, Pm4::GdsBytes};
                     const std::array written{std::pair{gds, gds + Pm4::GdsBytes}};
                     Events::NoteRanges(written, 0, "descriptor-set writes");
                     if (context.recorder != nullptr) context.recorder->NotePendingWrite(gds, Pm4::GdsBytes);
@@ -19998,7 +19997,7 @@ std::string GdsTransferLine() {
 
 bool TransferGds(const Context& context, Graphics::Recorder& recorder, std::span<const std::uint32_t> packet, const GdsTransferHooks& hooks) {
     static const bool enabled = std::getenv("APS5_RECODE_GDS_ON_CPU") == nullptr;
-    if (!enabled || packet.size() != 7u || ((packet[0] >> 8u) & 0xffu) != 0x50u || recorder.Idle()) return false;
+    if (!enabled || packet.size() != 7u || ((packet[0] >> 8u) & 0xffu) != 0x50u || (recorder.Idle() && !Gds::InVideoMemory())) return false;
     const auto sourceSelect = Pm4::DmaSource(packet);
     const auto destinationSelect = Pm4::DmaDestination(packet);
     const std::uint64_t bytes = Pm4::DmaBytes(packet);
@@ -20056,12 +20055,10 @@ bool TransferGds(const Context& context, Graphics::Recorder& recorder, std::span
         }
     }
 
-    MemoryCore::Get().Protection().NeverArm(gds, Pm4::GdsBytes);
-    static_cast<void>(MemoryCore::Get().OpenCleanForImport(gds, Pm4::GdsBytes));
-    const auto* import = Graphics::HostImportFor(context, gds, Pm4::GdsBytes);
-    if (import == nullptr) return refuse();
-    const auto gdsBuffer = import->buffer;
-    const auto gdsBase = Graphics::HostImportOffset(*import, gds);
+    const auto held = Gds::ForGpu(context, &recorder);
+    if (!held) return refuse();
+    const auto gdsBuffer = held->buffer;
+    const auto gdsBase = held->offset;
 
     if (recorder.HasQueuedKeyStores()) recorder.FlushKeyStores();
     if (recorder.HasQueuedStores()) recorder.FlushStores();

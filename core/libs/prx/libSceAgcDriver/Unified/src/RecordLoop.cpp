@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
+#include "prx/libSceAgcDriver/Unified/include/GdsMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
@@ -1909,6 +1910,7 @@ private:
     }
 
     void landNow(VulkanDevice& device, std::span<const std::uint32_t> words) {
+        if (Gds::InVideoMemory() && Gds::Touches(words)) settle(device, "settling for a GDS packet");
         auto copy = memoryCopyOf(words);
         if (!copy && words.size() == 7u && ((words[0] >> 8u) & 0xffu) == 0x50u) {
             const auto end = [&](std::uint32_t select, std::uint32_t low, std::uint32_t high) -> std::optional<std::uint64_t> {
@@ -2094,6 +2096,8 @@ private:
                 return;
             }
         }
+        const bool gdsOnHost = Gds::InVideoMemory() && Gds::Touches(item.words);
+        if (gdsOnHost) Gds::ForHost(context, *context.recorder);
         const auto pieces = Pm4::DecodeStores(item.words);
         bool onCpu = pieces.empty() && opcode == 0x50u && item.words.size() == 7u && Pm4::DmaDestination(item.words) == Pm4::DmaSelectGds;
         if (onCpu) totals().runTimeStores.fetch_add(1, std::memory_order_relaxed);
@@ -2122,7 +2126,7 @@ private:
                 totals().runTimeStores.fetch_add(1, std::memory_order_relaxed);
                 static const bool atOnce = std::getenv("APS5_RECODE_RUNTIME_STORES_AT_ONCE") != nullptr;
                 static const QueueState unwritten{};
-                if (!atOnce && pieces.size() == 1u) {
+                if (!atOnce && !gdsOnHost && pieces.size() == 1u) {
                     if (const auto resolved = Pm4::ResolveStore(item.words, unwritten, std::numeric_limits<std::size_t>::max())) {
                         const auto bytes = resolved->Bytes();
                         if (!bytes.empty()) {
@@ -2936,7 +2940,7 @@ std::string Line() {
     const auto timed = totals().interruptsTimed.load();
     char interruptText[200];
     std::snprintf(interruptText, sizeof(interruptText), "; interrupts timed %llu, packet to batch done %.2f ms, batch done to delivered %.2f ms on average", static_cast<unsigned long long>(timed), timed == 0u ? 0.0 : static_cast<double>(totals().interruptToDoneNanoseconds.load()) / 1e6 / static_cast<double>(timed), timed == 0u ? 0.0 : static_cast<double>(totals().interruptDoneToDeliveredNanoseconds.load()) / 1e6 / static_cast<double>(timed));
-    return std::string(text) + interruptText + "; label submits deferred " +std::to_string(totals().submitsDeferred.load()) + "; recorder kept moving by the loop: " + std::to_string(totals().keptSubmits.load()) + " submits, " + std::to_string(totals().keptReaps.load()) + " reaps; " + Record::GdsTransferLine() + "; flips handed over but not reached " + std::to_string(handed) + ", reached but not handed over " + std::to_string(reached);
+    return std::string(text) + interruptText + "; label submits deferred " +std::to_string(totals().submitsDeferred.load()) + "; recorder kept moving by the loop: " + std::to_string(totals().keptSubmits.load()) + " submits, " + std::to_string(totals().keptReaps.load()) + " reaps; " + Record::GdsTransferLine() + "; " + Gds::Line() + "; flips handed over but not reached " + std::to_string(handed) + ", reached but not handed over " + std::to_string(reached);
 }
 
 }

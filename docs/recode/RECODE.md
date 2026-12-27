@@ -840,6 +840,15 @@ Optimisations have broken these before, so:
   (d) Only for tables without poisoned records: there a record's place in the words is its number.
   Check: `APS5_RECODE_TABLE_PAGE_COMPARE=verify` (`mismatches` and `patches refused` in `[recode-table-pages]` stay 0).
   Test: `agc_shader_table_page_compare` (300 random changes against guest memory).
+- **I52. Memory that shaders count in stays in video memory.** Symptom (Astro Bot, 27 Dec): two light list shaders of 32,400 groups
+  took 4.3 ms each. Every group adds to a counter in the GDS, and the GDS was imported host memory, so each add crossed PCIe
+  (about 130 ns, one after another). GPU 37.9 -> 23.8 ms a frame; the parts before the flight went from 18-28 to 16.7 ms.
+  (a) `Gds::ForGpu` gives shaders and recorded transfers one device buffer. The host copy is old from then on: nothing may read or
+  write the GDS address on the CPU without `Gds::ForHost`, which copies it back in stream order.
+  (b) A packet that touches the GDS and is not recorded (`COPY_DATA`, a refused `DMA_DATA`) first gets that copy, then `landNow`
+  settles before it reads or writes. The next shader copies the GDS in again.
+  (c) A transfer is recorded also when the recorder is idle; on the CPU it would use the old host copy.
+  Switch: `APS5_RECODE_DEVICE_GDS=0`. Check: `agc_driver_recode_gds_copy_order`; "copied in ... back out" in the loop's report.
 
 **Checking a change against these rules**
 

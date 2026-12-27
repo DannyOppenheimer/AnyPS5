@@ -173,16 +173,44 @@ int main() {
             const auto label = Address(held);
             Append(commands, std::array<std::uint32_t, 5>{0xc0033700u, 0x00100200u, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32u), 1u});
             Submit(std::move(commands));
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-            std::uint32_t completed = 0;
-            while (completed != 1u && std::chrono::steady_clock::now() < deadline) {
-                AgcDriver::GuestMemory::Read(label, std::as_writable_bytes(std::span(&completed, 1)), 4);
-                if (completed != 1u) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            check(completed == 1u, "GDS copy completion label timed out");
+            const auto waitFor = [label](std::uint32_t expected) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                std::uint32_t completed = 0;
+                while (completed != expected && std::chrono::steady_clock::now() < deadline) {
+                    AgcDriver::GuestMemory::Read(label, std::as_writable_bytes(std::span(&completed, 1)), 4);
+                    if (completed != expected) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                check(completed == expected, "GDS copy completion label timed out");
+            };
+            waitFor(1u);
             std::uint32_t result = 0;
             AgcDriver::GuestMemory::Read(Address(secondOutput), std::as_writable_bytes(std::span(&result, 1)), 4);
             check(result == 532u, "GDS counter copied after a dispatch was " + std::to_string(result) + ", expected 532");
+
+            auto* onHost = GuestBlock();
+            auto* afterHost = GuestBlock();
+            const auto host = Address(onHost);
+            commands.clear();
+            Append(commands, std::array<std::uint32_t, 6>{0xc0044000u, 3u | (2u << 8u), CounterOffset, 0u, static_cast<std::uint32_t>(host), static_cast<std::uint32_t>(host >> 32u)});
+            AppendDispatch(commands, code, output);
+            Append(commands, CopyGdsTo(Address(afterHost), CounterOffset, 4));
+            Append(commands, std::array<std::uint32_t, 5>{0xc0033700u, 0x00100200u, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32u), 2u});
+            Submit(std::move(commands));
+            waitFor(2u);
+            AgcDriver::GuestMemory::Read(host, std::as_writable_bytes(std::span(&result, 1)), 4);
+            check(result == 532u, "COPY_DATA from the GDS after a dispatch stored " + std::to_string(result) + ", expected 532");
+            AgcDriver::GuestMemory::Read(Address(afterHost), std::as_writable_bytes(std::span(&result, 1)), 4);
+            check(result == 564u, "a dispatch after COPY_DATA from the GDS left the counter at " + std::to_string(result) + ", expected 564");
+
+            commands.clear();
+            Append(commands, FillGds(700u, CounterOffset, 4));
+            AppendDispatch(commands, code, output);
+            Append(commands, CopyGdsTo(Address(afterHost), CounterOffset, 4));
+            Append(commands, std::array<std::uint32_t, 5>{0xc0033700u, 0x00100200u, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32u), 3u});
+            Submit(std::move(commands));
+            waitFor(3u);
+            AgcDriver::GuestMemory::Read(Address(afterHost), std::as_writable_bytes(std::span(&result, 1)), 4);
+            check(result == 732u, "the GDS counter after a fill at the start of a submission and a dispatch was " + std::to_string(result) + ", expected 732");
             LibcRunShutdown_nid_postfix();
             return 0;
         }
