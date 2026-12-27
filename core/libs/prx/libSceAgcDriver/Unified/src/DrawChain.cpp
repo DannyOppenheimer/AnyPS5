@@ -292,6 +292,31 @@ bool OpensTables() {
     return allowed;
 }
 
+bool OpensWrites() {
+    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_WRITES"));
+    return allowed;
+}
+
+bool ReadsUnderRecords() {
+    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_RECORD_READS"));
+    return allowed;
+}
+
+bool KeepsOverNotes() {
+    static const bool keeps = DirectOf(std::getenv("APS5_RECODE_CHAIN_KEEP_NOTED"));
+    return keeps;
+}
+
+bool FindsPipelines() {
+    static const bool finds = DirectOf(std::getenv("APS5_RECODE_CHAIN_FIND_PIPELINE"));
+    return finds;
+}
+
+bool NotesTargetsOnce() {
+    static const bool once = DirectOf(std::getenv("APS5_RECODE_TARGET_NOTES_ONCE"));
+    return once;
+}
+
 bool Tessellates() {
     static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_TESSELLATION"));
     return allowed;

@@ -112,6 +112,13 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_CHAIN_COPY_ARGUMENTS` | `on` | `0` | Indirect draws on the short draw path copy arguments the processor can read. |
 | `APS5_RECODE_CHAIN_KEEP_SETUPS` | `on` | `0` | Draws the short path has no form for leave the setups of the pass open. |
 | `APS5_RECODE_CHAIN_MESH` | `on` | `0` | Direct mesh shader draws take the short draw path. |
+| `APS5_RECODE_CHAIN_WRITES` | `on` | `0` | A new setup that writes buffers may open on the short draw path if the pass already wrote the same ranges. |
+| `APS5_RECODE_CHAIN_RECORD_READS` | `on` | `0` | Draws that read memory under an image record with nothing unsaved keep the short draw path. |
+| `APS5_RECODE_CHAIN_KEEP_NOTED` | `on` | `0` | Newly written memory closes only the setups whose images lie in it. |
+| `APS5_RECODE_CHAIN_FIND_PIPELINE` | `on` | `0` | The recorder finds a pipeline itself when the helper thread was too late. |
+| `APS5_RECODE_TARGET_NOTES_ONCE` | `on` | `0` | Render targets are noted as written once a pass unless their memory was touched. |
+| `APS5_RECODE_DRAW_PACK_INDIRECT` | `on` | `0` | Indirect draws join draw packs. |
+| `APS5_RECODE_DRAW_PACK_BUILT` | `on` | `0` | Draws without a stored plan join draw packs. |
 | `APS5_RECODE_CHAIN_READ_PAGES` | `on` | `0` | The short draw path asks once per page a draw reads, from a list the builders made. |
 | `APS5_RECODE_DRAW_PACK` | `on` | `0`, `compare:N` | Builders prepare up to 16 draws as one pack; the short draw path asks about them at once. |
 | `APS5_RECODE_NO_COPIES_IN_MIRROR` | `off` | `1` | Makes the memory copies of the command stream on the processor, after waiting for the GPU. |

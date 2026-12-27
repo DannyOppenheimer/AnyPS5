@@ -276,6 +276,22 @@ void testALookNeverPassesANote() {
     Expect(lost == 0u, "a reader that looks and remembers where it stood sees every note");
 }
 
+void testAThreadKnowsWhatItNoted() {
+    ChangeLog log;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    const auto start = ThreadNotes();
+    Expect(ThreadNotesSince(start, ranges) && ranges.empty(), "a thread that noted nothing names nothing");
+    static_cast<void>(log.Note(Base, 0x1000));
+    static_cast<void>(log.NoteCpuFound(Base + 0x40000u, 0x100, "found"));
+    static_cast<void>(log.Note(Base, 0x1000));
+    std::thread([&] { static_cast<void>(log.Note(Base + 0x90000u, 0x1000)); }).join();
+    Expect(ThreadNotesSince(start, ranges) && ranges.size() == 2u && ranges[0] == std::pair{Base, Base + 0x1000u} && ranges[1] == std::pair{Base + 0x40000u, Base + 0x40100u}, "a thread names each range it noted once and none of another thread");
+    const auto later = ThreadNotes();
+    Expect(ThreadNotesSince(later, ranges) && ranges.empty(), "a later look starts later");
+    for (std::uint64_t index = 0; index < 65u; ++index) static_cast<void>(log.Note(Base + index * 0x1000u, 0x10));
+    Expect(!ThreadNotesSince(later, ranges), "a thread that noted more than it keeps says so");
+}
+
 int main() {
     testALookNeverPassesANote();
     testPartsAnswerLikeAllNotes();
@@ -288,6 +304,7 @@ int main() {
     testLargeWritesStampBlocks();
     testConcurrentWritersAndReaders();
     testMoreWindowsThanPlaces();
+    testAThreadKnowsWhatItNoted();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

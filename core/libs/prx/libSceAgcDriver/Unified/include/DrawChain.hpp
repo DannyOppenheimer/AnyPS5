@@ -98,6 +98,11 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool ReusesCopies();
 [[nodiscard]] bool UnnamedReads();
 [[nodiscard]] bool OpensTables();
+[[nodiscard]] bool OpensWrites();
+[[nodiscard]] bool ReadsUnderRecords();
+[[nodiscard]] bool KeepsOverNotes();
+[[nodiscard]] bool FindsPipelines();
+[[nodiscard]] bool NotesTargetsOnce();
 [[nodiscard]] bool Tessellates();
 [[nodiscard]] bool PlainStages(const Graphics::State& state);
 [[nodiscard]] bool Meshes();

@@ -240,11 +240,17 @@ void checkDraw(const Reference& reference, const Resolve::ResolvedDraw& draw, co
     std::map<std::size_t, std::pair<std::uint32_t, bool>> places;
     for (auto at = entry.knownBegin; at < entry.knownEnd; ++at) places[pack.known[at].at] = {pack.known[at].constant, at >= entry.copiedBegin};
     std::size_t placed = 0;
+    const auto written = std::span(pack.written).subspan(entry.writtenBegin, entry.writtenEnd - entry.writtenBegin);
+    std::size_t targets = 0;
     for (const auto& [where, at] : expected.known) {
         const auto& known = draw.stages[where.first].knownBuffers[where.second];
         const auto device = wordAt(mine, at) | (std::uint64_t{wordAt(mine, at + 4u)} << 32u);
         Expect(wordAt(mine, at + 8u) == known.bytes, "a known buffer's size is placed");
-        if (known.empty) {
+        if (known.written) {
+            ++targets;
+            Expect(device == 0u && !places.contains(at), "the place of a written buffer is left to the recorder");
+            Expect(std::ranges::any_of(written, [&](const auto& target) { return target.address == known.address && target.bytes == known.bytes && std::ranges::find(target.at, at) != target.at.end(); }), "a written buffer names its range and its place");
+        } else if (known.empty) {
             Expect(device == Zero && !places.contains(at), "an empty known buffer reads the zero range");
         } else {
             ++placed;
@@ -262,7 +268,15 @@ void checkDraw(const Reference& reference, const Resolve::ResolvedDraw& draw, co
         }
         std::memset(mine.data() + at, 0, 12u);
     }
-    Expect(placed == places.size(), "no other place is named");
+    Expect(placed == places.size() && targets == written.size(), "no other place is named");
+    const auto writes = std::span(pack.writes).subspan(entry.writesBegin, entry.writesEnd - entry.writesBegin);
+    std::size_t named = 0;
+    for (const auto& use : draw.uses) {
+        if (!use.write) continue;
+        ++named;
+        Expect(std::ranges::any_of(writes, [&](const auto& write) { return write.address == use.address && write.bytes == use.size; }), "a draw names every range it writes");
+    }
+    Expect(named == writes.size(), "and no other");
     Expect(std::equal(expected.push.begin(), expected.push.end(), mine.begin()) && layout.pushBytes == expected.push.size(), "push data is placed");
     Expect(layout.blockCount == expected.blocks.size(), "every word binding has a block");
     std::array<std::uint32_t, 2> slots{};
@@ -299,6 +313,7 @@ void checkDraw(const Reference& reference, const Resolve::ResolvedDraw& draw, co
         return true;
     };
     for (const auto& [address, bytes] : draw.readPages.others) Expect(covered(address, bytes, Level::Ordered), "every page of the draw is among its reads");
+    for (const auto& use : draw.uses) Expect(!use.write || covered(use.address, use.size, Level::Ordered), "written pages are asked for as well");
     for (const auto& [address, bytes] : draw.readPages.decode) Expect(covered(address, bytes, Level::Current), "pages the shader decodes are read as they are now");
     for (auto at = entry.copiedBegin; at < entry.knownEnd; ++at) {
         const auto& constant = pack.constants[pack.known[at].constant];
@@ -555,13 +570,37 @@ void testRefusals() {
     expect(false, "a draw without its read pages is refused", [](auto& draw, auto&) { draw.readPages.prepared = false; });
     expect(false, "a draw without a state is refused", [](auto& draw, auto&) { draw.state = nullptr; });
     expect(false, "a draw without a program is refused", [](auto& draw, auto&) { draw.stages[1].program.result = nullptr; });
-    expect(false, "a draw that writes is refused", [](auto& draw, auto&) {
+    expect(true, "a draw that writes a named range is packed", [](auto& draw, auto&) {
         draw.uses[0].write = true;
         DrawChain::CollectReadPages(draw);
     });
-    expect(false, "a written known buffer is refused", [](auto& draw, auto&) { draw.stages[0].knownBuffers[0].written = true; });
+    expect(false, "a written known buffer that no use names is refused", [](auto& draw, auto&) { draw.stages[0].knownBuffers[0].written = true; });
+    expect(true, "one that a use names is packed", [](auto& draw, auto&) {
+        auto& known = draw.stages[0].knownBuffers[0];
+        known.written = true;
+        draw.uses[0] = {known.address, known.bytes, true};
+        DrawChain::CollectReadPages(draw);
+    });
+    expect(false, "a draw with more writes than a pack names is refused", [](auto& draw, auto&) {
+        for (std::uint64_t index = 0; index <= DrawPacks::MaxWrites; ++index) draw.uses.push_back({Targets + index * 0x1000u, 64, true});
+        draw.imageBegin = draw.uses.size();
+        DrawChain::CollectReadPages(draw);
+    });
     expect(false, "a missing known buffer is refused", [](auto& draw, auto&) { draw.stages[0].knownBuffers.pop_back(); });
-    expect(false, "an indirect draw is refused", [](auto&, auto& parameters) { parameters.indirect.emplace(); });
+    expect(false, "an indirect draw without arguments is refused", [](auto&, auto& parameters) { parameters.indirect.emplace(); });
+    const auto argumentsAt = [](std::uint64_t address) {
+        Pm4::DrawParameters::IndirectDraw args{};
+        args.arguments = address;
+        args.recordBytes = 20;
+        args.stride = 20;
+        args.count = 2;
+        return args;
+    };
+    expect(true, "an indirect draw whose arguments lie in memory is packed", [&](auto&, auto& parameters) { parameters.indirect = argumentsAt(Targets + 0x5000u); });
+    expect(false, "one that reads its count from memory is refused", [&](auto&, auto& parameters) {
+        parameters.indirect = argumentsAt(Targets + 0x5000u);
+        parameters.indirect->countIndirect = true;
+    });
     expect(false, "a vertex input without a descriptor is refused", [](auto& draw, auto&) { draw.stages[0].program.vertexAttributes[1].resource.fields = {}; });
     expect(false, "a vertex input without records is refused", [](auto& draw, auto&) { draw.stages[0].program.vertexAttributes[1].resource.fields[2] = 0u; });
     expect(false, "indices of one byte are refused", [](auto&, auto& parameters) { parameters.indexSize = 1; });
@@ -608,6 +647,15 @@ Resolve::ResolvedDraw randomDraw(const Programs& programs, const PagesOf& guest,
     for (auto reads = below(8); reads > 0u; --reads) others.emplace_back(Targets + below(200) * 1000u, 1u + below(below(4) == 0u ? 90000u : 3000u));
     for (auto reads = below(4); reads > 0u; --reads) decode.emplace_back(Targets + below(200) * 1000u, 1u + below(2000));
     setReads(draw, std::move(others), std::move(decode));
+    if (below(4) == 0u) {
+        for (auto& known : draw.stages[below(2)].knownBuffers) {
+            if (known.empty || below(2) == 0u) continue;
+            known.written = true;
+            draw.uses.push_back({known.address, known.bytes, true});
+        }
+        draw.imageBegin = draw.uses.size();
+        DrawChain::CollectReadPages(draw);
+    }
     draw.operation.submission = 7u + below(40) / 39u;
     return draw;
 }

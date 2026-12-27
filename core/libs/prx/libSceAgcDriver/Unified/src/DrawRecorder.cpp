@@ -3612,6 +3612,7 @@ public:
     }
 
     bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source) {
+        if (offer->aheadPipeline.Get() == nullptr && DrawChain::FindsPipelines()) static_cast<void>(FindPipelineAhead(context, *offer));
         std::lock_guard lock(mutex);
         const auto& draw = *offer;
         const auto started = TickClock::now();
@@ -3627,7 +3628,10 @@ public:
         }
         const auto spent = elapsed(started);
         if (!emitted) {
-            if (Events::ThreadNotes() != notes && DrawChain::Chosen() != DrawChain::Mode::Compare) dropChains();
+            if (Events::ThreadNotes() != notes && DrawChain::Chosen() != DrawChain::Mode::Compare) {
+                if (notesAreHarmless(draw, notes)) closeNotedSetups();
+                else dropChains();
+            }
             chainTried = spent;
             chainCounts.missedNanoseconds += spent;
             if (miss != DrawChain::Miss::None) ++chainCounts.misses[static_cast<std::size_t>(miss)];
@@ -4770,7 +4774,7 @@ public:
         Tables::Uploads::Get().Detach();
         DrawPacks::Arena::Get().Detach();
         packArena = 0;
-        packUse.id = 0;
+        for (auto& held : packUses) held.id = 0;
         mapUploadScratch.clear();
         deltaRunsScratch.clear();
         deltaWordsScratch.clear();
@@ -12702,17 +12706,35 @@ private:
     }
 
     void noteDrawWritten(const Context& context, Graphics::Recorder& recorder, const Graphics::State& state, std::span<const Resolve::ResolvedStage> stages, const std::shared_ptr<Images::DepthRecord>& depthRecord, const std::vector<std::shared_ptr<Images::Surface>>& targetRecords, bool sameNotedPass, std::uint64_t serial) {
+        const auto writesSettled = Events::GpuWrites().SettledSerial();
+        const auto sharedSettled = Events::Shared().SettledSerial();
         const auto writeSerialBeforeDepth = Events::GpuWrites().Serial();
         const auto sharedSerialBeforeDepth = Events::Shared().Serial();
+        const auto* notedTable = Resolve::Surfaces();
+        const auto creations = notedTable != nullptr ? notedTable->Creations() : 0u;
+        const auto retirements = notedTable != nullptr ? notedTable->Retirements() : 0u;
+        const bool looksCloser = sameNotedPass && DrawChain::NotesTargetsOnce() && creations == lastNotedCreations && retirements == lastNotedRetirements;
+        const auto untouched = [&](std::uint64_t address, std::uint64_t bytes, std::uint64_t writes, std::uint64_t shared, std::uintptr_t owner) {
+            return !Events::GpuWrites().ChangedSince(address, bytes, writes, owner) && !Events::Shared().ChangedSince(address, bytes, shared, owner);
+        };
+        const auto planesUntouched = [&](VkImageAspectFlags aspects) {
+            const auto planes = planeRangesOf(*depthRecord);
+            const auto free = [&](std::size_t plane, VkImageAspectFlags aspect) {
+                return (aspects & depthRecord->Aspects() & aspect) == 0u || planes[plane].first == 0u || planes[plane].second == 0u || untouched(planes[plane].first, planes[plane].second, lastNotedDepthWrites, lastNotedDepthShared, 0u);
+            };
+            return free(0, VK_IMAGE_ASPECT_DEPTH_BIT) && free(1, VK_IMAGE_ASPECT_STENCIL_BIT);
+        };
         VkImageAspectFlags notedDepthAspects = sameNotedPass && lastNotedDepthRecord == depthRecord.get() ? lastNotedDepthAspects : VkImageAspectFlags{0};
         if (depthRecord != nullptr && state.depth) {
             const VkImageAspectFlags writtenDepthAspects = (state.depthWrite ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | ((state.stencilTest && writesStencil(state)) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
             if (writtenDepthAspects != 0u) {
-                const bool skipDepthRetire = sameNotedPass && lastNotedDepthRecord == depthRecord.get() && (lastNotedDepthAspects & writtenDepthAspects) == writtenDepthAspects && writeSerialBeforeDepth == lastNotedWriteSerial && sharedSerialBeforeDepth == lastNotedSharedSerial;
+                const bool skipDepthRetire = sameNotedPass && lastNotedDepthRecord == depthRecord.get() && (lastNotedDepthAspects & writtenDepthAspects) == writtenDepthAspects && ((writeSerialBeforeDepth == lastNotedWriteSerial && sharedSerialBeforeDepth == lastNotedSharedSerial) || (looksCloser && planesUntouched(writtenDepthAspects)));
                 if (!skipDepthRetire) {
                     retireSurfacesUnderDepthWrite(context, *depthRecord, writtenDepthAspects);
                     notedDepthAspects |= writtenDepthAspects;
                 }
+                lastNotedDepthWrites = skipDepthRetire ? writesSettled : Events::GpuWrites().SettledSerial();
+                lastNotedDepthShared = skipDepthRetire ? sharedSettled : Events::Shared().SettledSerial();
             }
         }
         if (depthRecord != nullptr && (!sameNotedPass || lastNotedDepthRecord != depthRecord.get())) recorder.Keep(depthRecord);
@@ -12725,16 +12747,22 @@ private:
             const auto depthGenNow = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
             const bool skipEvents = canCoalesceTargets && writeSerialNow == lastNotedWriteSerial && sharedSerialNow == lastNotedSharedSerial;
             const bool skipMarkBase = skipEvents && depthGenNow == lastNotedDepthGen && !shadowsGhosts() && !censusWatched().any.load(std::memory_order_acquire);
+            bool allNoted = !skipEvents;
             for (std::size_t index = 0; index < targetRecords.size(); ++index) {
                 const auto& record = targetRecords[index];
                 record->rawWritten = false;
-                if (!skipEvents) {
-                    const auto owner = Images::OwnerOf(*record);
+                const auto owner = Images::OwnerOf(*record);
+                const bool isMarked = record->gpuNewer && record->mirrorStale && !record->retired && record->state == Images::State::Ready && !record->refreshing;
+                const bool stillNoted = !skipEvents && canCoalesceTargets && looksCloser && isMarked && depthGenNow == lastNotedDepthGen && !shadowsGhosts() && !censusWatched().any.load(std::memory_order_acquire) &&
+                    record->stamp >= lastNotedTargetShared && record->imageStamp >= lastNotedTargetWrites && untouched(record->key.address, record->key.bytes, lastNotedWritesSettled, lastNotedSharedSettled, owner);
+                if (!skipEvents && !stillNoted) {
                     static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, owner));
                     static_cast<void>(Events::Shared().Note(record->key.address, record->key.bytes, owner));
                 }
                 if (surfaceTable != nullptr) {
-                    if (skipMarkBase && record->gpuNewer && record->mirrorStale && !record->retired && record->state == Images::State::Ready && !record->refreshing && record->stamp == sharedSerialNow && record->imageStamp == writeSerialNow) {
+                    const bool stampHolds = DrawChain::NotesTargetsOnce() ? record->stamp >= lastNotedTargetShared && record->imageStamp >= lastNotedTargetWrites : record->stamp == sharedSerialNow && record->imageStamp == writeSerialNow;
+                    allNoted = allNoted && !stillNoted;
+                    if (stillNoted || (skipMarkBase && isMarked && stampHolds)) {
                         record->lastWriter = Downgrades::ProgramHash(recordingProgram);
                     } else {
                         markRecordWritten(recorder, *surfaceTable, *record);
@@ -12751,6 +12779,10 @@ private:
                 }
                 if (!canCoalesceTargets && record->device != nullptr) recorder.Keep(record->device);
             }
+            if (allNoted) {
+                lastNotedTargetWrites = writeSerialNow + 1u;
+                lastNotedTargetShared = sharedSerialNow + 1u;
+            }
         }
         if (recorder.RenderPassOpen()) {
             lastNotedPassRecorder = recorder.Id();
@@ -12758,6 +12790,10 @@ private:
             lastNotedPassSerial = serial;
             lastNotedWriteSerial = Events::GpuWrites().Serial();
             lastNotedSharedSerial = Events::Shared().Serial();
+            lastNotedWritesSettled = writesSettled;
+            lastNotedSharedSettled = sharedSettled;
+            lastNotedCreations = notedTable != nullptr ? notedTable->Creations() : 0u;
+            lastNotedRetirements = notedTable != nullptr ? notedTable->Retirements() : 0u;
             lastNotedDepthGen = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
             lastNotedDepthRecord = depthRecord.get();
             lastNotedDepthAspects = depthRecord != nullptr ? notedDepthAspects : VkImageAspectFlags{0};
@@ -12890,6 +12926,15 @@ private:
         bool failed = false;
     };
 
+    struct RegisteredWrites {
+        std::uint64_t allocations = 0;
+        std::uint64_t creations = 0;
+        std::uint64_t depths = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+
+        [[nodiscard]] bool SameTime(const RegisteredWrites& other) const { return allocations == other.allocations && creations == other.creations && depths == other.depths; }
+    };
+
     struct PackUse {
         std::uint64_t id = 0;
         std::uint64_t epoch = 0;
@@ -12925,8 +12970,30 @@ private:
 
     static void pauseChains() { drawChainOpen().store(false, std::memory_order_release); }
 
+    void registerWrites() {
+        const auto* table = Resolve::Surfaces();
+        const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0}, {}};
+        if (!registeredWrites.SameTime(now)) {
+            registeredWrites.allocations = now.allocations;
+            registeredWrites.creations = now.creations;
+            registeredWrites.depths = now.depths;
+            registeredWrites.ranges.clear();
+        }
+        for (const auto& range : passWritesScratch) {
+            if (std::ranges::find(registeredWrites.ranges, range) == registeredWrites.ranges.end()) registeredWrites.ranges.push_back(range);
+        }
+    }
+
+    [[nodiscard]] bool isRegisteredWrite(const std::pair<std::uint64_t, std::uint64_t>& range) const {
+        if (!DrawChain::OpensWrites() || registeredWrites.ranges.empty()) return false;
+        const auto* table = Resolve::Surfaces();
+        const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0}, {}};
+        return registeredWrites.SameTime(now) && std::ranges::find(registeredWrites.ranges, range) != registeredWrites.ranges.end();
+    }
+
     void dropChains() {
         pauseChains();
+        registeredWrites.ranges.clear();
         if (chainsUsed == 0u) return;
         for (std::size_t index = 0; index < chainsUsed; ++index) {
             auto& held = chains[index];
@@ -12951,6 +13018,43 @@ private:
             apartWrites[apartNext++ % apartWrites.size()] = write;
         }
         return true;
+    }
+
+    [[nodiscard]] static bool overlapsAny(std::uint64_t begin, std::uint64_t end, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+        return std::ranges::any_of(ranges, [&](const auto& range) { return range.first < end && begin < range.second; });
+    }
+
+    [[nodiscard]] static bool notesReachSetup(const Resolve::ResolvedDraw& draw, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+        if (std::ranges::any_of(draw.stages, [](const auto& stage) { return stage.tableMap != nullptr; })) return true;
+        for (std::size_t index = draw.imageBegin; index < draw.uses.size(); ++index) {
+            const auto& use = draw.uses[index];
+            if (use.size != 0u && overlapsAny(use.address, use.address + use.size, ranges)) return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool notesAreHarmless(const Resolve::ResolvedDraw& draw, std::uint64_t since) {
+        if (!DrawChain::KeepsOverNotes() || !Events::ThreadNotesSince(since, notedRanges)) return false;
+        return std::ranges::none_of(passTargets, [&](const auto& target) { return overlapsAny(target.first, target.second, notedRanges); }) && !notesReachSetup(draw, notedRanges);
+    }
+
+    void closeNotedSetups() {
+        for (std::size_t index = 0; index < chainsUsed; ++index) {
+            auto& held = chains[index];
+            if (!held.open || !notesReachSetup(*held.opener, notedRanges)) continue;
+            chainShapes[index] = 0u;
+            held.open = false;
+            held.opener.reset();
+            held.pipeline.reset();
+        }
+        if (chain->open) return;
+        const auto used = std::span(chains).first(chainsUsed);
+        const auto open = std::ranges::find_if(used, [](const auto& held) { return held.open; });
+        if (open == used.end()) return dropChains();
+        chain = &*open;
+        chain->bound = false;
+        chain->matched = false;
+        chain->expecting = false;
     }
 
     void keepChains(Graphics::Recorder& recorder) {
@@ -13068,10 +13172,12 @@ private:
         if (const auto refusal = chainRefusal(draw, stages, recorder, start.pipeline, start.depthRecord, start.forced, start.anyWrites, start.knownWrites); refusal != DrawChain::Refusal::None) {
             if (start.knownWrites || (DrawChain::KeepsSetups() && DrawChain::LeavesSetups(refusal))) keepChains(recorder);
             else dropChains();
+            if (start.knownWrites && chain->open) registerWrites();
             ++chainCounts.refusals[static_cast<std::size_t>(refusal)];
             return;
         }
         takeChainSlot(draw, recorder);
+        if (start.knownWrites) registerWrites();
         const auto* table = Resolve::Surfaces();
         chain->prepared = false;
         chain->bound = false;
@@ -13134,7 +13240,7 @@ private:
         chain->meshWindow = Graphics::UsesMeshWindow(shaders);
         if (chain->meshWindow) Graphics::PrepareMeshWindow(context);
         chain->masked = maskedOutputs(*opener.state, fragmentOutputs(shaders));
-        chain->packs = packArena != 0u && chain->writes.empty() && DrawPacks::LayOut(opener, alignment, chain->packed) && chain->packed.blockCount == chain->wordCounts[0] + chain->wordCounts[1];
+        chain->packs = packArena != 0u && DrawPacks::LayOut(opener, alignment, chain->packed) && chain->packed.blockCount == chain->wordCounts[0] + chain->wordCounts[1];
         for (std::size_t stage = 0; chain->packs && stage < chain->slots.size(); ++stage) {
             const auto& place = chain->packed.stages[stage];
             chain->packs = chain->slots[stage].empty() || (place.slots != DrawPacks::NoPlace && chain->slots[stage].size() * sizeof(std::uint32_t) <= place.slotBytes);
@@ -13286,13 +13392,19 @@ private:
         using DrawChain::Miss;
         chainImages.clear();
         directTargets.clear();
+        directWrites.clear();
         for (std::size_t index = 0; index < draw.uses.size(); ++index) {
             const auto& use = draw.uses[index];
             if (use.size == 0u) continue;
             const std::pair range{use.address, use.address + use.size};
-            if (index >= draw.targetBegin && index < draw.targetEnd) directTargets.push_back(range);
-            else if (use.write) return Miss::Written;
-            else if (index >= draw.imageBegin) chainImages.push_back(range);
+            if (index >= draw.targetBegin && index < draw.targetEnd) {
+                directTargets.push_back(range);
+            } else if (use.write) {
+                if (index >= draw.imageBegin || !isRegisteredWrite(range)) return Miss::Written;
+                directWrites.push_back(range);
+            } else if (index >= draw.imageBegin) {
+                chainImages.push_back(range);
+            }
         }
         const auto& state = *draw.state;
         const bool depthWritten = state.depth.has_value() && state.depthWrite;
@@ -13408,7 +13520,7 @@ private:
         for (const auto& stage : draw.stages) {
             if (stage.tableMap != nullptr && !DrawChain::OpensTables()) return Miss::Tables;
             const auto access = shaderUnattributedBdaAccess(stage);
-            if (access.stores || ((access.reads || access.bindlessRead) && !DrawChain::UnnamedReads()) || shaderStoresThroughAddresses(stage.program.result.get()) || watchesReadsOf(stage.program.codeAddress)) return Miss::Written;
+            if (access.stores || ((access.reads || access.bindlessRead) && !DrawChain::UnnamedReads()) || (!DrawChain::OpensWrites() && shaderStoresThroughAddresses(stage.program.result.get())) || watchesReadsOf(stage.program.codeAddress)) return Miss::Written;
         }
         std::string reason;
         if (!precheck(draw, parameters, nullptr, reason)) return Miss::Stages;
@@ -13458,7 +13570,7 @@ private:
         held.split = draw.layout.split;
         held.opener = offer;
         held.pipeline = pipeline;
-        held.writes.clear();
+        held.writes.assign(directWrites.begin(), directWrites.end());
         held.writeAllocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         held.pageTable = pageTable;
         held.sets = sets;
@@ -13673,6 +13785,36 @@ private:
         return floor != 0u && pages.AlreadyCheckedIn(span, floor, CleanConsumePageLimit) && core.BusyCheckFloor() == floor;
     }
 
+    DrawChain::Miss findArguments(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+        using DrawChain::Miss;
+        auto& next = chain->next;
+        next.arguments = VK_NULL_HANDLE;
+        next.argumentOffset = 0;
+        next.argumentCopy = 0;
+        if (!parameters.indirect.has_value()) return Miss::None;
+        const auto& args = *parameters.indirect;
+        const auto bytes = args.RangeBytes();
+        if (args.drawIndexEnabled || args.drawIndexSgpr >= 0 || args.countIndirect || bytes == 0u || !indirectPrepatchEnabled()) return Miss::Indirect;
+        const auto found = prepatchedArguments.find({draw.operation.queue, draw.operation.submission, draw.operation.packetOffset});
+        const bool prepatched = found != prepatchedArguments.end() && found->second.serial == chain->serial && found->second.bytes == bytes;
+        if (!prepatched && !DrawChain::CopiesArguments()) return Miss::Indirect;
+        next.arguments = ring->Handle();
+        if (prepatched) next.argumentOffset = found->second.ringOffset;
+        else next.argumentCopy = bytes;
+        return Miss::None;
+    }
+
+    DrawChain::Miss placeArguments(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed) {
+        using DrawChain::Miss;
+        auto& next = chain->next;
+        if (next.argumentCopy == 0u) return Miss::None;
+        if (!argumentsReadable(*context.recorder, *parameters.indirect, next.argumentCopy)) return Miss::Indirect;
+        const auto copied = snapshotArguments(draw, *parameters.indirect, next.argumentCopy, chain->serial, completed);
+        if (!copied.has_value()) return Miss::RingFull;
+        next.argumentOffset = *copied;
+        return Miss::None;
+    }
+
     DrawChain::Miss askChainInputs(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
         using DrawChain::Level;
         using DrawChain::Miss;
@@ -13689,21 +13831,8 @@ private:
             const bool binds = !draw.state->stages.mesh.has_value();
             static_cast<void>(askChain(parameters.indexAddress, bytes, binds ? Level::Served : Level::Ordered, binds));
         }
-        chain->next.arguments = VK_NULL_HANDLE;
-        chain->next.argumentOffset = 0;
-        chain->next.argumentCopy = 0;
-        if (parameters.indirect.has_value()) {
-            const auto& args = *parameters.indirect;
-            const auto bytes = args.RangeBytes();
-            if (args.drawIndexEnabled || args.drawIndexSgpr >= 0 || args.countIndirect || bytes == 0u || !indirectPrepatchEnabled()) return Miss::Indirect;
-            const auto found = prepatchedArguments.find({draw.operation.queue, draw.operation.submission, draw.operation.packetOffset});
-            const bool prepatched = found != prepatchedArguments.end() && found->second.serial == chain->serial && found->second.bytes == bytes;
-            if (!prepatched && !DrawChain::CopiesArguments()) return Miss::Indirect;
-            chain->next.arguments = ring->Handle();
-            if (prepatched) chain->next.argumentOffset = found->second.ringOffset;
-            else chain->next.argumentCopy = bytes;
-            static_cast<void>(askChain(args.arguments, bytes, Level::Ordered));
-        }
+        if (const auto miss = findArguments(draw, parameters); miss != Miss::None) return miss;
+        if (parameters.indirect.has_value()) static_cast<void>(askChain(parameters.indirect->arguments, parameters.indirect->RangeBytes(), Level::Ordered));
         const auto& read = draw.readPages;
         const std::size_t looked = read.prepared && !read.writes ? 0u : std::min(draw.imageBegin, draw.uses.size());
         chainCounts.readsNamed += draw.imageBegin + draw.decodeReads.size();
@@ -13817,6 +13946,12 @@ private:
         return Miss::None;
     }
 
+    [[nodiscard]] static bool readsUnsaved(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+        const auto& table = *Resolve::Surfaces();
+        if (table.OccupiedIn(spans) && table.HasStaleOverlapping(spans)) return true;
+        return Images::DepthRecordsOn() && std::ranges::any_of(Images::Depths().OverlappingIn(spans), [](const auto& record) { return record->Drawn() || record->PendingClear(); });
+    }
+
     DrawChain::Miss verifyChain(const Context& context, Graphics::Recorder& recorder) {
         using DrawChain::Level;
         using DrawChain::Miss;
@@ -13831,7 +13966,7 @@ private:
         if (pendingGhostsOverlap(spans)) return Miss::Ghosts;
         if (ownsImages()) {
             refreshTapeDepth();
-            if (!RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, spans, {})) return Miss::Records;
+            if (!RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, spans, {}) && (!DrawChain::ReadsUnderRecords() || readsUnsaved(spans))) return Miss::Records;
         }
         for (auto& wanted : chainWanted) {
             if (chainStreams && MemoryCore::Get().Pages().StreamOrCandidateIn(wanted.first, wanted.bytes)) return Miss::Input;
@@ -13997,12 +14132,7 @@ private:
                 }
             }
         }
-        if (next.argumentCopy != 0u) {
-            if (!argumentsReadable(*context.recorder, *parameters.indirect, next.argumentCopy)) return Miss::Indirect;
-            const auto copied = snapshotArguments(draw, *parameters.indirect, next.argumentCopy, chain->serial, completed);
-            if (!copied.has_value()) return Miss::RingFull;
-            next.argumentOffset = *copied;
-        }
+        if (const auto miss = placeArguments(context, draw, parameters, completed); miss != Miss::None) return miss;
         next.block.fill(std::byte{0});
         for (std::uint32_t index = 0; index < draw.stages.size(); ++index) {
             const auto& program = draw.stages[index].program;
@@ -14048,11 +14178,11 @@ private:
             !Events::Shared().StoredSince(page.address, page.bytes, stamp);
     }
 
-    [[nodiscard]] std::uint32_t packKnownEnd(const DrawPacks::Draw& entry) const { return packUse.stale || packUse.changed ? entry.knownEnd : entry.copiedBegin; }
+    [[nodiscard]] std::uint32_t packKnownEnd(const DrawPacks::Draw& entry) const { return packUse->stale || packUse->changed ? entry.knownEnd : entry.copiedBegin; }
 
     [[nodiscard]] bool packCopyHolds(const DrawPacks::Constant& constant) const {
-        const auto changed = [&](std::uint8_t page) { return (packUse.changedPages[page / 64u] >> (page % 64u) & 1u) != 0u; };
-        return constant.device != 0u && !packUse.stale && !changed(constant.pages[0]) && !changed(constant.pages[1]);
+        const auto changed = [&](std::uint8_t page) { return (packUse->changedPages[page / 64u] >> (page % 64u) & 1u) != 0u; };
+        return constant.device != 0u && !packUse->stale && !changed(constant.pages[0]) && !changed(constant.pages[1]);
     }
 
     void askPackConstant(const DrawPacks::Constant& constant, PackPlace& place) {
@@ -14077,7 +14207,7 @@ private:
     void askPack(const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index) {
         using DrawChain::Level;
         using DrawChain::Miss;
-        auto& use = packUse;
+        auto& use = *packUse;
         const auto ready = pack.ready.load(std::memory_order_acquire);
         const bool steps = recorder.PassHoldsWrites();
         auto last = index;
@@ -14161,7 +14291,7 @@ private:
     }
 
     bool packFails(const DrawPacks::Pack& pack, std::uint32_t index) {
-        auto& use = packUse;
+        auto& use = *packUse;
         if (!use.failed) return false;
         const auto& entry = pack.draws[index];
         for (std::size_t word = 0; word < use.failedReads.size(); ++word) {
@@ -14199,7 +14329,11 @@ private:
             ++packCounts.remapped;
             return nullptr;
         }
-        auto& use = packUse;
+        if (packUse->id != pack.id) {
+            const auto held = std::ranges::find(packUses, pack.id, &PackUse::id);
+            packUse = held != packUses.end() ? &*held : &packUses[packUseNext++ % packUses.size()];
+        }
+        auto& use = *packUse;
         if (use.id != pack.id || use.epoch != chainRangesEpoch) {
             use.alone = use.alone && use.id == pack.id;
             use.id = pack.id;
@@ -14236,9 +14370,20 @@ private:
         return known.device;
     }
 
+    [[nodiscard]] bool notePackWrites(const DrawPacks::Pack& pack, const DrawPacks::Draw& entry) {
+        if (entry.writesBegin == entry.writesEnd) return true;
+        if (chain->writeAllocations != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return false;
+        for (std::size_t at = entry.writesBegin; at < entry.writesEnd; ++at) {
+            const std::pair range{pack.writes[at].address, pack.writes[at].address + pack.writes[at].bytes};
+            if (std::ranges::find(chain->writes, range) == chain->writes.end()) return false;
+            chainWrites.push_back(range);
+        }
+        return true;
+    }
+
     DrawChain::Miss buildPacked(const Context& context, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, const Pm4::DrawParameters& parameters, ChainDraw& next, std::uint64_t completed) {
         using DrawChain::Miss;
-        auto& use = packUse;
+        auto& use = *packUse;
         const auto inputOf = [&](std::uint32_t index) {
             const auto& input = pack.inputs[entry.inputsBegin + index];
             const auto& at = use.served[input.span];
@@ -14252,9 +14397,6 @@ private:
         }
         next.index = entry.indexed ? inputOf(next.vertexCount) : DrawInput{};
         next.indexType = !entry.indexed ? VK_INDEX_TYPE_MAX_ENUM : parameters.indexSize == 2u ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-        next.arguments = VK_NULL_HANDLE;
-        next.argumentOffset = 0;
-        next.argumentCopy = 0;
         const auto& layout = chain->packed;
         alignas(64) std::array<std::byte, DrawPacks::DrawDataBytes> bytes;
         std::memcpy(bytes.data(), pack.data.data() + entry.dataBegin, layout.Bytes());
@@ -14268,6 +14410,15 @@ private:
             const auto known = placePackConstant(context, pack.constants[word.constant], use.places[word.constant], completed);
             if (known == 0u) return Miss::KnownCopy;
             std::memcpy(bytes.data() + word.at, &known, sizeof(known));
+        }
+        for (std::size_t at = entry.writtenBegin; at < entry.writtenEnd; ++at) {
+            const auto& target = pack.written[at];
+            const auto device = mirroredWrite(target.address, target.bytes, chain->removals);
+            if (device == 0u) return Miss::Written;
+            countSkippedWrite(target.bytes);
+            for (const auto place : target.at) {
+                if (place != DrawPacks::NoPlace) std::memcpy(bytes.data() + place, &device, sizeof(device));
+            }
         }
         std::memcpy(next.block.data(), bytes.data(), layout.pushBytes);
         std::memset(next.block.data() + layout.pushBytes, 0, next.block.size() - layout.pushBytes);
@@ -14316,7 +14467,6 @@ private:
             if (mine.vertexBuffers[index] != usual.vertexBuffers[index] || mine.vertexOffsets[index] != usual.vertexOffsets[index]) return "vertex buffer " + std::to_string(index);
         }
         if (mine.indexType != usual.indexType || mine.index.buffer != usual.index.buffer || mine.index.offset != usual.index.offset) return "index buffer";
-        if (usual.arguments != VK_NULL_HANDLE) return "indirect arguments";
         const auto held = ring->Bytes();
         std::array<std::vector<std::byte>, 2> copies;
         const auto copyOf = [&](std::size_t which, std::uint32_t at, std::size_t bytes) {
@@ -14494,18 +14644,23 @@ private:
         std::string difference;
         if (compares && askChainInputs(draw, parameters) == Miss::None && askChainKnown(draw) == Miss::None) difference = packUncovered(*source.pack, source.index);
         if (compares) openChainRanges(draw, recorder);
-        if (const auto miss = usual ? askUsual(context, recorder, draw, parameters) : Miss::None; miss != Miss::None) return miss;
+        if (const auto miss = usual ? askUsual(context, recorder, draw, parameters) : notePackWrites(*source.pack, *packed) ? Miss::None : Miss::Written; miss != Miss::None) return miss;
         if (const auto miss = direct ? verifyDirect(recorder) : Miss::None; miss != Miss::None) return miss;
         if (const auto miss = verifyUnnamed(recorder); miss != Miss::None) return miss;
         if (const auto miss = usual ? buildChain(context, draw, parameters, recorder.CompletedThrough()) : buildPacked(context, *source.pack, *packed, parameters, chain->next, recorder.CompletedThrough()); miss != Miss::None) return miss;
+        if (!usual) {
+            if (const auto miss = findArguments(draw, parameters); miss != Miss::None) return miss;
+            if (const auto miss = placeArguments(context, draw, parameters, recorder.CompletedThrough()); miss != Miss::None) return miss;
+        }
         if (compares) comparePacked(draw, source, std::move(difference));
         if (!placeTessellationLevels(*draw.state, draw.stages, chain->next.block) || !placeChainMesh(context, draw, parameters)) return Miss::Layout;
         const bool noted = Events::ThreadNotes() != notes;
+        const bool harmless = noted && notesAreHarmless(draw, notes);
         if (DrawChain::Chosen() == DrawChain::Mode::Compare) {
             if (chainCompareTurn++ % DrawChain::CompareEvery() != 0u) return Miss::None;
             chain->expecting = true;
             chain->later = false;
-            chain->noted = noted;
+            chain->noted = noted && !harmless;
             return Miss::None;
         }
         chainPairs.insert(chainPairs.end(), chainOwed.begin(), chainOwed.end());
@@ -14516,7 +14671,7 @@ private:
         if (commands == VK_NULL_HANDLE) {
             if (!chainOwed.empty()) {
                 chainScope = {};
-                packUse.alone = true;
+                packUse->alone = true;
                 ++packCounts.alone;
             }
             return Miss::Pass;
@@ -14526,7 +14681,8 @@ private:
         if (direct) keepDirect(recorder, draw);
         emitChain(context, recorder, commands, draw, parameters);
         finishChained(context, recorder, draw, parameters);
-        if (noted) dropChains();
+        if (harmless) closeNotedSetups();
+        else if (noted) dropChains();
         return Miss::None;
     }
 
@@ -16298,6 +16454,7 @@ private:
         const bool continuedSamePass = memoHit && passOpenBefore && recorder->RenderPassOpen() && recorder->RenderPassGeneration() == passGenBefore && keepSerial == passSerialBefore;
         const bool sameNotedPass = continuedSamePass && lastNotedPassRecorder == recorder->Id() && lastNotedPassGen == passGenBefore && lastNotedPassSerial == keepSerial;
         chainQuiet = Events::ThreadNotes() == chainNotes;
+        const bool harmlessNotes = !chainQuiet && notesAreHarmless(draw, chainNotes);
         noteDrawWritten(context, *recorder, state, stages, depthRecord, targetRecords, sameNotedPass, keepSerial);
         if (frameCapture().ops != 0u) captureOpEnd(context, *recorder, "draw", draw, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), {parameters.instanceCount, parameters.indexCount, 0u});
         std::vector<bool> storeNow(residents.size(), false);
@@ -16337,12 +16494,16 @@ private:
             }
         }
         if (passTracked) rememberPass(*recorder, onPass, passSeeded ? std::optional<std::uint64_t>(seededValue) : std::nullopt, passResult, keyShape, key, pipelineHandle, framebufferExtent, framebuffer);
-        const bool knownWrites = !passWrites.empty() && stageStorageImages.empty() && !access.anyWrites && access.step != 0u && chainQuiet && recorder->OpenBatchSerial() == serial && apartFromImages(passWrites);
+        const bool knownWrites = !passWrites.empty() && stageStorageImages.empty() && !access.anyWrites && access.step != 0u && (chainQuiet || harmlessNotes) && recorder->OpenBatchSerial() == serial && apartFromImages(passWrites);
         if (knownWrites) {
             for (const auto& [begin, end] : passWrites) chainRanges.Remove(begin, end - begin);
             ++chainRangesEpoch;
         } else if (!passWrites.empty() || !stageStorageImages.empty() || access.anyWrites) {
             drawChainBreaks().fetch_add(1u, std::memory_order_acq_rel);
+        }
+        if (harmlessNotes) {
+            closeNotedSetups();
+            chainQuiet = true;
         }
         openChain(draw, stages, *recorder, {descriptorSets, pipeline, depthRecord, pageTableHandle, pushStages, passDrawKey, timedProgram, sets.split, fenced, forced, access.anyReads, access.anyWrites, knownWrites});
         return true;
@@ -19543,6 +19704,14 @@ private:
     std::uint64_t lastNotedPassGen = 0;
     std::uint64_t lastNotedPassSerial = 0;
     std::uint64_t lastNotedWriteSerial = 0;
+    std::uint64_t lastNotedWritesSettled = 0;
+    std::uint64_t lastNotedSharedSettled = 0;
+    std::uint64_t lastNotedTargetWrites = 0;
+    std::uint64_t lastNotedTargetShared = 0;
+    std::uint64_t lastNotedDepthWrites = 0;
+    std::uint64_t lastNotedDepthShared = 0;
+    std::uint64_t lastNotedCreations = 0;
+    std::uint64_t lastNotedRetirements = 0;
     std::uint64_t lastNotedSharedSerial = 0;
     std::uint64_t lastNotedDepthGen = 0;
     const Images::DepthRecord* lastNotedDepthRecord = nullptr;
@@ -19569,7 +19738,9 @@ private:
     std::uint64_t chainRangesEpoch = 1;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> chainOwed;
     std::uint64_t packArena = 0;
-    PackUse packUse;
+    std::array<PackUse, 4> packUses;
+    PackUse* packUse = packUses.data();
+    std::size_t packUseNext = 0;
     ChainDraw packNext;
     std::vector<std::uint32_t> packSpans;
     std::vector<std::uint32_t> packConstants;
@@ -19596,6 +19767,9 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> chainWrites;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> chainImages;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> directTargets;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> directWrites;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> notedRanges;
+    RegisteredWrites registeredWrites;
     std::vector<std::vector<std::uint32_t>> directSlots;
     DrawChain::CopiedRanges chainCopies;
     bool chainReusesCopies = false;

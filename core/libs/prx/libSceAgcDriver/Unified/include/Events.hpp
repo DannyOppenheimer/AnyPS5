@@ -251,6 +251,7 @@ ChangeLog& Images();
 ChangeLog& GpuWrites();
 void NoteImage(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner = ImageSetOwner);
 std::uint64_t ThreadNotes();
+[[nodiscard]] bool ThreadNotesSince(std::uint64_t count, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
 
 class StoreOwner {
 public:

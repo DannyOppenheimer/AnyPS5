@@ -342,6 +342,26 @@ std::size_t Arena::Lowest() const {
     return lowest;
 }
 
+bool PacksIndirect() {
+    static const bool packs = DrawChain::DirectOf(std::getenv("APS5_RECODE_DRAW_PACK_INDIRECT"));
+    return packs;
+}
+
+bool PacksBuiltDraws() {
+    static const bool packs = DrawChain::DirectOf(std::getenv("APS5_RECODE_DRAW_PACK_BUILT"));
+    return packs;
+}
+
+namespace {
+
+bool packsArguments(const Pm4::DrawParameters& parameters) {
+    if (!parameters.indirect.has_value()) return true;
+    const auto& args = *parameters.indirect;
+    return PacksIndirect() && !args.drawIndexEnabled && args.drawIndexSgpr < 0 && !args.countIndirect && args.arguments != 0u && args.RangeBytes() != 0u;
+}
+
+}
+
 std::string_view RefusalName(Refusal refusal) {
     switch (refusal) {
         case Refusal::None: return "none";
@@ -371,8 +391,24 @@ Writer::PageEntry& Writer::pageEntry(std::uint64_t page) {
     return entry;
 }
 
+Refusal Writer::writesOf(const Resolve::ResolvedDraw& draw) {
+    writeCount = 0;
+    if (!draw.readPages.writes) return Refusal::None;
+    for (std::size_t index = 0; index < std::min(draw.imageBegin, draw.uses.size()); ++index) {
+        const auto& use = draw.uses[index];
+        if (!use.write || use.size == 0u || (index >= draw.targetBegin && index < draw.targetEnd)) continue;
+        if (writeCount == MaxWrites) return Refusal::Writes;
+        wantedWrites[writeCount++] = {use.address, use.size};
+    }
+    return Refusal::None;
+}
+
 Refusal Writer::knownOf(const Resolve::ResolvedDraw& draw, std::size_t& count) {
     count = 0;
+    writtenCount = 0;
+    const auto notes = [&](const auto& span) {
+        return std::any_of(wantedWrites.begin(), wantedWrites.begin() + static_cast<std::ptrdiff_t>(writeCount), [&](const Span& write) { return write.address >= span.address && write.address + write.bytes <= span.address + span.bytes; });
+    };
     for (const auto& stage : draw.stages) {
         if (stage.program.result == nullptr) return Refusal::Incomplete;
         if (stage.program.variant == nullptr) continue;
@@ -382,8 +418,9 @@ Refusal Writer::knownOf(const Resolve::ResolvedDraw& draw, std::size_t& count) {
         if (stage.knownBuffers.size() != many) return Refusal::Known;
         for (std::size_t index = 0; index < many; ++index) {
             const auto& span = stage.knownBuffers[index];
-            if (span.written) return Refusal::Writes;
-            if (span.address == 0u || span.bytes == 0u) {
+            if (span.written) {
+                if (span.address == 0u || span.bytes == 0u || !notes(span) || ++writtenCount > MaxWrites) return Refusal::Writes;
+            } else if (span.address == 0u || span.bytes == 0u) {
                 if (!span.empty) return Refusal::Known;
             } else if (span.bytes > DrawInputs::KnownBufferLimitBytes || KnownReads::EndsInsideFixedReads(span.bytes, KnownReads::FixedBytes(info.info.knownBuffers, index))) {
                 return Refusal::Known;
@@ -421,7 +458,8 @@ Refusal Writer::inputsOf(const Resolve::ResolvedDraw& draw, const Pm4::DrawParam
 }
 
 bool Writer::fits(const Resolve::ResolvedDraw& draw, std::size_t many) const {
-    return draws < Pack::Draws && spans + wantedCount <= Pack::Spans && reads + draw.readPages.others.size() + draw.readPages.decode.size() + 2u * many + 1u <= Pack::Reads &&
+    return draws < Pack::Draws && spans + wantedCount <= Pack::Spans && reads + draw.readPages.others.size() + draw.readPages.decode.size() + 2u * many + 2u + writeCount <= Pack::Reads &&
+        writes + writeCount <= Pack::Writes && written + writtenCount <= Pack::Writes &&
         pages + 2u * many <= Pack::Pages && constants + many <= Pack::Constants && inputs + wantedCount <= Pack::Inputs && known + 2u * many <= Pack::Known && data + layout.Bytes() <= Pack::DataBytes;
 }
 
@@ -441,7 +479,7 @@ void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations)
         constantEntries.fill({});
         stamp = 1u;
     }
-    draws = spans = reads = pages = pagesFrom = constants = chunks = inputs = known = data = 0u;
+    draws = spans = reads = pages = pagesFrom = constants = chunks = inputs = known = writes = written = data = 0u;
     full = false;
     largeReads.clear();
 }
@@ -618,6 +656,7 @@ void Writer::addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte*
     std::array<KnownWord, 2 * MaxKnown> placed;
     std::size_t placedCount = 0;
     entry.knownBegin = known;
+    entry.writtenBegin = static_cast<std::uint8_t>(written);
     for (std::size_t stage = 0; stage < draw.stages.size(); ++stage) {
         const auto& held = draw.stages[stage];
         if (held.program.variant == nullptr) continue;
@@ -626,7 +665,17 @@ void Writer::addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte*
         for (std::size_t index = 0; index < many; ++index) {
             const auto& span = held.knownBuffers[index];
             const bool empty = span.address == 0u || span.bytes == 0u;
-            const auto bytes = empty ? 0u : static_cast<std::uint32_t>(span.bytes);
+            const auto bytes = empty ? 0u : static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu));
+            if (span.written) {
+                auto& target = pack->written[written++];
+                target = {span.address, span.bytes};
+                for (std::size_t place = 0; place < target.at.size() && layout.stages[stage].known[place] != NoPlace; ++place) {
+                    target.at[place] = layout.stages[stage].known[place] + static_cast<std::uint32_t>(index * ShaderRecompiler::KnownBufferDwords * WordBytes);
+                    const std::array<std::uint32_t, KnownWords> size{0u, 0u, bytes};
+                    std::memcpy(words + target.at[place], size.data(), sizeof(size));
+                }
+                continue;
+            }
             const auto constant = empty ? NoPlace : constantFor(span.address, bytes, prefers && !span.pointer);
             const auto device = empty ? facts.zero : pack->constants[constant].device;
             const std::array<std::uint32_t, KnownWords> value{static_cast<std::uint32_t>(device), static_cast<std::uint32_t>(device >> 32u), bytes};
@@ -644,6 +693,7 @@ void Writer::addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte*
     std::copy_n(placed.begin(), placedCount, pack->known.begin() + known);
     known += static_cast<std::uint32_t>(placedCount);
     entry.knownEnd = known;
+    entry.writtenEnd = static_cast<std::uint8_t>(written);
 }
 
 Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
@@ -652,8 +702,8 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
         return Reference{};
     };
     if (!draw.complete || draw.state == nullptr || draw.stages.empty() || draw.stages.size() > MaxStages || !draw.readPages.prepared) return refuse(Refusal::Incomplete);
-    if (parameters.indirect.has_value()) return refuse(Refusal::Indirect);
-    if (draw.readPages.writes) return refuse(Refusal::Writes);
+    if (!packsArguments(parameters)) return refuse(Refusal::Indirect);
+    if (const auto why = writesOf(draw); why != Refusal::None) return refuse(why);
     if (!DrawChain::MeshFits(*draw.state, parameters)) return refuse(Refusal::Inputs);
     const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     std::size_t many = 0;
@@ -676,6 +726,14 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     pagesFrom = pages;
     addInputs(entry);
     entry.decodes = readsPageTable(draw);
+    if (parameters.indirect.has_value()) addRead(parameters.indirect->arguments, parameters.indirect->RangeBytes(), DrawChain::Level::Ordered, false);
+    entry.writesBegin = static_cast<std::uint8_t>(writes);
+    for (std::size_t index = 0; index < writeCount; ++index) {
+        const auto& write = wantedWrites[index];
+        pack->writes[writes++] = write;
+        addRead(write.address, write.bytes, DrawChain::Level::Ordered, false);
+    }
+    entry.writesEnd = static_cast<std::uint8_t>(writes);
     if (parameters.indexed && draw.state->stages.mesh.has_value()) addRead(parameters.indexAddress, std::uint64_t{parameters.indexCount} * parameters.indexSize, DrawChain::Level::Ordered, false);
     for (const auto& [address, bytes] : draw.readPages.others) addRead(address, bytes, DrawChain::Level::Ordered, false);
     for (const auto& [address, bytes] : draw.readPages.decode) addRead(address, bytes, entry.decodes ? DrawChain::Level::Current : DrawChain::Level::Ordered, entry.decodes);

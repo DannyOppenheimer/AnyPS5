@@ -19,6 +19,8 @@ namespace AgcDriver::Unified::DrawPacks {
 
 [[nodiscard]] DrawChain::Mode Chosen();
 [[nodiscard]] std::uint32_t CompareEvery();
+[[nodiscard]] bool PacksIndirect();
+[[nodiscard]] bool PacksBuiltDraws();
 
 void NoteCpuRelease();
 [[nodiscard]] std::uint64_t CpuReleases();
@@ -31,6 +33,7 @@ inline constexpr std::size_t MaxStages = 4;
 inline constexpr std::size_t MaxVertexBuffers = 32;
 inline constexpr std::size_t SetBlocks = 8;
 inline constexpr std::size_t MaxKnown = 64;
+inline constexpr std::size_t MaxWrites = 8;
 inline constexpr std::size_t PushBytes = 256;
 inline constexpr std::size_t DrawDataBytes = 8192;
 
@@ -150,6 +153,12 @@ struct KnownWord {
     std::uint32_t constant = 0;
 };
 
+struct Written {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    std::array<std::uint32_t, 2> at{NoPlace, NoPlace};
+};
+
 struct Draw {
     std::uint32_t spansEnd = 0;
     std::uint32_t readsEnd = 0;
@@ -168,6 +177,10 @@ struct Draw {
     std::uint8_t vertexCount = 0;
     bool indexed = false;
     bool decodes = false;
+    std::uint8_t writesBegin = 0;
+    std::uint8_t writesEnd = 0;
+    std::uint8_t writtenBegin = 0;
+    std::uint8_t writtenEnd = 0;
 };
 
 struct Pack {
@@ -178,6 +191,7 @@ struct Pack {
     static constexpr std::size_t Constants = 768;
     static constexpr std::size_t Inputs = Draws * (MaxVertexBuffers + 1);
     static constexpr std::size_t Known = 1024;
+    static constexpr std::size_t Writes = 64;
     static constexpr std::size_t DataBytes = std::size_t{48} << 10u;
     static constexpr std::size_t Chunks = 8;
     using ReadBits = std::array<std::uint64_t, Reads / 64>;
@@ -197,6 +211,8 @@ struct Pack {
     std::array<Constant, Constants> constants;
     std::array<Input, Inputs> inputs;
     std::array<KnownWord, Known> known;
+    std::array<Span, Writes> writes;
+    std::array<Written, Writes> written;
     alignas(64) std::array<std::byte, DataBytes> data;
 };
 
@@ -274,7 +290,8 @@ private:
     };
 
     [[nodiscard]] Refusal inputsOf(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
-    [[nodiscard]] static Refusal knownOf(const Resolve::ResolvedDraw& draw, std::size_t& count);
+    [[nodiscard]] Refusal writesOf(const Resolve::ResolvedDraw& draw);
+    [[nodiscard]] Refusal knownOf(const Resolve::ResolvedDraw& draw, std::size_t& count);
     [[nodiscard]] bool fits(const Resolve::ResolvedDraw& draw, std::size_t many) const;
     void begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations);
     void addInputs(Draw& entry);
@@ -307,6 +324,8 @@ private:
     std::uint32_t chunks = 0;
     std::uint32_t inputs = 0;
     std::uint32_t known = 0;
+    std::uint32_t writes = 0;
+    std::uint32_t written = 0;
     std::uint32_t data = 0;
     bool copied = false;
     bool full = false;
@@ -319,6 +338,9 @@ private:
     std::uint32_t wantedCount = 0;
     std::uint32_t vertexCount = 0;
     std::array<Wanted, MaxInputs> wanted{};
+    std::size_t writeCount = 0;
+    std::size_t writtenCount = 0;
+    std::array<Span, MaxWrites> wantedWrites{};
     std::vector<LargeRead> largeReads;
     std::array<PageEntry, PageSlots> pageEntries{};
     std::array<ConstantEntry, ConstantSlots> constantEntries{};

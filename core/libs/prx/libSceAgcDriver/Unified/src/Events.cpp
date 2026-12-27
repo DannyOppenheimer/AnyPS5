@@ -13,7 +13,13 @@ namespace {
 
 constexpr std::size_t WindowNumbers = std::size_t{1} << 18u;
 
-FastTlsScalar threadNotesTls;
+struct ThreadNoted {
+    static constexpr std::size_t Kept = 64;
+    std::uint64_t count = 0;
+    std::array<std::pair<std::uint64_t, std::uint64_t>, Kept> ranges{};
+};
+
+FastTls<ThreadNoted> threadNotedTls;
 std::array<std::atomic<std::uint16_t>, WindowNumbers> windowSlots{};
 
 bool isSwitchedOn(const char* name) {
@@ -55,7 +61,18 @@ std::size_t regionOf(std::uint64_t address) {
 }
 
 std::uint64_t ThreadNotes() {
-    return threadNotesTls.Get();
+    return threadNotedTls.Get().count;
+}
+
+bool ThreadNotesSince(std::uint64_t count, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    const auto& noted = threadNotedTls.Get();
+    ranges.clear();
+    if (noted.count - count > ThreadNoted::Kept) return false;
+    for (; count != noted.count; ++count) {
+        const auto& range = noted.ranges[count % ThreadNoted::Kept];
+        if (std::ranges::find(ranges, range) == ranges.end()) ranges.push_back(range);
+    }
+    return true;
 }
 
 std::uint64_t StripedCount::Sum() const noexcept {
@@ -330,7 +347,8 @@ std::uint64_t ChangeLog::noteImpl(std::uint64_t address, std::uint64_t bytes, st
     writing[slot].store(Serial() + 1u, std::memory_order_relaxed);
     const auto epoch = (state.fetch_add(OneNote + 1u, std::memory_order_acq_rel) >> WriterBits) + 1u;
     notes.Add();
-    ++threadNotesTls.Get();
+    auto& noted = threadNotedTls.Get();
+    noted.ranges[noted.count++ % ThreadNoted::Kept] = {address, address + bytes};
     const auto last = (address + bytes - 1) / BucketBytes;
     const auto position = recent ? recentNext.fetch_add(1, std::memory_order_acq_rel) : 0u;
     auto* const kept = recent ? &recent[position & (RecentCount - 1)] : nullptr;

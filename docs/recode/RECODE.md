@@ -533,6 +533,17 @@ Optimisations have broken these before, so:
   instance and index size stand in the last 24 bytes of the first push slot (`placeMeshWords`, one function for both paths), and the
   number of groups comes from each draw (`meshGridOf`). Indirect draws need resolved arguments and strips that restart need a table made
   for the draw: both stay on the normal path.
+  (w) A setup that writes buffers may open on the short path (`isRegisteredWrite`, `APS5_RECODE_CHAIN_WRITES`) if a draw of the same pass
+  registered exactly the same ranges under (i) and since then no allocation, image or depth record changed. The list is emptied whenever
+  the setups are dropped.
+  (x) Reads of memory under an image record are fine on the short path if the record holds nothing that memory lacks (`readsUnsaved`,
+  `APS5_RECODE_CHAIN_RECORD_READS`): no colour record newer than memory, no drawn depth plane, no waiting clear. The first test looked only
+  whether any depth record lies there, and the normal path then found nothing to save.
+  (y) Memory noted by this thread (e) closes only the setups whose images lie in it, and those with image tables (`closeNotedSetups`,
+  `APS5_RECODE_CHAIN_KEEP_NOTED`). The thread remembers its last 64 notes for it (`Events::ThreadNotesSince`). If a note lies over an
+  image of the draw itself or over a target of the pass, or if there were more, all setups are dropped as before.
+  (z) If `rc ahead` has not reached a draw yet, the recorder looks its pipeline up itself before it tries the short path
+  (`APS5_RECODE_CHAIN_FIND_PIPELINE`). `aheadMutex` comes before the recorder's own lock; nothing under it may take the recorder's lock.
   Test: `agc_unified_residency_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
@@ -915,8 +926,14 @@ Optimisations have broken these before, so:
   (e) An answer is good for one `chainRangesEpoch`. Whatever clears or removes checked ranges has to raise it.
   (f) The memory a pack was copied into is kept by the batch that uses it (`recorder.Keep`), and nothing is written to it after
   `Detach`, which waits for builders that still write.
-  (g) A pack holds consecutive draws of one job list. Draws that write, indirect draws, stream memory, setups with writes and
-  draws built the full way stay on the usual path; so does a draw whose layout key differs from the recorder's.
+  (g) A pack holds draws of one thread in the order of the stream; a thread that switches between building ahead and committing closes its
+  pack in between. Stream memory stays on the usual path; so does a draw whose layout key differs from the recorder's.
+  (i) Draws that write join packs if every written range is named, at most 8 a draw, and every written known buffer holds one of them.
+  The recorder still compares each range with those of the setup (I25 i) and fills in the buffer's address (`notePackWrites`). Constants
+  copied early stay right: the range is registered before the setup opens, so its pages count as written by the GPU when the pack is asked.
+  (j) Indirect draws join if their arguments lie in memory (`APS5_RECODE_DRAW_PACK_INDIRECT`). The arguments are asked for with the pack and
+  copied by the recorder per draw, as without a pack. Draws without a stored plan are packed when they are committed
+  (`APS5_RECODE_DRAW_PACK_BUILT`), so the recorder keeps what it asked for the last four packs, not one.
   (h) The ranges belong to one memory map. After any change of it (`GuestAllocationsGeneration`) the pack is not used: a vertex
   range without a limit ends where its allocation ends, and that end may have moved.
   Switch: `APS5_RECODE_DRAW_PACK=0`. Check: `APS5_RECODE_DRAW_PACK=compare:16` builds every 16th packed draw both ways, draws the
@@ -994,6 +1011,15 @@ Optimisations have broken these before, so:
   Where: `ChangeLog` in `Events.cpp`. Switches: `APS5_RECODE_CHANGE_PARTS=0`, `APS5_RECODE_CHANGE_WINDOWS=0` (folds as before). Test:
   `agc_unified_events` (`testPartsAnswerLikeAllNotes`, 80,000 random notes and questions over three ranges against a search through all
   notes; `testPlacesFarApartAreToldApart`; `testMoreWindowsThanPlaces`).
+
+- **I58. The targets of a pass are noted as written again only after somebody else touched their memory.** No picture fault behind it. Every
+  draw used to note its colour and depth targets again as soon as anything anywhere had been noted, about 400 times a frame in Astro Bot
+  at 2.7 us each, only so that the picture stays newer than that other note.
+  Rule: (a) A later draw of the same pass skips the note if no image was made or retired, no depth record changed, the image is still marked
+  as drawn by the GPU, and nobody else noted a byte inside it since the last look (`noteDrawWritten`, `looksCloser`).
+  (b) "Since the last look" is the settled number taken before that look (I56). A note of somebody else over the target must always lead to
+  a new note and a new stamp, or the picture looks older than that memory and is thrown away.
+  Where: `noteDrawWritten` in `DrawRecorder.cpp`. Switch: `APS5_RECODE_TARGET_NOTES_ONCE=0`.
 
 **Checking a change against these rules**
 
