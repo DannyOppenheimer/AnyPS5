@@ -170,7 +170,7 @@ std::uint64_t CpuReleases() {
 }
 
 const Memory& GuestMemoryView() {
-    static constexpr Memory view{&plainMemory, [] { return Events::Shared().Serial(); }};
+    static constexpr Memory view{&plainMemory, [] { return Events::Shared().SettledSerial(); }};
     return view;
 }
 

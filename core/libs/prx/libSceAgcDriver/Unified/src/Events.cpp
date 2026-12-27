@@ -152,7 +152,7 @@ std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::u
 
 std::uint64_t ChangeLog::noteImpl(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source, bool isCpu, bool found) {
     if (bytes == 0) return Serial();
-    const auto epoch = serial.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const auto epoch = (state.fetch_add(OneNote + 1u, std::memory_order_acq_rel) >> WriterBits) + 1u;
     notes.Add();
     ++threadNotesTls.Get();
     const auto first = address / BucketBytes;
@@ -161,16 +161,15 @@ std::uint64_t ChangeLog::noteImpl(std::uint64_t address, std::uint64_t bytes, st
     if (sources && owner == 0u) {
         for (auto index = first; index < end; ++index) sources[bucketOf(index * BucketBytes)].store(source != nullptr ? source : "untagged", std::memory_order_relaxed);
     }
-    if (recent) {
-        const auto index = recentNext.fetch_add(1, std::memory_order_acq_rel);
-        auto& entry = recent[index & (RecentCount - 1)];
-        entry.sequence.store(index * 2u + 1u, std::memory_order_relaxed);
+    const auto position = recent ? recentNext.fetch_add(1, std::memory_order_acq_rel) : 0u;
+    auto* const kept = recent ? &recent[position & (RecentCount - 1)] : nullptr;
+    if (kept != nullptr) {
+        kept->sequence.store(position * 2u + 1u, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
-        entry.begin.store(address, std::memory_order_relaxed);
-        entry.end.store(address + bytes, std::memory_order_relaxed);
-        entry.epoch.store(epoch, std::memory_order_relaxed);
-        entry.owner.store(owner, std::memory_order_relaxed);
-        entry.sequence.store(index * 2u + 2u, std::memory_order_release);
+        kept->begin.store(address, std::memory_order_relaxed);
+        kept->end.store(address + bytes, std::memory_order_relaxed);
+        kept->epoch.store(epoch, std::memory_order_relaxed);
+        kept->owner.store(owner, std::memory_order_relaxed);
     }
     for (auto index = first; index < end;) {
         if (index % BucketsPerBlock == 0 && end - index >= BucketsPerBlock) {
@@ -194,7 +193,19 @@ std::uint64_t ChangeLog::noteImpl(std::uint64_t address, std::uint64_t bytes, st
         while (seen < epoch && !region.compare_exchange_weak(seen, epoch, std::memory_order_release, std::memory_order_relaxed)) {
         }
     }
+    if (kept != nullptr) kept->sequence.store(position * 2u + 2u, std::memory_order_release);
+    state.fetch_sub(1u, std::memory_order_release);
     return epoch;
+}
+
+std::uint64_t ChangeLog::SettledSerial() const {
+    constexpr std::uint32_t Spins = 128;
+    for (std::uint32_t spin = 0; spin < Spins; ++spin) {
+        const auto seen = state.load(std::memory_order_acquire);
+        if ((seen & (OneNote - 1u)) == 0u) return seen >> WriterBits;
+        __builtin_ia32_pause();
+    }
+    return 0u;
 }
 
 ChangeLog::RecentRead ChangeLog::readRecent(std::uint64_t index, RecentEntry& out) const {
@@ -223,7 +234,7 @@ ChangeLog::Seen ChangeLog::read(const Bucket& bucket) const {
 bool ChangeLog::ChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool* exemptedOut) const {
     if (bytes == 0) return false;
     const auto stripe = StripedCount::Stripe();
-    if (stamp >= serial.load(std::memory_order_acquire)) {
+    if (stamp >= Serial()) {
         queries.Add(stripe);
         regionSkips.Add(stripe);
         if (exemptedOut != nullptr) *exemptedOut = false;

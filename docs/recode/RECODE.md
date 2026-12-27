@@ -927,6 +927,18 @@ Optimisations have broken these before, so:
   device change (`WriteBackAll`) always did (a). Counter: "drawn planes not saved over newer memory" in the `[recode-record]` report.
   Tests: `agc_driver_unified_depth_reused` (needs a GPU: shader read, copy out, copy in, and draws over CPU bytes with the page often
   written or not and the record replaced or not), `agc_unified_depth_htile`.
+- **I56. "Seen up to here" covers finished notes only.** No picture fault is tied to it; found on 27 Dec while the self-check of I50 (g)
+  was looked into. The change log gave a note its number first and marked the memory afterwards. A reader that took the number in between
+  looked, found nothing, remembered the number and never heard of the change: an image kept its old content until something else changed
+  it. In the stress test about 36,000 of 40,000 notes were lost, because a look overlapped nearly all of them; in a game it takes a coincidence of about 0.1 us.
+  Rule: (a) Whoever looks for changes and remembers where it stood takes `SettledSerial()` before the look: the number at a moment when
+  no note is being written. If a writer is held up for more than a few microseconds it gives 0, "not known", and the next look checks
+  everything. It must not give an older number: many places skip their look when the number is the one they remember.
+  (b) Content the GPU has just drawn is stamped with `Serial()`. An older number would make the driver's own earlier notes look newer than
+  the picture and throw it away.
+  (c) The list of recent notes shows a note only after its marks are written, and `ChangeFeed::Pull` stops at an unfinished one.
+  Where: `ChangeLog` in `Events.cpp`. Users: image refresh, sampled image memos, held tables, table mirror, read lists, captures, draw
+  packs, tiling. Test: `agc_unified_events` (`testALookNeverPassesANote`).
 
 **Checking a change against these rules**
 

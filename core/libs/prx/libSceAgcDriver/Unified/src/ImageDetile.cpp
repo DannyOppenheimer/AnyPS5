@@ -247,8 +247,8 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
         bool direct = false;
     };
     counts.recordCalls++;
-    const auto stamp = Events::Shared().Serial();
-    const auto imageStamp = Events::GpuWrites().Serial();
+    const auto stamp = Events::Shared().SettledSerial();
+    const auto imageStamp = Events::GpuWrites().SettledSerial();
     const auto serveStart = std::chrono::steady_clock::now();
     std::vector<Served> served;
     served.reserve(surfaces.size());

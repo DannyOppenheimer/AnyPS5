@@ -1103,7 +1103,7 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
         if (!snapshot->tables.tables.empty()) {
             auto tv = std::make_shared<TableValidation>();
             tv->shaderBase = snapshot->tables.shader;
-            tv->validSerial.store(capturedSerial != 0u ? capturedSerial : Events::Shared().Serial(), std::memory_order_release);
+            tv->validSerial.store(capturedSerial != 0u ? capturedSerial : Events::Shared().SettledSerial(), std::memory_order_release);
             std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(snapshot->tables.ranges.begin(), snapshot->tables.ranges.end());
             std::uint64_t tableHash = 0xcbf29ce484222325ull;
             for (const auto& col : snapshot->tables.tables) {
@@ -1272,7 +1272,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
         const auto& written = core.Written();
         const auto& pages = core.Pages();
         const auto& events = Events::Shared();
-        const auto nowSerial = events.Serial();
+        const auto nowSerial = events.SettledSerial();
         const auto prevSerial = tv.validSerial.load(std::memory_order_acquire);
         const bool anyWritten = !written.Empty();
         for (const auto& [addr, bytes] : tv.ranges) {

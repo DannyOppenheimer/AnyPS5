@@ -574,7 +574,7 @@ std::shared_ptr<const KeySet> StageKeys(const ShaderRecompiler::IrResourcePlan& 
         std::uint64_t hash = 0xcbf29ce484222325ull;
         for (const auto word : signature) hash = (hash ^ word) * 0x100000001b3ull;
         auto& memos = keyMemos();
-        const auto serial = Events::Shared().Serial();
+        const auto serial = Events::Shared().SettledSerial();
         {
             std::lock_guard lock(memos.mutex);
             if (const auto found = memos.entries.find(hash); found != memos.entries.end() && found->second.signature == signature && memoCurrent(found->second, serial)) {
@@ -1457,7 +1457,7 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
     try {
         const auto open = recorder.OpenSerial();
         const auto frame = ResidencyService::Get().Frame();
-        const auto events = Events::Shared().Serial();
+        const auto events = Events::Shared().SettledSerial();
         const bool passOpen = recorder.RenderPassOpen();
         const bool heapChanged = heapTag != nullptr && (!heapTagSeen || heapTag != checkedHeapTag);
         const bool ringReady = ring != nullptr && (frameRing ? !ringNeedsSwap(frame) : (ringBatch == open));

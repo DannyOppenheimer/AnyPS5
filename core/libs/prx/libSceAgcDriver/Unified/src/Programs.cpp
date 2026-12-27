@@ -1411,7 +1411,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 const auto& pages = core.Pages();
                 const bool anyWritten = !written.Empty();
                 const auto& events = Events::Shared();
-                currentShared = events.Serial();
+                currentShared = events.SettledSerial();
                 const bool noPendingFaults = currentShared != 0u && !pages.HasPendingFaults();
                 const auto verifiedSerial = entry.verifiedSerial.load(std::memory_order_relaxed);
                 const bool sameSerial = noPendingFaults && verifiedSerial == currentShared;
@@ -1583,7 +1583,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     if (!prepared) prepared = DriverDetail::InvocationFor(snapshot, codeOffset, request, false);
     auto& invocation = *prepared;
     lap(PhasePrepare);
-    const auto capturedSerial = Events::Shared().Serial();
+    const auto capturedSerial = Events::Shared().SettledSerial();
     const auto capturedChanges = TableUpdates::Changes();
     const auto capture = DriverDetail::CaptureInvocation(shaderMemory, snapshot, codeOffset, request, invocation, preparedEarly ? &linking : nullptr);
     if (linking != nullptr) {

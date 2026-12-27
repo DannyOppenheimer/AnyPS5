@@ -1117,7 +1117,7 @@ bool SurfaceTable::RefreshIfChanged(const std::shared_ptr<Surface>& surface) {
     }
     std::lock_guard lock(mutex);
     if (surface->retired || surface->gpuNewer || surface->mirrorStale || surface->state != State::Ready) return false;
-    const auto serial = shared.Serial();
+    const auto serial = shared.SettledSerial();
     if (!shared.ChangedSince(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) return false;
     if (surface->speculative && !shared.ChangedByCpuSince(surface->key.address, surface->key.bytes, surface->stamp)) {
         surface->stamp = serial;

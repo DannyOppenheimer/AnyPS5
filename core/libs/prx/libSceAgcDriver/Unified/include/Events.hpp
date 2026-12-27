@@ -79,7 +79,8 @@ class ChangeLog {
 public:
     ChangeLog();
 
-    [[nodiscard]] std::uint64_t Serial() const { return serial.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint64_t Serial() const { return state.load(std::memory_order_acquire) >> WriterBits; }
+    [[nodiscard]] std::uint64_t SettledSerial() const;
     std::uint64_t Note(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner = 0, const char* source = nullptr);
     [[nodiscard]] const char* SourceWithoutOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::uintptr_t* changedOwner = nullptr) const;
@@ -122,7 +123,10 @@ private:
     static bool moved(const Seen& seen, std::uint64_t stamp, std::uintptr_t owner, bool& exempted);
     Seen read(const Bucket& bucket) const;
 
-    alignas(64) std::atomic<std::uint64_t> serial{0};
+    static constexpr std::uint32_t WriterBits = 12;
+    static constexpr std::uint64_t OneNote = std::uint64_t{1} << WriterBits;
+
+    alignas(64) std::atomic<std::uint64_t> state{0};
     std::unique_ptr<Bucket[]> buckets;
     std::unique_ptr<Bucket[]> blocks;
     std::unique_ptr<std::atomic<std::uint64_t>[]> regions;

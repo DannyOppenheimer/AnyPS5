@@ -7722,7 +7722,7 @@ private:
         const auto currentGpuWrittenEpoch = pages.GpuWrittenEpoch();
         const std::size_t cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (copiedKnownCache.size() - 1u);
         const auto& events = Events::Shared();
-        const auto currentShared = events.Serial();
+        const auto currentShared = events.SettledSerial();
         const bool isQuiet = !pending && (quietHint >= 0 ? (quietHint != 0) : pages.QuietIn(address, bytes));
         const auto cacheGpuClean = [&](CopiedKnownEntry& cached) -> bool {
             if (!checkGpuWritten || cached.gpuWrittenEpoch == currentGpuWrittenEpoch) return true;
@@ -8685,7 +8685,7 @@ private:
 
     void scanStreamPointers(const PageTable& pages, std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, std::vector<std::uint64_t>& pointed, std::uint64_t submission = 0u) {
         auto budget = StreamMemory::ScanLimitBytes;
-        const auto stamp = Events::Shared().Serial();
+        const auto stamp = Events::Shared().SettledSerial();
         const auto generation = pages.StreamGeneration();
         for (const auto& [address, size] : reads) {
             if (address == 0u || size == 0u || budget == 0u) continue;
@@ -8946,7 +8946,7 @@ private:
             hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
             hoist.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
             hoist.currentFrame = ResidencyService::Get().Frame();
-            hoist.currentShared = Events::Shared().Serial();
+            hoist.currentShared = Events::Shared().SettledSerial();
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
             hoist.colorOptimalLayout = Images::ColorOptimalLayoutEnabled();
@@ -9049,8 +9049,8 @@ private:
         if (base == nullptr || base->deferred.empty()) return true;
         const bool splitTimers = splitTimersEnabled();
         auto tMark = splitTimers ? TickClock::now() : TickClock::time_point{};
-        const auto sharedStamp = Events::Shared().Serial();
-        const auto imagesStamp = Events::Images().Serial();
+        const auto sharedStamp = Events::Shared().SettledSerial();
+        const auto imagesStamp = Events::Images().SettledSerial();
         const auto depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
         if (tableImages.size() >= tableImagesSweepAt) {
             TableReaper::RetiredBatch batch;
@@ -13081,7 +13081,7 @@ private:
         const auto* vulkan = memo.vulkan;
         if (vulkan == nullptr || vulkan->PendingClear()) return false;
         if (Images::ColorOptimalLayoutEnabled() && vulkan->OptimalLayout() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
-        const auto shared = Events::Shared().Serial();
+        const auto shared = Events::Shared().SettledSerial();
         if (record->gpuNewer || record->mirrorStale) {
             memo.cleanStamp = 0u;
         } else if (refreshesRecords() && memo.sharedStamp != shared) {
@@ -16975,7 +16975,7 @@ private:
                         table->Touch(*held);
                         memoEntry->touchedFrame = currentFrame;
                     }
-                    const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().Serial();
+                    const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
                     const bool refreshes = hoist != nullptr ? hoist->refreshes : refreshesRecords();
                     if (refreshes && !held->gpuNewer && !held->mirrorStale && memoEntry->sharedStamp != currentShared) {
                         if (memoEntry->cleanStamp != 0u && !Events::Shared().ChangedSince(held->key.address, held->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*held))) {
@@ -16983,7 +16983,7 @@ private:
                         } else if (table->RefreshIfChanged(held)) {
                             totals.recordsRefreshed++;
                             if (context.recorder != nullptr) drainSurfaces(context, *context.recorder);
-                            memoEntry->cleanStamp = Events::Shared().Serial();
+                            memoEntry->cleanStamp = currentShared;
                         } else {
                             memoEntry->cleanStamp = currentShared;
                         }
@@ -17166,7 +17166,7 @@ private:
             VkImage cachedImage = VK_NULL_HANDLE;
             if (record->device != nullptr) cachedImage = reinterpret_cast<VkImage>(record->device->NativeImageHandle());
             const auto batchSerial = (keptOut != nullptr && context.recorder != nullptr) ? context.recorder->OpenBatchSerial() : 0u;
-            const auto sharedNow = Events::Shared().Serial();
+            const auto sharedNow = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
             const auto cleanNow = (!record->gpuNewer && !record->mirrorStale) ? sharedNow : 0u;
             auto [inserted, _] = storageMemos.insert_or_assign(memoKey, SampledMemo{record, 0, 0, layer, sharedNow, ResidencyService::Get().Frame(), slot, Resolve::HeapDevice(), {}, 0, false, batchSerial, cachedImage, cleanNow, record->generation});
             storageFastKeys[fastSlot] = memoKey;
@@ -17298,7 +17298,7 @@ private:
             hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
             hoist.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
             hoist.currentFrame = ResidencyService::Get().Frame();
-            hoist.currentShared = Events::Shared().Serial();
+            hoist.currentShared = Events::Shared().SettledSerial();
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder->OpenBatchSerial();
             hoist.deferDrain = false;
@@ -17457,7 +17457,7 @@ private:
                     table->Touch(*record);
                     memoEntry->touchedFrame = currentFrame;
                 }
-                const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().Serial();
+                const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
                 const bool refreshes = hoist != nullptr ? hoist->refreshes : refreshesRecords();
                 if (refreshes && !record->gpuNewer && !record->mirrorStale && memoEntry->sharedStamp != currentShared) {
                     if (memoEntry->cleanStamp != 0u && !Events::Shared().ChangedSince(record->key.address, record->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*record))) {
@@ -17465,7 +17465,7 @@ private:
                     } else if (table->RefreshIfChanged(record)) {
                         totals.recordsRefreshed++;
                         if (context.recorder != nullptr && (hoist == nullptr || !hoist->deferDrain)) drainSurfaces(context, *context.recorder);
-                        memoEntry->cleanStamp = Events::Shared().Serial();
+                        memoEntry->cleanStamp = currentShared;
                     } else {
                         memoEntry->cleanStamp = currentShared;
                     }
@@ -17721,7 +17721,7 @@ private:
                 sampledMemos.clear();
                 sampledFastPtrs.fill(nullptr);
             }
-            const auto sharedNow = Events::Shared().Serial();
+            const auto sharedNow = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
             const auto cleanNow = (!record->gpuNewer && !record->mirrorStale) ? sharedNow : 0u;
             auto& stored = (sampledMemos[memoKey] = SampledMemo{record, view, depthGeneration, 0u, sharedNow, ResidencyService::Get().Frame(), slot, Resolve::HeapDevice(), {}, 0, false, 0u, VK_NULL_HANDLE, cleanNow, record->generation});
             sampledFastKeys[fastSlot] = memoKey;

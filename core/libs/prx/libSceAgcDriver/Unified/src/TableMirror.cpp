@@ -724,7 +724,7 @@ void TableMirror::index(Cached& out) {
 }
 
 TableMirror::SpanScan TableMirror::scanSpans(const Cached& entry) const {
-    SpanScan scan{shared.Serial(), images.Serial(), {}};
+    SpanScan scan{shared.SettledSerial(), images.SettledSerial(), {}};
     for (std::size_t position = 0; position < entry.regions.size(); ++position) {
         const auto region = entry.regions[position];
         if (!shared.RegionChangedSince(region, entry.sharedStamp) && !images.RegionChangedSince(region, entry.imagesStamp)) continue;
@@ -845,8 +845,8 @@ std::shared_ptr<const Mirror> TableMirror::Build(const std::shared_ptr<const Sha
     Cached next;
     next.tables = tables;
     next.chain = prepared != nullptr ? prepared->chain : base != nullptr ? base->chain : 0u;
-    next.sharedStamp = shared.Serial();
-    next.imagesStamp = images.Serial();
+    next.sharedStamp = shared.SettledSerial();
+    next.imagesStamp = images.SettledSerial();
     if (prepared != nullptr && !prepared->requests.empty()) next.requests = std::move(prepared->requests);
     else if (!ElementRequests(*tables, next.requests, reason)) return nullptr;
     if (!fill(base, next, reason)) return nullptr;
@@ -1225,8 +1225,8 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
     Cached next;
     next.tables = tables;
     next.requests = std::move(requests);
-    next.sharedStamp = shared.Serial();
-    next.imagesStamp = images.Serial();
+    next.sharedStamp = shared.SettledSerial();
+    next.imagesStamp = images.SettledSerial();
     next.slots.assign(newCount, 0u);
     next.memory.assign(newCount, {});
     next.owners.assign(newCount, nullptr);

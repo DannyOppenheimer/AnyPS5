@@ -159,7 +159,49 @@ void testWritesFoundLateAreToldApart() {
     Expect(!log.StoredSince(base, 0, 0) && !log.StoredSince(base, 0x100, log.Serial()), "no bytes and no time hold no store");
 }
 
+void testALookNeverPassesANote() {
+    constexpr std::uint64_t Watched = 0x100000000ull;
+    constexpr std::uint64_t WatchedBytes = 0x1000;
+    constexpr std::uint32_t Notes = 40000;
+    ChangeLog changes;
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> looks{0};
+    std::atomic<bool> seen{false};
+    std::thread reader([&] {
+        std::uint64_t stamp = 0;
+        while (!stop.load(std::memory_order_acquire)) {
+            const auto now = changes.SettledSerial();
+            if (changes.ChangedSince(Watched, WatchedBytes, stamp)) seen.store(true, std::memory_order_release);
+            if (now != 0u) stamp = now;
+            looks.fetch_add(1u, std::memory_order_acq_rel);
+        }
+    });
+    std::thread other([&] {
+        for (std::uint64_t step = 0; !stop.load(std::memory_order_acquire); ++step) static_cast<void>(changes.Note(0x900000000ull + (step % 64u) * 0x100000u, 0x200000u));
+    });
+    const auto awaitLooks = [&] {
+        const auto from = looks.load(std::memory_order_acquire);
+        while (looks.load(std::memory_order_acquire) < from + 2u) __builtin_ia32_pause();
+    };
+    std::uint32_t lost = 0;
+    for (std::uint32_t note = 0; note < Notes; ++note) {
+        do {
+            seen.store(false, std::memory_order_release);
+            awaitLooks();
+        } while (seen.load(std::memory_order_acquire));
+        static_cast<void>(changes.Note(Watched - (note % 3u) * 0x40000u, WatchedBytes + (note % 3u) * 0x40000u));
+        awaitLooks();
+        if (!seen.load(std::memory_order_acquire)) ++lost;
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    other.join();
+    if (lost != 0u) std::printf("%u of %u notes were never seen\n", lost, Notes);
+    Expect(lost == 0u, "a reader that looks and remembers where it stood sees every note");
+}
+
 int main() {
+    testALookNeverPassesANote();
     testWritesFoundLateAreToldApart();
     testChangesWithoutAnOwnerAreToldApart();
     testWriteMovesItsBucketOnly();
