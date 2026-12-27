@@ -764,6 +764,19 @@ Optimisations have broken these before, so:
   (`shaderUnattributedBdaAccess`) or its resources are incomplete.
   Tests: `agc_pass_hazards_tests` (`testSteps`), `agc_unified_decoder_tests` (`testDrawsOfOneStep`).
 
+- **I48. Draws are replayed on the builder threads, and only the commit order makes them real.** No picture fault stands
+  behind this one; it holds the conditions of `APS5_RECODE_POOL_REPLAYS` (`holdDraw`, `sendHeldDraws`, `replayHeld`).
+  (a) A builder reads only the job's own copy (`copyBuildState`, the patch words, the submission), never the live state
+  of the decode lane: the lane is already further on.
+  (b) What a draw leaves behind for later ones (written targets, writers, its pipeline) is noted when it is committed, in
+  queue order (`finishReplayed` from `commitJob`), never on the builder.
+  (c) Held draws are sent before every operation that is not a draw or a marker, and before every path that waits for
+  builds or hands a draw over directly. A held draw nobody sends would stop the queue.
+  (d) Queues that wait for their own recording (`resolvesAfterRecord`, `resolvesAfterWaits`) and runs with
+  `APS5_RECODE_SETTLE_CAPTURE` replay on the lane as before, because there the order of reading matters.
+  (e) A replay that fails falls through to the full build in the same job, so the place in the queue stays the same.
+  Test: `agc_unified_replay` (`testHeldBatch`, `testOrder`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

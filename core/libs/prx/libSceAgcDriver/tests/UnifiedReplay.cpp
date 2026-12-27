@@ -633,6 +633,25 @@ void testOrder() {
     Expect(ordered, "order: replayed operations reach the record queue in submission order behind pending builds (" + std::to_string(output.size()) + " pushed)");
 }
 
+void testHeldBatch() {
+    Plans::HeldBatch<int> held;
+    Expect(held.Empty() && !held.Full(2u), "batch: starts empty");
+    held.Hold(std::make_shared<int>(0), true);
+    held.Hold(std::make_shared<int>(1), false);
+    Expect(!held.Empty() && !held.Full(2u), "batch: a marker does not count as work");
+    held.Hold(std::make_shared<int>(2), true);
+    Expect(held.Full(2u), "batch: full at its number of draws");
+    const auto taken = held.Take();
+    Expect(held.Empty() && !held.Full(2u), "batch: empty again after it was taken");
+    bool ordered = taken.ordered.size() == 3u;
+    for (std::size_t index = 0; ordered && index < taken.ordered.size(); ++index) ordered = *taken.ordered[index] == static_cast<int>(index);
+    Expect(ordered, "batch: keeps the order of draws and markers");
+    Expect(taken.work.size() == 2u && taken.work[0] == taken.ordered[0] && taken.work[1] == taken.ordered[2], "batch: only draws are work");
+    held.Hold(std::make_shared<int>(0), true);
+    for (int marker = 0; marker < 7; ++marker) held.Hold(std::make_shared<int>(marker), false);
+    Expect(held.Full(2u), "batch: many markers fill it too");
+}
+
 void testPoisonAndDifference() {
     auto scene = MakeScene();
     if (scene == nullptr) return;
@@ -1475,6 +1494,7 @@ int main() {
     testSync();
     testImagesAndOwners();
     testOrder();
+    testHeldBatch();
     testPoisonAndDifference();
     testEviction();
     testEquivalenceWithBuilders();

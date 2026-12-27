@@ -284,6 +284,29 @@ bool PushInOrder(LockMutex& commit, bool (*pending)(void*), void* context, const
     return true;
 }
 
+template <typename Job>
+class HeldBatch {
+public:
+    struct Taken {
+        std::vector<std::shared_ptr<Job>> ordered;
+        std::vector<std::shared_ptr<Job>> work;
+    };
+
+    [[nodiscard]] bool Empty() const { return ordered.empty(); }
+    [[nodiscard]] bool Full(std::size_t limit) const { return work.size() >= limit || ordered.size() >= 4u * limit; }
+
+    void Hold(std::shared_ptr<Job> job, bool works) {
+        if (works) work.push_back(job);
+        ordered.push_back(std::move(job));
+    }
+
+    [[nodiscard]] Taken Take() { return {std::exchange(ordered, {}), std::exchange(work, {})}; }
+
+private:
+    std::vector<std::shared_ptr<Job>> ordered;
+    std::vector<std::shared_ptr<Job>> work;
+};
+
 }
 
 #endif
