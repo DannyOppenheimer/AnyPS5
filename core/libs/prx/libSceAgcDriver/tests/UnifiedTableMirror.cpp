@@ -762,6 +762,22 @@ void testWrittenMapsMatchTheirMirror() {
     Expect(WordsOf(plain, 60u) == base->map, "a mirror without changes is written as it is");
 }
 
+void testMapDifferenceComparesTheWords() {
+    auto base = std::make_shared<Tables::Mirror>();
+    base->map.assign(60u, 4u);
+    base->slotBase = 40u;
+    Tables::Mirror first;
+    first.source = base;
+    first.slotBase = 40u;
+    first.tail.assign(20u, 6u);
+    Tables::Mirror second = first;
+    second.id = 9u;
+    Expect(Tables::MapDifference(first, second).empty(), "two versions with the same words do not differ");
+    second.overrides.emplace_back(45u, 7u);
+    Expect(Tables::MapDifference(first, second) == "with 1 of 60 words changed, the first at 45 from 6 to 7", "a changed slot is named");
+    Expect(!Tables::MapDifference(*base, first).empty(), "a version with its own slots differs from its base");
+}
+
 void testMirrorsListWhatChangedSinceTheOneBefore() {
     FakeDevice device;
     SlotTable table(device, 512u, 8u, 4u);
@@ -1160,6 +1176,7 @@ int main() {
     testUploadsKeepTheirBudgetAndAreTakenOnce();
     testUploadsSurviveADetachWhileWriting();
     testWrittenMapsMatchTheirMirror();
+    testMapDifferenceComparesTheWords();
     testMirrorsCarryTheMapWrittenAhead();
     testMirrorsListWhatChangedSinceTheOneBefore();
     testMapDeltaMatchesAFullCompare();

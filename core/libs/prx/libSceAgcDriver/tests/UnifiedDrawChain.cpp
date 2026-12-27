@@ -252,6 +252,59 @@ void testHazardsHoldWrites() {
     Expect(hazards.HoldsWrites(), "an unknown write is held");
 }
 
+void testSamePass() {
+    const auto check = [](Miss expected, const char* what, const auto& change) {
+        auto open = makeState();
+        auto next = makeState();
+        change(open, next);
+        Expect(DrawChain::SamePass(open, next) == expected, what);
+    };
+    check(Miss::None, "a draw with the pass state of an open setup joins its pass", [](auto&, auto&) {});
+    check(Miss::None, "another blend joins the pass", [](auto&, auto& next) {
+        if (!next.blends.empty()) next.blends.front().blendEnable = next.blends.front().blendEnable == VK_FALSE ? VK_TRUE : VK_FALSE;
+    });
+    check(Miss::Targets, "another extent does not join", [](auto&, auto& next) { next.renderExtent.width += 1u; });
+    check(Miss::Targets, "another number of blends does not join", [](auto&, auto& next) { next.blends.emplace_back(); });
+    check(Miss::State, "another sample count does not join", [](auto&, auto& next) { next.samples = static_cast<decltype(next.samples)>(next.samples + 1); });
+    check(Miss::State, "another rasterizer discard does not join", [](auto&, auto& next) { next.rasterizerDiscard = !next.rasterizerDiscard; });
+    check(Miss::None, "a draw that only tests depth joins a pass that writes it", [](auto& open, auto& next) {
+        open.depth.emplace();
+        next.depth.emplace();
+        open.depthWrite = true;
+        next.depthWrite = false;
+    });
+    check(Miss::State, "a draw that writes depth does not join a pass that only tests it", [](auto& open, auto& next) {
+        open.depth.emplace();
+        next.depth.emplace();
+        open.depthWrite = false;
+        next.depthWrite = true;
+    });
+    Expect(DrawChain::DirectOf(nullptr) && DrawChain::DirectOf("1") && !DrawChain::DirectOf("0"), "a first draw opens its setup itself unless the switch says no");
+}
+
+void testCopiedRanges() {
+    DrawChain::CopiedRanges copied;
+    copied.Add(Base + 64u, 256u, 0x1000u);
+    Expect(copied.Find(Base + 64u, 256u) == 0x1000u, "a copy is found again");
+    Expect(copied.Find(Base + 64u, 128u) == 0u && copied.Find(Base + 128u, 256u) == 0u, "another range is not that copy");
+    copied.AddPlain(Base, 2u * Page);
+    Expect(copied.Plain(Base + Page - 16u, 32u) && copied.Plain(Base, 2u * Page), "checked pages stay checked");
+    Expect(!copied.Plain(Base + 2u * Page - 16u, 32u) && !copied.Plain(Base, 0u), "a page beside them is not checked");
+    copied.Clear();
+    Expect(copied.Find(Base + 64u, 256u) == 0u && !copied.Plain(Base, 16u), "a new scope knows neither");
+}
+
+void testPageIndex() {
+    DrawChain::PageIndex index;
+    Expect(index.Find(Base) == DrawChain::PageIndex::None, "an empty index knows no page");
+    index.Add(Base, 3u);
+    index.Add(Base + Page, 4u);
+    Expect(index.Find(Base) == 3u && index.Find(Base + Page) == 4u, "pages are found with their range");
+    Expect(index.Find(Base + 2u * Page) == DrawChain::PageIndex::None, "a page beside them is not");
+    index.Clear();
+    Expect(index.Find(Base) == DrawChain::PageIndex::None, "a new draw starts empty");
+}
+
 void testSortedReads() {
     std::mt19937 random(7u);
     bool same = true;
@@ -301,6 +354,9 @@ int main() {
     testRangesAgainstPages();
     testHazardsHoldWrites();
     testRemovedRanges();
+    testSamePass();
+    testCopiedRanges();
+    testPageIndex();
     testSortedReads();
     testModeAndLine();
     if (failures != 0) {

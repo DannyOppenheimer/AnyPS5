@@ -58,6 +58,13 @@ bool samePassState(const Graphics::State& left, const Graphics::State& right) {
         std::equal(left.blends.begin(), left.blends.end(), right.blends.begin(), right.blends.end(), sameBlend);
 }
 
+bool writesDepth(const Graphics::State& state) {
+    const auto keeps = [](const VkStencilOpState& face) {
+        return face.writeMask == 0u || (face.failOp == VK_STENCIL_OP_KEEP && face.passOp == VK_STENCIL_OP_KEEP && face.depthFailOp == VK_STENCIL_OP_KEEP);
+    };
+    return state.depth.has_value() && (state.depthWrite || (state.stencilTest && (!keeps(state.stencilFront) || !keeps(state.stencilBack))));
+}
+
 bool plainStages(const Graphics::State& state) {
     return !state.stages.mesh.has_value() && !state.stages.tessellation.has_value() && !state.stages.tessellationGeometry.has_value() && state.tessellationCapture == nullptr;
 }
@@ -162,6 +169,9 @@ std::string_view MissName(Miss miss) {
         case Miss::Feedback: return "reads a pass target";
         case Miss::Records: return "read under a record";
         case Miss::RingFull: return "ring full";
+        case Miss::ImageNotReady: return "image not ready";
+        case Miss::Set: return "descriptor set";
+        case Miss::UnnamedReads: return "work before unnamed reads";
         case Miss::Failed: return "failed";
         case Miss::Count: break;
     }
@@ -178,6 +188,7 @@ std::string_view RefusalName(Refusal refusal) {
         case Refusal::Noted: return "memory noted";
         case Refusal::Writes: return "writes";
         case Refusal::Unattributed: return "unattributed reads";
+        case Refusal::UnnamedStores: return "unattributed stores";
         case Refusal::GpuImages: return "GPU images";
         case Refusal::Forced: return "own pass";
         case Refusal::Feedback: return "feedback";
@@ -249,6 +260,53 @@ std::uint64_t ShapeOf(const Resolve::ResolvedDraw& draw) {
         hash.Add(static_cast<std::uint64_t>(binding.source));
     }
     return hash.Value();
+}
+
+Miss SamePass(const Graphics::State& open, const Graphics::State& next) {
+    if (!plainStages(open) || !plainStages(next)) return Miss::State;
+    if (!sameTargets(open, next) || open.blends.size() != next.blends.size()) return Miss::Targets;
+    if (open.renderExtent.width != next.renderExtent.width || open.renderExtent.height != next.renderExtent.height || open.renderLayers != next.renderLayers) return Miss::Targets;
+    const bool same = open.samples == next.samples && open.mergedCoverage == next.mergedCoverage && open.truncatedCoverage == next.truncatedCoverage &&
+        open.customSampleLocations == next.customSampleLocations && open.sampleLocationGrid == next.sampleLocationGrid && open.sampleLocations == next.sampleLocations &&
+        open.provokingVertexMode == next.provokingVertexMode && open.rasterizerDiscard == next.rasterizerDiscard;
+    return same && (writesDepth(open) || !writesDepth(next)) ? Miss::None : Miss::State;
+}
+
+bool DirectOf(const char* value) {
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+bool Direct() {
+    static const bool direct = DirectOf(std::getenv("APS5_RECODE_CHAIN_DIRECT_OPEN"));
+    return direct;
+}
+
+bool UnnamedReads() {
+    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_UNNAMED_READS"));
+    return allowed;
+}
+
+bool CopiesArguments() {
+    static const bool copies = DirectOf(std::getenv("APS5_RECODE_CHAIN_COPY_ARGUMENTS"));
+    return copies;
+}
+
+bool ReusesCopies() {
+    static const bool reuses = DirectOf(std::getenv("APS5_RECODE_CHAIN_COPY_REUSE"));
+    return reuses;
+}
+
+bool CopiedRanges::Plain(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0u) return false;
+    for (auto page = address & ~(Page - 1u); page < address + bytes; page += Page) {
+        const auto& held = pages[slotOf(page)];
+        if (held.stamp != stamp || held.page != page) return false;
+    }
+    return true;
+}
+
+void CopiedRanges::AddPlain(std::uint64_t address, std::uint64_t bytes) {
+    for (auto page = address & ~(Page - 1u); page < address + bytes; page += Page) pages[slotOf(page)] = {page, stamp};
 }
 
 Miss SameKeyedShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next) {
@@ -396,10 +454,10 @@ void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level,
 
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
-    char text[512];
+    char text[640];
     const auto chained = of(&Counts::chained);
     const auto missed = of(&Counts::missedNanoseconds);
-    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu taken up again, kept over %llu writing draws, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu consumed, known buffers %llu in place %llu copied %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
+    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu chains opened, %llu by a draw on the short path, %llu draws with unnamed reads, %llu taken up again, kept over %llu writing draws, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::opened), of(&Counts::direct), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
     std::string line = text;
     const auto list = [&](const char* title, const auto& counts, const auto& earlier, const auto& name) {
         bool any = false;
@@ -416,7 +474,7 @@ std::string Line(const Counts& now, const Counts& before) {
     list("; normal path because ", now.misses, before.misses, [](std::size_t index) { return MissName(static_cast<Miss>(index)); });
     list("; not opened because ", now.refusals, before.refusals, [](std::size_t index) { return RefusalName(static_cast<Refusal>(index)); });
     if (now.compared != before.compared || now.differed != before.differed) {
-        std::snprintf(text, sizeof(text), "; compared %llu, known buffers the normal path copied %llu, passes ended for memory written later %llu, differed %llu", of(&Counts::compared), of(&Counts::compareCopies), of(&Counts::compareLater), of(&Counts::differed));
+        std::snprintf(text, sizeof(text), "; compared %llu, known buffers the normal path copied %llu, passes ended for memory written later %llu, for the depth layout %llu, equal sets under another handle %llu, differed %llu", of(&Counts::compared), of(&Counts::compareCopies), of(&Counts::compareLater), of(&Counts::compareGeneral), of(&Counts::compareSets), of(&Counts::differed));
         line += text;
     }
     return line;

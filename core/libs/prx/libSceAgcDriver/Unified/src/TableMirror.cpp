@@ -517,6 +517,27 @@ void WriteMap(const Mirror& mirror, std::span<std::byte> out, bool headWritten, 
     if (!slots.empty()) std::memcpy(out.data() + split * sizeof(std::uint32_t), slots.data(), slots.size_bytes());
 }
 
+std::string MapDifference(const Mirror& held, const Mirror& wanted) {
+    if (&held == &wanted) return {};
+    const auto wordsOf = [](const Mirror& mirror) {
+        std::vector<std::uint32_t> words((mirror.source != nullptr ? *mirror.source : mirror).map.size());
+        std::vector<std::uint32_t> scratch;
+        WriteMap(mirror, std::as_writable_bytes(std::span(words)), false, scratch);
+        return words;
+    };
+    const auto before = wordsOf(held);
+    const auto after = wordsOf(wanted);
+    if (before.size() != after.size()) return "of " + std::to_string(before.size()) + " words, now " + std::to_string(after.size());
+    std::size_t changes = 0;
+    std::size_t first = 0;
+    for (std::size_t index = 0; index < before.size(); ++index) {
+        if (before[index] == after[index]) continue;
+        if (changes++ == 0u) first = index;
+    }
+    if (changes == 0u) return {};
+    return "with " + std::to_string(changes) + " of " + std::to_string(before.size()) + " words changed, the first at " + std::to_string(first) + " from " + std::to_string(before[first]) + " to " + std::to_string(after[first]);
+}
+
 void MapDelta(std::span<const std::uint32_t> words, std::span<const std::pair<std::uint32_t, std::uint32_t>> overrides, std::size_t slotBase, std::span<const std::uint32_t> held, MapTail& scratch, const MapChange& changed) {
     constexpr std::size_t Chunk = 64;
     const auto compare = [&](const std::uint32_t* wanted, std::size_t from, std::size_t to) {

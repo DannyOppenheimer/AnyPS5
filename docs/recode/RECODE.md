@@ -477,6 +477,23 @@ Optimisations have broken these before, so:
   (k) A known buffer that cannot be copied because the GPU wrote its page is read from its GPU copy (`mapChainKnown`), after
   the processor's writes to it were taken over under the conditions of the normal path; if that queues an upload, the draw
   goes down the normal path.
+  (l) The first draw of a setup may open it itself (`openDirect`, `APS5_RECODE_CHAIN_DIRECT_OPEN`), but only inside a pass
+  another setup holds open, and only if nothing has to be made or changed for it: same targets and pass state (`SamePass`),
+  its written targets already belong to the pass, no write outside them, no storage image, table or bindless image, and
+  pipeline, descriptor sets and every sampled image ready. An image is ready if its record is current, has no clear
+  waiting, is in its sampling layout and no newer guest write lies over it. Reads of its images are checked against the
+  pass targets, uploads, queued stores and the pass's writes like every other read, and its pipeline and owners are
+  kept for the batch, because no draw before it did that. Anything else goes down the normal path.
+  (m) Within one `ChainScope` a copy of a known buffer serves every later draw that asks for the same bytes, and a page
+  that was once found readable and free of GPU writes is copied from without asking again (`CopiedRanges`): (a) says the
+  guest finished that memory before it submitted. Neither holds while the pass holds writes or the setup writes buffers.
+  (n) A draw whose shader reads memory that cannot be named (`shaderUnattributedBdaAccess`) may read anything, so on the
+  short path nothing at all may wait: no queued store, no unsettled publish, no pending upload, and no replaced image
+  with bytes to write back (for image descriptors read by address: none under the GPU's image table). Every such draw asks
+  again (`verifyUnnamed`, `APS5_RECODE_CHAIN_UNNAMED_READS`); one with a store that cannot be named never chains.
+  (o) An indirect draw on the short path takes its arguments either from the copy made before the pass or from guest memory
+  by the same function as the normal path (`argumentsReadable`, `snapshotArguments`, `APS5_RECODE_CHAIN_COPY_ARGUMENTS`).
+  Arguments the GPU wrote or still writes, and counts read from memory, go down the normal path.
   Tests: `agc_unified_draw_chain_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
@@ -935,7 +952,11 @@ thread in 007 (37 ms frames), stages that run one after another in Stray (33 to 
   live, the core shows a finished copy at once. Fix when wanted: hold a flip for at most one refresh, only while the game
   was seen drawing into a buffer after its flip. Place: `Runner::releaseFlip` in `RecordLoop.cpp`.
 - **Astro Bot:** the cape is missing for single frames.
-- **Stray:** the background is slightly brighter than the reference.
+- **Stray:** the background is slightly brighter than the reference. Beside one hanging vine a thin dark streak shows from some
+  camera angles (seen with drivers from before the direct open too).
+- **007, one GPU hang (27 Dec 08:16, cutscene at 107 s), cause unknown:** a shader ran forever, no bad address, with the first
+  build of I25 (l) and (m). Not seen again in about 30 runs since, 22 of them only to look for it. If it comes back: repeat with
+  `APS5_GPU_CHECKPOINTS=1`, then without `APS5_RECODE_CHAIN_DIRECT_OPEN`, `_COPY_REUSE`, `_UNNAMED_READS`, `_COPY_ARGUMENTS`.
 
 ### 6.1 Constant 60 fps in the 007 cutscene (current plan, 26 Dec)
 

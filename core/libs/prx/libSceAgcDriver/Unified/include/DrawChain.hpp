@@ -59,6 +59,9 @@ enum class Miss : std::uint8_t {
     Feedback,
     Records,
     RingFull,
+    ImageNotReady,
+    Set,
+    UnnamedReads,
     Failed,
     Count,
 };
@@ -74,6 +77,7 @@ enum class Refusal : std::uint8_t {
     Noted,
     Writes,
     Unattributed,
+    UnnamedStores,
     GpuImages,
     Forced,
     Feedback,
@@ -87,6 +91,12 @@ enum class Refusal : std::uint8_t {
 
 [[nodiscard]] Miss SameShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);
 [[nodiscard]] std::uint64_t ShapeOf(const Resolve::ResolvedDraw& draw);
+[[nodiscard]] Miss SamePass(const Graphics::State& open, const Graphics::State& next);
+[[nodiscard]] bool DirectOf(const char* value);
+[[nodiscard]] bool Direct();
+[[nodiscard]] bool ReusesCopies();
+[[nodiscard]] bool UnnamedReads();
+[[nodiscard]] bool CopiesArguments();
 [[nodiscard]] Miss SameKeyedShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);
 
 struct Served {
@@ -141,9 +151,71 @@ private:
     std::uint64_t stamp = 1;
 };
 
+class PageIndex {
+public:
+    static constexpr std::uint64_t Page = 4096;
+    static constexpr std::uint32_t None = 0xffffffffu;
+
+    void Clear() { ++stamp; }
+    [[nodiscard]] std::uint32_t Find(std::uint64_t page) const {
+        const auto& held = slots[slotOf(page)];
+        return held.stamp == stamp && held.page == page ? held.index : None;
+    }
+    void Add(std::uint64_t page, std::uint32_t index) { slots[slotOf(page)] = {page, stamp, index}; }
+
+private:
+    struct Slot {
+        std::uint64_t page = 0;
+        std::uint64_t stamp = 0;
+        std::uint32_t index = 0;
+    };
+
+    [[nodiscard]] static std::size_t slotOf(std::uint64_t page) { return static_cast<std::size_t>((page * 0x9e3779b97f4a7c15ull) >> 54u); }
+
+    std::array<Slot, 1024> slots{};
+    std::uint64_t stamp = 1;
+};
+
+class CopiedRanges {
+public:
+    static constexpr std::uint64_t Page = 4096;
+    static constexpr std::size_t Slots = 4096;
+
+    CopiedRanges() : copies(Slots), pages(Slots) {}
+
+    void Clear() { ++stamp; }
+    [[nodiscard]] std::uint64_t Find(std::uint64_t address, std::uint64_t bytes) const {
+        const auto& held = copies[slotOf(address ^ (bytes << 40u))];
+        return held.stamp == stamp && held.address == address && held.bytes == bytes ? held.device : 0u;
+    }
+    void Add(std::uint64_t address, std::uint64_t bytes, std::uint64_t device) { copies[slotOf(address ^ (bytes << 40u))] = {address, bytes, device, stamp}; }
+    [[nodiscard]] bool Plain(std::uint64_t address, std::uint64_t bytes) const;
+    void AddPlain(std::uint64_t address, std::uint64_t bytes);
+
+private:
+    struct Copy {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t device = 0;
+        std::uint64_t stamp = 0;
+    };
+    struct PlainPage {
+        std::uint64_t page = 0;
+        std::uint64_t stamp = 0;
+    };
+
+    [[nodiscard]] static std::size_t slotOf(std::uint64_t value) { return static_cast<std::size_t>((value * 0x9e3779b97f4a7c15ull) >> 52u); }
+
+    std::vector<Copy> copies;
+    std::vector<PlainPage> pages;
+    std::uint64_t stamp = 1;
+};
+
 struct Counts {
     std::uint64_t chained = 0;
     std::uint64_t opened = 0;
+    std::uint64_t direct = 0;
+    std::uint64_t unnamed = 0;
     std::uint64_t switched = 0;
     std::uint64_t keptOver = 0;
     std::uint64_t cleared = 0;
@@ -153,9 +225,13 @@ struct Counts {
     std::uint64_t knownServed = 0;
     std::uint64_t knownCopied = 0;
     std::uint64_t knownMapped = 0;
+    std::uint64_t knownRepeated = 0;
+    std::uint64_t knownPlain = 0;
     std::uint64_t compared = 0;
     std::uint64_t compareCopies = 0;
     std::uint64_t compareLater = 0;
+    std::uint64_t compareGeneral = 0;
+    std::uint64_t compareSets = 0;
     std::uint64_t differed = 0;
     std::uint64_t nanoseconds = 0;
     std::uint64_t missedNanoseconds = 0;

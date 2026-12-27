@@ -75,6 +75,7 @@ struct MapTail {
 };
 
 void WriteMap(const Mirror& mirror, std::span<std::byte> out, bool headWritten, std::vector<std::uint32_t>& scratch);
+[[nodiscard]] std::string MapDifference(const Mirror& held, const Mirror& wanted);
 
 using MapChange = std::function<void(std::size_t position, std::span<const std::uint32_t> words)>;
 
