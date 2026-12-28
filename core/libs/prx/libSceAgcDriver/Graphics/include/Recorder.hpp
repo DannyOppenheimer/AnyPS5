@@ -309,7 +309,12 @@ public:
     void OnBeforeSubmit(std::function<void(const Context&, VkCommandBuffer)> action);
     using Validation = std::function<void()>;
     void OnValidated(Validation validation);
-    void RecordTimestamp(VkPipelineStageFlagBits stage, std::function<void(std::uint64_t)> complete);
+    struct StampPlace {
+        VkQueryPool pool = VK_NULL_HANDLE;
+        std::uint32_t index = 0;
+    };
+    StampPlace Stamp(VkPipelineStageFlagBits stage, bool endsPass);
+    void NoteUrgent();
     void OnDiscard(std::function<void()> action);
     void ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo);
     void OnWriteComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action);
@@ -490,6 +495,7 @@ public:
     void Sync();
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
+    bool SamplesRunning() const { return open != nullptr && (open->segmentActive || open->sampleActive); }
     bool CountsSamplesInSegments() const { return segmentMode(); }
     bool RecordMeshRestartTable(VkCommandBuffer commands, VkDeviceAddress indices, VkDeviceAddress arguments, std::uint32_t indexCount, std::uint32_t indexSize);
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules);
@@ -957,8 +963,8 @@ private:
         std::chrono::steady_clock::time_point submittedAt{};
         VkQueryPool queries = VK_NULL_HANDLE;
         std::vector<VkQueryPool> morePools;
-        std::vector<VkQueryPool> timestampPools;
-        std::uint32_t timestamps = 0;
+        std::vector<VkQueryPool> stampPools;
+        std::uint32_t stamps = 0;
         VkQueryPool samples = VK_NULL_HANDLE;
         std::shared_ptr<void> samplePool;
         std::vector<VkQueryPool> endedSamples;
@@ -1089,6 +1095,7 @@ private:
     };
     void readGpuTiming(Batch& batch);
     VkQueryPool timingPool();
+    void addStampPool();
     static VkQueryPool timingQueries(const Batch& batch, std::size_t index);
     void beginSamples(Batch& batch);
     void readSamples(Batch& batch);
@@ -1311,6 +1318,8 @@ private:
     std::vector<VkFence> spare;
     std::vector<VkCommandBuffer> spareCommands;
     std::vector<VkQueryPool> sparePools;
+    std::vector<VkQueryPool> spareStampPools;
+    std::uint32_t stampBatches = 0;
     std::uint64_t timingPoolsCreated = 0;
     mutable AgcDriver::Mutex completedMutex;
     std::array<Completed, CompletedRingSize> completed;

@@ -1691,6 +1691,8 @@ Recorder::~Recorder() {
     spareCommands.clear();
     for (const auto pool : sparePools) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, pool, nullptr);
     sparePools.clear();
+    for (const auto pool : spareStampPools) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, pool, nullptr);
+    spareStampPools.clear();
     // Sync() above waited for every batch, so no submission still signals the timeline.
     if (timeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, timeline, nullptr);
     timeline = VK_NULL_HANDLE;
@@ -2721,6 +2723,10 @@ void Recorder::ensureOpen() {
         // The whole-batch range: its start stamp waits for the previous batches like any
         // bottom-of-pipe stamp, so it marks when this batch's execution began.
         if (BatchStampsEnabled()) open->batchTiming = beginTiming(BatchTimingKey);
+        if (stampBatches != 0) {
+            --stampBatches;
+            addStampPool();
+        }
     }
 }
 
@@ -3259,27 +3265,39 @@ static std::uint32_t timingPoolSize() {
     return Recorder::GpuTimingEnabled() ? MaxTimedRanges * 2 : 2;
 }
 
-void Recorder::RecordTimestamp(VkPipelineStageFlagBits stage, std::function<void(std::uint64_t)> complete) {
-    FlushStores();
-    const auto commands = Commands();
-    const auto capacity = timingPoolSize();
-    const auto index = open->timestamps % capacity;
-    if (index == 0) {
-        open->timestampPools.reserve(open->timestampPools.size() + 1);
-        const auto pool = timingPool();
-        if (pool == VK_NULL_HANDLE) throw std::runtime_error("cannot allocate a GPU timestamp query pool");
-        open->timestampPools.push_back(pool);
-        function(cmdResetQueryPool, "vkCmdResetQueryPool")(commands, pool, 0, capacity);
+constexpr std::uint32_t StampPoolSize = 512;
+constexpr std::uint32_t StampBatches = 64;
+
+void Recorder::addStampPool() {
+    open->stampPools.reserve(open->stampPools.size() + 1);
+    VkQueryPool pool = VK_NULL_HANDLE;
+    if (!spareStampPools.empty()) {
+        pool = spareStampPools.back();
+        spareStampPools.pop_back();
+    } else {
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = StampPoolSize;
+        Check(context.Function<PFN_vkCreateQueryPool>("vkCreateQueryPool")(context.device, &info, nullptr, &pool), "vkCreateQueryPool timestamps");
     }
-    const auto pool = open->timestampPools.back();
-    const auto results = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
-    context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(commands, stage, pool, index);
-    ++open->timestamps;
-    AfterRecordedWork([device = context.device, results, pool, index, complete = std::move(complete)] {
-        std::uint64_t ticks = 0;
-        Check(results(device, pool, index, 1, sizeof(ticks), &ticks, sizeof(ticks), VK_QUERY_RESULT_64_BIT), "vkGetQueryPoolResults timestamp");
-        complete(ticks);
-    });
+    open->stampPools.push_back(pool);
+    function(cmdResetQueryPool, "vkCmdResetQueryPool")(open->commands, pool, 0, StampPoolSize);
+}
+
+Recorder::StampPlace Recorder::Stamp(VkPipelineStageFlagBits stage, bool endsPass) {
+    stampBatches = StampBatches;
+    ensureOpen();
+    const bool full = open->stamps == open->stampPools.size() * StampPoolSize;
+    if (endsPass || full) static_cast<void>(Commands());
+    if (full) addStampPool();
+    const StampPlace place{open->stampPools.back(), open->stamps++ % StampPoolSize};
+    context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(open->commands, stage, place.pool, place.index);
+    return place;
+}
+
+void Recorder::NoteUrgent() {
+    if (activeRecorder != this || pendingUrgentSince.load(std::memory_order_relaxed) != NoPendingLabel) return;
+    pendingUrgentSince.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
 }
 
 VkQueryPool Recorder::timingPool() {
@@ -5908,7 +5926,7 @@ void Recorder::Submit() {
         submission.pSignalSemaphores = &timeline;
     }
     if (hold != VK_NULL_HANDLE || timeline != VK_NULL_HANDLE) submission.pNext = &timelineInfo;
-    const bool holdsQueries = !batch->timestampPools.empty() || batch->queries != VK_NULL_HANDLE || batch->samples != VK_NULL_HANDLE || !batch->endedSamples.empty() || batch->segments != VK_NULL_HANDLE;
+    const bool holdsQueries = !batch->stampPools.empty() || batch->queries != VK_NULL_HANDLE || batch->samples != VK_NULL_HANDLE || !batch->endedSamples.empty() || batch->segments != VK_NULL_HANDLE;
     if (context.queryBatchesNeedFence && batch->fence == VK_NULL_HANDLE && holdsQueries) batch->fence = takeFence();
     DestroyDeferredAtIdle(context);
 #if ANYPS5_UNIFIED
@@ -6736,23 +6754,23 @@ void Recorder::removeLabels(Batch& batch) {
 }
 
 void Recorder::release(Batch& batch) noexcept {
-    const auto recycle = [&](VkQueryPool pool) {
-        if (sparePools.size() < 64) {
+    const auto recycle = [&](VkQueryPool pool, std::vector<VkQueryPool>& spares) {
+        if (spares.size() < 64) {
             try {
-                sparePools.push_back(pool);
+                spares.push_back(pool);
                 return;
             } catch (...) {
             }
         }
         context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, pool, nullptr);
     };
-    if (batch.queries != VK_NULL_HANDLE) recycle(batch.queries);
+    if (batch.queries != VK_NULL_HANDLE) recycle(batch.queries, sparePools);
     batch.queries = VK_NULL_HANDLE;
-    for (const auto pool : batch.morePools) recycle(pool);
+    for (const auto pool : batch.morePools) recycle(pool, sparePools);
     batch.morePools.clear();
-    for (const auto pool : batch.timestampPools) recycle(pool);
-    batch.timestampPools.clear();
-    batch.timestamps = 0;
+    for (const auto pool : batch.stampPools) recycle(pool, spareStampPools);
+    batch.stampPools.clear();
+    batch.stamps = 0;
     if (batch.samples != VK_NULL_HANDLE && batch.samplePool == nullptr) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, batch.samples, nullptr);
     batch.samples = VK_NULL_HANDLE;
     batch.samplePool.reset();

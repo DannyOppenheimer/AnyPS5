@@ -141,6 +141,7 @@ struct TimestampWrite {
 };
 TimestampStage DecodeTimestampStage(std::uint32_t eventWord);
 std::optional<TimestampWrite> DecodeTimestampWrite(std::span<const std::uint32_t> packet);
+[[nodiscard]] bool PlainRelease(std::span<const std::uint32_t> packet);
 std::uint64_t SystemCounterStartNs();
 
 // A label write (RELEASE_MEM with a data select, WRITE_DATA to memory): the destination and the

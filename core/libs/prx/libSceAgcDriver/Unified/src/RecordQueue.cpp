@@ -25,6 +25,8 @@ constexpr std::size_t ItemAhead = 5;
 constexpr std::size_t DrawAhead = 3;
 constexpr std::size_t ListAhead = 1;
 
+[[nodiscard]] bool takesArguments(const Item& item) { return item.parameters.has_value() && item.parameters->indirect.has_value(); }
+
 WakeSignal& wakeSignal() {
     static auto& signal = *new WakeSignal();
     return signal;
@@ -107,6 +109,11 @@ void RecordQueue::noteTaken(std::size_t count) {
 Item& RecordQueue::takeNext() {
     auto& item = taken[cursor++];
     noteTaken(1u);
+    if (takesArguments(item)) {
+        std::lock_guard lock(mutex);
+        indirects.pop_front();
+        nextIndirect.store(indirects.empty() ? NoSubmission : indirects.front(), std::memory_order_relaxed);
+    }
     if (item.operation.kind == OpKind::SubmissionEnd) {
         std::lock_guard lock(mutex);
         noteTakenLocked(item);
@@ -150,6 +157,15 @@ std::size_t RecordQueue::Following(const Item& first, std::span<const Item*> out
         out[count] = &item;
     }
     return count;
+}
+
+bool RecordQueue::IndirectWithin(std::size_t count) const {
+    static const bool always = [] {
+        const char* value = std::getenv("APS5_RECODE_INDIRECT_POSITIONS");
+        return value != nullptr && std::string_view(value) == "0";
+    }();
+    const auto next = nextIndirect.load(std::memory_order_relaxed);
+    return always || (next != NoSubmission && next < popped.load(std::memory_order_relaxed) + count);
 }
 
 void RecordQueue::Skip(std::size_t count) {
@@ -221,6 +237,10 @@ void RecordQueue::Push(Item item) {
         std::lock_guard lock(mutex);
         if (ahead != nullptr) feedAheadLocked(item);
         if (!hasFront.load(std::memory_order_relaxed)) frontSubmission.store(item.operation.submission, std::memory_order_relaxed);
+        if (takesArguments(item)) {
+            if (indirects.empty()) nextIndirect.store(counts.pushed, std::memory_order_relaxed);
+            indirects.push_back(counts.pushed);
+        }
         items.push_back(std::move(item));
         counts.pushed++;
         counts.deepest = std::max(counts.deepest, items.size() + left.load(std::memory_order_relaxed));

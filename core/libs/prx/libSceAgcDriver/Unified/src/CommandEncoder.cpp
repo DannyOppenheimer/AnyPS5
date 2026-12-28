@@ -256,7 +256,7 @@ void runRecords(std::uint64_t until) {
 }
 
 void notifyEncoder(Ring& queue) {
-    if (!queue.sleeping.load(std::memory_order_seq_cst)) return;
+    if (!queue.sleeping.load(std::memory_order_seq_cst) || !queue.sleeping.exchange(false, std::memory_order_seq_cst)) return;
     if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Encoder);
     {
         std::lock_guard lock(queue.wakeMutex);

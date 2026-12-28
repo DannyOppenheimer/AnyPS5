@@ -74,9 +74,20 @@ bool executesWithoutMemory(std::span<const std::uint32_t> packet, std::uint32_t 
     }
 }
 
+bool endsWithoutOrdering(std::span<const std::uint32_t> packet) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_RECODE_PLAIN_RELEASES");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    if (!enabled || !Pm4::PlainRelease(packet)) return false;
+    const auto event = packet[1] & 0x3fu;
+    return event == 0x28u || event == 0x2fu || event == 0x30u;
+}
+
 bool leavesDispatchesUnordered(std::span<const std::uint32_t> packet, std::uint32_t opcode) {
     if (Pm4::DrawOpcode(opcode)) return true;
     switch (opcode) {
+        case 0x49: return endsWithoutOrdering(packet);
         case 0x10: return executesWithoutMemory(packet, opcode);
         case 0x11: case 0x12: case 0x13: case 0x15: case 0x16: case 0x26: case 0x28: case 0x2a: case 0x2f: case 0x3f: case 0x51:
         case 0x63: case 0x64: case 0x69: case 0x76: case 0x79: case 0x7a: case 0x81: case 0x9f:

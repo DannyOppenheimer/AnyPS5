@@ -302,8 +302,16 @@ void testAThreadKnowsWhatItNoted() {
     Expect(ThreadNotesSince(start, ranges) && ranges.size() == 2u && ranges[0] == std::pair{Base, Base + 0x1000u} && ranges[1] == std::pair{Base + 0x40000u, Base + 0x40100u}, "a thread names each range it noted once and none of another thread");
     const auto later = ThreadNotes();
     Expect(ThreadNotesSince(later, ranges) && ranges.empty(), "a later look starts later");
-    for (std::uint64_t index = 0; index < 65u; ++index) static_cast<void>(log.Note(Base + index * 0x1000u, 0x10));
-    Expect(!ThreadNotesSince(later, ranges), "a thread that noted more than it keeps says so");
+    static_cast<void>(log.Note(Base + 0x8000u, 0x1000));
+    static_cast<void>(log.Note(Base + 0x1000u, 0x800));
+    static_cast<void>(log.Note(Base, 0x1000));
+    static_cast<void>(log.Note(Base + 0x8800u, 0x1000));
+    Expect(ThreadNotesSince(later, ranges) && ranges.size() == 2u && ranges[0] == std::pair{Base, Base + 0x1800u} && ranges[1] == std::pair{Base + 0x8000u, Base + 0x9800u}, "ranges that touch come back as one, lowest first");
+    const auto full = ThreadNotes();
+    for (std::uint64_t index = 0; index < ThreadNotesKept; ++index) static_cast<void>(log.Note(Base + index * 0x1000u, 0x10));
+    Expect(ThreadNotesSince(full, ranges) && ranges.size() == ThreadNotesKept, "a thread names as many ranges as it keeps");
+    static_cast<void>(log.Note(Base, 0x10));
+    Expect(!ThreadNotesSince(full, ranges), "a thread that noted more than it keeps says so");
 }
 
 int main() {

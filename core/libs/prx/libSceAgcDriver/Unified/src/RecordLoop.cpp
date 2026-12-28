@@ -85,6 +85,25 @@ std::chrono::microseconds urgentLabelDeadline() {
     }();
     return deadline;
 }
+std::chrono::microseconds urgentInterval() {
+    static const auto interval = [] {
+        const char* value = std::getenv("APS5_RECODE_URGENT_INTERVAL_US");
+        return std::chrono::microseconds(value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 10) : 4000u);
+    }();
+    return interval;
+}
+bool switchedOn(const char* name) {
+    const char* value = std::getenv(name);
+    return value == nullptr || std::string_view(value) != "0";
+}
+bool landsTogether() {
+    static const bool together = switchedOn("APS5_RECODE_LAND_TOGETHER");
+    return together;
+}
+bool stampsInPass() {
+    static const bool inside = switchedOn("APS5_RECODE_STAMPS_IN_PASS");
+    return inside;
+}
 std::chrono::microseconds recorderLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_LABEL_DEADLINE_US");
@@ -158,6 +177,9 @@ struct Totals {
     std::atomic<std::uint64_t> labelsAtOnce{0};
     std::atomic<std::uint64_t> interrupts{0};
     std::atomic<std::uint64_t> interruptsTimed{0};
+    std::atomic<std::uint64_t> interruptsJoined{0};
+    std::atomic<std::uint64_t> timestamps{0};
+    std::atomic<std::uint64_t> landings{0};
     std::atomic<std::uint64_t> interruptToDoneNanoseconds{0};
     std::atomic<std::uint64_t> interruptDoneToDeliveredNanoseconds{0};
     std::atomic<std::uint64_t> waits{0};
@@ -1170,9 +1192,10 @@ private:
         const auto urgentPending = Graphics::Recorder::PendingUrgentSince();
         const auto pending = Graphics::Recorder::PendingLabelSince();
         bool labelDue = false;
+        const bool urgentAllowed = now - lastUrgentSubmit >= urgentInterval();
         if (urgentPending.has_value() || pending.has_value()) {
             const auto steadyNow = std::chrono::steady_clock::now();
-            if (urgentPending.has_value() && steadyNow - *urgentPending >= urgentLabelDeadline()) labelDue = true;
+            if (urgentAllowed && urgentPending.has_value() && steadyNow - *urgentPending >= urgentLabelDeadline()) labelDue = true;
             else if (pending.has_value() && steadyNow - *pending >= recorderLabelDeadline()) labelDue = true;
         }
         const bool capped = Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap;
@@ -1191,7 +1214,10 @@ private:
         bool submitForLabel = false;
         if (liveUrgent.has_value() || livePending.has_value()) {
             const auto steadyNow = std::chrono::steady_clock::now();
-            if (liveUrgent.has_value() && steadyNow - *liveUrgent >= urgentLabelDeadline()) submitForLabel = true;
+            if (urgentAllowed && liveUrgent.has_value() && steadyNow - *liveUrgent >= urgentLabelDeadline()) {
+                submitForLabel = true;
+                lastUrgentSubmit = now;
+            }
             else if (livePending.has_value()) {
                 const auto effectiveDeadline = recorder->RenderPassOpen() ? std::max(recorderLabelDeadline(), passLabelDeadline()) : recorderLabelDeadline();
                 submitForLabel = steadyNow - *livePending >= effectiveDeadline;
@@ -1296,7 +1322,7 @@ private:
             tracedSubmission = item.operation.submission;
             FrameTimeline::Trace(FrameTimeline::Event::RecordBegins, tracedSubmission, queue);
         }
-        if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker) Record::BreakDrawChain();
+        if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker && !(landsTogether() && item.operation.function == 0u && Pm4::PlainRelease(item.words))) Record::BreakDrawChain();
         if (Record::RunNotesPending()) {
             const auto kind = item.operation.kind;
             const bool operation = item.resolved != nullptr && item.guards.empty() && (kind == OpKind::Draw || kind == OpKind::DrawIndirect || kind == OpKind::Dispatch || kind == OpKind::DispatchIndirect);
@@ -1616,7 +1642,7 @@ private:
             const auto& drawContext = device.graphicsContextRef();
             const bool passOpen = drawContext.recorder != nullptr && drawContext.recorder->RenderPassOpen();
             const bool selfNeedsPrepatch = Record::NeedsIndirectPrepatch(drawContext, *item.resolved, *item.parameters);
-            if ((selfNeedsPrepatch || !passOpen) && item.resolved->state != nullptr) {
+            if ((selfNeedsPrepatch || (!passOpen && QueueFor(queue).IndirectWithin(65u))) && item.resolved->state != nullptr) {
                 const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
                     return Record::DrawHasNonTargetWrite(resolved);
                 };
@@ -1779,42 +1805,11 @@ private:
             const auto len = static_cast<std::uint8_t>(bytes.size());
             if (len != 0u) std::memcpy(inlineBytes.data(), bytes.data(), len);
             const auto stored = tracksLabelLatency() ? TickClock::now() : TickClock::time_point{};
-            const auto tail = context.recorder->OpenCompletionTail();
-            const auto recorderId = context.recorder->Id();
-            if (openLabelBatch != nullptr && openLabelRecorder == recorderId && openLabelTail == tail && tail.first != 0u) {
-                std::lock_guard lock(openLabelBatch->mutex);
-                openLabelBatch->entries.push_back({address, inlineBytes, len, stored, storeOpcode});
+            if (auto* const held = landingBatch(context, false); held != nullptr) {
+                std::lock_guard lock(held->mutex);
+                held->entries.push_back({address, inlineBytes, len, LandingKind::Label, stored, storeOpcode});
                 return;
             }
-            auto held = std::make_shared<LabelLandingBatch>();
-            held->entries.push_back({address, inlineBytes, len, stored, storeOpcode});
-            if (context.recorder->AfterRecordedWork([held] {
-                    Record::AfterLandings([held] {
-                        std::vector<LabelLandingEntry> entries;
-                        {
-                            std::lock_guard lock(held->mutex);
-                            entries = std::move(held->entries);
-                        }
-                        if (syncReadbackAhead() && ReadbackAhead::Enabled()) {
-                            std::vector<ReadbackAhead::Fence> fences;
-                            fences.reserve(entries.size());
-                            for (const auto& entry : entries) fences.push_back(labelFence(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), entry.opcode));
-                            ReadbackAhead::BeforeRelease(fences);
-                        }
-                        for (const auto& entry : entries) {
-                            GuestMemory::Write(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), 1);
-                            dropPendingLabel(entry.address, entry.length);
-                            noteLabelLanded(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), entry.stored);
-                            ReadbackAhead::Released(labelFence(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), entry.opcode));
-                        }
-                    });
-                })) {
-                openLabelBatch = std::move(held);
-                openLabelRecorder = recorderId;
-                openLabelTail = context.recorder->OpenCompletionTail();
-                return;
-            }
-            openLabelBatch.reset();
             Record::AfterLandings([address, inlineBytes, len, stored, opcode = storeOpcode] {
                 const auto fence = labelFence(address, std::span<const std::byte>(inlineBytes.data(), len), opcode);
                 if (syncReadbackAhead()) ReadbackAhead::BeforeRelease(std::span(&fence, 1));
@@ -1990,42 +1985,61 @@ private:
     }
 
     void timestamp(VulkanDevice& device, const Pm4::TimestampWrite& write) {
-        struct Pending {
-            std::uint64_t address;
-            std::size_t bytes;
-            std::uint64_t stamp;
-            Pending(const Pm4::TimestampWrite& write, std::uint32_t queue)
-                : address(write.address), bytes(write.bytes), stamp(Labels::Table().ReserveTimestamp(address, bytes, queue)) {
-                notePendingLabel(address, bytes);
-            }
-            void finish(std::optional<std::uint64_t> value) {
-                Labels::Table().FinishTimestamp(address, bytes, stamp, value);
-                dropPendingLabel(address, bytes);
-                stamp = 0;
-            }
-            ~Pending() {
-                if (stamp != 0) finish(std::nullopt);
-            }
-        };
-        const auto mapping = device.GuestClock(write.systemCounter);
+        const auto& context = device.graphicsContextRef();
+        auto& recorder = *context.recorder;
         const auto stage = write.stage == Pm4::TimestampStage::ComputeShaders ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT :
                            write.stage == Pm4::TimestampStage::PixelShaders ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-        auto& recorder = *device.graphicsContextRef().recorder;
-        openLabelBatch.reset();
-        const auto stored = tracksLabelLatency() ? TickClock::now() : TickClock::time_point{};
-        recorder.RecordTimestamp(stage, [pending = std::make_shared<Pending>(write, queue), mapping, opcode = storeOpcode, stored](std::uint64_t ticks) mutable {
-            Record::AfterLandings([pending = std::move(pending), value = Graphics::GpuClock::ToGuest(mapping, ticks), opcode, stored] {
-                const auto bytes = std::as_bytes(std::span(&value, 1)).first(pending->bytes);
-                const auto fence = labelFence(pending->address, bytes, opcode);
-                if (syncReadbackAhead()) ReadbackAhead::BeforeRelease(std::span(&fence, 1));
-                GuestMemory::Write(pending->address, bytes, 1);
-                pending->finish(value);
-                noteLabelLanded(pending->address, bytes, stored);
-                ReadbackAhead::Released(fence);
-            });
-        });
+        LabelLandingEntry entry;
+        entry.address = write.address;
+        entry.length = static_cast<std::uint8_t>(write.bytes);
+        entry.kind = LandingKind::Timestamp;
+        entry.stored = tracksLabelLatency() ? TickClock::now() : TickClock::time_point{};
+        entry.opcode = storeOpcode;
+        entry.clock = device.GuestClock(write.systemCounter);
+        const auto place = recorder.Stamp(stage, !stampsInPass());
+        entry.pool = place.pool;
+        entry.query = place.index;
+        auto* const held = landingBatch(context, false);
+        if (held == nullptr) throw std::logic_error("a GPU timestamp was recorded into no batch");
+        entry.serial = Labels::Table().ReserveTimestamp(entry.address, entry.length, queue);
+        notePendingLabel(entry.address, entry.length);
+        {
+            std::lock_guard lock(held->mutex);
+            if (held->results == nullptr) {
+                held->device = context.device;
+                held->results = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
+            }
+            held->entries.push_back(entry);
+        }
         totals().labels.fetch_add(1, std::memory_order_relaxed);
+        totals().timestamps.fetch_add(1, std::memory_order_relaxed);
         submitSoon(recorder);
+    }
+
+    void raise(const Graphics::Context& context, std::uint32_t interrupt) {
+        LabelLandingEntry entry;
+        entry.address = queue;
+        entry.kind = LandingKind::Interrupt;
+        entry.stored = TickClock::now();
+        entry.query = interrupt;
+        auto* const held = landingBatch(context, true);
+        if (held == nullptr) {
+            Record::AfterLandings([target = queue, interrupt] {
+                deliverInterrupt(target, interrupt);
+                ReadbackAhead::Released({ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0});
+            });
+            return;
+        }
+        std::lock_guard lock(held->mutex);
+        const auto same = std::ranges::find(held->raised, interrupt, &std::pair<std::uint32_t, std::size_t>::first);
+        if (same == held->raised.end()) {
+            held->raised.emplace_back(interrupt, held->entries.size());
+        } else {
+            held->entries[same->second].kind = LandingKind::Gone;
+            same->second = held->entries.size();
+            totals().interruptsJoined.fetch_add(1, std::memory_order_relaxed);
+        }
+        held->entries.push_back(entry);
     }
 
     void store(VulkanDevice& device, const Item& item) {
@@ -2054,28 +2068,7 @@ private:
             if (opcode == 0x49u && item.words.size() >= 8u && item.operation.function == 0u) {
                 const auto select = (item.words[2] >> 24u) & 7u;
                 if (select != 0u && select != 3u) {
-                    openLabelBatch.reset();
-                    const auto interrupt = item.words[7] & 0x0fffffffu;
-                    const auto target = queue;
-                    const auto reached = TickClock::now();
-                    if (!context.recorder->AfterRecordedWork([target, interrupt, reached] {
-                            const auto done = TickClock::now();
-                            Record::AfterLandings([target, interrupt, reached, done] {
-                                const ReadbackAhead::Fence fence{ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0};
-                                if (syncReadbackAhead()) ReadbackAhead::BeforeRelease(std::span(&fence, 1));
-                                const auto delivered = TickClock::now();
-                                totals().interruptToDoneNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(done - reached).count()), std::memory_order_relaxed);
-                                totals().interruptDoneToDeliveredNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(delivered - done).count()), std::memory_order_relaxed);
-                                totals().interruptsTimed.fetch_add(1, std::memory_order_relaxed);
-                                deliverInterrupt(target, interrupt);
-                                ReadbackAhead::Released(fence);
-                            });
-                        }, true)) {
-                        Record::AfterLandings([target, interrupt] {
-                            deliverInterrupt(target, interrupt);
-                            ReadbackAhead::Released({ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0});
-                        });
-                    }
+                    raise(context, item.words[7] & 0x0fffffffu);
                     submitSoon(*context.recorder);
                 }
             }
@@ -2301,6 +2294,7 @@ private:
     bool drawnSinceSeal = false;
     TickClock::time_point lastSubmit{};
     TickClock::time_point lastReap{};
+    TickClock::time_point lastUrgentSubmit{};
     std::uint32_t opsSinceKeep = 0;
     std::uint64_t lastSubmission = 0;
     const char* stageName = "idle";
@@ -2317,17 +2311,140 @@ private:
     TickClock::time_point lastWaitSubmit{};
     TickClock::time_point lastIdleReport{};
     TickClock::time_point reported = TickClock::now();
+    enum class LandingKind : std::uint8_t { Label, Timestamp, Interrupt, Gone };
     struct LabelLandingEntry {
         std::uint64_t address = 0;
         std::array<std::byte, 8> bytes{};
         std::uint8_t length = 0;
+        LandingKind kind = LandingKind::Label;
         TickClock::time_point stored{};
         std::uint32_t opcode = 0;
+        std::uint32_t query = 0;
+        VkQueryPool pool = VK_NULL_HANDLE;
+        std::uint64_t serial = 0;
+        Graphics::GpuClock::Mapping clock{};
+
+        [[nodiscard]] std::span<const std::byte> Bytes() const { return {bytes.data(), length}; }
+        [[nodiscard]] ReadbackAhead::Fence Fence() const {
+            if (kind == LandingKind::Interrupt) return {ReadbackAhead::FenceKind::Interrupt, query, address, 0};
+            return labelFence(address, Bytes(), opcode);
+        }
+        void FinishStamp(std::optional<std::uint64_t> value) const {
+            Labels::Table().FinishTimestamp(address, length, serial, value);
+            dropPendingLabel(address, length);
+        }
     };
     struct LabelLandingBatch {
         std::mutex mutex;
         std::vector<LabelLandingEntry> entries;
+        std::vector<std::pair<std::uint32_t, std::size_t>> raised;
+        VkDevice device = VK_NULL_HANDLE;
+        PFN_vkGetQueryPoolResults results = nullptr;
+
+        LabelLandingBatch() = default;
+        LabelLandingBatch(const LabelLandingBatch&) = delete;
+        LabelLandingBatch& operator=(const LabelLandingBatch&) = delete;
+        ~LabelLandingBatch() {
+            for (const auto& entry : entries) {
+                if (entry.kind == LandingKind::Timestamp) entry.FinishStamp(std::nullopt);
+            }
+        }
+
+        void ReadStamps() {
+            std::lock_guard lock(mutex);
+            if (results == nullptr) return;
+            std::vector<std::uint64_t> ticks;
+            for (std::size_t at = 0; at < entries.size();) {
+                if (entries[at].kind != LandingKind::Timestamp) {
+                    ++at;
+                    continue;
+                }
+                const auto pool = entries[at].pool;
+                const auto first = entries[at].query;
+                auto last = first;
+                auto end = at + 1u;
+                for (; end < entries.size(); ++end) {
+                    if (entries[end].kind != LandingKind::Timestamp) continue;
+                    if (entries[end].pool != pool || entries[end].query != last + 1u) break;
+                    ++last;
+                }
+                ticks.resize(last - first + 1u);
+                Graphics::Check(results(device, pool, first, last - first + 1u, ticks.size() * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT), "vkGetQueryPoolResults timestamps");
+                for (; at < end; ++at) {
+                    auto& entry = entries[at];
+                    if (entry.kind != LandingKind::Timestamp) continue;
+                    const auto value = Graphics::GpuClock::ToGuest(entry.clock, ticks[entry.query - first]);
+                    std::memcpy(entry.bytes.data(), &value, entry.length);
+                }
+            }
+        }
+
+        void Land(TickClock::time_point done) {
+            if (syncReadbackAhead() && ReadbackAhead::Enabled()) {
+                std::vector<ReadbackAhead::Fence> fences;
+                fences.reserve(entries.size());
+                for (const auto& entry : entries) {
+                    if (entry.kind != LandingKind::Gone) fences.push_back(entry.Fence());
+                }
+                ReadbackAhead::BeforeRelease(fences);
+            }
+            for (auto& entry : entries) {
+                const auto kind = entry.kind;
+                if (kind == LandingKind::Gone) continue;
+                if (kind == LandingKind::Interrupt) {
+                    const auto delivered = TickClock::now();
+                    totals().interruptToDoneNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(done - entry.stored).count()), std::memory_order_relaxed);
+                    totals().interruptDoneToDeliveredNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(delivered - done).count()), std::memory_order_relaxed);
+                    totals().interruptsTimed.fetch_add(1, std::memory_order_relaxed);
+                    deliverInterrupt(static_cast<std::uint32_t>(entry.address), entry.query);
+                } else {
+                    GuestMemory::Write(entry.address, entry.Bytes(), 1);
+                    if (kind == LandingKind::Timestamp) {
+                        std::uint64_t value = 0;
+                        std::memcpy(&value, entry.bytes.data(), entry.length);
+                        entry.FinishStamp(value);
+                    } else {
+                        dropPendingLabel(entry.address, entry.length);
+                    }
+                    noteLabelLanded(entry.address, entry.Bytes(), entry.stored);
+                }
+                const auto fence = entry.Fence();
+                entry.kind = LandingKind::Gone;
+                ReadbackAhead::Released(fence);
+            }
+        }
     };
+
+    LabelLandingBatch* landingBatch(const Graphics::Context& context, bool urgent) {
+        auto& recorder = *context.recorder;
+        const auto tail = recorder.OpenCompletionTail();
+        if (landsTogether() && openLabelBatch != nullptr && openLabelRecorder == recorder.Id() && openLabelTail == tail && tail.first != 0u) {
+            if (urgent) recorder.NoteUrgent();
+            return openLabelBatch.get();
+        }
+        auto held = std::make_shared<LabelLandingBatch>();
+        const auto land = [held] {
+            held->ReadStamps();
+            Record::AfterLandings([held, done = TickClock::now()] {
+                LabelLandingBatch landing;
+                {
+                    std::lock_guard lock(held->mutex);
+                    landing.entries.swap(held->entries);
+                }
+                landing.Land(done);
+            });
+        };
+        if (!recorder.AfterRecordedWork(land, urgent)) {
+            openLabelBatch.reset();
+            return nullptr;
+        }
+        totals().landings.fetch_add(1, std::memory_order_relaxed);
+        openLabelBatch = std::move(held);
+        openLabelRecorder = recorder.Id();
+        openLabelTail = recorder.OpenCompletionTail();
+        return openLabelBatch.get();
+    }
+
     std::shared_ptr<LabelLandingBatch> openLabelBatch;
     std::uint32_t storeOpcode = 0;
     std::uint64_t openLabelRecorder = 0;
@@ -2951,10 +3068,12 @@ std::string Line() {
         handed = shared.handed.size();
         reached = shared.reached.size();
     }
+    char landingText[160];
+    std::snprintf(landingText, sizeof(landingText), "; clock stamps %llu, interrupts joined with a later one %llu, landings %llu", static_cast<unsigned long long>(totals().timestamps.load()), static_cast<unsigned long long>(totals().interruptsJoined.load()), static_cast<unsigned long long>(totals().landings.load()));
     const auto timed = totals().interruptsTimed.load();
     char interruptText[200];
     std::snprintf(interruptText, sizeof(interruptText), "; interrupts timed %llu, packet to batch done %.2f ms, batch done to delivered %.2f ms on average", static_cast<unsigned long long>(timed), timed == 0u ? 0.0 : static_cast<double>(totals().interruptToDoneNanoseconds.load()) / 1e6 / static_cast<double>(timed), timed == 0u ? 0.0 : static_cast<double>(totals().interruptDoneToDeliveredNanoseconds.load()) / 1e6 / static_cast<double>(timed));
-    return std::string(text) + interruptText + "; label submits deferred " +std::to_string(totals().submitsDeferred.load()) + "; recorder kept moving by the loop: " + std::to_string(totals().keptSubmits.load()) + " submits, " + std::to_string(totals().keptReaps.load()) + " reaps; " + Record::GdsTransferLine() + "; " + Gds::Line() + "; flips handed over but not reached " + std::to_string(handed) + ", reached but not handed over " + std::to_string(reached);
+    return std::string(text) + interruptText + landingText + "; label submits deferred " +std::to_string(totals().submitsDeferred.load()) + "; recorder kept moving by the loop: " + std::to_string(totals().keptSubmits.load()) + " submits, " + std::to_string(totals().keptReaps.load()) + " reaps; " + Record::GdsTransferLine() + "; " + Gds::Line() + "; flips handed over but not reached " + std::to_string(handed) + ", reached but not handed over " + std::to_string(reached);
 }
 
 }

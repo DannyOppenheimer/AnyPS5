@@ -465,8 +465,8 @@ Optimisations have broken these before, so:
   (h) Up to 64 setups of the open pass are kept at once (`APS5_RECODE_DRAW_CHAIN_HELD`), because games
   alternate between materials. What (a) to (f) ask for holds against the first draw of the setup that is
   taken up again. Everything that ended the one chain ends them all: a pass change, a raised break, a
-  refusal, written memory that was noted, also in a try that then failed. The target state of a kept setup
-  is compared again whenever another setup recorded in between.
+  refusal, also in a try that then failed. Written memory that was noted closes those that use it (y). The target
+  state of a kept setup is compared again whenever another setup recorded in between.
   (i) A draw that writes buffers may open a chain, and draws may follow it, only if every write is a known range
   (no store through an unknown address, no storage image), no image or depth record lies over it, and each following
   draw writes exactly ranges the first one wrote and registered in the same batch. Any other writing draw raises
@@ -479,7 +479,7 @@ Optimisations have broken these before, so:
   the processor's writes to it were taken over under the conditions of the normal path; if that queues an upload, the draw
   goes down the normal path.
   (l) The first draw of a setup may open it itself (`openDirect`, `APS5_RECODE_CHAIN_DIRECT_OPEN`), but only inside a pass
-  another setup holds open, and only if nothing has to be made or changed for it: same targets and pass state (`SamePass`),
+  that is open and known (another setup holds it, or (ee)), and only if nothing has to be made or changed for it: same targets and pass state (`SamePass`),
   its written targets already belong to the pass, no write outside them, no storage image, table or bindless image, and
   pipeline, descriptor sets and every sampled image ready. An image is ready if its record is current, has no clear
   waiting, is in its sampling layout and no newer guest write lies over it. Reads of its images are checked against the
@@ -540,8 +540,10 @@ Optimisations have broken these before, so:
   `APS5_RECODE_CHAIN_RECORD_READS`): no colour record newer than memory, no drawn depth plane, no waiting clear. The first test looked only
   whether any depth record lies there, and the normal path then found nothing to save.
   (y) Memory noted by this thread (e) closes only the setups whose images lie in it, and those with image tables (`closeNotedSetups`,
-  `APS5_RECODE_CHAIN_KEEP_NOTED`). The thread remembers its last 64 notes for it (`Events::ThreadNotesSince`). If a note lies over an
-  image of the draw itself or over a target of the pass, or if there were more, all setups are dropped as before.
+  `APS5_RECODE_CHAIN_KEEP_NOTED`, `APS5_RECODE_CHAIN_CLOSE_NOTED`). The thread remembers its last 1,024 notes for it
+  (`Events::ThreadNotesSince`, sorted, touching ones joined). If a note lies over a target of the pass, or if there were more, all setups
+  and the pass itself (ee) are dropped. A draw notes its own targets as written when it is done; that is not meant here, so what to close is
+  decided before its commands are written.
   (z) If `rc ahead` has not reached a draw yet, the recorder looks its pipeline up itself before it tries the short path
   (`APS5_RECODE_CHAIN_FIND_PIPELINE`). It does so under its own lock, which `Detach` holds as well, and without `aheadMutex`: waiting for
   `rc ahead` there cost 0.7 ms a frame. Where both locks are taken, `aheadMutex` comes first.
@@ -558,6 +560,15 @@ Optimisations have broken these before, so:
   nothing that a read could miss (`UnsavedIn`, I55).
   (dd) The path asks about memory page by page. When a page lies partly under an unsaved image, the draw's own reads decide, as on the
   normal path (`readsBesideUnsaved`). Such a page is never marked as asked, or the next draw could read the image's bytes unseen.
+  (ee) A setup can open in a pass that holds no other (`passBase`, `standOnBase`, `APS5_RECODE_CHAIN_FROM_PASS`). The normal path leaves the
+  state of the pass there (targets, pass key, record memo) if its draw noted nothing over a target. Nothing that was checked is taken over
+  from it: the first setup asks about every read and every image like (l). It holds for this pass, batch and target memo only, also after a
+  raised break, and is dropped with them.
+  (ff) A block of draws (I62) opens the setup of a draw that has none and goes on (`openInRun`, `APS5_RECODE_CHAIN_OPEN_IN_RUNS`). If the
+  setup cannot be opened, the block ends before that draw, and the draw goes straight to the normal path: the reason is kept
+  (`runMissed`, `runMiss`), asking twice would give the same answer.
+  (gg) A depth array or a single layer of an image is found again by record, layers and view (`rememberArray`, `directArray`,
+  `APS5_RECODE_ARRAY_MEMO`), under the same conditions as a plain image: record current, no clear waiting, sampling layout, no newer write.
   Test: `agc_unified_residency_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
@@ -1253,6 +1264,22 @@ Optimisations have broken these before, so:
   queue once more under the lock, so no job is left lying.
   Switch: `APS5_RECODE_PASSES_BEHIND_BUILDS=0`.
 
+- **I71. What the game only wants to know does not cut the work.** No picture fault behind it. Astro Bot measures itself: about 300 GPU clock
+  stamps, 340 interrupts and 640 labels a frame. Each stamp ended the render pass, each interrupt asked for a submit within 250 microseconds,
+  and every one of them closed the draw setups: 24 batches a frame.
+  Rule: (a) A clock stamp is written into a query pool of its batch inside the open pass (`Recorder::Stamp`). A pool is reset where no pass is
+  open: when the batch begins if the last 64 batches had stamps, else the first stamp ends the pass. It is read only when the batch is done.
+  (b) Labels, stamps and interrupts behind the same recorded work land together, in the order of the stream (`LabelLandingBatch`). The next
+  recorded work begins a new landing (`OpenCompletionTail`), so nothing becomes visible before the work in front of it is done.
+  (c) An interrupt with the same number twice in one landing is raised once, at the place of the last. The game's event queue joins events that
+  nobody has fetched yet, and every label before it has landed by then.
+  (d) An interrupt may ask for an early submit only every 4 milliseconds (`APS5_RECODE_URGENT_INTERVAL_US`). In between it waits like a label.
+  (e) A release without a cache action (`Pm4::PlainRelease`) orders nothing: it leaves draw setups open and, with an end-of-pipe event
+  (0x28, 0x2f, 0x30), starts no barrier epoch. One with a cache action stays a fence for both.
+  In-run switch together with I25 (ee) and (ff): Astro Bot 0.89 ms a frame less (error 0.14), recorder 2.1 ms; 007 0.43 ms (error 0.15).
+  Switches: `APS5_RECODE_LAND_TOGETHER=0`, `APS5_RECODE_STAMPS_IN_PASS=0`, `APS5_RECODE_PLAIN_RELEASES=0`. Tests:
+  `agc_unified_label_sequence_*`, `agc_driver_unified_draw_storm*` (stamps rise and land before the label behind them, needs a GPU).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
@@ -1645,7 +1672,9 @@ host queues.
 
 **Closed, do not repeat without new evidence** (details in the archive):
 
-- Recorder: two threads or two halves; several threads for single draws; a memory stage in front; `rc ahead` beside the recorder on one core;
+- Recorder: two threads or two halves; several threads for single draws; several threads for long rows of draws (28 Dec, built and correct:
+  Astro Bot 1.0 to 2.1 ms a frame slower, 007 0.3 to 1.9 ms. Rows are only 16 to 25 draws long, because every draw on the normal path ends one,
+  4.4 ms a frame went into waiting and helping, and with 11 cores busy no thread is free to help); a memory stage in front; `rc ahead` beside the recorder on one core;
   a shorter lead for `rc ahead`; copying constants once a frame (only 4 % of them repeat);
   collecting changed memory on a helper thread before the lane needs it (27 Dec, switched inside one run: Astro Bot -0.48 ms, error
   0.19; 007 +0.33, error 0.14; the others nothing; again on 28 Dec in Stray, also while the lane is idle and with other busy windows: nothing.

@@ -15,9 +15,8 @@ namespace {
 constexpr std::size_t WindowNumbers = (std::size_t{1} << 48u) / WindowBytes;
 
 struct ThreadNoted {
-    static constexpr std::size_t Kept = 64;
     std::uint64_t count = 0;
-    std::array<std::pair<std::uint64_t, std::uint64_t>, Kept> ranges{};
+    std::array<std::pair<std::uint64_t, std::uint64_t>, ThreadNotesKept> ranges{};
 };
 
 FastTls<ThreadNoted> threadNotedTls;
@@ -68,11 +67,19 @@ std::uint64_t ThreadNotes() {
 bool ThreadNotesSince(std::uint64_t count, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
     const auto& noted = threadNotedTls.Get();
     ranges.clear();
-    if (noted.count - count > ThreadNoted::Kept) return false;
+    if (noted.count - count > ThreadNotesKept) return false;
     for (; count != noted.count; ++count) {
-        const auto& range = noted.ranges[count % ThreadNoted::Kept];
-        if (std::ranges::find(ranges, range) == ranges.end()) ranges.push_back(range);
+        const auto& range = noted.ranges[count % ThreadNotesKept];
+        if (ranges.empty() || ranges.back() != range) ranges.push_back(range);
     }
+    if (ranges.size() < 2u) return true;
+    std::ranges::sort(ranges);
+    std::size_t last = 0;
+    for (std::size_t index = 1; index < ranges.size(); ++index) {
+        if (ranges[index].first <= ranges[last].second) ranges[last].second = std::max(ranges[last].second, ranges[index].second);
+        else ranges[++last] = ranges[index];
+    }
+    ranges.resize(last + 1u);
     return true;
 }
 
@@ -384,7 +391,7 @@ std::uint64_t ChangeLog::noteImpl(std::uint64_t address, std::uint64_t bytes, st
     const auto epoch = (state.fetch_add(OneNote + 1u, std::memory_order_acq_rel) >> WriterBits) + 1u;
     notes.Add();
     auto& noted = threadNotedTls.Get();
-    noted.ranges[noted.count++ % ThreadNoted::Kept] = {address, address + bytes};
+    noted.ranges[noted.count++ % ThreadNotesKept] = {address, address + bytes};
     const auto last = (address + bytes - 1) / BucketBytes;
     const auto position = recent ? recentNext.fetch_add(1, std::memory_order_acq_rel) : 0u;
     auto* const kept = recent ? &recent[position & (RecentCount - 1)] : nullptr;

@@ -843,6 +843,11 @@ std::optional<TimestampWrite> DecodeTimestampWrite(std::span<const std::uint32_t
     return std::nullopt;
 }
 
+bool PlainRelease(std::span<const std::uint32_t> packet) {
+    constexpr std::uint32_t CacheActions = 0x01fff000u;
+    return packet.size() >= 7 && ((packet[0] >> 8u) & 0xffu) == 0x49u && (packet[1] & CacheActions) == 0u;
+}
+
 std::optional<LabelWrite> DecodeLabelWrite(std::span<const std::uint32_t> packet) {
     const auto opcode = (packet[0] >> 8u) & 0xffu;
     if (opcode == 0x49 && packet.size() >= 7) {

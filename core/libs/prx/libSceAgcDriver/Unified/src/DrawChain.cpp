@@ -307,6 +307,26 @@ bool KeepsOverNotes() {
     return keeps;
 }
 
+bool ClosesOnlyNoted() {
+    static const bool closes = DirectOf(std::getenv("APS5_RECODE_CHAIN_CLOSE_NOTED"));
+    return closes;
+}
+
+bool OpensInRuns() {
+    static const bool opens = DirectOf(std::getenv("APS5_RECODE_CHAIN_OPEN_IN_RUNS"));
+    return opens;
+}
+
+bool OpensFromPass() {
+    static const bool opens = DirectOf(std::getenv("APS5_RECODE_CHAIN_FROM_PASS"));
+    return opens;
+}
+
+bool RemembersArrays() {
+    static const bool remembers = DirectOf(std::getenv("APS5_RECODE_ARRAY_MEMO"));
+    return remembers;
+}
+
 bool FindsPipelines() {
     static const bool finds = DirectOf(std::getenv("APS5_RECODE_CHAIN_FIND_PIPELINE"));
     return finds;
@@ -633,10 +653,10 @@ void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level,
 
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
-    char text[800];
+    char text[900];
     const auto chained = of(&Counts::chained);
     const auto missed = of(&Counts::missedNanoseconds);
-    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu of them in a block behind another, %llu chains opened, %llu by a draw on the short path (%llu with an image table), %llu draws with unnamed reads, %llu taken up again, kept over %llu draws on the normal path, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu reads asked as %llu pages, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::followed), of(&Counts::opened), of(&Counts::direct), of(&Counts::directTables), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::readsNamed), of(&Counts::readsAsked), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
+    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu of them in a block behind another, %llu chains opened, %llu by a draw on the short path (%llu with an image table, %llu inside a block, %llu from the pass alone), %llu draws with unnamed reads, %llu taken up again, kept over %llu draws on the normal path, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu reads asked as %llu pages, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::followed), of(&Counts::opened), of(&Counts::direct), of(&Counts::directTables), of(&Counts::openedInRuns), of(&Counts::fromPass), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::readsNamed), of(&Counts::readsAsked), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
     std::string line = text;
     const auto list = [&](const char* title, const auto& counts, const auto& earlier, const auto& name) {
         bool any = false;

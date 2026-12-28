@@ -266,6 +266,7 @@ ChangeLog& Shared();
 ChangeLog& Images();
 ChangeLog& GpuWrites();
 void NoteImage(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner = ImageSetOwner);
+inline constexpr std::size_t ThreadNotesKept = 1024;
 std::uint64_t ThreadNotes();
 [[nodiscard]] bool ThreadNotesSince(std::uint64_t count, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
 

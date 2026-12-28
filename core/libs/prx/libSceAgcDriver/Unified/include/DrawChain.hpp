@@ -105,6 +105,10 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool FollowsWrites();
 [[nodiscard]] bool RunsCrossPacks();
 [[nodiscard]] bool KeepsOverNotes();
+[[nodiscard]] bool ClosesOnlyNoted();
+[[nodiscard]] bool OpensInRuns();
+[[nodiscard]] bool OpensFromPass();
+[[nodiscard]] bool RemembersArrays();
 [[nodiscard]] bool FindsPipelines();
 [[nodiscard]] bool NotesTargetsOnce();
 [[nodiscard]] bool Tessellates();
@@ -237,6 +241,8 @@ struct Counts {
     std::uint64_t opened = 0;
     std::uint64_t direct = 0;
     std::uint64_t directTables = 0;
+    std::uint64_t openedInRuns = 0;
+    std::uint64_t fromPass = 0;
     std::uint64_t unnamed = 0;
     std::uint64_t switched = 0;
     std::uint64_t followed = 0;

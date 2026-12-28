@@ -98,6 +98,7 @@ public:
     [[nodiscard]] std::optional<Item> TryPop(Touches::Upcoming* upcoming = nullptr);
     [[nodiscard]] Item* Next(Touches::Upcoming* upcoming = nullptr);
     [[nodiscard]] std::size_t Following(const Item& first, std::span<const Item*> out, bool crosses = true) const;
+    [[nodiscard]] bool IndirectWithin(std::size_t count) const;
     void Skip(std::size_t count);
     void LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const;
     [[nodiscard]] std::list<std::deque<Item>>& Passed() { return passed; }
@@ -131,8 +132,10 @@ private:
     std::size_t cursor = 0;
     std::list<std::deque<Item>> passed;
     std::deque<std::uint64_t> expected;
+    std::deque<std::uint64_t> indirects;
     QueueCounts counts;
     std::atomic<std::uint64_t> popped{0};
+    std::atomic<std::uint64_t> nextIndirect{NoSubmission};
     std::atomic<std::size_t> left{0};
     bool closed = false;
     std::uint32_t popWaiters = 0;

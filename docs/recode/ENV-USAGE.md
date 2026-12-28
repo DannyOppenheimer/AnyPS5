@@ -117,6 +117,10 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_CHAIN_RECORD_READS` | `on` | `0` | Draws that read memory under an image record with nothing unsaved keep the short draw path. |
 | `APS5_RECODE_CHAIN_BESIDE_RECORDS` | `on` | `0` | Draws that only share a page with an unsaved image keep the short draw path. |
 | `APS5_RECODE_CHAIN_KEEP_NOTED` | `on` | `0` | Newly written memory closes only the setups whose images lie in it. |
+| `APS5_RECODE_CHAIN_CLOSE_NOTED` | `on` | `0` | Newly written memory under an image of the draw closes only the setups that use it, not all of the pass. |
+| `APS5_RECODE_CHAIN_OPEN_IN_RUNS` | `on` | `0` | A block of draws opens missing setups itself and goes on. |
+| `APS5_RECODE_CHAIN_FROM_PASS` | `on` | `0` | A setup can open on the short draw path when the pass holds no other. |
+| `APS5_RECODE_ARRAY_MEMO` | `on` | `0` | Sampled depth arrays and single layers are remembered with their view. |
 | `APS5_RECODE_CHAIN_FIND_PIPELINE` | `on` | `0` | The recorder finds a pipeline itself when the helper thread was too late. |
 | `APS5_RECODE_TARGET_NOTES_ONCE` | `on` | `0` | Render targets are noted as written once a pass unless their memory was touched. |
 | `APS5_RECODE_DRAW_PACK_INDIRECT` | `on` | `0` | Indirect draws join draw packs. |
@@ -137,6 +141,10 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_CHAIN_KNOWN_MAPPED` | `on` | `0` | The short draw path reads known buffers the GPU wrote from their GPU copy. |
 | `APS5_RECODE_RUNS_CROSS_PACKS` | `on` | `0` | Rows of repeated draws go on past the end of a draw pack and of a queue block. |
 | `APS5_RECODE_FOLLOW_WRITES` | `on` | `0` | Draws that write buffers may follow in a row of repeated draws. |
+| `APS5_RECODE_LAND_TOGETHER` | `on` | `0` | Labels, clock stamps and interrupts behind the same work land together. |
+| `APS5_RECODE_STAMPS_IN_PASS` | `on` | `0` | GPU clock stamps no longer end the render pass. |
+| `APS5_RECODE_PLAIN_RELEASES` | `on` | `0` | Releases without a cache action do not order the dispatches around them. |
+| `APS5_RECODE_INDIRECT_POSITIONS` | `on` | `0` | The search for indirect draws before a pass runs only when one is near. |
 | `APS5_RECODE_PASS_STEPS` | `on` | `0` | Buffer writes of draws end the render pass only for draws after the game's next synchronisation. |
 | `APS5_RECODE_KEY_DATA_WORDS` | `on` | `0` | Clear colours and the base vertex of a draw are data: they no longer make a new key or a new plan. |
 | `APS5_RECODE_TABLE_FOLLOW` | `on` | `0` | Bound images and the element index of an image table move with entries that only change position. |
@@ -164,6 +172,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_INDIRECT_COUNT_GUARD` | `1` | Opt-in GPU indirect draw count guard (`> 2^24` elements x instances clamped to 0 instances); off by default (`APS5_RECODE_NO_INDIRECT_COUNT_GUARD` also disables). |
 | `APS5_RECODE_WAIT_SUBMIT_US` | `8000` | Microseconds between open-batch submits triggered by non-urgent label stores or parked waits (`0`/unset keeps `8000`). |
 | `APS5_RECODE_URGENT_LABEL_DEADLINE_US` | `250` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending urgent EOP interrupt completion (`0`/unset keeps `250`). |
+| `APS5_RECODE_URGENT_INTERVAL_US` | `4000` | Microseconds between two early submits for an end-of-pipe interrupt (`0` submits for every one). |
 | `APS5_RECODE_LABEL_DEADLINE_US` | `3000` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending non-urgent completion label (`0`/unset keeps `3000`). |
 | `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `8000` | Microseconds `keepRecorderMoving()` defers a non-urgent pending-label submit while a render pass is open (`0`/unset keeps `8000`). |
 | `APS5_RECODE_IDLE_SUBMIT_US` | `1500` | Microseconds `settleIdle()` defers submitting an open batch when no urgent EOP interrupt is pending (`0`/unset keeps `1500`). |
