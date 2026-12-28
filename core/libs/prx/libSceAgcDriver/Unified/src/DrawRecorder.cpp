@@ -14107,15 +14107,24 @@ private:
         hand.chain->bound = false;
     }
 
+    [[nodiscard]] static bool queuedStoresTouch(const Graphics::Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+        const bool hasKeyStores = recorder.HasQueuedKeyStores();
+        const bool hasStores = recorder.HasQueuedStores();
+        if (!hasKeyStores && !hasStores) return false;
+        std::pair<std::uint64_t, std::uint64_t> hull{~std::uint64_t{0}, 0u};
+        for (const auto& [begin, end] : ranges) hull = {std::min(hull.first, begin), std::max(hull.second, end)};
+        const auto touches = [&hull, &ranges](std::uint64_t begin, std::uint64_t end) {
+            return begin < hull.second && hull.first < end && std::ranges::any_of(ranges, [&](const auto& range) { return begin < range.second && range.first < end; });
+        };
+        return (hasKeyStores && recorder.AnyQueuedKeyStore(touches)) || (hasStores && recorder.AnyQueuedStore(touches));
+    }
+
     DrawChain::Miss verifyDirect(Hand& hand, Graphics::Recorder& recorder) {
         using DrawChain::Miss;
         if (hand.chainImages.empty()) return Miss::None;
         if (RouteMemory::PublishesInFlight()) RouteMemory::AwaitPublishesOver(hand.chainImages);
         if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(hand.chainImages)) return Miss::Uploads;
-        const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
-            return std::ranges::any_of(hand.chainImages, [&](const auto& range) { return begin < range.second && range.first < end; });
-        };
-        if ((recorder.HasQueuedKeyStores() && recorder.AnyQueuedKeyStore(touches)) || (recorder.HasQueuedStores() && recorder.AnyQueuedStore(touches))) return Miss::Stores;
+        if (queuedStoresTouch(recorder, hand.chainImages)) return Miss::Stores;
         hand.chainPairs.insert(hand.chainPairs.end(), hand.chainImages.begin(), hand.chainImages.end());
         return Miss::None;
     }
@@ -14561,10 +14570,7 @@ private:
         if (const auto miss = consumeChain(hand, recorder); miss != Miss::None) return miss;
         if (RouteMemory::PublishesInFlight()) RouteMemory::AwaitPublishesOver(hand.chainPairs);
         if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(hand.chainPairs)) return Miss::Uploads;
-        const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
-            return std::ranges::any_of(hand.chainPairs, [&](const auto& range) { return begin < range.second && range.first < end; });
-        };
-        if ((recorder.HasQueuedKeyStores() && recorder.AnyQueuedKeyStore(touches)) || (recorder.HasQueuedStores() && recorder.AnyQueuedStore(touches))) return Miss::Stores;
+        if (queuedStoresTouch(recorder, hand.chainPairs)) return Miss::Stores;
         for (const auto& wanted : hand.chainWanted) {
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{wanted.first, wanted.bytes}}};
             if (!isBeside || !readsUnsaved(span)) hand.chainRanges.Add(wanted.first, wanted.bytes, wanted.level, wanted.at);
