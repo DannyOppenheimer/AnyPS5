@@ -823,6 +823,7 @@ std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packe
     return label;
 }
 
+#if ANYPS5_UNIFIED
 bool ExactGpuTimestamps() {
     static const bool exact = std::getenv("APS5_DECODE_TIME_GPU_TIMESTAMPS") == nullptr;
     return exact;
@@ -868,6 +869,7 @@ bool PlainRelease(std::span<const std::uint32_t> packet) {
     return packet.size() >= 7 && ((packet[0] >> 8u) & 0xffu) == 0x49u && (packet[1] & CacheActions) == 0u;
 }
 
+#endif
 std::optional<LabelWrite> DecodeLabelWrite(std::span<const std::uint32_t> packet) {
     const auto opcode = (packet[0] >> 8u) & 0xffu;
     if (opcode == 0x49 && packet.size() >= 7) {
@@ -970,13 +972,9 @@ std::vector<PacketStore> DecodeStores(std::span<const std::uint32_t> packet) {
     if (FillerPacket(packet[0])) return {};
     switch ((packet[0] >> 8u) & 0xffu) {
         case 0x49: {
-            if (packet.size() >= 7 && ((packet[2] >> 29u) == 3 || (packet[2] >> 29u) == 4)) {
-                const auto destination = address(packet[3], packet[4]);
-                if (destination == 0) return {};
-                return {runTime(destination, 8)};
-            }
             const auto label = DecodeLabelWrite(packet);
             if (!label.has_value()) return {};
+            if ((packet[2] >> 29u) >= 3) return {runTime(label->address, label->Bytes().size())};
             return {known(label->address, label->Bytes())};
         }
         case 0x37: {

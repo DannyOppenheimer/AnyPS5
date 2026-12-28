@@ -12,7 +12,7 @@ from the release's `LICENSE.txt`).
 - `LICENSE.txt` sha256 `262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a`
 
 The TTFs are not committed; only the generated
-`core/libs/prx/libSceAgcDriver/Execution/include/OverlayFontData.inc` is.
+`core/libs/prx/libSceAgcDriver/Unified/include/OverlayFontData.inc` is.
 
 ## Regenerate
 

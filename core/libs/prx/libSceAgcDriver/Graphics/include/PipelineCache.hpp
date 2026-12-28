@@ -35,7 +35,9 @@ public:
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
     void SaveNow();
     void SaveUnlessBusy();
+#if ANYPS5_UNIFIED
     void RequestSave();
+#endif
     static std::uint64_t MappedSaves();
     static std::uint64_t MappedSaveWindows();
     static std::uint64_t PostponedSaves();
@@ -82,7 +84,9 @@ private:
     std::filesystem::path path;
     std::string pendingSeed;
     bool holdsFile = false;
+#if ANYPS5_UNIFIED
     bool strippedOnLoad = false;
+#endif
     bool readOnly = false;
     bool saving = true;
     std::size_t loadedBytes = 0;
@@ -92,7 +96,9 @@ private:
     std::atomic<std::uint64_t> copiedBytes{0};
     std::mutex mutex;
     std::condition_variable wake;
+#if ANYPS5_UNIFIED
     bool saveRequested = false;
+#endif
     bool stopping = false;
     std::atomic<bool> skippedSave{false};
     std::thread saver;
@@ -110,8 +116,10 @@ struct PipelineCacheTestAccess {
     }
 };
 
+#if ANYPS5_UNIFIED
 bool StripNvidiaPipelineCacheDict(std::vector<std::byte>& blob);
 
+#endif
 }
 
 #endif

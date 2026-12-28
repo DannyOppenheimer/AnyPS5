@@ -1,4 +1,4 @@
-#ifdef ANYPS5_UNIFIED
+#if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #endif
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
@@ -895,6 +895,7 @@ bool shadesPerSample(const ShaderRecompiler::RecompileResult& program) {
     return false;
 }
 
+#if ANYPS5_UNIFIED
 bool heapPipelineLibraryEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_RECODE_HEAP_PIPELINE_LIBRARY");
@@ -907,6 +908,11 @@ PipelineLibraryPath libraryRefusal(const Context& context, const State& state, c
     using Path = PipelineLibraryPath;
     if (!context.graphicsPipelineLibrary) return Path::Unsupported;
     if (resources.heap != VK_NULL_HANDLE && !heapPipelineLibraryEnabled()) return Path::Unsupported;
+#else
+PipelineLibraryPath libraryRefusal(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    using Path = PipelineLibraryPath;
+    if (!context.graphicsPipelineLibrary) return Path::Unsupported;
+#endif
     if (state.rasterizerDiscard) return Path::RasterizerDiscard;
     if (context.pipelineExecutableInfo) return Path::ExecutableInfo;
     if (state.stages.tessellation && !context.tessellationPipelineCache) return Path::TessellationWithoutCache;
@@ -923,12 +929,19 @@ PipelineLibraryPath libraryRefusal(const Context& context, const State& state, c
 
 PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State& state, const VertexInputLayout& input, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, bool narrow) {
     using Stage = ShaderRecompiler::ShaderStage;
+#if ANYPS5_UNIFIED
     if (const auto refusal = libraryRefusal(context, state, resources, shaders); refusal != PipelineLibraryPath::Library) return refusal;
     keys = {};
     const bool splitLayout = resources.split;
     constexpr auto heapSets = ((1u << (ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u)) - 1u) & ~3u;
     const bool directHeap = resources.heap != VK_NULL_HANDLE;
     const auto heapStages = directHeap ? 0u : BindlessHeapStages(shaders);
+#else
+    if (const auto refusal = libraryRefusal(context, state, shaders); refusal != PipelineLibraryPath::Library) return refusal;
+    keys = {};
+    constexpr auto heapSets = ((1u << (ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u)) - 1u) & ~3u;
+    const auto heapStages = BindlessHeapStages(shaders);
+#endif
     const auto heapKey = [&](std::vector<std::byte>& key) {
         const auto& heap = context.bindlessTable->Heap();
         appendKey(key, heapStages);
@@ -948,19 +961,34 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
         appendKey(key, state.meshLayerBase);
         appendKey(key, state.meshLayerCount);
         if (shader.stage == Stage::Fragment) appendKey(key, !state.countsSamples && ShadersCountSamples(std::span<const CompiledShader>(&shader, 1u)));
+#if ANYPS5_UNIFIED
         if (splitLayout) {
             auto& sets = shader.stage == Stage::Fragment ? keys.fragmentSets : keys.preRasterizationSets;
             for (const auto& binding : shader.program->bindings) {
                 Require(binding.descriptorSet < 2u || (resources.heap != VK_NULL_HANDLE && binding.descriptorSet == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet), "split pipeline library descriptor set exceeds two slots");
+#else
+        if (resources.split) {
+            auto& sets = shader.stage == Stage::Fragment ? keys.fragmentSets : keys.preRasterizationSets;
+            for (const auto& binding : shader.program->bindings) {
+                Require(binding.descriptorSet < 2u, "split pipeline library descriptor set exceeds two slots");
+#endif
                 sets |= 1u << binding.descriptorSet;
             }
         }
     }
+#if ANYPS5_UNIFIED
     if (splitLayout) {
+#else
+    if (resources.split) {
+#endif
         const auto unused = 3u & ~(keys.preRasterizationSets | keys.fragmentSets);
         keys.preRasterizationSets |= unused & 1u;
         keys.fragmentSets |= unused & 2u;
+#if ANYPS5_UNIFIED
         if (directHeap || heapStages != 0u) {
+#else
+        if (heapStages != 0u) {
+#endif
             keys.preRasterizationSets |= heapSets;
             keys.fragmentSets |= heapSets;
         }
@@ -1036,6 +1064,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
         appendKey(*key, context.storageImageMultisample);
         appendKey(*key, context.shaderStencilExport);
     }
+#if ANYPS5_UNIFIED
     if (!splitLayout) {
         appendKey(keys.layout, pushStagesOf(context));
         appendKey(keys.layout, resources.heap != VK_NULL_HANDLE);
@@ -1049,6 +1078,11 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
             appendKey(keys.layout, resources.fragmentKey.size());
             for (const auto word : resources.fragmentKey) appendKey(keys.layout, word);
         }
+#else
+    if (!resources.split) {
+        appendKey(keys.layout, pushStagesOf(context));
+        for (const auto word : resources.mainKey) appendKey(keys.layout, word);
+#endif
         if (heapStages != 0u) heapKey(keys.layout);
         keys.preRasterizationLayout = keys.fragmentLayout = keys.layout;
         return PipelineLibraryPath::Library;
@@ -1057,7 +1091,9 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
         appendKey(key, ~0u);
         appendKey(key, sets);
         appendKey(key, pushStagesOf(context));
+#if ANYPS5_UNIFIED
         if (resources.heap != VK_NULL_HANDLE) appendKey(key, reinterpret_cast<std::uintptr_t>(resources.heap));
+#endif
         if ((sets & 1u) != 0u) {
             appendKey(key, resources.mainKey.size());
             for (const auto word : resources.mainKey) appendKey(key, word);
@@ -1066,9 +1102,15 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
             appendKey(key, resources.fragmentKey.size());
             for (const auto word : resources.fragmentKey) appendKey(key, word);
         }
+#if ANYPS5_UNIFIED
         if (heapStages != 0u && (sets & heapSets) != 0u) heapKey(key);
     };
     splitKey(keys.layout, directHeap || heapStages != 0u ? 3u | heapSets : 3u);
+#else
+        if ((sets & heapSets) != 0u) heapKey(key);
+    };
+    splitKey(keys.layout, heapStages != 0u ? 3u | heapSets : 3u);
+#endif
     splitKey(keys.preRasterizationLayout, keys.preRasterizationSets);
     splitKey(keys.fragmentLayout, keys.fragmentSets);
     return PipelineLibraryPath::Library;
@@ -1109,7 +1151,9 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
 
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : context(context), _modules(shaders.size()), attachments(state.colors.size() + (state.depth ? 1u : 0u)), colorAttachments(state.colors.size()), depthBounds(state.depth.has_value() && state.depthBoundsTest && !state.rasterizerDiscard), depthBias(state.depth.has_value() && state.depthBias), dynamicColorWriteMask(context.dynamicColorWriteMask && !AvoidsInterlockEpilog(context, shaders) && !state.rasterizerDiscard), staticDiscard(state.rasterizerDiscard), dynamicRendering(context.graphicsPipelineLibrary) {
     const HostStall::Scope stall;
+#if ANYPS5_UNIFIED
     const HostStall::ClockPauseScope clockPause;
+#endif
     const auto renderOverride = CurrentRenderOverride();
     overrideNoCull = renderOverride.disableCull;
     overrideNoDepthTest = renderOverride.disableDepthTest;
@@ -1193,12 +1237,18 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         // layout, so later draws bind their own ShaderResources' set under it.
         const bool pixelLds = std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; });
         const bool meshWindow = UsesMeshWindow(shaders);
+#if ANYPS5_UNIFIED
         const bool heap = resources.heap != VK_NULL_HANDLE;
         const auto pixelLdsLayouts = pixelLds || meshWindow || heap ? PixelFunctionLdsSetLayouts(context) : PixelFunctionLdsLayouts{};
         std::array<VkDescriptorSetLayout, ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u> setLayouts{resources.main, (pixelLds || meshWindow || heap) && !resources.split ? pixelLdsLayouts.empty : resources.fragment, pixelLds ? pixelLdsLayouts.buffer : pixelLdsLayouts.empty, meshWindow ? MeshWindowSetLayout(context) : heap ? pixelLdsLayouts.empty : VK_NULL_HANDLE, resources.heap};
+#else
+        const auto pixelLdsLayouts = pixelLds || meshWindow ? PixelFunctionLdsSetLayouts(context) : PixelFunctionLdsLayouts{};
+        std::array<VkDescriptorSetLayout, ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u> setLayouts{resources.main, (pixelLds || meshWindow) && !resources.split ? pixelLdsLayouts.empty : resources.fragment, pixelLds ? pixelLdsLayouts.buffer : pixelLdsLayouts.empty, meshWindow ? MeshWindowSetLayout(context) : VK_NULL_HANDLE};
+#endif
         const VkPushConstantRange push{pushStages, 0, PipelinePushSlotBytes};
         const std::array<VkPushConstantRange, 2> slots{{{pushStagesOf(context), 0, PipelinePushSlotBytes}, {VK_SHADER_STAGE_FRAGMENT_BIT, PipelinePushSlotBytes, PipelinePushSlotBytes}}};
         VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+#if ANYPS5_UNIFIED
         layoutInfo.flags = pixelLds || meshWindow || (!heapPipelineLibraryEnabled() && heap) || !resources.split ? 0 : VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
         layoutInfo.setLayoutCount = heap ? 5u : meshWindow ? 4u : pixelLds ? 3u : resources.split ? 2u : 1u;
         heapStages = heap ? 0u : BindlessHeapStages(shaders);
@@ -1209,6 +1259,18 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
                 if (setLayouts[set] == VK_NULL_HANDLE || set >= layoutInfo.setLayoutCount) setLayouts[set] = bindlessHeap.EmptyLayout();
             }
             setLayouts[ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet] = bindlessHeap.Layout(heapStages);
+#else
+        layoutInfo.flags = pixelLds || meshWindow || !resources.split ? 0 : VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+        layoutInfo.setLayoutCount = meshWindow ? 4u : pixelLds ? 3u : resources.split ? 2u : 1u;
+        heapStages = BindlessHeapStages(shaders);
+        if (heapStages != 0u) {
+            Require(context.bindlessTable != nullptr, "a bindless image draw needs the device's descriptor heap (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
+            auto& heap = context.bindlessTable->Heap();
+            for (std::uint32_t set = 0; set < ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet; ++set) {
+                if (setLayouts[set] == VK_NULL_HANDLE || set >= layoutInfo.setLayoutCount) setLayouts[set] = heap.EmptyLayout();
+            }
+            setLayouts[ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet] = heap.Layout(heapStages);
+#endif
             layoutInfo.setLayoutCount = ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u;
         }
         layoutInfo.pSetLayouts = setLayouts.data();
@@ -1463,7 +1525,9 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const auto spirvBytes = shaderBytes.preRasterization + (staticDiscard ? 0u : shaderBytes.fragment);
         const auto create = [&](VkPipeline* created) {
             Check(PipelineCompileMemory(context.compileMemory).Compile(spirvBytes, "vkCreateGraphicsPipelines", [&] {
+#if ANYPS5_UNIFIED
                 auto graphicsCreateLock = context.LockGraphicsPipelineCreate();
+#endif
                 auto pipelineCacheLock = context.LockPipelineCacheForUse();
                 return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, created);
             }), "vkCreateGraphicsPipelines");
@@ -1597,7 +1661,11 @@ std::shared_ptr<Framebuffer> Pipeline::AcquireFramebuffer(std::span<const VkImag
     return framebuffer;
 }
 
+#if ANYPS5_UNIFIED
 void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked, bool secondaryContents, VkImageLayout colorLayout, const BeginOps* beginOps) const {
+#else
+void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked, bool secondaryContents, VkImageLayout colorLayout) const {
+#endif
     const auto commands = recording.Commands();
     if (dynamicRendering) {
         const auto views = framebuffer.Views();
@@ -1607,6 +1675,7 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
         auto colors = colorStorage.Span();
         for (std::size_t slot = 0; slot < colorSlots.size(); ++slot) {
             if (colorSlots[slot] == ~0u) continue;
+#if ANYPS5_UNIFIED
             const auto targetIndex = colorSlots[slot];
             colors[slot].imageView = views[targetIndex];
             colors[slot].imageLayout = (beginOps != nullptr && beginOps->hasColorLayouts && targetIndex < 8u) ? beginOps->colorLayouts[targetIndex] : colorLayout;
@@ -1616,9 +1685,15 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
             } else {
                 colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             }
+#else
+            colors[slot].imageView = views[colorSlots[slot]];
+            colors[slot].imageLayout = colorLayout;
+            colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+#endif
             colors[slot].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         }
         VkRenderingAttachmentInfoKHR depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
+#if ANYPS5_UNIFIED
         VkRenderingAttachmentInfoKHR stencil{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
         if (depthFormat != VK_FORMAT_UNDEFINED) {
             const VkImageLayout depthImageLayout = beginOps != nullptr ? beginOps->depthLayout : VK_IMAGE_LAYOUT_GENERAL;
@@ -1640,6 +1715,13 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
                 stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             }
             stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+#else
+        if (depthFormat != VK_FORMAT_UNDEFINED) {
+            depth.imageView = views.back();
+            depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+#endif
         }
         VkRenderingInfoKHR rendering{VK_STRUCTURE_TYPE_RENDERING_INFO_KHR};
         rendering.renderArea = {{0, 0}, extent};
@@ -1649,7 +1731,11 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
         rendering.colorAttachmentCount = outputs ? static_cast<std::uint32_t>(colors.size()) : 0u;
         rendering.pColorAttachments = outputs && !colors.empty() ? colors.data() : nullptr;
         if (outputs && depthFormat != VK_FORMAT_UNDEFINED) rendering.pDepthAttachment = &depth;
+#if ANYPS5_UNIFIED
         if (outputs && depthFormat != VK_FORMAT_UNDEFINED && HasStencil(depthFormat)) rendering.pStencilAttachment = &stencil;
+#else
+        if (outputs && depthFormat != VK_FORMAT_UNDEFINED && HasStencil(depthFormat)) rendering.pStencilAttachment = &depth;
+#endif
         context.Resolved(&DeviceFunctions::cmdBeginRendering, "vkCmdBeginRenderingKHR")(commands, &rendering);
         if (!secondaryContents) Continue(recording, state, masked);
         return;
@@ -1775,12 +1861,17 @@ void Pipeline::ContinueBackFaces(CommandState& recording, const State& state, co
 void Pipeline::PushConstants(VkCommandBuffer commands, VkShaderStageFlags stages, std::span<const std::byte, PipelinePushConstantBytes> bytes) const {
     if (stages == 0) return;
     if (dynamicRendering) {
+#if ANYPS5_UNIFIED
         if ((stages & ~VK_SHADER_STAGE_FRAGMENT_BIT) != 0u) {
             context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, layout, pushStagesOf(context), 0, PipelinePushSlotBytes, bytes.data());
         }
         if ((stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u) {
             context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, layout, VK_SHADER_STAGE_FRAGMENT_BIT, PipelinePushSlotBytes, PipelinePushSlotBytes, bytes.data() + PipelinePushSlotBytes);
         }
+#else
+        context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, layout, pushStagesOf(context), 0, PipelinePushSlotBytes, bytes.data());
+        context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, layout, VK_SHADER_STAGE_FRAGMENT_BIT, PipelinePushSlotBytes, PipelinePushSlotBytes, bytes.data() + PipelinePushSlotBytes);
+#endif
         return;
     }
     context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, layout, stages, 0, PipelinePushSlotBytes, bytes.data());
@@ -1866,7 +1957,9 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     key.PutBytes(resources.mainKey.data(), resources.mainKey.size_bytes());
     append(key, resources.fragmentKey.size());
     key.PutBytes(resources.fragmentKey.data(), resources.fragmentKey.size_bytes());
+#if ANYPS5_UNIFIED
     if (resources.heap != VK_NULL_HANDLE) append(key, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(resources.heap)));
+#endif
     append(key, state.hasColorTarget);
     append(key, state.rectList);
     append(key, state.topology);
@@ -2601,7 +2694,7 @@ std::unique_ptr<DeferredPipelineBuild> copyBuild(const Context& context, const S
 }
 
 void runDeferredBuilds() {
-#ifdef ANYPS5_UNIFIED
+#if ANYPS5_UNIFIED
     Unified::CpuCacheProfile::PinPipelineBuilder("pipeline build");
 #endif
     deferredBuildWorker = true;
@@ -2722,7 +2815,11 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         traceDeferredUse(queuedId, "create");
         if (!builds.started) {
             builds.started = true;
+#if ANYPS5_UNIFIED
             const auto workers = std::clamp(std::thread::hardware_concurrency() / 2u, 4u, 8u);
+#else
+            const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);
+#endif
             for (unsigned worker = 0; worker < workers; ++worker) std::thread(runDeferredBuilds).detach();
         }
     }

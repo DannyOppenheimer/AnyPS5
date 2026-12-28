@@ -3,8 +3,10 @@
 
 #include "prx/libkernel/Time/include/Time.hpp"
 #include <cstdint>
+#if ANYPS5_UNIFIED
 #include <cstdlib>
 #include <cstring>
+#endif
 
 namespace AgcDriver::HostStall {
 
@@ -14,6 +16,7 @@ inline void MarkGuestBlockingThread() {
     guestBlocking = true;
 }
 
+#if ANYPS5_UNIFIED
 inline bool PauseClockForCompilation() {
     static const bool enabled = [] {
         const auto* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
@@ -22,6 +25,7 @@ inline bool PauseClockForCompilation() {
     return enabled;
 }
 
+#endif
 class Scope {
 public:
     explicit Scope(bool enabled = true) : stall(enabled && guestBlocking ? KernelBeginHostStall_nid_no_patch() : 0) {}
@@ -35,6 +39,7 @@ private:
     const std::uint64_t stall;
 };
 
+#if ANYPS5_UNIFIED
 class ClockPauseScope {
 public:
     explicit ClockPauseScope(bool enabled = true)
@@ -51,6 +56,7 @@ private:
     const bool paused;
 };
 
+#endif
 }
 
 #endif

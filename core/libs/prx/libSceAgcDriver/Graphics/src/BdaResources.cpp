@@ -177,6 +177,7 @@ bool faultSlotClean(std::span<const std::byte> bytes) {
     if (bytes.size() < Abi::FaultBufferBytes) return std::all_of(bytes.begin(), bytes.end(), [](std::byte value) { return value == std::byte{0}; });
     std::array<std::uint32_t, Abi::WrittenPageMapWord> head{};
     std::memcpy(head.data(), bytes.data(), sizeof(head));
+#if ANYPS5_UNIFIED
     std::array<std::uint32_t, 3> tail{};
     std::memcpy(tail.data(), bytes.data() + Abi::SrtGuardWord * sizeof(std::uint32_t), sizeof(tail));
     return std::all_of(tail.begin(), tail.end(), [](std::uint32_t word) { return word == 0; }) && std::all_of(head.begin(), head.end(), [](std::uint32_t word) { return word == 0; });
@@ -192,6 +193,11 @@ void clearFaultPages(std::uint32_t* words) {
     if (words[Abi::FaultPageOverflowWord] != 0 || words[Abi::FaultPageCountWord] > Abi::FaultPageSlots) std::memset(words + Abi::FaultPageSlotsWord, 0, Abi::FaultPageSlots * sizeof(std::uint32_t));
     words[Abi::FaultPageOverflowWord] = 0;
     words[Abi::FaultPageCountWord] = 0;
+#else
+    std::uint32_t guard = 0;
+    std::memcpy(&guard, bytes.data() + Abi::SrtGuardWord * sizeof(std::uint32_t), sizeof(guard));
+    return guard == 0 && std::all_of(head.begin(), head.end(), [](std::uint32_t word) { return word == 0; });
+#endif
 }
 
 void clearFaultSlot(std::span<std::byte> bytes) {
@@ -202,7 +208,9 @@ void clearFaultSlot(std::span<std::byte> bytes) {
     }
     std::memset(bytes.data(), 0, (Abi::SrtGuardWord + 1) * sizeof(std::uint32_t));
     std::memset(bytes.data() + Abi::WrittenPoolWord * sizeof(std::uint32_t), 0, bytes.size() - Abi::WrittenPoolWord * sizeof(std::uint32_t));
+#if ANYPS5_UNIFIED
     clearFaultPages(reinterpret_cast<std::uint32_t*>(bytes.data()));
+#endif
 }
 
 bool writeStatsEnabled() {
@@ -686,7 +694,11 @@ std::span<const std::byte> BdaResources::TableBytes() const {
 }
 
 bool BdaResources::TableGuardCurrent(VkDevice device, std::span<const ShaderRecompiler::BdaAbi::Range> ranges) {
+#if ANYPS5_UNIFIED
     if (table == nullptr || pageTable || tableGuardSerial == MultisampleTargetRangeGeneration()) return true;
+#else
+    if (table == nullptr || tableGuardSerial == MultisampleTargetRangeGeneration()) return true;
+#endif
     auto generation = tableGuardSerial;
     const auto filtered = ExcludeMultisampleTargetRanges(device, ranges, generation);
     const auto expected = filtered.has_value() ? std::span<const ShaderRecompiler::BdaAbi::Range>(*filtered) : ranges;
@@ -723,6 +735,7 @@ bool LoopGuardTripped() {
     return loopGuardTripped.load(std::memory_order_relaxed);
 }
 
+#if ANYPS5_UNIFIED
 void NoteLoopGuardTrip(std::uint64_t program, std::uint32_t pc, std::uint32_t limit) {
     loopGuardTripped.store(true, std::memory_order_relaxed);
     static std::mutex mutex;
@@ -736,6 +749,7 @@ void NoteLoopGuardTrip(std::uint64_t program, std::uint32_t pc, std::uint32_t li
     std::fprintf(stderr, "[gpu] loop guard: shader 0x%llx pc 0x%x limit %u reports %llu result unreliable\n", static_cast<unsigned long long>(program), pc, limit, static_cast<unsigned long long>(reports));
 }
 
+#endif
 void BdaResources::CheckFault(const GuestBufferMemory* memory) const {
     checkFault(*this, memory);
 }
@@ -778,7 +792,13 @@ void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemor
 #endif
     Require(report.reason != ShaderRecompiler::BdaAbi::FaultReason::InvalidRectangle, "rect-list requires finite nondegenerate axis-aligned positions with equal positive W");
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::LoopLimit) {
+#if ANYPS5_UNIFIED
         NoteLoopGuardTrip(report.address, report.instruction, report.bytes);
+#else
+        // APS5_LOOP_GUARD: the shader left a loop that ran past the guard; the dispatch result is kept.
+        loopGuardTripped.store(true, std::memory_order_relaxed);
+        std::fprintf(stderr, "[gpu] loop guard: the loop exit at pc 0x%x of shader 0x%llx ran past %u evaluations\n", report.instruction, static_cast<unsigned long long>(report.address), report.bytes);
+#endif
         std::memset(record.faultBytes().data(), 0, record.faultBytes().size());
         record.attachStorePages();
         return;
@@ -841,7 +861,11 @@ void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemor
         throw std::runtime_error(message.str());
     }
     message << "BDA access failed: address=0x" << std::hex << report.address << " instruction=0x" << report.instruction << std::dec << " bytes=" << report.bytes << " stage=" << report.stage << " reason=" << static_cast<std::uint32_t>(report.reason);
+#if ANYPS5_UNIFIED
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::Permission && table != nullptr && !pageTable) {
+#else
+    if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::Permission && table != nullptr) {
+#endif
         const auto bytes = table->Bytes();
         ShaderRecompiler::BdaAbi::Header header{};
         std::memcpy(&header, bytes.data(), sizeof(header));

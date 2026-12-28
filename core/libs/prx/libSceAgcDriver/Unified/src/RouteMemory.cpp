@@ -91,7 +91,7 @@ bool Installed() {
             GuestMemory::SetViewWriteHooks(&hooks);
         } else {
             refusedFlag().store(true, std::memory_order_relaxed);
-            std::fputs("[recode-memory] write faults refused (no APS5RZ01 mark and no APS5_PROTECT_TRACKING, or APS5_NO_PROTECT_TRACKING); memory core off\n", stderr);
+            std::fputs("[recode-memory] write faults refused (the title was relinked without --frame-red-zone and APS5_PROTECT_TRACKING is not set, or APS5_NO_PROTECT_TRACKING is set); memory core off\n", stderr);
         }
         return ok;
     }();

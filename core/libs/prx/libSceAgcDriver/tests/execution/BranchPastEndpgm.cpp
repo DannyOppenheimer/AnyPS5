@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#endif
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -87,10 +89,15 @@ void Check(const Case& test) {
 
 }
 
+#if ANYPS5_UNIFIED
 int main(int argc, char** argv) {
+#else
+int main() {
+#endif
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+#if ANYPS5_UNIFIED
         if (argc == 2) {
             const bool capped = std::string(argv[1]) == "--capped";
             Require(capped || std::string(argv[1]) == "--long", "unknown branch test");
@@ -107,6 +114,7 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
+#endif
         for (const auto& test : Cases) {
             Run(*device, test);
             Check(test);

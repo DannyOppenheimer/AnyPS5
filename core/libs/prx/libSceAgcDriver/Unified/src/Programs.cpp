@@ -1105,7 +1105,7 @@ void takeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& st
         capture->snapshot = list.capture->snapshot;
         capture->userDataUse.asBase = list.capture->userDataUse.asBase;
         capture->userDataUse.asValue = list.capture->userDataUse.asValue;
-        capture->userDataUse.asPlain = list.capture->userDataUse.asPlain;
+        capture->userDataUse.asComputed = list.capture->userDataUse.asComputed;
         ReadLists::Apply(list, state, capture->snapshot);
         ShaderRecompiler::RefillTemplate(*list.templateShape, capture->snapshot, stage.words);
         stage.capture = std::move(capture);
@@ -1693,8 +1693,8 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         if (recent.size() > 512u) {
             captureMemoTable().skipRegions.fetch_add(1, std::memory_order_relaxed);
         } else {
-            const std::uint64_t plain = captureMemoPatchEnabled() ? (capture->userDataUse.asPlain & ~capture->userDataUse.asValue & allUsedMask) : 0u;
-            const std::uint64_t asValue = capture->userDataUse.asValue | (captureMemoPatchEnabled() ? 0u : capture->userDataUse.asPlain);
+            const std::uint64_t plain = captureMemoPatchEnabled() ? (capture->userDataUse.asValue & ~capture->userDataUse.asComputed & allUsedMask) : 0u;
+            const std::uint64_t asValue = captureMemoPatchEnabled() ? capture->userDataUse.asComputed : capture->userDataUse.asValue;
             const std::uint64_t rawReloc = ((capture->userDataUse.asBase | plain) & ~asValue) & allUsedMask;
             std::uint64_t relocatable = (captureMemoRelocationEnabled() && stage.shape != nullptr && stage.shape->refillable) ? rawReloc : 0u;
             std::vector<std::pair<std::uint64_t, std::int32_t>> reads;
@@ -1748,11 +1748,11 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             if (stage.shape == nullptr || !stage.shape->refillable) {
                 table.udNonRefillable.fetch_add(1, std::memory_order_relaxed);
             } else {
-                if (((capture->userDataUse.asValue | capture->userDataUse.asPlain) & ~capture->userDataUse.asBase & allUsedMask) != 0u) table.udAsValueOnly.fetch_add(1, std::memory_order_relaxed);
-                if (((capture->userDataUse.asValue | capture->userDataUse.asPlain) & capture->userDataUse.asBase & allUsedMask) != 0u) table.udAsBaseAndValue.fetch_add(1, std::memory_order_relaxed);
+                if ((capture->userDataUse.asValue & ~capture->userDataUse.asBase & allUsedMask) != 0u) table.udAsValueOnly.fetch_add(1, std::memory_order_relaxed);
+                if ((capture->userDataUse.asValue & capture->userDataUse.asBase & allUsedMask) != 0u) table.udAsBaseAndValue.fetch_add(1, std::memory_order_relaxed);
                 if ((rawReloc & ~relocatable) != 0u) table.udRelocDropped.fetch_add(1, std::memory_order_relaxed);
             }
-            const std::uint64_t entryMask = (stage.shape != nullptr && stage.shape->refillable) ? (((capture->userDataUse.asBase | capture->userDataUse.asValue | capture->userDataUse.asPlain) & ~relocatable) & allUsedMask) : allUsedMask;
+            const std::uint64_t entryMask = (stage.shape != nullptr && stage.shape->refillable) ? (((capture->userDataUse.asBase | capture->userDataUse.asValue) & ~relocatable) & allUsedMask) : allUsedMask;
             const std::uint64_t effectiveMask = updateArtifactMask(table, source->artifact.get(), entryMask) & allUsedMask;
             {
                 const auto whySlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(source->artifact.get()) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);

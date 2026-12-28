@@ -20,7 +20,9 @@
 #include "SDL_vulkan.h"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#if ANYPS5_UNIFIED
 #include "prx/libc/include/StoryFrame.hpp"
+#endif
 #include "prx/libSceVideoOut/include/MainThread.hpp"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
 #include "prx/libSceVideoOut/include/HostPause.hpp"
@@ -838,7 +840,9 @@ void VideoOutDriver::updateDisplayRefreshRate() {
     const auto kept = KeepHostDisplayMode(knownDisplayMode, measured, failure);
     knownDisplayMode = kept;
     displayRefreshRate.store(kept.refreshRate);
+#if ANYPS5_UNIFIED
     AgcDriverSetHostRefreshRate_nid_postfix(kept.refreshRate);
+#endif
     displayResolution.store(kept.resolution);
 }
 
@@ -965,7 +969,9 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         if (req.index >= 0 && !req.unregistered) {
             const auto display = DescribeVideoOutBuffer(req.buffer, req.group);
             scanout = {display.width, display.height};
+#if ANYPS5_UNIFIED
             if (StoryEnabled_nid_no_patch()) StoryDisplayRegister_nid_no_patch(display.address, AgcDriverDisplayBufferSize_nid_postfix(display), display.width, display.height, static_cast<std::uint32_t>(display.pixelFormat));
+#endif
             AgcDriverPresentBuffer_nid_postfix(target, display, plane ? &*plane : nullptr, gpuReady, &req);
         } else {
             AgcDriverPresentClear_nid_postfix(target, req.unregistered || req.index == VIDEO_OUT_BUFFER_INDEX_BLACK, plane ? &*plane : nullptr, gpuReady, &req);

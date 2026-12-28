@@ -41,10 +41,6 @@
 #include <string>
 #include <string_view>
 #include <typeinfo>
-#if ANYPS5_UNIFIED
-#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
-#include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
-#endif
 #include <utility>
 
 namespace AgcDriver::DriverDetail {
@@ -460,9 +456,6 @@ std::unordered_map<std::uint64_t, CpuIndirectProgram>& CpuIndirectPrograms() {
 }
 
 DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, DrawSplit& split) {
-#if ANYPS5_UNIFIED
-    Unified::Intake::NoteDriverDraw(queue, submission, packetOffset);
-#endif
     PerformanceTimer timing("Driver.Draw");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto tailHolder = std::make_shared<DrawTail>();
@@ -544,49 +537,6 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (device == nullptr) device = std::make_shared<VulkanDevice>();
         localDevice = device;
     }
-#if ANYPS5_UNIFIED
-    Unified::Intake::AttachDevice(localDevice);
-    if (Unified::Record::RecordActive() && pipelined && !lockedPrepare) {
-        auto& resolvedDraws = Unified::Resolve::ResolvedDraws();
-        const auto found = resolvedDraws.Find(submission.queue, submission.serial, packetOffset, Unified::Resolve::HandoffWait());
-        std::vector<DrawPipeline::Range> reads;
-        std::string recodeReason;
-        if (found.value != nullptr && Unified::Record::RecordPrecheck(*found.value, drawParameters, reads, recodeReason)) {
-            resolvedDraws.Release(submission.queue, submission.serial, packetOffset);
-            std::vector<DrawPipeline::Range> writes;
-            for (const auto& use : found.value->uses) (use.write ? writes : reads).emplace_back(use.address, use.address + use.size);
-            const auto commitQueue = submission.queue;
-            DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Draw, [this, localDevice, resolved = found.value, drawParameters, commitQueue] {
-                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
-                std::lock_guard commitLock(GuestMemory::GpuMutex());
-                auto current = device.Load();
-                if (current == nullptr) current = localDevice;
-                recordLabelsForPacket(current.get(), commitQueue);
-                std::string reason;
-                Unified::Record::RecordResolved(current->graphicsContext(), *resolved, drawParameters, reason);
-                submitDueAfterCommit(current.get());
-            }, std::move(writes), 0, {}, std::move(reads), true);
-            return drawn();
-        }
-        if (found.value == nullptr) Unified::Record::RefuseUnrecorded("draw", 0, {});
-        {
-            if (found.offered) resolvedDraws.Release(submission.queue, submission.serial, packetOffset);
-            const auto commitQueue = submission.queue;
-            DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Draw, [this, localDevice, commitQueue] {
-                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
-                std::lock_guard commitLock(GuestMemory::GpuMutex());
-                auto current = device.Load();
-                if (current == nullptr) current = localDevice;
-                recordLabelsForPacket(current.get(), commitQueue);
-                submitDueAfterCommit(current.get());
-            }, {}, 0, {}, {}, true);
-            return drawn();
-        }
-    } else if (Unified::Record::RecordActive()) {
-        Unified::Record::RefuseUnrecorded("draw", 0, "draw outside the draw pipeline");
-        return drawn();
-    }
-#endif
     timing.Mark("device_setup");
     phaseTiming.Phase(DrawRowVectors);
 
@@ -745,9 +695,6 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     for (const auto& patch : userPatches) writablePrograms[patch.program].userData[patch.index] = patch.value;
     tail.programs = writesPrograms ? &writablePrograms : &decode->programs;
     const auto& programs = *tail.programs;
-#if ANYPS5_UNIFIED
-    if (!programs.empty() && programs.front().snapshot != nullptr && programs.back().snapshot != nullptr) Unified::Record::NoteExistingDraw(programs.front().snapshot->codeAddress, programs.back().snapshot->codeAddress, drawParameters);
-#endif
     const bool emptyIndirectSkip = EmptyIndirectSkip();
     auto& cpuIndirectPrograms = CpuIndirectPrograms();
     const auto recordDraws = [&](const Pm4::DrawArguments& arguments) { return arguments.count != 0 && arguments.instances != 0 && (!drawParameters.indexed || !drawParameters.indirect->indexLimitKnown || arguments.firstVertexOrIndex < drawParameters.indexCount); };
@@ -904,7 +851,12 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
 
     tail.submissionQueue = submission.queue;
     tail.packetOpcode = (packet[0] >> 8u) & 0xffu;
-    if (graphics.rectList) tail.cullRectListNan = Graphics::CullRectListNan(queue);
+    if (graphics.rectList) {
+        const auto nanInfControl = queue.context.find(0x208);
+        constexpr std::uint32_t vteNanControls = 0xf8u;
+        constexpr std::uint32_t vsNanToInf = (1u << 8u) | (1u << 10u) | (1u << 12u);
+        tail.cullRectListNan = nanInfControl == queue.context.end() || (nanInfControl->second & (vteNanControls | vsNanToInf)) == 0u;
+    }
     tail.dumpTarget = dumpTarget;
     tail.dumpSlot1 = dumpSlot1;
     tail.packetOffset = packetOffset;
@@ -1601,7 +1553,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto sameInfo = [&](const std::optional<ShaderRecompiler::ShaderVertexStageInfo>& a, const std::optional<ShaderRecompiler::ShaderVertexStageInfo>& b) { return a.has_value() == b.has_value() && (!a || sameVertexInfo(*a, *b)); };
         const auto forwardRecordWords = [&](std::size_t programIndex, ShaderRecompiler::RecompileResult& result, const std::optional<ShaderRecompiler::ShaderVertexStageInfo>& previousInfo) {
             std::uint64_t walked = 0;
-            if (stageCaptures[programIndex].capture != nullptr) walked = stageCaptures[programIndex].userDataUse.asBase | stageCaptures[programIndex].userDataUse.asValue | stageCaptures[programIndex].userDataUse.asPlain;
+            if (stageCaptures[programIndex].capture != nullptr) walked = stageCaptures[programIndex].userDataUse.asBase | stageCaptures[programIndex].userDataUse.asValue;
             else if (matched[programIndex] != nullptr) walked = matched[programIndex]->userWordsWalked;
             else return false;
             if ((graphics.stages.mesh && programIndex == 0) || !sameInfo(previousInfo, vertexInfos[programIndex])) return false;
@@ -1623,7 +1575,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             const bool sameBindings = forwarded.bindings.size() == fresh.bindings.size() && std::equal(forwarded.bindings.begin(), forwarded.bindings.end(), fresh.bindings.begin(), [](const auto& a, const auto& b) { return a.kind == b.kind && a.role == b.role && a.binding == b.binding && a.count == b.count && a.guestDescriptor == b.guestDescriptor; });
             std::uint64_t walked = 0;
             for (const auto& word : recordWords) {
-                if (word.program == programIndex && word.index < ShaderRecompiler::SrtUserDataUse::TrackedWords) walked |= (stageCaptures[programIndex].userDataUse.asBase | stageCaptures[programIndex].userDataUse.asValue | stageCaptures[programIndex].userDataUse.asPlain) >> word.index & 1u;
+                if (word.program == programIndex && word.index < ShaderRecompiler::SrtUserDataUse::TrackedWords) walked |= (stageCaptures[programIndex].userDataUse.asBase | stageCaptures[programIndex].userDataUse.asValue) >> word.index & 1u;
             }
             const char* what = forwarded.variantId != fresh.variantId ? "variant" : forwarded.pushConstants != fresh.pushConstants ? "push constants" : !sameBindings ? "bindings" : forwarded.shaderDataUserWords != fresh.shaderDataUserWords ? "forwarded words" : walked != 0 ? "walked user word" : nullptr;
             ++wordsVerified;

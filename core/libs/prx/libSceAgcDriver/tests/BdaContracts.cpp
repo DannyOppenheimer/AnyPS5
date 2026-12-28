@@ -4,6 +4,9 @@
 #include "RuntimeAbi.hpp"
 #include "Recompiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/KnownBuffers.hpp"
+#endif
 #include "ControlFlow/RequestSerializer.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
@@ -395,7 +398,9 @@ void RunAddressStoreScanTests() {
     Require(ScanStores([](ScanWords& m) { StorePagesStore(m, {.highShiftAbove = 1u}); }), "store scan: a 64-bit shift of more than 32 was taken for 32");
     Require(ScanStores([](ScanWords& m) { StorePagesStore(m, {.highBuffer = IdBody + 2u}); }), "store scan: a store through words of two buffers was taken for a mark in the store page pool");
     Require(!ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding, true); }), "store scan: a store into the heap's miss ring, through the address in its header, was taken for a guest store");
+#if ANYPS5_UNIFIED
     Require(!ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::RuntimeAbi::DirectHeapImageTableBinding, true); }), "store scan: a store through the direct-heap bindless header was taken for a guest store");
+#endif
     Require(ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding + 1u, true); }), "store scan: a store through an address read from another binding was taken for a heap header store");
     Require(ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding, false); }), "store scan: a store whose high address word is not from the heap header was taken for a heap header store");
     Require(ScanStores([](ScanWords& m) {
@@ -731,8 +736,9 @@ void RunBdaContractTests() {
         const auto loops = CallSites(shader, "write_bda_bytes");
         AgcDriver::Graphics::Require(lookups == 2u && loops == 1u, "the dword-by-dword fallback of a " + std::to_string(dwords) + "-dword write has " + std::to_string(lookups) + " write lookups and " + std::to_string(loops) + " byte-loop calls, not one dword store looped over its dwords");
     }
+#if ANYPS5_UNIFIED
     {
-        using AgcDriver::Graphics::SpirvAnalyzeKnownBuffers;
+        using AgcDriver::Unified::SpirvAnalyzeKnownBuffers;
         const auto readAnalysis = SpirvAnalyzeKnownBuffers(MakeBdaTestShader(0x1000, 32), 0u, 0u);
         AgcDriver::Graphics::Require(readAnalysis.unattributedRead && !readAnalysis.unattributedStore && readAnalysis.writeOnlyMask == 0ull, "BDA read-only shader with zero known buffers was not flagged with unattributedRead");
         const auto headerOnlyZero = SpirvAnalyzeKnownBuffers(headerOnly, 0u, 0u);
@@ -750,7 +756,7 @@ void RunBdaContractTests() {
         const auto truncatedAnalysis = SpirvAnalyzeKnownBuffers(truncated, 0u, 1u);
         AgcDriver::Graphics::Require(truncatedAnalysis.unattributedStore && truncatedAnalysis.unattributedRead, "truncated module was not conservatively flagged");
 
-        using AgcDriver::Graphics::KnownBufferGuestBase;
+        using AgcDriver::Unified::KnownBufferGuestBase;
         ScanWords pushModule{{spv::MagicNumber, 0x00010500u, 0u, 200u, 0u}};
         pushModule.Op(spv::OpCapability, {spv::CapabilityShader});
         pushModule.Op(spv::OpCapability, {spv::CapabilityInt64});
@@ -1075,7 +1081,7 @@ void RunBdaContractTests() {
         guestPtrNullBranch.Op(spv::OpLabel, {53u});
         guestPtrNullBranch.Op(spv::OpReturn, {});
         guestPtrNullBranch.Op(spv::OpFunctionEnd, {});
-        const std::array<AgcDriver::Graphics::KnownBufferGuestBase, 1> guestNullBases{{{0u, false, true, 4u, 5u}}};
+        const std::array<AgcDriver::Unified::KnownBufferGuestBase, 1> guestNullBases{{{0u, false, true, 4u, 5u}}};
         const auto guestPtrNullAnalysis = SpirvAnalyzeKnownBuffers(guestPtrNullBranch.words, 20u, 1u, guestNullBases);
         AgcDriver::Graphics::Require(guestPtrNullAnalysis.unattributedRead, "entry-point guest-pointer null check swallowed an unattributed BDA read");
 
@@ -1184,7 +1190,7 @@ void RunBdaContractTests() {
         directHeapBindless.Op(spv::OpFunctionCall, {3u, 89u, 35u, 88u});
         directHeapBindless.Op(spv::OpReturn, {});
         directHeapBindless.Op(spv::OpFunctionEnd, {});
-        const std::array<AgcDriver::Graphics::KnownBufferGuestBase, 1> mask48Bases{{{0u, false, false, 0u, 1u}}};
+        const std::array<AgcDriver::Unified::KnownBufferGuestBase, 1> mask48Bases{{{0u, false, false, 0u, 1u}}};
         const auto directHeapAttributed = SpirvAnalyzeKnownBuffers(directHeapBindless.words, 20u, 1u, mask48Bases);
         AgcDriver::Graphics::Require(!directHeapAttributed.unattributedRead && !directHeapAttributed.unattributedStore && !directHeapAttributed.bindlessDescriptorRead && directHeapAttributed.readMask == 1ull && directHeapAttributed.storedMask == 0ull, "direct-heap bindless_lookup with 48-bit masked guest base was flagged unattributed");
         const auto directHeapBindlessOnly = SpirvAnalyzeKnownBuffers(directHeapBindless.words, 20u, 0u);
@@ -1235,9 +1241,10 @@ void RunBdaContractTests() {
         compact.sourceDwords[8] = 4u;
         compact.sourceDwords[9] = 5u;
 
-        const auto bases = AgcDriver::Graphics::CollectKnownBufferGuestBases(compiled, &plan);
+        const auto bases = AgcDriver::Unified::CollectKnownBufferGuestBases(compiled, &plan);
         AgcDriver::Graphics::Require(bases.size() == 2u, "compact plan known buffer guest bases count");
         AgcDriver::Graphics::Require(bases[0].knownIndex == 0u && !bases[0].flattenedSrt && bases[0].lowDword == 0u && bases[0].highDword == 2u, "compact plan user-data known buffer base");
         AgcDriver::Graphics::Require(bases[1].knownIndex == 1u && bases[1].flattenedSrt && bases[1].lowDword == 10u && bases[1].highDword == 11u, "compact plan SRT known buffer base");
     }
+#endif
 }

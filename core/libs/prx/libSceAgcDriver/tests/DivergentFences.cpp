@@ -50,7 +50,7 @@ const std::vector<Program>& Programs() {
         {"ds_condxchg32_rtn_b64 wave32 in 64 lanes", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 32u, 64u, SmallLdsDwords, 0u, 0u, true},
         {"ds_condxchg32_rtn_b64 wave64", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 64u, 64u, SmallLdsDwords, 0u, 0u, true},
         {"ds_condxchg32_rtn_b64 beyond the shared memory", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 32u, 32u, OversizedLdsDwords, 0u, 0u, true},
-        {"ds_add_u64", {0x7e020280u, 0x7e040281u, 0x7e060280u, 0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, SmallLdsDwords, 0u, 0u, true},
+        {"ds_add_u64", {0x7e020280u, 0x7e040281u, 0x7e060280u, 0xd9000000u, 0x00000201u, 0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, SmallLdsDwords, 0u, 0u, true},
         {"ds_add_u64 with its lock beyond the shared memory", {0x7e020280u, 0x7e040281u, 0x7e060280u, 0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, FullLdsDwords, 0u, LockFences, true},
         {"ds_add_u32", {0x34040082u, 0xd8000400u, 0x00000102u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, SmallLdsDwords},
         {"ds_add_u32 beyond the shared memory", {0x34040082u, 0xd8000400u, 0x00000102u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, OversizedLdsDwords},

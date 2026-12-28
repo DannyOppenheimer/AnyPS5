@@ -140,6 +140,7 @@ struct WriteSubscription {
 namespace {
 
 constexpr std::uint64_t IndexBlockBytes = 65536;
+#if ANYPS5_UNIFIED
 std::atomic<const CoreWriteHooks*> coreWriteHooks{nullptr};
 
 bool coreCovers(std::uint64_t address, std::size_t bytes) {
@@ -150,6 +151,7 @@ bool coreAnswersCovered() {
     static const bool answers = std::getenv("APS5_RECODE_CORE_COVERED") != nullptr;
     return answers;
 }
+#endif
 constexpr std::size_t MaxRecordedBumps = 1024;
 constexpr std::uint64_t SpanGapBytes = std::uint64_t{1} << 20;
 
@@ -1857,10 +1859,18 @@ struct WriteTracker {
     }
 
     bool covers(std::uint64_t address, std::size_t bytes) const {
+#if ANYPS5_UNIFIED
 #ifdef _WIN32
         return (coverage.Covers(address, bytes) || coreCovers(address, bytes)) && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
 #else
         return address + bytes <= LeafCount * LeafBlocks * WriteBlockBytes && (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(static_cast<std::uintptr_t>(address), bytes) || coreCovers(address, bytes));
+#endif
+#else
+#ifdef _WIN32
+        return coverage.Covers(address, bytes) && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+#else
+        return address + bytes <= LeafCount * LeafBlocks * WriteBlockBytes && GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+#endif
 #endif
     }
 
@@ -2488,10 +2498,12 @@ bool collectWindowsWrites(StampRuns& runs, std::uint64_t first, std::uint64_t st
     const bool fresh = runs.kind == StampKind::Fresh;
     if (fresh) {
         if (const auto hook = freshCollectHook.load(std::memory_order_acquire)) return hook(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first), &stampWrittenRun, &runs);
+#if ANYPS5_UNIFIED
     } else if (const auto* hooks = coreWriteHooks.load(std::memory_order_acquire); hooks != nullptr && (coreAnswersCovered() || !tracker.coverage.Covers(first, static_cast<std::size_t>(stop - first))) && hooks->covers(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first))) {
         const bool complete = hooks->collect(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first), &stampWrittenRun, &runs);
         if (complete && runs.stamped != 0) collectDirty.fetch_add(1, std::memory_order_relaxed);
         return complete;
+#endif
     }
     const auto collect = fresh ? &GuestArena::GuestArenaCollectFreshWrites_nid_postfix : armedOnly ? &GuestArena::GuestArenaCollectArmedWrites_nid_postfix : &GuestArena::GuestArenaCollectWrites_nid_postfix;
     static const bool singlePass = std::getenv("APS5_NO_SINGLE_PASS_COLLECT") == nullptr;
@@ -2546,9 +2558,13 @@ bool walkWrites(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, 
     if (dirty != nullptr) *dirty = runs.stamped != 0;
 #else
     const auto dirtyRuns = collectDirtyRuns.load(std::memory_order_relaxed);
+#if ANYPS5_UNIFIED
     const auto* hooks = coreWriteHooks.load(std::memory_order_acquire);
     const bool core = hooks != nullptr && !GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first)) && hooks->covers(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first));
     const auto collect = core ? hooks->collect : armedOnly ? &GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix : &GuestWriteWatch::GuestWriteWatchCollect_nid_postfix;
+#else
+    const auto collect = armedOnly ? &GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix : &GuestWriteWatch::GuestWriteWatchCollect_nid_postfix;
+#endif
     const bool complete = collect(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first), &stampWrittenRun, &runs);
     if (collectDirtyRuns.load(std::memory_order_relaxed) != dirtyRuns) collectDirty.fetch_add(1, std::memory_order_relaxed);
     if (dirty != nullptr) *dirty = collectDirtyRuns.load(std::memory_order_relaxed) != dirtyRuns;
@@ -3558,10 +3574,12 @@ void SetFreshCollectHook(FreshCollectHook hook) {
 }
 #endif
 
+#if ANYPS5_UNIFIED
 void SetCoreWriteHooks(const CoreWriteHooks* hooks) {
     coreWriteHooks.store(hooks, std::memory_order_release);
 }
 
+#endif
 namespace {
 
 void unwatchRange(std::uint64_t address, std::size_t bytes, bool explicitGuest) {
@@ -4020,6 +4038,7 @@ private:
     std::uint64_t token;
 };
 
+#if ANYPS5_UNIFIED
 static std::atomic<StoreHook> storeHook{nullptr};
 
 struct NoteStore {
@@ -4071,6 +4090,7 @@ struct NoteViewWrite {
     NoteViewWrite& operator=(const NoteViewWrite&) = delete;
 };
 
+#endif
 static std::atomic<bool> ownStoreCompare{false};
 static thread_local void (*storeGuard)(std::uint64_t, std::size_t) = nullptr;
 
@@ -4102,8 +4122,10 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
     if (storeGuard != nullptr) storeGuard(address, bytes);
     const auto pinned = pinStoreRanges(address, bytes);
     const OpenStore openStore{address, bytes, StoreSite::OwnStore, true};
+#if ANYPS5_UNIFIED
     const NoteStore noteStore(address, bytes);
     const NoteViewWrite noteViewWrite(address, bytes);
+#endif
     const auto stampStored = [complete](WriteTracker& tracker, OwnStoreRanges stored) -> std::uint64_t {
         if (std::none_of(stored.begin(), stored.end(), [](const auto& range) { return range.second > range.first; })) return 0;
         ++tracker.generation;
@@ -4219,10 +4241,14 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> so
 }
 
 static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool complete, std::uint64_t* order = nullptr) {
+#if ANYPS5_UNIFIED
     if (const auto hook = gpuWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(address, bytes);
     if (const auto* hooks = coreWriteHooks.load(std::memory_order_acquire); hooks != nullptr && hooks->written != nullptr && bytes != 0) hooks->written(static_cast<std::uintptr_t>(address), bytes);
     const OpenStore openStore{address, bytes, StoreSite::Written, true};
     const NoteStore noteStore(address, bytes);
+#else
+    const OpenStore openStore{address, bytes, StoreSite::Written, true};
+#endif
     auto& tracker = Tracker();
     auto lock = lockTracker(tracker);
     if (order != nullptr) *order = 0;
@@ -4655,8 +4681,6 @@ struct GpuLockStats {
     std::array<double, GpuLockSiteCount> siteMaxHeldMs{};
     std::size_t holdSite = 0;
     std::chrono::steady_clock::time_point holdStart;
-    const void* holdCaller = nullptr;
-    std::unordered_map<const void*, std::pair<std::uint64_t, double>> longOtherHolds;
     // This thread's column of the holder matrix (-1 until its first hold), and what its contended
     // acquisitions waited behind: holds by (holder, site) that ended during the waits.
     int holderColumn = -1;
@@ -4697,11 +4721,6 @@ void EndHold() {
     const auto heldMs = static_cast<double>(heldNs) / 1e6;
     ++stats.siteHolds[stats.holdSite];
     stats.siteHeldMs[stats.holdSite] += heldMs;
-    if (stats.holdSite == static_cast<std::size_t>(GpuLockSite::Other) && stats.holdCaller != nullptr) {
-        auto& entry = stats.longOtherHolds[stats.holdCaller];
-        ++entry.first;
-        entry.second += heldMs;
-    }
     stats.siteMaxHeldMs[stats.holdSite] = std::max(stats.siteMaxHeldMs[stats.holdSite], heldMs);
     if (stats.holderColumn < 0) stats.holderColumn = static_cast<int>(HolderColumnFor(stats.tag));
     Holders().heldNs[static_cast<std::size_t>(stats.holderColumn)][stats.holdSite].fetch_add(static_cast<std::uint64_t>(heldNs), std::memory_order_relaxed);
@@ -4747,7 +4766,11 @@ void SetGpuMutexBlockHookForTest(void (*hook)()) {
 }
 
 void GpuMutexType::enter() {
+#if ANYPS5_UNIFIED
     if (tryEnter()) return;
+#else
+    if (HeldByThisThread() || mutex.try_lock()) return;
+#endif
     block();
 }
 
@@ -4762,15 +4785,17 @@ void GpuMutexType::block() {
 }
 
 bool GpuMutexType::tryEnter() {
+#if ANYPS5_UNIFIED
     if (HeldByThisThread()) return true;
     if (!mutex.try_lock()) return false;
-#if ANYPS5_UNIFIED
     if (!Unified::Loop::RecordMutex().try_lock()) {
         mutex.unlock();
         return false;
     }
-#endif
     return true;
+#else
+    return HeldByThisThread() || mutex.try_lock();
+#endif
 }
 
 void GpuMutexType::acquired() {
@@ -4809,6 +4834,7 @@ void SetGpuUnlockHook(void (*hook)()) {
     gpuUnlockHook.store(hook, std::memory_order_release);
 }
 
+#if ANYPS5_UNIFIED
 namespace {
 std::atomic<GpuSectionRunner> gpuSectionRunner{nullptr};
 }
@@ -4824,6 +4850,7 @@ void RunGpuSection(GpuLockSite site, void (*section)(void*), void* context) {
     section(context);
 }
 
+#endif
 std::uint64_t GpuHoldSerial() {
     return gpuHoldSerial.load(std::memory_order_relaxed);
 }
@@ -4906,7 +4933,6 @@ void GpuMutexType::lock() {
         if (depth == 1 && holders) {
             stats.holdSite = site;
             stats.holdStart = now;
-            stats.holdCaller = __builtin_return_address(0);
         }
         const auto waitedMs = std::chrono::duration<double, std::milli>(now - start).count();
         stats.waitedMs += waitedMs;
@@ -4946,18 +4972,6 @@ void GpuMutexType::lock() {
         char counts[160];
         std::snprintf(counts, sizeof(counts), "; lock() %llu / try %llu / try failed %llu; locked GPU waits %llu / %.0f ms", static_cast<unsigned long long>(stats.acquisitions), static_cast<unsigned long long>(stats.tries), static_cast<unsigned long long>(stats.triesFailed), static_cast<unsigned long long>(stats.lockedGpuWaits), stats.lockedGpuWaitMs);
         holds += counts;
-        if (!stats.longOtherHolds.empty()) {
-            std::vector<std::tuple<double, std::uint64_t, const void*>> callers;
-            for (const auto& [caller, entry] : stats.longOtherHolds) callers.emplace_back(entry.second, entry.first, caller);
-            std::sort(callers.begin(), callers.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
-            holds += "; other holds by caller:";
-            for (std::size_t i = 0; i < callers.size() && i < 4u; ++i) {
-                char text[96];
-                std::snprintf(text, sizeof(text), " +0x%llx %llux %.0f ms", CodeOffset(std::get<2>(callers[i])), static_cast<unsigned long long>(std::get<1>(callers[i])), std::get<0>(callers[i]));
-                holds += text;
-            }
-            stats.longOtherHolds.clear();
-        }
         if (stats.tag == 0xffffffffu) AgcDriver::ProfilePrint_nid_no_patch("[lock] %s waited %.0f ms for the GPU mutex in %llu of %llu acquisitions (%.0f s); by site (acquisitions/waits, waited):%s%s\n", stats.holderColumn == PresenterColumn ? "presenter" : "untagged thread", stats.waitedMs, static_cast<unsigned long long>(stats.waits), static_cast<unsigned long long>(stats.acquisitions), interval, sites.c_str(), holds.c_str());
         else AgcDriver::ProfilePrint_nid_no_patch("[lock] queue 0x%x waited %.0f ms for the GPU mutex in %llu of %llu acquisitions (%.0f s); by site (acquisitions/waits, waited):%s%s\n", stats.tag, stats.waitedMs, static_cast<unsigned long long>(stats.waits), static_cast<unsigned long long>(stats.acquisitions), interval, sites.c_str(), holds.c_str());
         stats.waitedMs = 0;
@@ -4977,10 +4991,7 @@ void GpuMutexType::lock() {
         return;
     }
     acquired();
-    if (depth == 1 && GpuHoldProfiled()) {
-        BeginHold(site);
-        stats.holdCaller = __builtin_return_address(0);
-    }
+    if (depth == 1 && GpuHoldProfiled()) BeginHold(site);
 }
 
 void TagGpuLockSite(GpuLockSite site) {
@@ -5009,11 +5020,13 @@ std::uint32_t GpuLockThreadTag() {
     return LockStats().tag;
 }
 
+#if ANYPS5_UNIFIED
 std::shared_mutex& SubmitGate() {
     static auto* gate = new std::shared_mutex;
     return *gate;
 }
 
+#endif
 GpuMutexType& GpuMutex() {
 #ifdef __APPLE__
     static auto* mutex = new GpuMutexType;
@@ -6047,7 +6060,9 @@ void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std
 static void writeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, [[maybe_unused]] std::uint32_t byteStoreLimit, bool keepGuest, std::vector<std::pair<std::uint64_t, std::uint64_t>>* stored) {
     require(current.size() == original.size(), "write-back snapshot sizes differ");
     const OpenStore openStore{address, current.size(), StoreSite::GuestWriteBack, false};
+#if ANYPS5_UNIFIED
     const NoteStore noteStore(address, current.size());
+#endif
     if (current.empty()) {
         if (ProofBreaksCounted()) proofBreakCounters().emptyWriteBacks.Add();
         return;
@@ -6135,7 +6150,9 @@ static_assert(std::atomic_ref<std::uint64_t>::is_always_lock_free && std::atomic
 std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint64_t unchangedSince) {
     require(current.size() == original.size(), "write-back snapshot sizes differ");
     const OpenStore openStore{address, current.size(), StoreSite::HeldWriteBack, false};
+#if ANYPS5_UNIFIED
     const NoteStore noteStore(address, current.size());
+#endif
     if (current.empty()) {
         if (ProofBreaksCounted()) proofBreakCounters().emptyWriteBacks.Add();
         return 0;
@@ -6344,8 +6361,8 @@ RecordMutexType& RecordMutex() {
 }
 
 }
-#endif
 
+#endif
 extern "C" void AgcDriverCheckGuestMemory_nid_postfix(const void* pointer, std::size_t bytes, std::size_t alignment, bool writable) {
     AgcDriver::GuestMemory::CheckRange(pointer, bytes, alignment, writable);
 }

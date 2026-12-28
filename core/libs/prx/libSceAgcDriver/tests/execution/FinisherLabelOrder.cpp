@@ -4,7 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
-#if defined(ANYPS5_UNIFIED)
+#if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
@@ -117,7 +117,7 @@ void WaitLabel(std::vector<std::uint32_t>& commands, std::uint32_t index, std::u
     commands.insert(commands.end(), {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), value, 0xffffffffu, 0x19u});
 }
 
-#if defined(ANYPS5_UNIFIED)
+#if ANYPS5_UNIFIED
 void CheckIdleStores(bool threaded) {
     namespace U = AgcDriver::Unified;
     using namespace std::chrono_literals;
@@ -194,14 +194,14 @@ void CheckIdleStores(bool threaded) {
         Require(!held.returned, "idle returned while both guest stores were still pending");
     }
     Require(visible, "idle returned before the queued guest stores were observed");
-}
 #endif
+}
 
+#if ANYPS5_UNIFIED
 }
 
 int main(int argc, char** argv) {
     try {
-#if defined(ANYPS5_UNIFIED)
         if (argc == 2) {
             const std::string_view mode = argv[1];
             Require(mode == "--threaded" || mode == "--inline", "unknown label mode");
@@ -209,10 +209,11 @@ int main(int argc, char** argv) {
             AgcDriverShutdown_nid_postfix();
             return 0;
         }
-#else
-        static_cast<void>(argv);
-#endif
         if (argc != 1) return 1;
+#else
+int main() {
+    try {
+#endif
         bool libraries = false;
         {
             const auto device = OpenVulkanTestDevice();

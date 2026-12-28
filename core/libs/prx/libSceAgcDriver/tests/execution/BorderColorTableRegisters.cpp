@@ -228,7 +228,11 @@ void ExpectDrawFailure(const char* what, std::string_view reason) {
 
 }
 
+#if ANYPS5_UNIFIED
 int main(int argc, char** argv) {
+#else
+int main() {
+#endif
     try {
         {
             const auto device = OpenVulkanTestDevice();
@@ -261,6 +265,7 @@ int main(int argc, char** argv) {
         DrawExpecting("draw with TA_CS_BC_BASE_ADDR naming another table", {{0x69u, Table(0)}, {0x79u, Table(1)}}, rewritten);
         SetEntry(0, Entry, first);
         DrawExpecting("draw after the entry was rewritten", {{0x69u, Table(0)}}, first);
+#if ANYPS5_UNIFIED
         if (argc == 2 && std::string_view(argv[1]) == "--positive") {
             Dispatch("dispatch with swapped compute and graphics bases", {{0x79u, Table(1)}, {0x69u, Table(0)}}, other);
             SetEntry(1, Entry, rewritten);
@@ -270,6 +275,7 @@ int main(int argc, char** argv) {
             std::puts("border color table positive dispatch and draw samples passed");
             return 0;
         }
+#endif
         ExpectDrawFailure("draw after a context clear dropped TA_BC_BASE_ADDR", "table base register was never written");
         try {
             AgcDriverShutdown_nid_postfix();

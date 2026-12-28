@@ -18,7 +18,9 @@
 #include "tests/TemporaryFile.hpp"
 #include "prx/libSceAgcDriver/tests/MeshGeometryFixture.hpp"
 #include "Recompiler.hpp"
+#if ANYPS5_UNIFIED
 #include "DeviceImageTableAbi.hpp"
+#endif
 #include "BdaAbi.hpp"
 #include "ImageTableAbi.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
@@ -802,6 +804,7 @@ void RequireMissRingStoresExempt(std::span<const std::uint32_t> words) {
         if (store || atomic) ++stores;
     });
     Require(stores != 0u, "bindless heap: the lowered module writes no miss ring or seen table through the heap header's addresses");
+#if ANYPS5_UNIFIED
     std::map<std::uint32_t, std::uint32_t> constants;
     std::set<std::uint32_t> headerWords;
     ForEachSpirvInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
@@ -811,6 +814,7 @@ void RequireMissRingStoresExempt(std::span<const std::uint32_t> words) {
     });
     namespace Device = ShaderRecompiler::DeviceImageTableAbi;
     Require(headerWords.contains(Device::HeaderUsedLow) && headerWords.contains(Device::HeaderUsedHigh) && headerWords.contains(Device::HeaderFrameStamp), "bindless heap: the lookup does not read the used array address and frame stamp from the heap header");
+#endif
     Require(!AgcDriver::Graphics::SpirvStoresThroughAddresses(words), "bindless heap: the guest store scan counts the stores the emitter writes through the heap header's addresses");
     std::vector<std::uint32_t> moved(words.begin(), words.end());
     std::uint32_t rebound = 0;

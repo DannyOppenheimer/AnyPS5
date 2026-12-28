@@ -13,7 +13,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "VulkanTestDevice.hpp"
-#ifdef ANYPS5_UNIFIED
+#if ANYPS5_UNIFIED
 #include "../ViewedGuestBlock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
@@ -129,9 +129,11 @@ constexpr float Raise = 0.25f;
 alignas(256) Triangle RaisedVertices{{
     {-1.0f, -1.0f, Raise, 1.0f}, {3.0f, -1.0f, Raise + XSlope, 1.0f}, {-1.0f, 3.0f, Raise + YSlope, 1.0f},
 }};
+#if ANYPS5_UNIFIED
 alignas(256) Triangle RaisedHalf{{
     {-1.0f, -1.0f, Raise, 1.0f}, {1.0f, -1.0f, Raise + XSlope / 2.0f, 1.0f}, {-1.0f, 1.0f, Raise + YSlope / 2.0f, 1.0f},
 }};
+#endif
 
 struct RegisteredShader {
     Shader shader;
@@ -156,9 +158,9 @@ std::uint8_t* NewWatchedBlock(std::size_t bytes) {
     return block;
 }
 
+#if ANYPS5_UNIFIED
 bool unifiedProbe = false;
 
-#ifdef ANYPS5_UNIFIED
 std::uint8_t* NewArenaBlock(std::size_t bytes) {
 #if defined(__linux__) || defined(_WIN32)
     return ViewedGuestBlock::Allocate(bytes);
@@ -169,16 +171,16 @@ std::uint8_t* NewArenaBlock(std::size_t bytes) {
     return block;
 #endif
 }
-#endif
 
 std::uint8_t* AllocateBlock(std::size_t bytes) {
-#ifdef ANYPS5_UNIFIED
     if (unifiedProbe) {
         auto* block = NewArenaBlock(bytes);
         Require(block && GuestArena::GuestArenaContains_nid_postfix(block, bytes), "no mapped test block in the guest arena");
         std::memset(block, 0, bytes);
         return block;
     }
+#else
+std::uint8_t* AllocateBlock(std::size_t bytes) {
 #endif
 #ifdef _WIN32
     auto* block = WatchedBlocks ? NewWatchedBlock(bytes) : static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -250,8 +252,8 @@ void SetBase(std::vector<std::uint32_t>& words, std::uint32_t low, std::uint32_t
     SetRegister(words, SetContextReg, high, static_cast<std::uint32_t>(address >> 40u));
 }
 
+#if ANYPS5_UNIFIED
 void Submit(std::vector<std::uint32_t> words, const std::string& what, std::uint32_t queue = 0, [[maybe_unused]] bool dispatch = false) {
-#ifdef ANYPS5_UNIFIED
     if (unifiedProbe) {
         namespace Loop = AgcDriver::Unified::Loop;
         const auto before = Loop::Counts();
@@ -272,6 +274,8 @@ void Submit(std::vector<std::uint32_t> words, const std::string& what, std::uint
         Require(after.refused == before.refused && draws == (dispatch ? 0u : 1u) && kernels == (dispatch ? 1u : 0u), what + ": unexpected Unified work");
         return;
     }
+#else
+void Submit(std::vector<std::uint32_t> words, const std::string& what, std::uint32_t queue = 0) {
 #endif
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     Require((queue == 0 ? sceAgcDriverSubmitDcb(&packet) : sceAgcDriverSubmitAcb(queue, &packet)) == 0, what + ": the submission failed");
@@ -303,7 +307,11 @@ void Dispatch(const void* code, std::span<const std::uint32_t> userData, std::ui
     SetRegister(packet, SetShReg, 0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (groupIndex ? 1u << 7u : 0u));
     for (std::uint32_t i = 0; i < userData.size(); ++i) SetRegister(packet, SetShReg, 0x240 + i, userData[i]);
     packet.insert(packet.end(), {0xc0000000u | (3u << 16u) | (DispatchDirect << 8u), groups, 1u, 1u, 0x41u});
+#if ANYPS5_UNIFIED
     Submit(std::move(packet), what, queue, true);
+#else
+    Submit(std::move(packet), what, queue);
+#endif
 }
 
 struct Surfaces {
@@ -366,12 +374,16 @@ std::vector<std::uint32_t> DepthDraw(const Surfaces& surfaces, bool expand, bool
     SetRegister(words, SetShReg, 0x0c8, static_cast<std::uint32_t>(vertex >> 8u));
     SetRegister(words, SetShReg, 0x0c9, static_cast<std::uint32_t>(vertex >> 40u));
     SetRegister(words, SetShReg, 0x08b, 4u << 1u);
+#if ANYPS5_UNIFIED
     auto address = Address(vertices.data());
     if (unifiedProbe) {
         auto* copy = NewBlock(Block);
         std::memcpy(copy, vertices.data(), sizeof(vertices));
         address = Address(copy);
     }
+#else
+    const auto address = Address(vertices.data());
+#endif
     const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (16u << 16u), static_cast<std::uint32_t>(vertices.size()), 0x01016facu};
     for (std::uint32_t i = 0; i < descriptor.size(); ++i) SetRegister(words, SetShReg, 0x08c + i, descriptor[i]);
     words.insert(words.end(), {0xc0000000u | (NumInstances << 8u), launch.instances});
@@ -394,7 +406,7 @@ std::vector<std::uint32_t> DepthDraw(const Surfaces& surfaces, bool expand, bool
     return words;
 }
 
-#ifdef ANYPS5_UNIFIED
+#if ANYPS5_UNIFIED
 std::vector<std::byte> MirrorBytes(std::uint64_t address, std::size_t bytes) {
     const auto device = AgcDriver::Unified::Resolve::AttachedDevice();
     Require(device != nullptr, "no attached Unified device");
@@ -407,8 +419,8 @@ std::vector<std::byte> MirrorBytes(std::uint64_t address, std::size_t bytes) {
     copy->Invalidate();
     return {copy->Bytes().begin(), copy->Bytes().begin() + bytes};
 }
-#endif
 
+#endif
 class TexelReader {
 public:
     TexelReader()
@@ -421,7 +433,11 @@ public:
         std::memcpy(pointerCopyKernel, PointerCopyCode.data(), sizeof(PointerCopyCode));
     }
 
+#if ANYPS5_UNIFIED
     std::vector<std::uint32_t> Read(std::uint64_t surface, const std::string& what, [[maybe_unused]] std::vector<std::uint32_t>* mirrored = nullptr) {
+#else
+    std::vector<std::uint32_t> Read(std::uint64_t surface, const std::string& what) {
+#endif
         std::vector<std::uint32_t> texels(Texels);
         std::array<std::uint32_t, Threads * 4> words{};
         for (std::uint32_t first = 0; first < Texels; first += Threads) {
@@ -442,7 +458,7 @@ public:
             std::copy(texture.begin(), texture.end(), userData.begin() + 8);
             Dispatch(kernel, userData, Threads, 1u, false, what);
             AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(words)));
-#ifdef ANYPS5_UNIFIED
+#if ANYPS5_UNIFIED
             if (mirrored) {
                 const auto bytes = MirrorBytes(Address(output), sizeof(words));
                 for (std::uint32_t thread = 0; thread < Threads && first + thread < Texels; ++thread) {
@@ -572,7 +588,7 @@ std::uint32_t Compare(const std::vector<std::uint32_t>& actual, const std::vecto
     return matching;
 }
 
-#ifdef ANYPS5_UNIFIED
+#if ANYPS5_UNIFIED
 void CheckPlane(TexelReader& reader, std::uint64_t plane, const std::vector<std::uint32_t>& expected) {
     const auto copy = Address(NewBlock(PlaneBytes()));
     Fill(copy, PlaneBytes(), 0xa5a5a5a5u);
@@ -700,8 +716,8 @@ void UnifiedReused() {
     }
     Require(good, "old depth was written over memory in use");
 }
-#endif
 
+#endif
 std::vector<std::uint32_t> DrawnDepth(TexelReader& reader, const Surfaces& surfaces, const std::string& name, float raise = 0.0f) {
     const auto depth = reader.Read(surfaces.depth, name + ": texture read of the read base");
     std::uint32_t drawn = 0;
@@ -1168,10 +1184,9 @@ struct Case {
 
 int main(int argc, char** argv) {
     try {
-#ifdef ANYPS5_UNIFIED
+#if ANYPS5_UNIFIED
         const auto mode = argc == 2 ? std::string_view(argv[1]) : std::string_view();
         unifiedProbe = mode == "unified-reference" || mode == "unified-expand" || mode == "unified-drawn" || mode == "unified-reused";
-#endif
         if (!unifiedProbe) {
 #ifdef _WIN32
             _putenv_s("APS5_NO_IDLE_STORE", "1");
@@ -1180,9 +1195,12 @@ int main(int argc, char** argv) {
 #endif
             if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
         }
+#else
+        if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+#endif
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
-#ifdef ANYPS5_UNIFIED
+#if ANYPS5_UNIFIED
         if (unifiedProbe) {
             if (mode == "unified-reused") UnifiedReused();
             else UnifiedDepth(mode);

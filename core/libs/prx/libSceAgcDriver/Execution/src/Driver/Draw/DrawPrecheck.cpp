@@ -4,7 +4,11 @@
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
-#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DepthCopyDraw.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/DepthCopyDraw.hpp"
+#else
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#endif
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
@@ -25,8 +29,10 @@ bool indirectRecordsDraw(const Pm4::DrawParameters::IndirectDraw& indirect) {
     return false;
 }
 
+#if ANYPS5_UNIFIED
 }
 
+#endif
 QueueState DepthCopyDraw(const QueueState& queue, const Graphics::DepthCopyPass& copy) {
     const bool multisampled = copy.source.samples != 1u;
     const auto address = copy.stencil ? StencilCopyPixelProgramAddress(multisampled) : DepthCopyPixelProgramAddress(multisampled);
@@ -50,8 +56,10 @@ QueueState DepthCopyDraw(const QueueState& queue, const Graphics::DepthCopyPass&
     return draw;
 }
 
+#if ANYPS5_UNIFIED
 namespace {
 
+#endif
 struct RestartInputs {
     std::uint32_t indexSize = 0;
     std::uint32_t resetIndex = 0;

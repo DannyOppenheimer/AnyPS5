@@ -246,7 +246,6 @@ private:
     void deferCompletion(const Submission& submission);
     void submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress, SubmitCause cause);
     void wakeQueueZeroForCompletions();
-    void wakeQueueZeroForIdleResults();
     void completeSubmission(std::uint64_t serial, std::uint64_t received, std::span<const std::uint64_t> labelWrites, const std::shared_ptr<SubmissionProgress>& progress, const std::shared_ptr<FlipWork>& flipWork);
     static bool waitFree(const Submission& submission);
     bool queue0Before(std::uint64_t received) const;
@@ -427,7 +426,6 @@ private:
     bool enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state);
     bool enqueueSampleDumpPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, std::uint32_t blocks);
     bool enqueueConstantRamDump(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state);
-    bool enqueueClockStore(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state);
     void commitStore(std::uint32_t queue, std::uint64_t address, std::span<const std::byte> bytes);
     void commitLabel(std::uint32_t queue, std::uint32_t opcode, std::uint64_t address, std::span<const std::byte> bytes, std::optional<std::uint32_t> interrupt);
     void submitDueAfterCommit(VulkanDevice* localDevice);
@@ -543,11 +541,15 @@ private:
 #if ANYPS5_UNIFIED
     void handFlipToRecode(const Submission& submission, std::size_t cursor, bool holds, bool working);
     void recodeAwaitsTitle(bool awaits);
+    void hookRouted();
+    void attachRouted(const Submission& submission);
+    void submitRouted(const Submission& submission);
+    [[nodiscard]] bool enqueueRouted(Submission& submission);
+    [[nodiscard]] bool takeRouted(const Submission& submission, std::size_t cursor, std::span<const std::uint32_t> packet, bool& holds, bool& working);
+    void completeRouted(std::uint64_t serial);
 #endif
     static std::optional<std::uint32_t> releaseInterrupt(std::span<const std::uint32_t> packet, std::uint32_t opcode, bool carriesFlip);
     void markCompleted(std::uint64_t serial);
-    std::uint64_t completedSerial() const;
-    std::uint64_t completedTotalCount() const;
     void waitVulkanIdle();
     static const std::atomic<std::uint64_t>*& workerQueued();
     static std::atomic<std::uint64_t>*& workerPacket();
@@ -674,15 +676,18 @@ private:
     std::vector<std::shared_ptr<VulkanDevice>> replacedDevices;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     DeviceUseGate deviceReplacement;
-    mutable std::mutex completedMutex;
     std::atomic<IPacketObserver*> packetObserver{nullptr};
     std::uint64_t accepted = 0;
+#if ANYPS5_UNIFIED
+    std::atomic<std::uint64_t> completed{0};
+    mutable std::mutex completedMutex;
+#else
     std::uint64_t completed = 0;
+#endif
     std::uint64_t queue0ExecutingSerial = 0;
     std::set<std::uint64_t> queue0Deferred;
     SubmissionRoom submissionRoom;
     std::set<std::uint64_t> completedOutOfOrder;
-    std::atomic<std::uint32_t> completedWaiters{0};
     std::exception_ptr failure;
 
     std::atomic<bool> failed{false};
@@ -690,7 +695,11 @@ private:
     bool stopped = false;
     bool resetGraphics = false;
 
+#if ANYPS5_UNIFIED
+    std::atomic<std::uint32_t> idleWaiters{0};
+#else
     std::uint32_t idleWaiters = 0;
+#endif
     std::uint64_t queue0Executing = 0;
     std::deque<std::uint64_t> queue0Uncommitted;
     std::atomic<std::uint32_t> orderHolders{0};

@@ -34,7 +34,7 @@ namespace ShaderRecompiler
         }
 
         bool DoubleBufferedExchange(const SpirvEmitterState& state) {
-            return state.spannedWave && !state.spannedAnySubgroup && !state.narrowWaveExchange && SpannedWaveCount(state) == 1u;
+            return state.spannedExchangeDoubles && !state.narrowWaveExchange && SpannedWaveCount(state) == 1u;
         }
 
         std::uint32_t SpannedWaveSlotIndex(SpirvEmitterState& state, std::uint32_t index, std::uint32_t shift) {

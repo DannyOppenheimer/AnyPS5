@@ -14,7 +14,9 @@
 namespace AgcDriver::Graphics {
 
 bool LoopGuardTripped();
+#if ANYPS5_UNIFIED
 void NoteLoopGuardTrip(std::uint64_t program, std::uint32_t pc, std::uint32_t limit);
+#endif
 
 struct BdaFaultChunk;
 class TextureService;
@@ -102,7 +104,9 @@ private:
     std::shared_ptr<BdaFaultChunk> faultChunk;
     VkDeviceSize faultOffset = 0;
     bool reportOnly = false;
+#if ANYPS5_UNIFIED
     bool pageTable = false;
+#endif
     const TextureService* textureService = nullptr;
     std::uint64_t lastUse = 0;
     bool privateSlot = false;

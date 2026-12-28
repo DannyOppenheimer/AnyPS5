@@ -67,9 +67,6 @@
 #include <unordered_set>
 #include <utility>
 #include "prx/libc/include/GuestAllocations.hpp"
-#if ANYPS5_UNIFIED
-#include "prx/libSceAgcDriver/Unified/include/Events.hpp"
-#endif
 #ifdef _WIN32
 #include "prx/libSceAgcDriver/Execution/include/HostMemorySplit.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -306,14 +303,6 @@ UncachedImages& Uncached() {
     return uncached;
 }
 
-void noteImageSetChange(std::uint64_t address, std::uint64_t bytes) {
-#if ANYPS5_UNIFIED
-    AgcDriver::Unified::Events::NoteImage(address, bytes);
-#else
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-#endif
-}
 std::atomic<std::uint64_t> textureReleases{0};
 
 void noteUncached(const std::shared_ptr<StorageTexture>& image) {
@@ -322,7 +311,6 @@ void noteUncached(const std::shared_ptr<StorageTexture>& image) {
     std::lock_guard lock(uncached.mutex);
     uncached.images.push_back(image);
     uncached.any.store(true, std::memory_order_release);
-    noteImageSetChange(image->Descriptor().baseAddress, image->GuestBytes());
 }
 
 std::atomic<bool>& TexturesReleased() {
@@ -350,7 +338,6 @@ void markReleased(const std::shared_ptr<Texture>& texture) {
 void noteReleased(const std::shared_ptr<Texture>& texture, std::uint64_t address) {
     markReleased(texture);
     GuestMemory::NoteTextureReleased(address);
-    noteImageSetChange(address, 1);
 }
 
 bool SamplerCacheDisabled() {
@@ -951,18 +938,6 @@ StorageFailures& StorageFailed() {
     return failures;
 }
 
-bool SharedSampledSurfaces() {
-    static const bool enabled = std::getenv("APS5_NO_SHARED_SAMPLED_SURFACE") == nullptr;
-    return enabled;
-}
-
-GuestTextureResource sampledStorageSurface(const GuestTextureResource& resource) {
-    if (resource.dimension != TextureDimension::k2DArray || resource.depthOrLastArray != 0 || resource.baseArray != 0) return resource;
-    auto surface = resource;
-    surface.dimension = TextureDimension::k2D;
-    return surface;
-}
-
 // The cached storage image for a sampled descriptor, or null when it cannot be made (then the
 // snapshot path serves the descriptor, as before). Every null return counts as a fallback.
 std::shared_ptr<StorageTexture> sampledStorageSource(const Context& context, const GuestTextureResource& resource, std::uint64_t guestBytes) {
@@ -981,7 +956,7 @@ std::shared_ptr<StorageTexture> sampledStorageSource(const Context& context, con
         }
     }
     try {
-        return cachedStorageTexture(context, {}, SharedSampledSurfaces() ? sampledStorageSurface(resource) : resource, 0, guestBytes);
+        return cachedStorageTexture(context, {}, resource, 0, guestBytes);
     } catch (const std::exception& error) {
         counters.storageFallbacks.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(failures.mutex);
@@ -1861,7 +1836,6 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     entry.used = std::chrono::steady_clock::now();
     ++cache.counts.inserted;
     logLookup(madeRecord());
-    noteImageSetChange(resource.baseAddress, guestBytes);
     cache.entries.push_front(std::move(entry));
     cache.index[key] = cache.entries.begin();
     if (source != nullptr) cache.views.emplace(source.get(), cache.entries.begin());
@@ -2535,7 +2509,6 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 throw;
             }
             texture->SetCached(true);
-            noteImageSetChange(texture->Descriptor().baseAddress, texture->GuestBytes());
             if (auto* recorder = Recorder::Active(); recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) recorder->ForgetKeptBytes(texture.get());
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
@@ -2818,6 +2791,7 @@ void ClearCachedTextures(VkDevice device) {
     }
 }
 
+#if ANYPS5_UNIFIED
 namespace {
 
 std::atomic<ExternalTextureCacheReclaimer> externalReclaimer{nullptr};
@@ -2828,6 +2802,7 @@ void SetExternalTextureCacheReclaimer(ExternalTextureCacheReclaimer reclaimer) {
     externalReclaimer.store(reclaimer, std::memory_order_release);
 }
 
+#endif
 std::uint64_t StorageReclaimScans() {
     return StorageTextures().reclaimScans.load(std::memory_order_relaxed);
 }
@@ -3054,6 +3029,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         }
     }
     freed = ImageMemoryReleasedBytes() - releasedBefore;
+#if ANYPS5_UNIFIED
     std::uint64_t externalFreed = 0;
     if (freed < bytes) {
         if (const auto reclaimer = externalReclaimer.load(std::memory_order_acquire); reclaimer != nullptr) {
@@ -3061,6 +3037,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
             freed += externalFreed;
         }
     }
+#endif
     if (sampledSkipped || storageSkipped) OverBudgetReclaimScope::MarkSkipped();
     static std::atomic<std::uint64_t> zeroReleases{0};
     bool report = true;
@@ -3074,10 +3051,15 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
     }
     if (report && !slotWanted) {
         char kept[192] = "";
+#if ANYPS5_UNIFIED
         char externalSuffix[64] = "";
         if (storageScanned) std::snprintf(kept, sizeof(kept), "; of the %zu cached storage images, %zu with pending results and %zu used in this or the previous present were kept", storageCached, storagePending, storageRecent);
         if (externalFreed != 0) std::snprintf(externalSuffix, sizeof(externalSuffix), ", %llu MiB recode surfaces", static_cast<unsigned long long>(externalFreed >> 20u));
         std::fprintf(stderr, "[gpu] texture caches released %llu MiB of the %llu MiB asked for: %zu sampled entries%s, %zu storage images%s%s%s%s\n", static_cast<unsigned long long>(freed >> 20u), static_cast<unsigned long long>(bytes >> 20u), sampledEntries, sampledSkipped ? " (cache busy, skipped)" : "", storageEntries, storageSkipped ? " (cache or device busy, skipped)" : "", externalSuffix, kept, emptySuffix);
+#else
+        if (storageScanned) std::snprintf(kept, sizeof(kept), "; of the %zu cached storage images, %zu with pending results and %zu used in this or the previous present were kept", storageCached, storagePending, storageRecent);
+        std::fprintf(stderr, "[gpu] texture caches released %llu MiB of the %llu MiB asked for: %zu sampled entries%s, %zu storage images%s%s%s\n", static_cast<unsigned long long>(freed >> 20u), static_cast<unsigned long long>(bytes >> 20u), sampledEntries, sampledSkipped ? " (cache busy, skipped)" : "", storageEntries, storageSkipped ? " (cache or device busy, skipped)" : "", kept, emptySuffix);
+#endif
     }
     if (profile) LookupOutcomes::Add(LookupOutcomes::Release, releaseStart);
     return freed;
@@ -5622,7 +5604,7 @@ ShaderResources::OwnRefreshFallback ShaderResources::refreshOwnObjects(std::span
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
         const bool imported = SampledFromStorageEligible(context, surface.resource, surface.bytes);
-        overlap.sourceEligible = imported && SurfaceKey(context, source->Descriptor()) == SurfaceKey(context, SharedSampledSurfaces() ? sampledStorageSurface(surface.resource) : surface.resource);
+        overlap.sourceEligible = imported && SurfaceKey(context, source->Descriptor()) == SurfaceKey(context, surface.resource);
         overlap.depthCompare = depthCompare;
         overlap.sourceRefreshed = false;
         const auto found = pendingLookupSource(context, surface.resource, surface.bytes, depthCompare).source;
@@ -5712,7 +5694,7 @@ bool AnyPendingCpuWrites(const Context& context) {
     return (context.copiedWriters != nullptr && !context.copiedWriters->empty()) || !DrawCopiedWriters()->empty() || Recorder::PendingCompletionLabels() != 0;
 }
 
-bool PendingCpuWritesOverlap(const Context& context, std::uint64_t address, std::size_t bytes) {
+bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (bytes == 0 || Recorder::InCompletion()) return false;
     auto* recorder = Recorder::Active();
     if (recorder == nullptr) return false;
@@ -5723,15 +5705,13 @@ bool PendingCpuWritesOverlap(const Context& context, std::uint64_t address, std:
     const auto overlaps = [&](const auto& writers) {
         return std::any_of(writers.begin(), writers.end(), [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); });
     };
-    return (context.copiedWriters != nullptr && overlaps(*context.copiedWriters)) || overlaps(*drawWriters) || (labels && recorder->CompletionLabelIn(address, bytes));
-}
-
-bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std::size_t bytes) {
-    if (!PendingCpuWritesOverlap(context, address, bytes)) return false;
-    Recorder::CountSync(4);
-    Recorder::Active()->SyncThrough(address, bytes);
-    ProofWorkTrace::Note(ProofWork::CpuWriteSync);
-    return true;
+    if ((context.copiedWriters != nullptr && overlaps(*context.copiedWriters)) || overlaps(*drawWriters) || (labels && recorder->CompletionLabelIn(address, bytes))) {
+        Recorder::CountSync(4);
+        recorder->SyncThrough(address, bytes);
+        ProofWorkTrace::Note(ProofWork::CpuWriteSync);
+        return true;
+    }
+    return false;
 }
 
 const ShaderRecompiler::DescriptorBinding* ShaderResources::tableImages(std::span<const CompiledShader> shaders, ShaderRecompiler::ShaderStage stage) {
@@ -10501,10 +10481,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // and the note and mark below cover them like direct writes.
     const bool copyBacksOwed = inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies();
     if (copyBacksOwed) {
-        recorder.AfterRun([inRun](Recorder& after) {
-            inRun->guestMemory.RecordCopyBacks(after);
-            inRun->guestMemory.NoteCarriedShadows(after);
-        });
+        recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });
         guestMemory.MarkStagedWrites();
     } else {
         guestMemory.DeferCopyBacks(recorder);

@@ -73,7 +73,7 @@ Titles in work: 007 First Light, Age of Mythology: Retold, Astro Bot, GTA 5, Str
 | The title learns that GPU work is done from a label, an end-of-pipe event or a flip, and only then reads results or reuses memory. | The host GPU finishes later than the emulator decodes. | Completions released in stream order after the results have landed (4.7). |
 | Titles choose their render size from the GPU time they measure. | A faster emulator can change the render size. | Every timing carries the render size (`extent=` in the BENCH line). |
 | Textures lie tiled in guest memory; compression data (HTILE, DCC, CMASK) is visible to the title. | Vulkan images are opaque. | Image records, detile kernels, compression data derived from the record. |
-| Guest code may use 128 bytes below the stack pointer. | Windows pushes an exception frame onto the faulting thread's stack. | Titles are relinked with `--frame-red-zone` (mark `APS5RZ01`); only then are page faults used. |
+| Guest code may use 128 bytes below the stack pointer. | Windows pushes an exception frame onto the faulting thread's stack. | Titles are relinked with `--frame-red-zone` (record `.rzframe`, before 28 Dec the mark `APS5RZ01`); only then are page faults used. |
 | 8 cores, 16 threads (Zen 2); titles pin their threads. | 8 cores, 16 threads (9800X3D), about twice as fast per thread. | About three busy emulator threads fit beside the title's own; no emulator thread spins when idle. |
 
 Machine A: device-local host-visible memory exists but the sparse mirror cannot use it, so CPU reads of the mirror are GPU copies (about 41 us for 4 KiB).
@@ -1390,6 +1390,37 @@ Optimisations have broken these before, so:
   Switches: `APS5_RECODE_HEAP_WIDE_SLOTS=0`, `APS5_RECODE_DROP_UNUSED_TABLES=0`. Report: `[recode-resolve]` ("full", "fullest kind"). Test: `agc_unified_heap`
   (`testPlainImagesHaveMoreRoom`, `testAFullTableIsNotSearchedForEveryImage`).
 
+- **I80. Work our core finishes counts for everyone in the driver who waits for it.** No picture fault behind it; found on 28 Dec while merging boykopovar's main. The
+  record thread counts finished submissions without the driver's lock. His new wait for a video output that is opened again (`Driver::WaitForVideoOutReopen`)
+  read that count, was not known to the record thread as somebody who waits, and walked a table (`reopenExemptions`) the record thread erases from.
+  Rule: (a) In our build `completed` and `idleWaiters` are atomic. Whoever waits for finished work raises `idleWaiters`; the record thread
+  wakes everybody counted there (`Driver::completeRouted`). (b) `completedOutOfOrder` and `reopenExemptions` are read and changed only under
+  `completedMutex`. (c) A submission our core takes is entered in `reopenExemptions` like any other. (d) After every merge look at each new use of these four names.
+- **I81. The driver's own limits on work ahead do not hold for our core.** No picture fault behind it. His driver makes the game wait while 12 graphics or 36 submissions in all
+  are unfinished, and after a dropped picture submits and waits for the open work. Our core paces itself by the flips, a submission counts as unfinished until
+  it is recorded, and a flip is only shown once its work is done, so both would only slow the game's thread down.
+  Rule: `waitForSubmissionRoom` returns at once while the record loop runs, and `Driver::Present` does not wait for work when flips follow theirs
+  (`Releases::FlipsFollowWork`).
+- **I82. Shared files show boykopovar's text without the switch.** (user, 28 Dec.) A change of ours in a file he also has is one of three kinds. It helps both cores: it stays, for both. Only our
+  core uses it: it goes into `Unified/`, or behind `#if ANYPS5_UNIFIED` where it has to be in his file. It served the old drawing path only: it goes.
+  `tests` of ours live in `Unified/tests`, shaders in `Unified/shaders`; his `CMakeLists.txt` has three lines of ours. Shaders have no switch, so a changed
+  shader of his is copied (`TextureDetile.comp`, `DispatchArguments.comp`). `PerformanceOverlay` is a copy as well.
+  After a merge read what he changed in the `#else` halves: those changes do not reach our half by themselves.
+- **I83. A barrier names every shader stage the device runs.** No picture fault proven behind it; found on 28 Dec while checking the merge. Eleven stage lists of our core
+  were written out by hand as vertex, fragment and compute. Tessellation and mesh shaders were missing in most of them: the image tables, constants written back from
+  images, cleared metadata, argument copies. A mesh shader does not come after the vertex stage, so it could start before such a write had landed; a tessellation shader waits, but the write need not
+  be visible to it. The barrier at the end of a pass left out mesh shaders and still claimed to cover everything.
+  Rule: `GuestShaderStages(context)` (`ShaderStages.hpp`) wherever shaders of the game are meant, `ALL_GRAPHICS` at the end of a pass. A single stage by hand only
+  for our own passes, whose shaders are known (`HtileClears`, `MetadataClears`). Test: `agc_unified_shader_stages_tests`.
+- **I84. A flush inside a section that holds the GPU mutex takes it once more.** No picture fault behind it; boykopovar's test `agc_draw_index_flush` found it on 28 Dec. Taking the GPU mutex takes the
+  record mutex too, and the flush hook (`flushForAccess`) skipped its own lock whenever the record mutex was held. Called with the GPU mutex held, its wait saw a depth of one, took itself for
+  the outermost holder and gave the caller's mutex away for the time of the wait.
+  Rule: the hook goes without the lock only on a thread that holds the record mutex alone.
+- **I85. Shared memory our compiler adds has to fit the device.** No picture fault behind it; boykopovar's test `agc_lds_lock_budget` found it on 28 Dec. A wave of 64 spread over 64 threads hands
+  values between its lanes through shared memory. Ours writes two halves in turn, which saves a barrier and takes 512 bytes instead of 256, but the check whether a shader's shared memory fits the
+  device (`SpannedWaveWorkgroupBytes`) only knew the 256.
+  Rule: `spannedExchangeDoubles` is on only with 1.5 KiB to spare. Anything else we add to a workgroup's memory needs the same check.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
@@ -1786,6 +1817,42 @@ case: draws whose setup and memory need nothing change no shared state, which is
 
 **Not known yet:** how often setups come back in 007 (its render targets move every frame), Stray, GTA 5 and Age of Mythology.
 
+### 6.3 Tidy core: unused code out, large files split (user, 28 Dec)
+
+Order: the merge of boykopovar's main first (built, tested, pushed), then unused code and unused switches out, then the list of switches (`docs/dev/ENVIRONMENT.md`) in three
+blocks (boykopovar's core, both cores, our core), then the split. Each step is its own commit and changes no behaviour.
+
+**Unused switches.** 573 `APS5_RECODE_` names are read, 84 of them by a test or a script (`work/clean/switches.py`). A switch proves a change; once the change is accepted, the switch and the old
+way behind it go. What stays: switches of tests and scripts, diagnostics in use, hardware fallbacks, `APS5_RECODE_ROUTE=0`, overlapping compute work.
+
+**Unused code.** The partial routes of the early steps go: the core is on, or with `APS5_RECODE_ROUTE=0` off (his tests in our build run that way). With them go
+`RecordVerify`, `RecordDraw` (hand-over of decoded state to the old drawing code), `ProofVerdict`, the owned mirrors of `RouteMemory`, `Events::NoteImage` and the
+functions nobody calls (`work/merge/dead.py` lists them).
+
+**Split.** `DrawRecorder.cpp` has 22,750 lines in one class of 600 members. The class moves to a private header, its members to one file per job:
+
+| Piece | Holds |
+|---|---|
+| Hang marks, dumps, reports | `HangMarks`, captures, `maybeDump...`, census and report lines |
+| Pipelines | look-up and building of draw and compute pipelines, pipeline lists |
+| Descriptor sets | layouts, pools, static sets, words of a draw |
+| Tables | texture tables, their map buffers, retirement |
+| Known buffers | constants read ahead, their copies and replays |
+| Tapes | plans of a frame, `tap...`, `endPlanned` |
+| Wakes | open pages, stream guards, sleepers |
+| Landings | write-backs, host copies, faults, labels behind them |
+| Metadata and depth | clears, expand passes, depth records and their write-back |
+| Hazards | writers and readers, hand-over between them |
+| Chains and packs | the short path of draws |
+| Dispatches | the full and the short path of compute jobs, indirect arguments |
+| Draws | the full path of a draw |
+| Surfaces | records, hand-over between shapes, reclaiming |
+| Sampling | sampled slots, transitions for sampling |
+| Ghosts | shadows and pending ghosts |
+
+Then `Resolve`, `RecordLoop`, `MemoryCore` with `MemoryCoreOwned`, `PageTable`, `Programs` in the same way. No file over about 1,500 lines.
+The record thread is the bottleneck: what is inlined into the short paths stays in the header or beside its caller, and one timed run compares the split with the build before it.
+
 ## 7. Not done, and closed ideas
 
 **Not in this design:** GPU reads of CPU-written data straight from the mirror; completions released before the GPU
@@ -1840,7 +1907,7 @@ All paths under `core/`. Check them before relying on them.
 | Reports | `Downgrades`, `StageCosts`, `FrameTimeline`, `Reports`, `RecordVerify` |
 | Offline replay of captured submissions (a test tool) | `Replay` |
 | Samplers | `Execution/src/WorkerSampler.cpp` (`APS5_SAMPLE_LOOP`, `_LANE`, `_BUILDER`, `_COMMITTER`, `_HOST_COPY`, `_THREADS`, `_NAMED`) |
-| Tests | `libs/prx/libSceAgcDriver/tests/Unified*.cpp`, `tests/cmake/agc_unified_*` |
+| Tests | `libs/prx/libSceAgcDriver/Unified/tests` (`execution/` needs a GPU, `cmake/` registers them) |
 | Guest memory, second view | `libs/prx/libSceAgcDriver/Execution/{include,src}/GuestMemory.*` |
 | Host writes, fault entry, protection, mapping lock | `libs/prx/libc/src/GuestArena.cpp`, `libs/prx/libc/include/WindowsMappings.hpp` |
 | Recompiler | `shader/recompiler\` |

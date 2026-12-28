@@ -181,6 +181,7 @@ extern "C" void AgcDriverResolveGraphicsAbi_nid_postfix(const Shader* vertex, co
     ++links;
 }
 
+#if ANYPS5_UNIFIED
 extern "C" std::uint64_t AgcDriverShaderPreparationEpoch_nid_no_patch(std::uint64_t* own) {
     if (own != nullptr) *own = 0;
     return 0;
@@ -188,6 +189,7 @@ extern "C" std::uint64_t AgcDriverShaderPreparationEpoch_nid_no_patch(std::uint6
 
 extern "C" void AgcDriverNoteInterpolantMapping_nid_no_patch(std::uint32_t) {}
 
+#endif
 int main() {
     try {
         using namespace ShaderRegs;

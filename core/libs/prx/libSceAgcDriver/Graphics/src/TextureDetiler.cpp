@@ -4,22 +4,35 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/shaders/TextureDetile_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/CmaskClear_spv.h"
+#include "prx/libSceAgcDriver/Unified/shaders/TextureDetileImage_spv.h"
+#else
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetile_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/CmaskClear_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileImage_spv.h"
+#endif
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureRepack_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/DepthConvert_spv.h"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/shaders/TextureDetileImageWords_spv.h"
+#include "prx/libSceAgcDriver/Unified/shaders/TextureDetileWords_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/Bc1Decode_spv.h"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ShaderStages.hpp"
+#else
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileImageWords_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileWords_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/Bc1Decode_spv.h"
-#if ANYPS5_UNIFIED
-#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #endif
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
+#if ANYPS5_UNIFIED
 #include <cstdlib>
+#endif
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -50,8 +63,10 @@ struct Push {
     std::uint32_t rowBegin;
     std::uint32_t pipeBankXor;
     std::uint32_t splitStride;
+#if ANYPS5_UNIFIED
     std::uint32_t srcSliceStride = 0;
     std::uint32_t dstSliceStride = 0;
+#endif
 };
 
 bool UsesEquation(TextureTileMode tileMode, bool thick) {
@@ -177,11 +192,11 @@ bool TextureDetiler::retireToRecorders() noexcept {
     try {
 #if ANYPS5_UNIFIED
         const bool alreadyRecording = Unified::Loop::RecordMutex().HeldByThisThread();
-#else
-        const bool alreadyRecording = false;
-#endif
         std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
         if (!alreadyRecording) gpu.lock();
+#else
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+#endif
         std::vector<Recorder*> busy;
         for (const auto& [recorder, id] : recorders) {
             if (Recorder::Alive(id) && !recorder->Idle()) busy.push_back(recorder);
@@ -442,6 +457,7 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
 }
 
+#if ANYPS5_UNIFIED
 std::uint32_t TextureDetiler::DispatchSlices(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer source, VkBuffer destination, std::span<const SliceDispatch> slices, bool retile, bool thick, const DetileWindow& window) {
     if (slices.empty()) return 0u;
     if (slices.size() == 1u) {
@@ -562,6 +578,7 @@ std::uint32_t TextureDetiler::DispatchSlices(VkCommandBuffer commands, TextureTi
     return emitted;
 }
 
+#endif
 void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack) {
     Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "a texel repack needs a command buffer and its buffers");
     const std::uint64_t texelBytes = RepackSourceBytes(repack);
@@ -769,19 +786,31 @@ void TextureDetiler::DispatchCmaskClear(VkCommandBuffer commands, VkBuffer cmask
         memory.dstAccessMask = destinationAccess;
         context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, source, destination, 0, 1, &memory, 0, nullptr, 0, nullptr);
     };
-    constexpr VkPipelineStageFlags cmaskStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+#if ANYPS5_UNIFIED
+    const VkPipelineStageFlags cmaskStages = Unified::GuestShaderStages(context) | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     constexpr VkAccessFlags anyWrite = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     constexpr VkAccessFlags anyAccess = anyWrite | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
     barrier(cmaskStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+#else
+    constexpr VkAccessFlags anyWrite = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    constexpr VkAccessFlags anyAccess = anyWrite | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_HOST_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+#endif
     context.BindComputePipeline(commands, cmaskPipeline);
     context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, cmaskPipelineLayout, 0, 1, &set, 0, nullptr);
     const std::uint32_t mask = elementBytes >= 4 ? 0xffffffffu : (1u << (elementBytes * 8u)) - 1u;
     const std::array<std::uint32_t, 8> push{static_cast<std::uint32_t>(base), width, height, (width + 1023u) / 1024u, clearWords[0] & mask, elementBytes == 8 ? clearWords[1] : 0u, write ? 1u : 0u, slice};
     context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, cmaskPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, (width + 7u) / 8u, (height + 7u) / 8u, 1);
+#if ANYPS5_UNIFIED
     barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, cmaskStages, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, anyAccess);
     context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, cmask, cmaskOffset, cmaskBytes, 0xffffffffu);
     barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, cmaskStages, VK_ACCESS_TRANSFER_WRITE_BIT, anyAccess);
+#else
+    barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, anyAccess);
+    context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, cmask, cmaskOffset, cmaskBytes, 0xffffffffu);
+    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, anyAccess);
+#endif
 }
 
 void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, VkImageView view, const TileMipLayout& layout, bool retile, std::uint32_t slice, const DetileWindow& window) {

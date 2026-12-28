@@ -239,6 +239,7 @@ function(add_shader_recompiler target runtimeTarget)
         list(APPEND shaderCacheGuardSources "${source}")
     endforeach()
     list(REMOVE_ITEM shaderCacheGuardSources ${shaderCacheRecompilerSources})
+    list(FILTER shaderCacheGuardSources EXCLUDE REGEX "/Unified/tests/")
 
     find_package(Git QUIET)
     set(shaderCacheSubmoduleStamps)

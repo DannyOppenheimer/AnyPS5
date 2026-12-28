@@ -130,6 +130,7 @@ void testLoadAndFull() {
     Expect(keys.Insert(MakeKey(1u), {1u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a cleared table takes keys again");
 }
 
+#if ANYPS5_UNIFIED
 void testBuckets() {
     DeviceImageKeys keys(16u, 256u);
     Expect(keys.MaxEntries() == 128u, "the entry cap is half the maximum buckets");
@@ -154,6 +155,7 @@ void testBuckets() {
     Expect(Abi::FrameStamp(0u) != 0u && Abi::StampedFrame(Abi::FrameStamp(500u), 520u) == 500u && Abi::StampedFrame(Abi::FrameStamp(0xfffffffeull), 0x100000010ull) == 0xfffffffeull, "frame stamps decode to their frame, across the 32-bit wrap");
 }
 
+#endif
 void testChanged() {
     DeviceImageKeys keys(64u, 64u);
     static_cast<void>(keys.TakeChanged());
@@ -421,7 +423,9 @@ int main() {
     testCollisions();
     testProbeLimit();
     testLoadAndFull();
+#if ANYPS5_UNIFIED
     testBuckets();
+#endif
     testChanged();
     testRing();
     testConstruction();

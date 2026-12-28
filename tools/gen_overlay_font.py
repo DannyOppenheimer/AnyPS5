@@ -16,7 +16,7 @@ SS = 4                      # supersampling factor for the exact EDT
 ATLAS_W = 512
 GAP = 0
 DEFAULT_OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
-    "core/libs/prx/libSceAgcDriver/Execution/include/OverlayFontData.inc")
+    "core/libs/prx/libSceAgcDriver/Unified/include/OverlayFontData.inc")
 EXTRA = [0xB7, 0xD7, 0xB0, 0x2192]
 SAMPLE = "Avg 29.9 ms 1% low 28 fps  GPU 25.7 ms"
 

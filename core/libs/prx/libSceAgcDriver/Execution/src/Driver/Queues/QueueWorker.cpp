@@ -16,8 +16,6 @@
 #include <cstdlib>
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
-#include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
-#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #endif
 #include <utility>
 #include <vector>
@@ -60,7 +58,9 @@ FrameTiming* Driver::includeTimingSubmission(const Submission& submission, bool 
 
 void Driver::markCompleted(std::uint64_t serial) {
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
+#if ANYPS5_UNIFIED
     std::lock_guard lock(completedMutex);
+#endif
     if (traceGpu) std::fprintf(stderr, "[gpu] %.1f completed serial=%llu (in order up to %llu)\n", TraceMs(), static_cast<unsigned long long>(serial), static_cast<unsigned long long>(completed));
     reopenExemptions.erase(serial);
     completedOutOfOrder.insert(serial);
@@ -68,16 +68,6 @@ void Driver::markCompleted(std::uint64_t serial) {
         completed = *completedOutOfOrder.begin();
         completedOutOfOrder.erase(completedOutOfOrder.begin());
     }
-}
-
-std::uint64_t Driver::completedSerial() const {
-    std::lock_guard lock(completedMutex);
-    return completed;
-}
-
-std::uint64_t Driver::completedTotalCount() const {
-    std::lock_guard lock(completedMutex);
-    return completed + completedOutOfOrder.size();
 }
 
 bool& Driver::completionDeferred() {
@@ -120,13 +110,6 @@ void Driver::submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress,
 void Driver::wakeQueueZeroForCompletions() {
     if (!completionsPending()) return;
     std::lock_guard lock(mutex);
-    changed.notify_all();
-}
-
-void Driver::wakeQueueZeroForIdleResults() {
-    if (!queue0Dormant.load(std::memory_order_seq_cst)) return;
-    std::lock_guard lock(mutex);
-    idleEpoch.fetch_add(1, std::memory_order_release);
     changed.notify_all();
 }
 
@@ -373,13 +356,7 @@ void Driver::run(std::uint32_t id) noexcept {
                             resumeIdleStore = storeYielded && !epochMoved;
                             continue;
                         }
-                        if (id == 0) {
-                            queue0Dormant.store(true, std::memory_order_seq_cst);
-                            if (idleStore && !storeIdleResults && Graphics::StorageTexture::AnyPending() && allQueuesIdle() && !completionsPending()) {
-                                queue0Dormant.store(false, std::memory_order_relaxed);
-                                continue;
-                            }
-                        }
+                        if (id == 0) queue0Dormant.store(true, std::memory_order_relaxed);
                         const auto idleEpochAtWait = idleEpoch.load(std::memory_order_acquire);
                         changed.wait(lock, [&] { return ready() || (id == 0 && (idleEpoch.load(std::memory_order_acquire) != idleEpochAtWait || completionsPending())); });
                         if (id == 0) queue0Dormant.store(false, std::memory_order_relaxed);
@@ -397,7 +374,6 @@ void Driver::run(std::uint32_t id) noexcept {
                 }
                 submission = std::move(pending.front());
                 pending.pop_front();
-                worker.active = true;
                 worker.executingPacket.store(0, std::memory_order_relaxed);
                 worker.executing = true;
                 if (QueueCensusEnabled()) worker.census = censusSegment(submission);
@@ -442,19 +418,7 @@ void Driver::run(std::uint32_t id) noexcept {
             }
             retireLabelTakes(id, submission.received);
 #if ANYPS5_UNIFIED
-            if (Unified::Intake::Takes() && Unified::Loop::OwnsLoop()) {
-                if (Unified::Record::RecordActive() && !submission.commands.empty()) {
-                    auto local = device.Load();
-                    if (local == nullptr) {
-                        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
-                        std::lock_guard gpuLock(GuestMemory::GpuMutex());
-                        if (device == nullptr) device = std::make_shared<VulkanDevice>();
-                        local = device;
-                    }
-                    Unified::Intake::AttachDevice(local);
-                }
-                Unified::Intake::Submit(submission);
-            }
+            submitRouted(submission);
 #endif
             if (!executeRewrittenRoot(submission)) execute(submission);
             if (submission.progress && submission.rewindTail == nullptr && !completionDeferred()) submitOpenWork(submission.progress, SubmitCause::EndOfSubmission);
@@ -486,7 +450,6 @@ void Driver::run(std::uint32_t id) noexcept {
                     workers.at(id).executingWaitFree = 0;
                     workers.at(id).executingWaits = false;
                 }
-                workers.at(id).active = false;
 
                 notify = idleWaiters != 0 || orderHolders.load(std::memory_order_acquire) != 0;
             }

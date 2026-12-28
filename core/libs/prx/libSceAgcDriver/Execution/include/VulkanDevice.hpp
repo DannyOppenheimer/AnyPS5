@@ -10,12 +10,16 @@
 #include "prx/libSceAgcDriver/Execution/include/ComputePipelineCapture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/GpuClock.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/GpuClock.hpp"
+#endif
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
+#if ANYPS5_UNIFIED
 #include <filesystem>
+#endif
 #include <functional>
 #include <memory>
 #include <optional>
@@ -131,8 +135,10 @@ public:
     // draw or dispatch) and joins it (tests; the teardown joins it anyway).
     void WaitForPipelineJournalReplay();
     void SavePipelineCache();
+#if ANYPS5_UNIFIED
     void RequestPipelineCacheSave();
     std::filesystem::path ComputePipelineCacheDirectory() const;
+#endif
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
     ~VulkanDevice();
@@ -152,7 +158,9 @@ public:
     bool SupportsVertexBufferFormat(VkFormat format) const;
     bool BdaAtomicsUsable() const;
     bool RasterOrderGroupUsable() const;
+#if ANYPS5_UNIFIED
     Graphics::GpuClock::Mapping GuestClock(bool systemCounter) const;
+#endif
     bool CalibrateClock(double& gpuNs, std::chrono::steady_clock::time_point& cpu) const;
     ShaderRecompiler::SpirvTarget Target() const;
     Graphics::SampleOrder HostSampleOrder(const Graphics::State& graphics) const;
@@ -162,7 +170,9 @@ public:
     std::uint64_t StorageBufferRangeLimit() const;
     std::uint64_t DeviceLocalBytes() const;
     std::uint32_t VendorId() const;
+#if ANYPS5_UNIFIED
     std::uint32_t DriverVersion() const;
+#endif
     ShaderRecompiler::SpirvTarget ComputeTarget(std::uint32_t waveSize) const;
     bool ComputeFullSubgroups() const;
     // Distinguishes this device from every earlier one in the process (a memo keyed by the device
@@ -197,7 +207,9 @@ public:
     std::uint64_t SubmitAndEpoch();
     void WaitRecorded(std::uint64_t serial);
     std::uint64_t SubmittedEpoch() const;
+#if ANYPS5_UNIFIED
     std::uint64_t CompletedEpoch() const;
+#endif
     bool WaitRecordedFor(std::uint64_t serial, std::uint64_t timeoutNanos);
     void ReapRecorded(std::uint64_t serial);
     // Completes the batches that already finished (non-blocking); under the mutex.
@@ -233,7 +245,6 @@ public:
     // every recorded store over the range.
     bool FillBuffer(std::uint64_t address, std::size_t bytes, std::span<const std::uint32_t, 4> pattern);
     bool DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks);
-    bool CopyInMirror(std::span<const std::uint32_t> packet);
     void NoteHtileMask(const Graphics::HtileMaskClear& clear) const;
     // Copies `bytes` of guest memory from `source` to `destination` (disjoint ranges) in place of the
     // engine's memcpy kernel (Driver.cpp copyBuffer). `path` 0: copied on the CPU at once, when
@@ -500,7 +511,9 @@ public:
     // The device's Graphics::Context: a copy of the one built at setup (its instance functions
     // resolved then, its function table filled then), or with APS5_NO_CONTEXT_CACHE=1 built anew.
     Graphics::Context graphicsContext() const;
+#if ANYPS5_UNIFIED
     const Graphics::Context& graphicsContextRef() const;
+#endif
     VkPipelineCreateFlags computePipelineFlags() const;
     std::uint32_t computeSubgroupSize(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipelineShaderStageCreateFlags computeStageFlags(const ShaderRecompiler::RecompileResult& shader) const;
@@ -554,7 +567,11 @@ private:
     // The tail of a dispatch's device call from the open batch's command buffer to the completion
     // registration: keeps, the template data refresh, barriers, bind, push, dispatch, marks.
     void recordDispatch(RecordedDispatch& record);
+#if ANYPS5_UNIFIED
     bool present(std::uint32_t width, std::uint32_t height, bool opaque, std::span<const std::byte> pixels, const DisplayBuffer* display = nullptr, const std::shared_ptr<Graphics::StorageTexture>& resident = nullptr, VkFilter residentFilter = VK_FILTER_LINEAR, bool dumpFrame = false, bool residentConvert = false, const VkClearColorValue* uniform = nullptr, std::uint32_t residentLayer = 0, bool passthrough = false, const DisplayBuffer* plane = nullptr, VkImage recordImage = VK_NULL_HANDLE, std::shared_ptr<void> recordOwner = nullptr);
+#else
+    bool present(std::uint32_t width, std::uint32_t height, bool opaque, std::span<const std::byte> pixels, const DisplayBuffer* display = nullptr, const std::shared_ptr<Graphics::StorageTexture>& resident = nullptr, VkFilter residentFilter = VK_FILTER_LINEAR, bool dumpFrame = false, bool residentConvert = false, const VkClearColorValue* uniform = nullptr, std::uint32_t residentLayer = 0, bool passthrough = false, const DisplayBuffer* plane = nullptr);
+#endif
     bool takeScreenshot(bool dumpFrame);
     void recreateSwapchain(std::uint32_t width, std::uint32_t height, bool force);
     void refreshSurfaceFormats();

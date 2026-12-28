@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#if ANYPS5_UNIFIED
 #if defined(__linux__) && defined(ANYPS5_UNIFIED)
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
@@ -39,6 +40,7 @@
 #include <mutex>
 #endif
 
+#endif
 namespace {
 
 using AgcDriver::Graphics::Require;
@@ -93,9 +95,15 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
+#if ANYPS5_UNIFIED
 std::vector<std::uint32_t> RectListCommands(const std::uint32_t* pixelCode = PixelCode.data(), std::uint32_t primitive = 17) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(pixelCode);
+#else
+std::vector<std::uint32_t> RectListCommands() {
+    const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
+    const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
+#endif
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
         {0x1b6, 0}, {0x207, 0x01200000}, {0x200, 0}, {0x203, 0x800},
@@ -122,13 +130,18 @@ std::vector<std::uint32_t> RectListCommands(const std::uint32_t* pixelCode = Pix
         {0x008, static_cast<std::uint32_t>(pixel >> 8u)}, {0x009, static_cast<std::uint32_t>(pixel >> 40u)}, {0x00b, 1u << 1u}, {0x00c, std::bit_cast<std::uint32_t>(1.0f)},
     };
     std::vector<std::uint32_t> commands;
+#if ANYPS5_UNIFIED
     Append(commands, 0x79, {0x242, primitive});
+#else
+    Append(commands, 0x79, {0x242, 17});
+#endif
     Append(commands, 0x79, {0x24a, 0});
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
     return commands;
 }
 
+#if ANYPS5_UNIFIED
 #if defined(__linux__) && defined(ANYPS5_UNIFIED)
 namespace Unified = AgcDriver::Unified;
 namespace Graphics = AgcDriver::Graphics;
@@ -291,6 +304,7 @@ void SubmittedCoverage(std::uint32_t primitive, bool indirect, bool timed) {
 }
 #endif
 
+#endif
 void SetRectListTarget(std::vector<std::uint32_t>& commands, const std::array<std::byte, 1024>& memory) {
     const auto color = reinterpret_cast<std::uintptr_t>(memory.data());
     Append(commands, 0x69, {0x318, static_cast<std::uint32_t>(color >> 8u)});
@@ -453,6 +467,7 @@ void IndirectRectListsDrawAsDirectOnes(bool indexedOnTheGpu) {
 
 int main(int argc, char** argv) {
     try {
+#if ANYPS5_UNIFIED
 #if defined(__linux__) && defined(ANYPS5_UNIFIED)
         if (argc == 2) {
             const std::string_view mode = argv[1];
@@ -464,6 +479,7 @@ int main(int argc, char** argv) {
                 return 0;
             }
         }
+#endif
 #endif
 #ifdef _WIN32
         _putenv_s("APS5_PROFILE_DRAW", "1");

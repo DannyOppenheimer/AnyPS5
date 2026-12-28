@@ -12,6 +12,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
 #include <cstdio>
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
+#endif
 #include <cstdlib>
 #include <filesystem>
 #include <shared_mutex>
@@ -19,6 +22,7 @@
 
 namespace AgcDriver::DriverDetail {
 
+#if ANYPS5_UNIFIED
 namespace {
 
 template <class Section>
@@ -28,6 +32,7 @@ void presentSection(Section& section) {
 
 }
 
+#endif
 std::uint32_t Driver::ReserveEopFlip(const FlipInfo& info) {
     std::lock_guard lock(mutex);
     require(nextEopToken <= EopFlipTokenLimit, "EOP flip token space exhausted");
@@ -145,7 +150,13 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         bool queueUnlocked = false;
         bool finished = false;
         double waitedMs = 0;
+#if ANYPS5_UNIFIED
         auto setup = [&] {
+#else
+        {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+            std::lock_guard lock(GuestMemory::GpuMutex());
+#endif
             timing.Mark("gpu_mutex_wait");
             require(device != nullptr && device->Window() == window.context, "presentation window is not attached to the device");
             presenting = device;
@@ -160,8 +171,12 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             timing.Mark("resize");
             presentable = presenting->Presentable();
             if (buffer != nullptr) require(buffer->width == window.width && buffer->height == window.height, "display buffer extent differs from output");
+#if ANYPS5_UNIFIED
         };
         presentSection(setup);
+#else
+        }
+#endif
         use.unlock();
 
         if (presentable && !syncFlip) {
@@ -173,7 +188,13 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             presentable = presenting->AcquireImage();
             timing.Mark("acquire_image");
         }
+#if ANYPS5_UNIFIED
         auto blit = [&] {
+#else
+        if (presentable) {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+            std::lock_guard lock(GuestMemory::GpuMutex());
+#endif
             timing.Mark("gpu_mutex_wait");
             if (buffer != nullptr) {
                 if (syncFlip) {
@@ -202,8 +223,12 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
                 trailing = !syncFlip;
                 submitted = false;
             }
+#if ANYPS5_UNIFIED
         };
         if (presentable) presentSection(blit);
+#else
+        }
+#endif
         if (queueUnlocked) {
             presenting->QueuePresent();
             timing.Mark("queue_present");
@@ -221,11 +246,20 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             if (presenting->PresentsOnOwnQueue()) {
                 presenting->QueuePresent();
             } else {
+#if ANYPS5_UNIFIED
                 auto queuePresent = [&] { presenting->QueuePresent(); };
                 presentSection(queuePresent);
+#else
+                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+                std::lock_guard lock(GuestMemory::GpuMutex());
+                presenting->QueuePresent();
+#endif
             }
             timing.Mark("queue_present");
         }
+#if ANYPS5_UNIFIED
+        finished = finished || Unified::Releases::FlipsFollowWork();
+#endif
         if (!finished) {
             std::uint64_t workSerial = 0;
             {

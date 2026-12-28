@@ -112,3 +112,11 @@ std::string CensusLine() {
 }
 
 }
+
+extern "C" std::uint64_t AgcDriverShaderPreparationEpoch_nid_no_patch(std::uint64_t* own) {
+    return AgcDriver::Unified::HostWrites::PreparationEpoch(own);
+}
+
+extern "C" void AgcDriverNoteInterpolantMapping_nid_no_patch(std::uint32_t outcome) {
+    AgcDriver::Unified::HostWrites::NoteInterpolant(outcome);
+}

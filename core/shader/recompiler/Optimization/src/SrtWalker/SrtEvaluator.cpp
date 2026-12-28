@@ -671,7 +671,11 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
             if (reg < _program.userDataBase || reg - _program.userDataBase >= _runtime.userData.size()) {
                 return false;
             }
-            if (_runtime.userDataUse != nullptr) _runtime.userDataUse->asValue |= reg - _program.userDataBase < SrtUserDataUse::TrackedWords ? std::uint64_t {1} << (reg - _program.userDataBase) : ~std::uint64_t {0};
+            if (_runtime.userDataUse != nullptr) {
+                const auto bit = reg - _program.userDataBase < SrtUserDataUse::TrackedWords ? std::uint64_t {1} << (reg - _program.userDataBase) : ~std::uint64_t {0};
+                _runtime.userDataUse->asValue |= bit;
+                _runtime.userDataUse->asComputed |= bit;
+            }
             result = _runtime.userData[reg - _program.userDataBase];
             return true;
         }

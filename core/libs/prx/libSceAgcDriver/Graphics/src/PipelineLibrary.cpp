@@ -1,4 +1,4 @@
-#ifdef ANYPS5_UNIFIED
+#if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #endif
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
@@ -77,7 +77,7 @@ LibraryStore& Libraries() {
 }
 
 void runJobs(LibraryStore& store) {
-#ifdef ANYPS5_UNIFIED
+#if ANYPS5_UNIFIED
     Unified::CpuCacheProfile::PinPipelineBuilder("pipeline relink");
 #endif
     std::unique_lock lock(store.mutex);
@@ -303,7 +303,9 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         VkPipeline handle = VK_NULL_HANDLE;
         lock.unlock();
         const VkResult created = PipelineCompileMemory(context.compileMemory).Compile(partBytes[part], "vkCreateGraphicsPipelines library", [&] {
+#if ANYPS5_UNIFIED
             auto graphicsCreateLock = context.LockGraphicsPipelineCreate();
+#endif
             auto pipelineCacheLock = context.LockPipelineCacheForUse();
             return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &handle);
         });
@@ -349,7 +351,9 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
     VkPipeline pipeline = VK_NULL_HANDLE;
     lock.unlock();
     Check(PipelineCompileMemory(context.compileMemory).Compile(0, "vkCreateGraphicsPipelines link", [&] {
+#if ANYPS5_UNIFIED
         auto graphicsCreateLock = context.LockGraphicsPipelineCreate();
+#endif
         auto pipelineCacheLock = context.LockPipelineCacheForUse();
         return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &pipeline);
     }), "vkCreateGraphicsPipelines link");
@@ -383,7 +387,9 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
             create.layout = libraryLayout;
             VkPipeline result = VK_NULL_HANDLE;
             const auto pipelineCreationResult = [&] {
+#if ANYPS5_UNIFIED
                 auto graphicsCreateLock = cacheSynchronization != nullptr && cache != VK_NULL_HANDLE ? cacheSynchronization->LockForBackgroundGraphicsPipelineCreate() : PipelineCacheSynchronization::GraphicsPipelineCreateLock{};
+#endif
                 auto pipelineCacheLock = cacheSynchronization != nullptr ? cacheSynchronization->LockForPipelineUse() : PipelineCacheSynchronization::PipelineUseLock{};
                 return createPipelines(slot->device, cache, 1, &create, nullptr, &result);
             }();

@@ -542,7 +542,9 @@ public:
         const std::vector<ShaderRecompiler::BdaAbi::Range>* ranges;
     };
     std::optional<CachedTable> CachedAddressTable() const;
+#if ANYPS5_UNIFIED
     std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> SpaceRanges(std::uint64_t& serial) const;
+#endif
     static std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>>> TrySnapshotAddressSpace() noexcept;
     // The registered memory an address-based build maps, shared by consecutive builds (see
     // GuestBufferMemory.cpp): its lease and the sorted, immutable regions of the ranges served in
@@ -593,7 +595,6 @@ public:
     void MarkStagedWrites() const;
     void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}, bool copyBacksOwed = false) const;
     static std::uint64_t CarriedShadowCopies();
-    static void RetireCarriedShadows(VkDevice device, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const std::uint64_t> notes);
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr; }

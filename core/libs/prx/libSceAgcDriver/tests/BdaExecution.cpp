@@ -652,6 +652,7 @@ void RunBdaExecutionTests(const Context& context) {
     RunBdaAnchorTests(context);
 }
 
+#if ANYPS5_UNIFIED
 void RunBdaMirrorExecutionTests(const Context& context) {
     namespace Abi = ShaderRecompiler::BdaAbi;
     constexpr std::uint64_t window = 0x10000;
@@ -695,6 +696,7 @@ void RunBdaMirrorExecutionTests(const Context& context) {
     run(0, 0x100, 8, 0, Abi::FaultReason::InvalidTable);
 }
 
+#endif
 static void RunBdaPackedStoreTests(const Context& context) {
     namespace Abi = ShaderRecompiler::BdaAbi;
     constexpr std::uint64_t page = std::uint64_t{1} << Abi::WrittenPageShift;

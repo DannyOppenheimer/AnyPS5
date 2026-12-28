@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#if ANYPS5_UNIFIED
 #ifdef AGC_TRIANGLE_VISIBILITY
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -44,6 +45,7 @@
 #include <string_view>
 #endif
 
+#endif
 namespace {
 
 using AgcDriver::Graphics::Require;
@@ -89,9 +91,15 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
+#if ANYPS5_UNIFIED
 void AppendState(std::vector<std::uint32_t>& commands, const std::uint32_t* fragment = PixelCode.data()) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(fragment);
+#else
+void AppendState(std::vector<std::uint32_t>& commands) {
+    const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
+    const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
+#endif
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
         {0x1b6, 0}, {0x207, 0x01200000}, {0x200, 0}, {0x203, 0x800},
@@ -158,6 +166,7 @@ void Flush(const std::array<std::byte, 1024>& memory) {
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(memory.data()), memory.size());
 }
 
+#if ANYPS5_UNIFIED
 #ifdef AGC_TRIANGLE_VISIBILITY
 namespace Unified = AgcDriver::Unified;
 namespace Graphics = AgcDriver::Graphics;
@@ -363,6 +372,7 @@ void CheckTriangle(std::string_view mode) {
 }
 #endif
 
+#endif
 struct Blocker {
     struct State {
         std::atomic<bool> release{false};
@@ -478,12 +488,17 @@ void IndirectDrawWaitsForItsQueuedRecordWrite() {
 
 }
 
+#if ANYPS5_UNIFIED
 int main(int argc, [[maybe_unused]] char** argv) {
+#else
+int main() {
+#endif
 #ifdef _WIN32
     _putenv_s("APS5_PIPELINED_DRAWS", "1");
 #else
     setenv("APS5_PIPELINED_DRAWS", "1", 1);
 #endif
+#if ANYPS5_UNIFIED
     if (argc != 1) {
 #ifdef AGC_TRIANGLE_VISIBILITY
         if (argc != 2) return 2;
@@ -502,6 +517,7 @@ int main(int argc, [[maybe_unused]] char** argv) {
         return 2;
 #endif
     }
+#endif
     try {
         {
             const auto device = OpenVulkanTestDevice();

@@ -22,8 +22,6 @@
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #if ANYPS5_UNIFIED
-#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
-#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
@@ -648,6 +646,9 @@ void Driver::waitForFlipRoom(const Submission& submission) {
 }
 
 void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
+#if ANYPS5_UNIFIED
+    if (Unified::Loop::OwnsLoop()) return;
+#endif
     static const std::uint64_t ahead = [] {
         const char* text = std::getenv("APS5_SUBMIT_AHEAD");
         return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{12};
@@ -1206,19 +1207,7 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
     if (LabelLedgerEnabled()) LedgerQueued(tail.queue, tail.serial, ledgerHits, ledgerFlips, true);
     retireLabelTakes(tail.queue, retiredTakes);
 #if ANYPS5_UNIFIED
-    if (Unified::Intake::Takes() && Unified::Loop::OwnsLoop()) {
-        if (Unified::Record::RecordActive() && !tail.commands.empty()) {
-            auto local = device.Load();
-            if (local == nullptr) {
-                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
-                std::lock_guard gpuLock(GuestMemory::GpuMutex());
-                if (device == nullptr) device = std::make_shared<VulkanDevice>();
-                local = device;
-            }
-            Unified::Intake::AttachDevice(local);
-        }
-        Unified::Intake::Submit(tail);
-    }
+    submitRouted(tail);
 #endif
     execute(tail);
     stalled.labelWrites = std::move(tail.labelWrites);
@@ -1260,11 +1249,10 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     const auto rootAddress = reinterpret_cast<std::uint64_t>(descriptor.addr);
     const auto rootBytes = static_cast<std::size_t>(descriptor.dw_num) * sizeof(std::uint32_t);
 #if ANYPS5_UNIFIED
-    const bool readsRootLater = !Unified::Intake::Takes();
+    const bool behindWork = !Unified::Intake::Takes() && !cpuFlip && rootBytes != 0 && GuestAllocations::GuestAllocationsRegisteredReadableEnd_nid_postfix(rootAddress, rootBytes, nullptr) >= rootAddress + rootBytes && queueBusy(queue);
 #else
-    constexpr bool readsRootLater = true;
+    const bool behindWork = !cpuFlip && rootBytes != 0 && GuestAllocations::GuestAllocationsRegisteredReadableEnd_nid_postfix(rootAddress, rootBytes, nullptr) >= rootAddress + rootBytes && queueBusy(queue);
 #endif
-    const bool behindWork = readsRootLater && !cpuFlip && rootBytes != 0 && GuestAllocations::GuestAllocationsRegisteredReadableEnd_nid_postfix(rootAddress, rootBytes, nullptr) >= rootAddress + rootBytes && queueBusy(queue);
     const auto rootCopiedAt = behindWork ? GuestMemory::TrackerGeneration() : 0;
     const bool rootUnderWrite = behindWork && pendingWriteOver(descriptor.addr, descriptor.dw_num);
     auto copied = start;
@@ -1554,55 +1542,13 @@ void Driver::noteWaitBlocked(std::uint32_t queue, std::uint64_t awaited, bool bl
 }
 
 void Driver::enqueue(Submission submission) {
-#if ANYPS5_UNIFIED
-    if (Unified::Intake::Takes()) {
-        const auto existing = workers.find(submission.queue);
-        const bool workerBusy = existing != workers.end() && (existing->second.active || !existing->second.pending.empty());
-        const bool routeOwned = Unified::Record::RecordActive() && Unified::Loop::OwnsLoop() && submission.rewindTail == nullptr && !workerBusy;
-        if (routeOwned) {
-            Unified::Loop::SetInterruptHook([](void* owner, std::uint32_t target, std::uint32_t context) { static_cast<Driver*>(owner)->deliverGuestEopInterrupt(target, context); }, this);
-            Unified::Loop::SetCompletionHook([](void* owner, std::uint64_t serial, std::exception_ptr error) {
-                auto* self = static_cast<Driver*>(owner);
-                if (error) {
-                    if (!self->Failed()) self->ReportFailure(error);
-                    return;
-                }
-                self->markCompleted(serial);
-                if (self->completedWaiters.load(std::memory_order_seq_cst) != 0u) {
-                    {
-                        std::lock_guard lock(self->mutex);
-                    }
-                    self->changed.notify_all();
-                }
-            }, this);
-        }
-        if (Unified::Record::RecordActive() && !submission.commands.empty()) {
-            auto local = device.Load();
-            if (local == nullptr) {
-                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
-                std::lock_guard gpuLock(GuestMemory::GpuMutex());
-                if (device == nullptr) device = std::make_shared<VulkanDevice>();
-                local = device;
-            }
-            Unified::Intake::AttachDevice(local);
-        }
-        if (routeOwned) {
-            bool holds = submission.holdsFlip;
-            bool working = submission.flipWork != nullptr;
-            for (const auto& [cursor, flip] : submission.flips) handFlipToRecode(submission, cursor, std::exchange(holds, false), std::exchange(working, false));
-            const auto serial = submission.serial;
-            const bool emptyOrSuspend = submission.suspend || submission.commands.empty();
-            Unified::Intake::Submit(std::move(submission));
-            if (emptyOrSuspend) markCompleted(serial);
-            return;
-        }
-        if (!Unified::Loop::OwnsLoop()) Unified::Intake::Submit(submission);
-    }
-#endif
     const auto queue = submission.queue;
     submission.waitFree = waitFree(submission);
     const std::span<const std::uint32_t> packet = submission.commands;
     if (!submission.suspend && submission.rewindTail == nullptr && submission.indirectSegments.empty() && !packet.empty()) {
+#if ANYPS5_UNIFIED
+        const std::lock_guard completions(completedMutex);
+#endif
         const auto header = packet.front();
         const auto opcode = (header >> 8u) & 0xffu;
         if (header == FlipPacketHeader && packet.size() == FlipPacketWords && packet[1] != 0 && std::bit_cast<std::int32_t>(packet[2]) < 0) {
@@ -1614,6 +1560,9 @@ void Driver::enqueue(Submission submission) {
             reopenExemptions.emplace(submission.serial, ReopenExemption{0u, wait.address, wait.bytes});
         }
     }
+#if ANYPS5_UNIFIED
+    if (enqueueRouted(submission)) return;
+#endif
     auto& worker = workers[queue];
     for (const auto dword : submission.labelWrites) ++worker.unfinishedWrites[dword];
     worker.pending.push_back(std::move(submission));

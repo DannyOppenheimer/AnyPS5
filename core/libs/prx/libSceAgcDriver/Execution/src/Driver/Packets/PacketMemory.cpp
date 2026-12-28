@@ -15,10 +15,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
-#if ANYPS5_UNIFIED
-#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
-#include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
-#endif
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
@@ -48,14 +44,9 @@ bool gdsSpan(std::uint64_t offset, std::size_t bytes) {
     return offset <= Pm4::GdsBytes && bytes <= Pm4::GdsBytes - offset;
 }
 
-bool gdsCopiesOnGpu() {
-    static const bool enabled = std::getenv("APS5_NO_GDS_GPU_COPY") == nullptr;
-    return enabled;
-}
-
 std::optional<Pm4::MemoryCopy> decodeCopy(std::span<const std::uint32_t> packet) {
     if (auto copy = Pm4::DecodeMemoryCopy(packet)) return copy;
-    if (packet.size() != 7 || (!Pm4::GdsImportable() && !gdsCopiesOnGpu())) return std::nullopt;
+    if (packet.size() != 7 || !Pm4::GdsImportable()) return std::nullopt;
     const auto source = Pm4::DmaSource(packet);
     const auto destination = Pm4::DmaDestination(packet);
     const std::size_t bytes = Pm4::DmaBytes(packet);
@@ -191,26 +182,14 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
     }
 
     static const bool cpuStores = std::getenv("APS5_CPU_STORES") != nullptr;
-    bool copiedInMirror = false;
-#if ANYPS5_UNIFIED
-    if (!drainAll && (opcode == 0x40 || opcode == 0x50) && Unified::Record::MirrorCopyOf(packet)) {
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Copy);
-        std::lock_guard gpuLock(GuestMemory::GpuMutex());
-        if (const auto localDevice = device.Load()) {
-            recordDeferredLabels(localDevice.get(), submission.queue);
-            copiedInMirror = localDevice->CopyInMirror(packet);
-        }
-        wroteOnGpu = copiedInMirror;
-    }
-#endif
-    if (!copiedInMirror && !drainAll && !cpuStores && (opcode == 0x40 || opcode == 0x50 || opcode == 0x83)) {
+    if (!drainAll && !cpuStores && (opcode == 0x40 || opcode == 0x50 || opcode == 0x83)) {
         constexpr std::size_t gpuStoreLimit = 65536;
         bool drained = true;
         const auto copy = opcode == 0x50 ? decodeCopy(packet) : std::nullopt;
         const auto copyBehindPendingSource = [&] { return copy.has_value() && copyOnGpuBehindPendingSource(*copy, submission.queue); };
         const bool gdsDestination = opcode == 0x50 && packet.size() >= 7 && Pm4::DmaDestination(packet) == Pm4::DmaSelectGds;
         const bool gdsOnGpu = gdsDestination && Pm4::GdsImportable();
-        if ((!gdsDestination || gdsOnGpu || gdsCopiesOnGpu()) && copyBehindPendingSource()) {
+        if ((!gdsDestination || gdsOnGpu) && copyBehindPendingSource()) {
             ++copiesBehindPendingSources;
             wroteOnGpu = true;
             drained = false;
@@ -322,12 +301,6 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
         ++DrainEpochCounts().packets[header == FlipPacketHeader ? DrainEpochs::Flip : opcode & 0xffu];
         std::shared_ptr<VulkanDevice> draining;
         std::uint64_t epoch = 0;
-#if ANYPS5_UNIFIED
-        struct DrainTimer {
-            std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-            ~DrainTimer() { Unified::StageCosts::Note(Unified::StageCosts::Stage::Drain, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count())); }
-        } drainTimer;
-#endif
         {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
             std::lock_guard gpuLock(GuestMemory::GpuMutex());
@@ -421,17 +394,13 @@ bool Driver::copyOnGpuBehindPendingSource(const Pm4::MemoryCopy& copy, std::uint
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{copy.source, end}}};
     const auto& queued = deferredLabels().labels;
     const bool labelQueued = std::any_of(queued.begin(), queued.end(), [&](const DeferredLabel& label) { return label.address < end && copy.source < label.address + label.size; });
-    const bool hostGdsDestination = !Pm4::GdsImportable() && copy.destination >= Pm4::GdsAddress() && copy.destination - Pm4::GdsAddress() < Pm4::GdsBytes;
-    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> destinationRange{{{copy.destination, copy.destination + copy.bytes}}};
-    const bool destinationPending = hostGdsDestination && (Graphics::Recorder::SnapshotWriteOverlaps(copy.destination, copy.bytes) || Graphics::StorageTexture::AnyPendingOverlaps(destinationRange) || Graphics::AnyShadowedOverlaps(copy.destination, copy.bytes));
-    if (!labelQueued && !destinationPending && !Graphics::Recorder::SnapshotWriteOverlaps(copy.source, copy.bytes) && !Graphics::StorageTexture::AnyPendingOverlaps(range) && !Graphics::AnyShadowedOverlaps(copy.source, copy.bytes)) return false;
+    if (!labelQueued && !Graphics::Recorder::SnapshotWriteOverlaps(copy.source, copy.bytes) && !Graphics::StorageTexture::AnyPendingOverlaps(range) && !Graphics::AnyShadowedOverlaps(copy.source, copy.bytes)) return false;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Copy);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     const auto localDevice = device.Load();
     if (localDevice == nullptr) return false;
     recordDeferredLabels(localDevice.get(), queue);
-    const bool pending = localDevice->StoresPendingOver(copy.source, copy.bytes) || (hostGdsDestination && localDevice->StoresPendingOver(copy.destination, copy.bytes));
-    if (!pending || !localDevice->GpuCopyPossible(copy.destination, copy.source, copy.bytes)) return false;
+    if (!localDevice->StoresPendingOver(copy.source, copy.bytes) || !localDevice->GpuCopyPossible(copy.destination, copy.source, copy.bytes)) return false;
     const auto outcome = localDevice->CopyBuffer(copy.destination, copy.source, copy.bytes, 0, std::numeric_limits<std::size_t>::max(), 0, 0, queue, [](std::span<const std::byte>, std::uint64_t) {});
     if (outcome.path != 1 && outcome.path != 3) throw std::runtime_error("AGC driver: a DMA_DATA copy of up to 64 KiB that GpuCopyPossible accepted took copy path " + std::to_string(outcome.path));
     return true;
@@ -533,8 +502,7 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
                 }
             }
         }
-        static const bool copyOnGpu = std::getenv("APS5_NO_PIPELINE_COPY_ON_GPU") == nullptr;
-        if (copyOnGpu && copyOnGpuBehindPendingSource(copy, queue)) {
+        if (copyOnGpuBehindPendingSource(copy, queue)) {
             ++pipelinedCopiesBehindPendingSources;
             return;
         }
@@ -559,26 +527,6 @@ bool Driver::enqueueConstantRamDump(std::span<const std::uint32_t> packet, std::
     auto queued = bytes;
     DrawPipeline::Queue0().EnqueueStore([this, queue, address, bytes = std::move(bytes)] {
         GuestMemory::SetCurrentPacket(0x83, queue);
-        commitStore(queue, address, bytes);
-    }, address, std::move(queued));
-    return true;
-}
-
-bool Driver::enqueueClockStore(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state) {
-    static const bool enabled = std::getenv("APS5_NO_PIPELINE_CLOCK_STORES") == nullptr && std::getenv("APS5_CPU_STORES") == nullptr;
-    if (!enabled || opcode != 0x40 || queue != 0 || packet.size() < 6 || !DrawPipeline::Active() || !deferredLabels().labels.empty()) return false;
-    if (Pm4::CopyDataToRegister(packet) || Pm4::CopyDataSource(packet) != Pm4::CopyDataGpuClockSource) return false;
-    constexpr std::size_t gpuStoreLimit = 65536;
-    const auto store = Pm4::ResolveStore(packet, state, gpuStoreLimit);
-    if (!store.has_value()) return false;
-    const auto stored = store->Bytes();
-    if (stored.empty() || !GuestMemory::Accessible(reinterpret_cast<const void*>(store->address), stored.size(), true)) return false;
-    if (DrawPipeline::Queue0().Overlaps(store->address, stored.size())) return false;
-    const auto address = store->address;
-    std::vector<std::byte> bytes(stored.begin(), stored.end());
-    auto queued = bytes;
-    DrawPipeline::Queue0().EnqueueStore([this, queue, address, bytes = std::move(bytes)] {
-        GuestMemory::SetCurrentPacket(0x40, queue);
         commitStore(queue, address, bytes);
     }, address, std::move(queued));
     return true;

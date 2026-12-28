@@ -22,8 +22,8 @@
 
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
-#endif
 
+#endif
 namespace AgcDriver::Graphics {
 void WriteCheckpointSentinel(const Context& context, VkCommandBuffer commands);
 
@@ -365,7 +365,9 @@ void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPip
 
 void FillDeviceFunctions(const Context& context, DeviceFunctions& functions) {
     functions.cmdPipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+#if ANYPS5_UNIFIED
     if (context.synchronization2) functions.cmdPipelineBarrier2 = context.Function<PFN_vkCmdPipelineBarrier2KHR>("vkCmdPipelineBarrier2KHR");
+#endif
     functions.cmdCopyBuffer = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
     functions.cmdUpdateBuffer = context.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer");
     functions.cmdFillBuffer = context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer");
@@ -572,7 +574,9 @@ void CommandBatch::Submit() {
 #endif
     {
         const QueueAccess access(context.queue);
+#if ANYPS5_UNIFIED
         std::shared_lock gate(GuestMemory::SubmitGate());
+#endif
         Check(context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence), "vkQueueSubmit graphics");
     }
     pending = true;

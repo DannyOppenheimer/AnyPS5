@@ -158,6 +158,7 @@ public:
         --entries;
         return 1;
     }
+#if ANYPS5_UNIFIED
     void CopyValues(const Registers& other) {
         values = other.values;
         present = other.present;
@@ -165,6 +166,7 @@ public:
         mask.reset();
         fingerprint = 0;
     }
+#endif
     bool operator==(const Registers& other) const {
         auto a = begin();
         auto b = other.begin();

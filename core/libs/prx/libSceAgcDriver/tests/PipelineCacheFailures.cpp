@@ -1019,7 +1019,11 @@ int main(int argc, char** argv) {
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
     const bool seedingMode = std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end();
+#if ANYPS5_UNIFIED
     Check(mode == "driver-update" || mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
+#else
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
+#endif
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -1086,6 +1090,7 @@ int main(int argc, char** argv) {
     properties.deviceID = 42;
     if (seedingMode) return RunSeeding(mode, root, context, properties);
     SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
+#if ANYPS5_UNIFIED
     if (mode == "driver-update") {
         properties.driverVersion = 1;
         {
@@ -1109,6 +1114,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+#endif
     if (mode == "startup") {
         failStartup = true;
         bool failed = false;

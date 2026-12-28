@@ -28,7 +28,9 @@ public:
     explicit DeviceImageKeys(std::uint32_t buckets = InitialBuckets, std::uint32_t maxBuckets = MaxBuckets);
 
     std::optional<DeviceImageValue> Find(const Key& key) const;
+#if ANYPS5_UNIFIED
     std::optional<std::uint32_t> BucketOf(const Key& key) const;
+#endif
     enum class Insertion { Inserted, Updated, Full };
     Insertion Insert(const Key& key, const DeviceImageValue& value);
     void Clear();
@@ -36,8 +38,10 @@ public:
 
     std::uint32_t Buckets() const { return static_cast<std::uint32_t>(words.size() / ShaderRecompiler::DeviceImageTableAbi::BucketWords); }
     std::uint32_t Entries() const { return entries; }
+#if ANYPS5_UNIFIED
     std::uint32_t MaxEntries() const { return maxBuckets / 2u; }
     std::uint64_t Layout() const { return layout; }
+#endif
     std::span<const std::uint32_t> Words() const { return words; }
     bool Rebuilt() const { return rebuilt; }
     std::vector<std::uint32_t> TakeChanged();
@@ -62,7 +66,9 @@ private:
     std::vector<std::uint32_t> words;
     std::uint32_t maxBuckets;
     std::uint32_t entries = 0;
+#if ANYPS5_UNIFIED
     std::uint64_t layout = 0;
+#endif
     bool rebuilt = true;
     std::vector<std::uint32_t> changed;
 };

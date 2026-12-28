@@ -572,7 +572,11 @@ void SubmitFailure(Mode mode) {
         mock.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
         bool failed = false;
         try {
+#if ANYPS5_UNIFIED
             Batch(*recorder, 1, true);
+#else
+            Batch(*recorder, 1);
+#endif
         } catch (const std::exception& error) {
             failed = std::string_view(error.what()).find("vkQueueSubmit recorder") != std::string_view::npos;
         }
@@ -581,8 +585,10 @@ void SubmitFailure(Mode mode) {
         mock.submitResult = VK_SUCCESS;
         Batch(*recorder, 2);
         if (mode != Mode::NoTimeline) Expect(mode, mock.queue.size() == 2 && mock.queue.back().signal == 2, "the submission after a failed one did not take the next serial");
+#if ANYPS5_UNIFIED
         Expect(mode, mock.queue.back().held, "a failed submission consumed the next semaphore wait");
         ReleaseHeld();
+#endif
         CompleteAll();
         Expect(mode, Settled(*recorder, 0) && Settled(*recorder, 2) && recorder->Reap() && recorder->Idle(), "the batches around a failed submission did not complete");
         if (mode == Mode::Fenceless) Expect(mode, mock.fenceCreates == 0, "a failed submission made a fence");
@@ -616,6 +622,7 @@ void FailedWait(Mode mode, VkResult result) {
     ExpectNoLeaks(mode);
 }
 
+#if ANYPS5_UNIFIED
 void UnconfirmedWait(Mode mode) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -644,6 +651,7 @@ void UnconfirmedWait(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+#endif
 void FailedPoll(Mode mode) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1548,7 +1556,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             SubmitFailure(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
+#if ANYPS5_UNIFIED
             UnconfirmedWait(mode);
+#endif
             FailedPoll(mode);
         }
         TimelineCreationFails();

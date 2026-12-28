@@ -1638,6 +1638,7 @@ void testEventWrite() {
     }
 }
 
+#if ANYPS5_UNIFIED
 void testGpuTimestampDecode() {
     using AgcDriver::Pm4::DecodeTimestampWrite;
     using AgcDriver::Pm4::TimestampStage;
@@ -1666,6 +1667,7 @@ void testGpuTimestampDecode() {
     check(label.has_value() && label->Bytes().size() == 8, "a 64-bit data RELEASE_MEM stopped decoding as a label");
 }
 
+#endif
 void testAcquireMem() {
     const auto captured = makePacket(0x58, {0x02007fc0, 0, 0, 0, 0, 10, 0x200});
     AgcDriver::Pm4::Validate(captured, 0);
@@ -4209,10 +4211,12 @@ void testDispatchCacheSharedPages() {
 int main(int argc, char** argv) {
     mainStart = std::chrono::steady_clock::now();
     try {
+#if ANYPS5_UNIFIED
         if (argc == 2 && std::string_view(argv[1]) == "timestamps") {
             testGpuTimestampDecode();
             return 0;
         }
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "context-reg-rmw") {
             testContextRegRmw();
             std::puts("PM4 CONTEXT_REG_RMW test passed");

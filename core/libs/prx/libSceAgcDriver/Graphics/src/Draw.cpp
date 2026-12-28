@@ -1,4 +1,3 @@
-#include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -3661,14 +3660,8 @@ std::atomic<std::uint32_t> spaceKeepFailures{0};
 std::atomic<int> stopAfterResolve{0};
 std::atomic<std::uint64_t> resolvedDrawResources{0};
 
-std::shared_ptr<std::shared_ptr<const void>> reserveSpaceKeep(Recorder& recorder, const std::shared_ptr<ShaderResources>& resources) {
-    if (!resources->SpaceReuse()) {
-        if (resources->HoldsLease()) {
-            recorder.ReserveRetention(1);
-            recorder.Retain(resources);
-        }
-        return nullptr;
-    }
+std::shared_ptr<std::shared_ptr<const void>> reserveSpaceKeep(Recorder& recorder, const ShaderResources& resources) {
+    if (!resources.SpaceReuse()) return nullptr;
     if (spaceKeepFailures.load(std::memory_order_relaxed) != 0) {
         spaceKeepFailures.fetch_sub(1, std::memory_order_relaxed);
         throw std::bad_alloc();
@@ -4082,9 +4075,6 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
 }
 
 void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
-    if (StoryEnabled_nid_no_patch()) {
-        for (const auto& color : state.colors) StoryWrite_nid_no_patch(StoryWriter::Draw, color.address, color.bytes, 0, nullptr, 0, &color == state.colors.data());
-    }
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
     auto& resources = *record.resources;
@@ -4203,7 +4193,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const auto indirectArguments = gpuIndirect ? PlanIndirectArguments(recorder, *record.indirect) : IndirectArgumentsPlan{};
     const bool meshArgumentsGpu = meshIndirect && MeshArgumentsNeedGpuCommands(recorder, *record.indirect);
     const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || (gpuIndirect && indirectArguments.NeedsGpuCommands()) || meshArgumentsGpu || captured || heap || state.tessellationCapture != nullptr || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
-    if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, record.resources);
+    if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
     outcome.passContinued = continued;
@@ -4597,7 +4587,7 @@ struct DrawWork {
 void keepHeldSpace(DrawWork& prepared) {
     const auto& resources = prepared.resolved.resources;
     if (prepared.spaceKeep != nullptr || prepared.recorder == nullptr || resources == nullptr || !resources->SpaceReuse() || !resources->SpaceHeld()) return;
-    prepared.spaceKeep = reserveSpaceKeep(*prepared.recorder, resources);
+    prepared.spaceKeep = reserveSpaceKeep(*prepared.recorder, *resources);
 }
 
 bool ShapeMemoEnabled() {
@@ -6011,7 +6001,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     // A queued label store over such memory likewise (Recorder::RecordStore).
     if (recorded && recorder->HasQueuedStores() && (resources->HoldsLease() || recorder->AnyQueuedStore(touches))) recorder->FlushStores();
     const auto commands = recorded ? recorder->Commands(PassBreak::Draw) : batch->Handle();
-    if (recorded) prepared.spaceKeep = reserveSpaceKeep(*recorder, resources);
+    if (recorded) prepared.spaceKeep = reserveSpaceKeep(*recorder, *resources);
     std::optional<CommandState> batchRecording;
     if (!recorded) batchRecording.emplace().Begin(commands, false);
     auto& recording = recorded ? recorder->GraphicsState() : *batchRecording;

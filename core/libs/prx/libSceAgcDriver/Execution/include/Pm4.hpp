@@ -141,6 +141,7 @@ bool WaitCompares(std::uint32_t function, std::uint64_t reference, std::uint64_t
 std::size_t WaitAwaitedBytes(std::span<const std::uint32_t> packet);
 std::size_t ConditionalWords(std::span<const std::uint32_t> packet);
 std::uint32_t ReadCondition(std::span<const std::uint32_t> packet);
+#if ANYPS5_UNIFIED
 bool ExactGpuTimestamps();
 enum class TimestampStage : std::uint8_t { EndOfPipe, ComputeShaders, PixelShaders };
 struct TimestampWrite {
@@ -154,6 +155,7 @@ std::optional<TimestampWrite> DecodeTimestampWrite(std::span<const std::uint32_t
 [[nodiscard]] bool PlainRelease(std::span<const std::uint32_t> packet);
 std::uint64_t SystemCounterStartNs();
 
+#endif
 // A label write (RELEASE_MEM with a data select, WRITE_DATA to memory): the destination and the
 // bytes it stores, so the write can be recorded on the GPU behind the work it signals. Packets
 // without a memory destination decode to nothing. No allocation per label (tens of thousands per

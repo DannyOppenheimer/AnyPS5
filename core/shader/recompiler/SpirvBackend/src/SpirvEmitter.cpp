@@ -400,6 +400,9 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.requirements.subgroupLocalInvocationId = false;
     }
     state.spannedAnySubgroup = state.spannedWave && target.spannedAnySubgroup;
+    constexpr std::uint64_t DoubledExchangeRoom = 1536u;
+    const auto heldLdsBytes = workgroup != nullptr && program.Info().sharedMemoryBytes == 0u ? static_cast<std::uint64_t>(workgroup->ldsSizeDwords) * 4u : 0u;
+    state.spannedExchangeDoubles = state.spannedWave && !state.spannedAnySubgroup && heldLdsBytes + DoubledExchangeRoom <= target.maxWorkgroupSharedMemoryBytes;
     state.spannedShuffleThroughMemory = state.spannedWave && target.spannedShuffleThroughMemory;
     const auto workgroupThreads = workgroup != nullptr ? [&] {
         const auto size = WorkgroupLocalSize(state, *workgroup);

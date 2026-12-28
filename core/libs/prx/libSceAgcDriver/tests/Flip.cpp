@@ -657,6 +657,7 @@ void testCpuFlipBehindReadyingFlip() {
     AgcDriverUnregisterVideoOutput_nid_postfix(8, other);
 }
 
+#if ANYPS5_UNIFIED
 void testFlipsQueuedFirst() {
     auto output = std::make_shared<Output>();
     AgcDriverRegisterVideoOutput_nid_postfix(7, output);
@@ -705,6 +706,7 @@ void testFlipsQueuedFirst() {
     AgcDriverUnregisterVideoOutput_nid_postfix(7, output);
 }
 
+#endif
 void testHeldFlipOfClosedOutput(bool reopen, bool withWait) {
     auto gate = std::make_shared<Output>();
     auto closed = std::make_shared<Output>();
@@ -763,12 +765,14 @@ void testHeldFlipOfClosedOutput(bool reopen, bool withWait) {
 
 int main(int argc, char** argv) {
     try {
+#if ANYPS5_UNIFIED
         if (argc == 2 && std::string(argv[1]) == "flips-queued-first") {
             testFlipsQueuedFirst();
             LibcRunShutdown_nid_postfix();
             std::puts("AGC flips queued first test passed");
             return 0;
         }
+#endif
         if (argc == 2 && std::string(argv[1]) == "present-mode") {
             testPresentMode();
             std::puts("present mode selection tests passed");

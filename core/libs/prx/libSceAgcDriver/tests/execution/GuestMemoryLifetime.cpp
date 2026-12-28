@@ -11,8 +11,8 @@
 #include "prx/libSceAgcDriver/tests/GuestMemoryLifetimeSupport.hpp"
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
-#endif
 #include <algorithm>
+#endif
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -31,8 +31,8 @@ struct VulkanDeviceTestAccess {
 };
 
 }
-#endif
 
+#endif
 namespace {
 
 constexpr std::size_t BlockBytes = 65536;
@@ -125,8 +125,8 @@ void CheckImportLease(AgcDriver::VulkanDevice& device) {
     Require(sceKernelMunmap(Address(mapping), BlockBytes) == 0, "guest flexible unmap failed");
     Require(!Imported(device, mapping), "host import survived flexible unmap");
 }
-#endif
 
+#endif
 void CheckMappings(AgcDriver::VulkanDevice& device) {
     auto* mapping = Map();
     Fill(device, mapping);
@@ -301,7 +301,11 @@ void CheckDirectRelease(AgcDriver::VulkanDevice& device) {
 
 int main(int argc, char** argv) {
     try {
+#if ANYPS5_UNIFIED
         Require(argc <= 2, "expected at most one guest memory lifetime test mode");
+#else
+        Require(argc <= 2, "expected mappings, heap, locked, copy or direct test mode");
+#endif
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!GuestMemoryLifetimeHasHostImports(device->Device())) return VulkanTestSkipped;

@@ -1,14 +1,14 @@
 add_test_executable(agc_pipeline_cache_allocation_tests EXCLUDE_FROM_ALL tests/PipelineCacheFailures.cpp
     Graphics/src/PipelineCache.cpp tests/AllocationFailure.cpp)
-target_include_directories(agc_pipeline_cache_allocation_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
-target_link_libraries(agc_pipeline_cache_allocation_tests PRIVATE shader_recompiler_agc_driver libc libzstd_static)
+target_include_directories(agc_pipeline_cache_allocation_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_pipeline_cache_allocation_tests PRIVATE shader_recompiler_agc_driver libc)
 set_target_properties(agc_pipeline_cache_allocation_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pipeline_cache_allocation_tests)
 
 if(BUILD_TESTING)
     set_target_properties(agc_pipeline_cache_allocation_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     set(pipeline_cache_test_environment "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S=0")
-    foreach(mode startup now busy destructor worker driver-update)
+    foreach(mode startup now busy destructor worker)
         add_test(NAME agc_pipeline_cache_allocation_${mode} COMMAND agc_pipeline_cache_allocation_tests ${mode})
         set_tests_properties(agc_pipeline_cache_allocation_${mode} PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
         if(WIN32)

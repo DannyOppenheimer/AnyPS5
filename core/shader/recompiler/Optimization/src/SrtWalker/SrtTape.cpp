@@ -539,7 +539,11 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         case Op::Const: result = node.immediate; return true;
         case Op::UserData:
             if (node.immediate >= frame.runtime.userData.size()) return false;
-            if (frame.runtime.userDataUse != nullptr) (frame.plainRoot && frame.addressDepth == 0u ? frame.runtime.userDataUse->asPlain : frame.runtime.userDataUse->asValue) |= node.immediate < SrtUserDataUse::TrackedWords ? std::uint64_t {1} << node.immediate : ~std::uint64_t {0};
+            if (frame.runtime.userDataUse != nullptr) {
+                const auto bit = node.immediate < SrtUserDataUse::TrackedWords ? std::uint64_t {1} << node.immediate : ~std::uint64_t {0};
+                frame.runtime.userDataUse->asValue |= bit;
+                if (!frame.plainRoot || frame.addressDepth != 0u) frame.runtime.userDataUse->asComputed |= bit;
+            }
             result = frame.runtime.userData[static_cast<std::size_t>(node.immediate)];
             return true;
         case Op::ShaderBase: result = frame.runtime.shaderBase; return true;
@@ -705,7 +709,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     auto* use = runtime.userDataUse;
     const auto baseBefore = use != nullptr ? use->asBase : 0;
     const auto valueBefore = use != nullptr ? use->asValue : 0;
-    const auto plainBefore = use != nullptr ? use->asPlain : 0;
+    const auto computedBefore = use != nullptr ? use->asComputed : 0;
     const auto useReadsBefore = use != nullptr ? use->reads.size() : 0;
     const auto refuse = [&] {
         if (trace != nullptr) {
@@ -716,7 +720,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
         if (use != nullptr) {
             use->asBase = baseBefore;
             use->asValue = valueBefore;
-            use->asPlain = plainBefore;
+            use->asComputed = computedBefore;
             use->reads.resize(useReadsBefore);
         }
         return false;
@@ -864,7 +868,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
         return attempt + 1u < 3u && Run(plan, runtime, results, flat, activeSources, nullRootReads);
     }
     if (nullRootReads != nullptr) *nullRootReads = localNullRoots;
-    if (use != nullptr) use->asValue |= use->asPlain & nestedUserWords;
+    if (use != nullptr) use->asComputed |= use->asValue & nestedUserWords;
     results.swap(evaluated);
     activeSources.swap(active);
     flat.assign(flattened.begin(), flattened.end());

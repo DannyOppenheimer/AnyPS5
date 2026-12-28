@@ -3,9 +3,6 @@
 
 #include "Recompiler.hpp"
 #include "IntermediateRepresentation/IrMetadata/ResourcePlan.hpp"
-#if ANYPS5_UNIFIED
-#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
-#endif
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -37,26 +34,6 @@ namespace AgcDriver {
 // raw, without the hook. Debug aid: APS5_NO_WORDWISE_CAPTURE=1 fetches every page whole.
 class ShaderMemory {
 public:
-    struct ThreadCosts {
-        std::uint64_t slowReads = 0;
-        std::uint64_t slowNanoseconds = 0;
-        std::uint64_t prepareNanoseconds = 0;
-        std::uint64_t pages = 0;
-        std::uint64_t spanNanoseconds = 0;
-        std::uint64_t guardNanoseconds = 0;
-        std::uint64_t flushNanoseconds = 0;
-        std::uint64_t mirrorNanoseconds = 0;
-    };
-    static ThreadCosts& ThreadCostsOf() {
-#if ANYPS5_UNIFIED
-        static Unified::FastTls<ThreadCosts> costs;
-        return costs.Get();
-#else
-        thread_local ThreadCosts costs;
-        return costs;
-#endif
-    }
-    static bool TimesThreadCosts();
     static bool NormalizeImageView(void*, std::uint32_t maxArrayLayers, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity& identity);
     // The driver's answer for a range: nothing recorded writes it; recorded work writes it and the
     // read must go through the flush hook; recorded work writes it but leaves it unchanged, so the

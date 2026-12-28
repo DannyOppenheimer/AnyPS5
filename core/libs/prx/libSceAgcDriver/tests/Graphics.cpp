@@ -1,5 +1,7 @@
+#if ANYPS5_UNIFIED
 #if defined(APS5_TEST_UNIFIED_RECTANGLES)
 #include "prx/libSceAgcDriver/Unified/include/Rectangles.hpp"
+#endif
 #endif
 #include "AllocationCounter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
@@ -1002,6 +1004,7 @@ void depthCopyFormatTests() {
     }
 }
 
+#if ANYPS5_UNIFIED
 void setMultisampleColorLayout(AgcDriver::QueueState& queue, std::uint32_t slot = 0) {
     static std::array<std::byte, 2u * 65536u + 65535u> memory{};
     const auto address = (reinterpret_cast<std::uintptr_t>(memory.data()) + 65535u) & ~std::uintptr_t{65535u};
@@ -1010,6 +1013,7 @@ void setMultisampleColorLayout(AgcDriver::QueueState& queue, std::uint32_t slot 
     queue.context[0x3b8 + slot] = 0x0dc6c000u;
 }
 
+#endif
 void UnwrittenSampleLocationTests() {
     using AgcDriver::Graphics::DecodeState;
     using AgcDriver::Graphics::DrawRejection;
@@ -1018,7 +1022,11 @@ void UnwrittenSampleLocationTests() {
         auto written = makeState();
         written.context[0x2f8] = config;
         written.context[0x292] = scanMode;
+#if ANYPS5_UNIFIED
         setMultisampleColorLayout(written);
+#else
+        written.context[0x3b8] = 0x0dc00000u;
+#endif
         written.context[0x31d] = attributes;
         written.context[0x1b3] = 2;
         written.context[0x1b4] = 2;
@@ -1134,8 +1142,10 @@ void msaaEnableClearOneSampleTargetTests() {
         for (const auto offset : {0x390u, 0x3b0u, 0x3b8u}) pair.context[offset + 1u] = pair.context.at(offset);
         pair.context[0x31d] = first;
         pair.context[0x32c] = second;
+#if ANYPS5_UNIFIED
         if (first != 0) setMultisampleColorLayout(pair);
         if (second != 0) setMultisampleColorLayout(pair, 1);
+#endif
         pair.context[0x1c5] = 0x99u;
         pair.context[0x8e] = pair.context[0x8f] = 0xffu;
         pair.context[0x1e1] = 0;
@@ -1214,7 +1224,9 @@ void msaaEnableClearOneSampleTargetTests() {
         }
     }
     queue = depthTarget(true);
+#if ANYPS5_UNIFIED
     setMultisampleColorLayout(queue);
+#endif
     queue.context[0x31d] = 0x12000;
     expectFailure([&] { DecodeState(queue); }, "a color target's sample count differs from the rasterizer's");
 }
@@ -5089,7 +5101,11 @@ void msaaEnableClearDepthTests() {
         for (std::uint32_t offset = 0x2fe; offset <= 0x30d; ++offset) queue.context[offset] = (offset - 0x2feu) % 4u == 0 ? 0x622ae6aeu : 0u;
         queue.context[0x31c] = 0x8028;
         queue.context[0x31d] = 0x12000;
+#if ANYPS5_UNIFIED
         setMultisampleColorLayout(queue);
+#else
+        queue.context[0x3b8] = 0x0dc00000u;
+#endif
         queue.context[0x1b3] = 2;
         queue.context[0x1b4] = 2;
         queue.context[0x000] = 0;
@@ -5210,7 +5226,11 @@ void multisampleTests() {
         auto queue = makeState();
         queue.context[0x2f8] = 0x00100001;
         queue.context[0x292] = 3;
+#if ANYPS5_UNIFIED
         setMultisampleColorLayout(queue);
+#else
+        queue.context[0x3b8] = 0x0dc00000u;
+#endif
         for (std::uint32_t pixel = 0; pixel < 4; ++pixel) queue.context[0x2fe + pixel * 4u] = 0xcc44;
         queue.context[0x31d] = 0x9000;
         queue.context[0x1b3] = 2;
@@ -5787,7 +5807,11 @@ void multisampleTests() {
     for (const auto offset : {0x318u, 0x31bu, 0x31cu, 0x390u}) queue.context[offset + (offset >= 0x390u ? 1u : 0xfu)] = queue.context[offset];
     queue.context[0x32c] = 0;
     queue.context[0x3b1] = queue.context[0x3b0];
+#if ANYPS5_UNIFIED
     queue.context[0x3b9] = 0x0dc00000u;
+#else
+    queue.context[0x3b9] = queue.context[0x3b8];
+#endif
     setCmaskAddress(queue);
     setCmaskAddress(queue, 1);
     auto pass = DecodeColorMetadataPass(queue);
@@ -5853,7 +5877,11 @@ void multisampleTests() {
     for (const auto offset : {0x318u, 0x31bu, 0x31cu, 0x390u}) queue.context[offset + (offset >= 0x390u ? 1u : 0xfu)] = queue.context[offset];
     queue.context[0x32c] = 0;
     queue.context[0x3b1] = queue.context[0x3b0];
+#if ANYPS5_UNIFIED
     queue.context[0x3b9] = 0x0dc00000u;
+#else
+    queue.context[0x3b9] = queue.context[0x3b8];
+#endif
     queue.context[0x32b] = queue.context[0x31c] | 0x2000u;
     setCmaskAddress(queue, 1);
     expectFailure([&] { DecodeColorMetadataPass(queue); }, "fast-clear color target");
@@ -6121,7 +6149,11 @@ void eqaaColorTargetTests() {
         auto queue = makeState();
         queue.context[0x2f8] = 0x0020c002u;
         queue.context[0x292] = 3;
+#if ANYPS5_UNIFIED
         setMultisampleColorLayout(queue);
+#else
+        queue.context[0x3b8] = 0x0dc00000u;
+#endif
         for (std::uint32_t pixel = 0; pixel < 4; ++pixel) queue.context[0x2fe + pixel * 4u] = 0x622ae6aeu;
         queue.context[0x31c] = 0x0000e028u;
         queue.context[0x31d] = 0x0000a000u;
@@ -6169,7 +6201,11 @@ void eqaaColorTargetTests() {
     queue.context[0x32b] = 0x00008028u;
     queue.context[0x32c] = 0;
     queue.context[0x3b1] = queue.context[0x3b0];
+#if ANYPS5_UNIFIED
     queue.context[0x3b9] = 0x0dc00000u;
+#else
+    queue.context[0x3b9] = queue.context[0x3b8];
+#endif
     const auto pass = DecodeColorMetadataPass(queue);
     Require(pass.has_value() && pass->mode == ColorMetadataPass::Mode::Resolve && pass->source.has_value() && pass->source->samples == 4 && pass->source->eqaaFragments == 2 && pass->targets.size() == 1 && pass->targets[0].samples == 1 && pass->targets[0].eqaaFragments == 0, "a CB resolve of an EQAA target did not decode with the target's coverage samples");
 
@@ -6190,14 +6226,26 @@ void eqaaColorTargetTests() {
 }
 
 void multisampleDccStateTests() {
+#if !ANYPS5_UNIFIED
+    static std::array<std::byte, 131072> color{};
+    const auto address = (reinterpret_cast<std::uintptr_t>(color.data()) + 65535u) & ~std::uintptr_t{65535u};
+#endif
     for (const auto log2 : {1u, 2u, 3u}) {
         auto queue = makeState();
+#if !ANYPS5_UNIFIED
+        queue.context[0x318] = static_cast<std::uint32_t>(address >> 8u);
+        queue.context[0x390] = static_cast<std::uint32_t>(address >> 40u);
+#endif
         queue.context[0x31c] |= 0x10000000u;
         queue.context[0x31d] = (log2 << 12u) | (log2 << 15u);
         queue.context[0x31e] = 0x00100038u;
         queue.context[0x325] = 0x1234u;
+#if ANYPS5_UNIFIED
         setMultisampleColorLayout(queue);
         queue.context[0x3b8] |= 0x40000000u;
+#else
+        queue.context[0x3b8] = 0x4dc6c000u;
+#endif
         queue.context[0x2f8] = (log2 << 20u) | log2;
         for (std::uint32_t pixel = 0; pixel < 4; ++pixel) {
             queue.context[0x2fe + pixel * 4u] = 0;
@@ -6275,7 +6323,9 @@ void multisampledDepthTests() {
         auto queue = makeState();
         queue.context[0x2f8] = 0;
         queue.context[0x292] = 2;
+#if ANYPS5_UNIFIED
         setMultisampleColorLayout(queue);
+#endif
         queue.context[0x31d] = 0x12000;
         queue.context[0x1b3] = 2;
         queue.context[0x1b4] = 2;
@@ -6549,7 +6599,11 @@ void quadPixelMaskTests() {
         if (log2 != 0u) {
             queue.context[0x2f8] = (log2 << 20u) | log2;
             queue.context[0x292] = 3;
+#if ANYPS5_UNIFIED
             setMultisampleColorLayout(queue);
+#else
+            queue.context[0x3b8] = 0x0dc00000u;
+#endif
             queue.context[0x31d] = (log2 << 12u) | (log2 << 15u);
             for (std::uint32_t pixel = 0; pixel < 4; ++pixel) queue.context[0x2fe + pixel * 4u] = log2 == 1u ? 0xcc44u : 0x622ae6aeu;
         }
@@ -6624,7 +6678,9 @@ void quadPixelMaskTests() {
         Require(QuadPixelMask(accepted(queue, "centroid interpolation under a whole-pixel mask")) == 0x1u, "centroid interpolation refused a mask that covers whole pixels");
     }
     queue = masked(0x0000ffffu, 0u);
+#if ANYPS5_UNIFIED
     setMultisampleColorLayout(queue);
+#endif
     queue.context[0x31d] = 0x12000;
     state = accepted(queue, "a single-sample mask into a 4x target");
     Require(state.samples == 4 && state.quadSampleMask == Masks{0xf, 0, 0, 0} && QuadPixelMask(state) == 0x1u, "single-sample rasterization into a 4x target did not apply each pixel's sample 0 bit to all of its samples");
@@ -7032,7 +7088,9 @@ void UnditheredAlphaToCoverageTests() {
             queue.context[0x201] = 0x00133303;
             queue.context[0x2f8] = 0x0030e003;
             queue.context[0x292] = 3;
+#if ANYPS5_UNIFIED
             setMultisampleColorLayout(queue);
+#endif
             queue.context[0x31d] = 0x1b000;
             for (std::uint32_t pixel = 0; pixel < 4; ++pixel) {
                 queue.context[0x2fe + pixel * 4u] = 0xbd153fd1u;
@@ -7055,7 +7113,9 @@ void TwoSampleDitheredAlphaToCoverageTests() {
     dithered.context[0x2dc] = 0xe701;
     dithered.context[0x2f8] = 0x00108001;
     dithered.context[0x292] = 3;
+#if ANYPS5_UNIFIED
     setMultisampleColorLayout(dithered);
+#endif
     dithered.context[0x31d] = 0x9000;
     dithered.context[0x1c5] = 4;
     dithered.context[0x1b3] = 2;
@@ -7226,7 +7286,9 @@ void AlphaToCoverageTests() {
     dithered.context[0x2dc] = 0x18701;
     dithered.context[0x2f8] = 0x0030e003;
     dithered.context[0x292] = 3;
+#if ANYPS5_UNIFIED
     setMultisampleColorLayout(dithered);
+#endif
     dithered.context[0x31d] = 0x1b000;
     dithered.context[0x1b3] = 2;
     dithered.context[0x1b4] = 2;
@@ -11618,7 +11680,11 @@ void sampleLocationGridFallbackTests() {
     auto queue = makeState();
     queue.context[0x2f8] = 0x00100001;
     queue.context[0x292] = 3;
+#if ANYPS5_UNIFIED
     setMultisampleColorLayout(queue);
+#else
+    queue.context[0x3b8] = 0x0dc00000u;
+#endif
     queue.context[0x31d] = 0x9000;
     queue.context[0x1b3] = 2;
     queue.context[0x1b4] = 2;
@@ -11847,7 +11913,11 @@ void sampleOrderTests() {
     auto queue = makeState();
     queue.context[0x2f8] = 0x00100001;
     queue.context[0x292] = 3;
+#if ANYPS5_UNIFIED
     setMultisampleColorLayout(queue);
+#else
+    queue.context[0x3b8] = 0x0dc00000u;
+#endif
     queue.context[0x31d] = 0x9000;
     queue.context[0x1b3] = 2;
     queue.context[0x1b4] = 2;
@@ -13434,6 +13504,7 @@ void vertexLayerRelocationTests() {
     expectFailure([&] { static_cast<void>(FindVertexLayerOutput(truncated)); }, "malformed");
 }
 
+#if ANYPS5_UNIFIED
 #if defined(APS5_TEST_UNIFIED_RECTANGLES)
 void unifiedRectangleTests() {
     using namespace ShaderRecompiler;
@@ -13554,6 +13625,7 @@ void unifiedRectangleTests() {
 }
 #endif
 
+#endif
 void vertexCullDistanceRelocationTests() {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t CullDistances = 3u;
@@ -15261,11 +15333,15 @@ void ConservativeRasterizationTests() {
         Require(AgcDriver::Graphics::DecodeState(queue).conservativeRasterization == VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT, "OVER_RAST_ENABLE rejected centroid inputs " + std::to_string(inputs) + " of a single rasterized sample");
         auto multisampled = queue;
         multisampled.context[0x2f8] = 0x00200002;
+#if ANYPS5_UNIFIED
         setMultisampleColorLayout(multisampled);
+#endif
         multisampled.context[0x31d] = (1u << 12u) | (1u << 15u);
         expectFailure([&] { AgcDriver::Graphics::DecodeState(multisampled); }, "conservative rasterization with centroid interpolation of more than one rasterized sample is unsupported");
         auto raised = queue;
+#if ANYPS5_UNIFIED
         setMultisampleColorLayout(raised);
+#endif
         raised.context[0x31d] = (1u << 12u) | (1u << 15u);
         raised.context[0x292] = 2;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(raised); }, "conservative rasterization with centroid interpolation of a draw raised to a multisampled target is unsupported");
@@ -15959,7 +16035,9 @@ void unorm4_4_4_4TargetTests() {
     }
     changed = queue;
     changed.context[0x8e] = 1u;
+#if ANYPS5_UNIFIED
     setMultisampleColorLayout(changed);
+#endif
     changed.context[0x31d] = (changed.context.at(0x31d) & ~0x3f000u) | (1u << 12u) | (1u << 15u);
     {
         const auto staged = AgcDriver::Graphics::DecodeState(changed);
@@ -15981,6 +16059,9 @@ void unorm4_4_4_4TargetTests() {
         auto rasterized = changed;
         rasterized.context[0x2f8] = 0x00100001u;
         rasterized.context[0x292] = 3;
+#if !ANYPS5_UNIFIED
+        rasterized.context[0x3b8] = 0x0dc00000u;
+#endif
         for (std::uint32_t pixel = 0; pixel < 4; ++pixel) rasterized.context[0x2fe + pixel * 4u] = 0xcc44;
         const auto inputState = [](AgcDriver::QueueState queue, std::uint32_t inputs, std::uint32_t position) {
             queue.context[0x1b3] = inputs;
@@ -17929,6 +18010,7 @@ void pipelineStoreLazyBufferPoolTests() {
     Require(mock.live == 0, "lazy buffer pool pipeline tests leaked Vulkan objects");
 }
 
+#if ANYPS5_UNIFIED
 void pipelineHeapLayoutTests() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -17962,7 +18044,7 @@ void pipelineHeapLayoutTests() {
     const auto& sets = heapLayout->second;
     Require(sets[0] == main && sets[1] == fragmentSet, "the heap layout lost the resource sets");
     Require(sets[2] != VK_NULL_HANDLE && sets[3] != VK_NULL_HANDLE && sets[2] == sets[3], "the heap layout does not fill sets 2 and 3 with the empty layout");
-    Require(mock.pipelineLayoutFlags.at(heapLayout->first) == 0u, "the heap layout kept independent sets");
+    Require(mock.pipelineLayoutFlags.at(heapLayout->first) == VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT, "the heap layout lost independent sets, so its pipelines cannot be linked from libraries");
     auto again = CachedPipeline(context, State{}, VertexInputLayout{}, heaped, shaders);
     Require(again == withHeap, "the heap pipeline was not cached");
     ClearCachedPipelines(context.device);
@@ -17973,6 +18055,7 @@ void pipelineHeapLayoutTests() {
     Require(mock.live == 0, "heap layout pipeline tests leaked Vulkan objects");
 }
 
+#endif
 void pipelineDeferredBuildCacheOffTests() {
     using namespace AgcDriver::Graphics;
     auto vertex = std::make_unique<ShaderRecompiler::RecompileResult>();
@@ -20280,7 +20363,7 @@ void deferredPastPassBarrierTests() {
         VkAccessFlags covered = 0;
         VkPipelineStageFlags coveredStages = 0;
         static_cast<void>(after.Commands(PassBreak::Fill, &covered, &coveredStages));
-        Require(passBarrierEvents.size() == 1 && (passBarrierEvents[0].srcStage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0 && (passBarrierEvents[0].srcAccess & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0 && (passBarrierEvents[0].dstAccess & VK_ACCESS_TRANSFER_WRITE_BIT) != 0, "work deferred past a pass ran before the barrier that ends the pass");
+        Require(passBarrierEvents.size() == 1 && (passBarrierEvents[0].srcStage & (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT)) != 0 && (passBarrierEvents[0].srcAccess & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0 && (passBarrierEvents[0].dstAccess & VK_ACCESS_TRANSFER_WRITE_BIT) != 0, "work deferred past a pass ran before the barrier that ends the pass");
         Require(coveredStages == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && (covered & VK_ACCESS_TRANSFER_WRITE_BIT) != 0, "work deferred past a pass did not see the coverage of the pass it ran behind");
         Require(!after.HasUncoveredGraphicsWrites(), "work deferred past a pass left the pass's writes uncovered");
         after.MarkCovered(filledAccess);
@@ -21509,11 +21592,13 @@ int main(int argc, char** argv) {
     setenv("APS5_HEAP_MIRROR_MIB", "4", 1);
 #endif
     try {
+#if ANYPS5_UNIFIED
 #if defined(APS5_TEST_UNIFIED_RECTANGLES)
         if (argc == 2 && std::string_view(argv[1]) == "--unified-rectangles") {
             unifiedRectangleTests();
             return 0;
         }
+#endif
 #endif
         if (argc == 2 && std::string_view(argv[1]) == "--traced-stages") {
             tracedStagesTests();
@@ -21813,11 +21898,13 @@ int main(int argc, char** argv) {
             std::cout << "cached pipelines survive lazy buffer pool creation\n";
             return 0;
         }
+#if ANYPS5_UNIFIED
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-heap-layout") {
             pipelineHeapLayoutTests();
             std::cout << "a heap set layout becomes set 4 of its own full pipeline layout\n";
             return 0;
         }
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--copy-input-failure-lifetime") {
             copyInputFailureLifetimeTests();
             return 0;

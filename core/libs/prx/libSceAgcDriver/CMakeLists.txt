@@ -127,6 +127,7 @@ add_custom_command(
         DEPENDS "${agcTextureDetileShaderSource}" glslang-standalone
         VERBATIM
 )
+
 set(agcMeshArgumentsShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/MeshArguments.comp)
 foreach(agcReadbackKind IN ITEMS Uint Depth)
     string(TOUPPER ${agcReadbackKind} agcReadbackSymbol)
@@ -175,19 +176,6 @@ add_custom_command(
         COMMAND ${CMAKE_COMMAND} -DINPUT=${agcMeshArgumentsShaderSpv} -DOUTPUT=${agcMeshArgumentsShaderHeader}
         -DSYMBOL=MESH_ARGUMENTS_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
         DEPENDS "${agcMeshArgumentsShaderSource}" glslang-standalone
-        VERBATIM
-)
-
-set(agcMeshRestartShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/MeshRestart.comp)
-set(agcMeshRestartShaderSpv ${agcTextureDetileGeneratedDir}/MeshRestart.spv)
-set(agcMeshRestartShaderHeader ${agcTextureDetileGeneratedDir}/MeshRestart_spv.h)
-add_custom_command(
-        OUTPUT "${agcMeshRestartShaderHeader}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
-        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -o "${agcMeshRestartShaderSpv}" "${agcMeshRestartShaderSource}"
-        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcMeshRestartShaderSpv} -DOUTPUT=${agcMeshRestartShaderHeader}
-        -DSYMBOL=MESH_RESTART_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
-        DEPENDS "${agcMeshRestartShaderSource}" glslang-standalone
         VERBATIM
 )
 
@@ -266,32 +254,6 @@ add_custom_command(
         COMMAND ${CMAKE_COMMAND} -DINPUT=${agcDispatchArgumentsShaderSpv} -DOUTPUT=${agcDispatchArgumentsShaderHeader}
         -DSYMBOL=DISPATCH_ARGUMENTS_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
         DEPENDS "${agcDispatchArgumentsShaderSource}" glslang-standalone
-        VERBATIM
-)
-
-set(agcDrawArgumentsShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/DrawArguments.comp)
-set(agcDrawArgumentsShaderSpv ${agcTextureDetileGeneratedDir}/DrawArguments.spv)
-set(agcDrawArgumentsShaderHeader ${agcTextureDetileGeneratedDir}/DrawArguments_spv.h)
-add_custom_command(
-        OUTPUT "${agcDrawArgumentsShaderHeader}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
-        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -o "${agcDrawArgumentsShaderSpv}" "${agcDrawArgumentsShaderSource}"
-        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcDrawArgumentsShaderSpv} -DOUTPUT=${agcDrawArgumentsShaderHeader}
-        -DSYMBOL=DRAW_ARGUMENTS_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
-        DEPENDS "${agcDrawArgumentsShaderSource}" glslang-standalone
-        VERBATIM
-)
-
-set(agcDrawArgumentsBatchShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/DrawArgumentsBatch.comp)
-set(agcDrawArgumentsBatchShaderSpv ${agcTextureDetileGeneratedDir}/DrawArgumentsBatch.spv)
-set(agcDrawArgumentsBatchShaderHeader ${agcTextureDetileGeneratedDir}/DrawArgumentsBatch_spv.h)
-add_custom_command(
-        OUTPUT "${agcDrawArgumentsBatchShaderHeader}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
-        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -o "${agcDrawArgumentsBatchShaderSpv}" "${agcDrawArgumentsBatchShaderSource}"
-        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcDrawArgumentsBatchShaderSpv} -DOUTPUT=${agcDrawArgumentsBatchShaderHeader}
-        -DSYMBOL=DRAW_ARGUMENTS_BATCH_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
-        DEPENDS "${agcDrawArgumentsBatchShaderSource}" glslang-standalone
         VERBATIM
 )
 
@@ -455,19 +417,6 @@ foreach(agcOverlayStage IN ITEMS Vert Frag)
             VERBATIM
     )
     list(APPEND agcPresentationShaderHeaders ${agcOverlayShaderHeader})
-    set(agcShapeShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/OverlayShapes.${agcOverlayExtension})
-    set(agcShapeShaderSpv ${agcTextureDetileGeneratedDir}/OverlayShapes${agcOverlayStage}.spv)
-    set(agcShapeShaderHeader ${agcTextureDetileGeneratedDir}/OverlayShapes${agcOverlayStage}_spv.h)
-    add_custom_command(
-            OUTPUT "${agcShapeShaderHeader}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
-            COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -o "${agcShapeShaderSpv}" "${agcShapeShaderSource}"
-            COMMAND ${CMAKE_COMMAND} -DINPUT=${agcShapeShaderSpv} -DOUTPUT=${agcShapeShaderHeader}
-            -DSYMBOL=OVERLAY_SHAPES_${agcOverlaySymbol}_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
-            DEPENDS "${agcShapeShaderSource}" glslang-standalone
-            VERBATIM
-    )
-    list(APPEND agcPresentationShaderHeaders ${agcShapeShaderHeader})
 endforeach()
 set(agcFsrIncludeDir ${CMAKE_SOURCE_DIR}/3rdparty/FidelityFX-FSR/ffx-fsr)
 foreach(agcFsrFilter IN ITEMS Easu Rcas)
@@ -593,17 +542,6 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationScaler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationPass.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationUpscaler.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayCanvas.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayCpu.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFiles.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFrameHistory.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFrameLog.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFrameStats.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayRunInfo.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayGpu.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayRam.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayShapeRenderer.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlaySources.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformanceOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/KeyboardOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PadStatusOverlay.cpp
@@ -633,7 +571,6 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MemoryAccounting.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MemoryBudget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PlaceholderImages.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/GpuClock.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Recorder.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/LabelDemand.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/QueueSubmitter.cpp
@@ -679,13 +616,10 @@ set(agcDriverSources
         ${agcCmaskClearShaderHeader}
         ${agcPackedMergeShaderHeader}
         ${agcMeshArgumentsShaderHeader}
-        ${agcMeshRestartShaderHeader}
         ${agcStagingCopyBackShaderHeader}
         ${agcTextureDetileImageShaderHeader}
         ${agcTextureRepackShaderHeader}
         ${agcDispatchArgumentsShaderHeader}
-        ${agcDrawArgumentsShaderHeader}
-        ${agcDrawArgumentsBatchShaderHeader}
         ${agcSplitSelectShaderHeader}
         ${agcStorePageGatherShaderHeader}
         ${agcTextureDetileWordsShaderHeader}
@@ -748,8 +682,7 @@ inline constexpr std::array<BootFeatureSwitch, @agcFeatureSwitchCount@> BootFeat
 ]=] @ONLY)
 set(agcTraceRevisionHeader ${agcTextureDetileGeneratedRoot}/prx/libSceAgcDriver/TraceRevision.hpp)
 add_custom_target(agc_trace_revision
-        COMMAND ${CMAKE_COMMAND} -DGIT=${GIT_EXECUTABLE} -DSOURCE=${CMAKE_SOURCE_DIR} -DOUTPUT=${agcTraceRevisionHeader}
-                "-DBUILD_TYPE=${CMAKE_BUILD_TYPE}" "-DCOMPILER=${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}" -P ${CMAKE_CURRENT_SOURCE_DIR}/trace_revision.cmake
+        COMMAND ${CMAKE_COMMAND} -DGIT=${GIT_EXECUTABLE} -DSOURCE=${CMAKE_SOURCE_DIR} -DOUTPUT=${agcTraceRevisionHeader} -P ${CMAKE_CURRENT_SOURCE_DIR}/trace_revision.cmake
         BYPRODUCTS ${agcTraceRevisionHeader}
         VERBATIM
 )
@@ -958,6 +891,7 @@ if(ANYPS5_AGC_EXECUTION_TESTS)
 endif()
 set(agcExecutionPchTarget)
 file(GLOB agcExecutionTestSources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/*.cpp)
+list(APPEND agcExecutionTestSources ${agcUnifiedExecutionTests})
 set(agcExecutionTests)
 set(agcExecutionTestNames)
 foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
@@ -970,9 +904,6 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
             OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
             OR agcExecutionTestName STREQUAL "TransferBytesSummary"
             OR agcExecutionTestName STREQUAL "LabelReadTrapStores"))
-        continue()
-    endif()
-    if(NOT ANYPS5_GPU_BACKEND STREQUAL "unified" AND agcExecutionTestName MATCHES "^(RecodeImageRoundTrip|UnifiedAtomic64|UnifiedDispatchStorm|UnifiedDrawOffsets|UnifiedDrawStorm|UnifiedMemoryCopy|UnifiedSampleLocationGrid)$")
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
@@ -1097,20 +1028,6 @@ if(BUILD_TESTING)
             continue()
         endif()
         agc_add_default_test(${agcTest})
-        if(agcTest STREQUAL "agc_driver_border_color_table_registers_tests")
-            add_test(NAME agc_driver_border_color_table_positive COMMAND ${agcTest} --positive)
-            set_tests_properties(agc_driver_border_color_table_positive PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-            if(WIN32)
-                set_tests_properties(agc_driver_border_color_table_positive PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-            endif()
-        endif()
-        if(agcTest STREQUAL "agc_driver_unified_aba_readback_tests")
-            add_test(NAME agc_driver_unified_cancel_readback COMMAND ${agcTest} --cancel)
-            set_tests_properties(agc_driver_unified_cancel_readback PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-            if(WIN32)
-                set_tests_properties(agc_driver_unified_cancel_readback PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-            endif()
-        endif()
     endforeach()
 endif()
 
@@ -1138,6 +1055,7 @@ if(BUILD_TESTING)
 
     file(GLOB agcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
     list(SORT agcTestFragments)
+    list(APPEND agcTestFragments ${agcUnifiedTestFragments})
     foreach(agcTestFragment IN LISTS agcTestFragments)
         include(${agcTestFragment})
     endforeach()

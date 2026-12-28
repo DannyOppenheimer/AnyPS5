@@ -4,15 +4,97 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 namespace AgcDriver::DriverDetail {
+
+void Driver::hookRouted() {
+    static std::once_flag hooked;
+    std::call_once(hooked, [this] {
+        Unified::Loop::SetInterruptHook([](void* owner, std::uint32_t target, std::uint32_t context) {
+            Unified::Loop::TraceInterrupt(target, context);
+            static_cast<Driver*>(owner)->deliverGuestEopInterrupt(target, context);
+        }, this);
+        Unified::Loop::SetCompletionHook([](void* owner, std::uint64_t serial, std::exception_ptr error) {
+            auto* self = static_cast<Driver*>(owner);
+            if (!error) self->completeRouted(serial);
+            else if (!self->Failed()) self->ReportFailure(error);
+        }, this);
+    });
+}
+
+void Driver::completeRouted(std::uint64_t serial) {
+    markCompleted(serial);
+    if (idleWaiters.load(std::memory_order_seq_cst) == 0u) return;
+    {
+        std::lock_guard lock(mutex);
+    }
+    changed.notify_all();
+}
+
+void Driver::attachRouted(const Submission& submission) {
+    if (!Unified::Record::RecordActive() || submission.commands.empty()) return;
+    auto local = device.Load();
+    if (local == nullptr) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        if (device == nullptr) device = std::make_shared<VulkanDevice>();
+        local = device;
+    }
+    Unified::Intake::AttachDevice(local);
+}
+
+void Driver::submitRouted(const Submission& submission) {
+    if (!Unified::Intake::Takes() || !Unified::Loop::OwnsLoop()) return;
+    attachRouted(submission);
+    Unified::Intake::Submit(submission);
+}
+
+bool Driver::enqueueRouted(Submission& submission) {
+    if (!Unified::Intake::Takes()) return false;
+    const auto existing = workers.find(submission.queue);
+    const bool workerBusy = existing != workers.end() && (existing->second.executing || !existing->second.pending.empty());
+    const bool routed = Unified::Record::RecordActive() && Unified::Loop::OwnsLoop() && submission.rewindTail == nullptr && !workerBusy;
+    if (routed) hookRouted();
+    attachRouted(submission);
+    if (!routed) {
+        if (!Unified::Loop::OwnsLoop()) Unified::Intake::Submit(submission);
+        return false;
+    }
+    bool holds = submission.holdsFlip;
+    bool working = submission.flipWork != nullptr;
+    for (const auto& [cursor, flip] : submission.flips) handFlipToRecode(submission, cursor, std::exchange(holds, false), std::exchange(working, false));
+    const auto serial = submission.serial;
+    const bool emptyOrSuspend = submission.suspend || submission.commands.empty();
+    Unified::Intake::Submit(std::move(submission));
+    if (emptyOrSuspend) markCompleted(serial);
+    return true;
+}
+
+bool Driver::takeRouted(const Submission& submission, std::size_t cursor, std::span<const std::uint32_t> packet, bool& holds, bool& working) {
+    const auto header = packet.front();
+    const auto opcode = (header >> 8u) & 0xffu;
+    if (Unified::Loop::OwnsLoop()) {
+        hookRouted();
+        if (submission.flips.contains(cursor)) {
+            handFlipToRecode(submission, cursor, std::exchange(holds, false), std::exchange(working, false));
+            return true;
+        }
+        if (header != RenderingWaitPacketHeader && Unified::Loop::Takes(packet, opcode, submission.queue)) return true;
+        Unified::Loop::TraceKept(packet, opcode, submission.queue, submission.serial, cursor, false);
+    }
+    Unified::Record::NoteExistingPacket(packet, submission.queue);
+    return false;
+}
 
 void Driver::recodeAwaitsTitle(bool awaits) {
     if (!awaits) {

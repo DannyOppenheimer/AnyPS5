@@ -4,11 +4,15 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
+#if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/InterpolantCache.hpp"
+#endif
 
 #include <array>
 #include <algorithm>
+#if ANYPS5_UNIFIED
 #include <chrono>
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,12 +27,14 @@ Registers preparedMapping{};
 std::size_t preparedCount = 0;
 unsigned mappings = 0;
 unsigned links = 0;
+#if ANYPS5_UNIFIED
 std::uint64_t preparationEpoch = 0;
 std::uint64_t ownChanges = 0;
 bool foreignChange = false;
 bool ownChange = false;
 std::array<std::uint64_t, 4> outcomes{};
 using InterpolantOutcome = AgcDriver::Unified::InterpolantCache::Outcome;
+#endif
 
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -452,11 +458,13 @@ extern "C" void AgcDriverResolveShaderAbi_nid_postfix(const Shader* shader, std:
     std::copy(context.begin(), context.end(), preparedMapping.begin());
     preparedCount = context.size();
     ++mappings;
+#if ANYPS5_UNIFIED
     if (foreignChange) ++preparationEpoch;
     if (ownChange) {
         ++preparationEpoch;
         ++ownChanges;
     }
+#endif
 }
 
 extern "C" void AgcDriverResolveGraphicsAbi_nid_postfix(const Shader* vertex, const Shader* pixel, std::uint32_t primitiveType) {
@@ -464,6 +472,7 @@ extern "C" void AgcDriverResolveGraphicsAbi_nid_postfix(const Shader* vertex, co
     ++links;
 }
 
+#if ANYPS5_UNIFIED
 extern "C" std::uint64_t AgcDriverShaderPreparationEpoch_nid_no_patch(std::uint64_t* own) {
     if (own != nullptr) *own = ownChanges;
     return preparationEpoch;
@@ -637,8 +646,10 @@ void benchmarkCachedMapping() {
 
 }
 
+#endif
 int main() {
     try {
+#if ANYPS5_UNIFIED
         AgcDriver::Unified::InterpolantCache::Forced().store(0);
         runMappingTests();
         check(mappings == 47u && links == 35u, "mapping preparation call count changed");
@@ -652,6 +663,19 @@ int main() {
         testCacheInvalidation();
         benchmarkCachedMapping();
         AgcDriver::Unified::InterpolantCache::Forced().store(-1);
+#else
+        testIdentity();
+        testMapping();
+        testUpdateMapping();
+        testUpdate0100Mapping();
+        testUpdate0100Boundary();
+        testUpdate0100UnmappedPointers();
+        testUnmappedPointers();
+        testConsolePointerCases();
+        testUnversionedMapping();
+        testRejections();
+        check(mappings == 47u && links == 35u, "mapping preparation call count changed");
+#endif
         LibcRunShutdown_nid_postfix();
         std::puts("AGC interpolant mapping tests passed");
         return 0;

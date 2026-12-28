@@ -86,6 +86,7 @@ std::optional<DeviceImageValue> DeviceImageKeys::Find(const Key& key) const {
     return DeviceImageValue{at[Abi::SlotWord], at[Abi::ModeWord], at[Abi::FaultWord], at[Abi::SamplerSlotWord]};
 }
 
+#if ANYPS5_UNIFIED
 std::optional<std::uint32_t> DeviceImageKeys::BucketOf(const Key& key) const {
     const auto mask = Buckets() - 1u;
     const auto home = Abi::Hash(key) & mask;
@@ -98,6 +99,7 @@ std::optional<std::uint32_t> DeviceImageKeys::BucketOf(const Key& key) const {
     return std::nullopt;
 }
 
+#endif
 std::uint32_t DeviceImageKeys::Retain(const std::function<bool(const Key&)>& keep) {
     std::vector<std::uint32_t> kept(words.size(), 0u);
     std::uint32_t dropped = 0;
@@ -122,7 +124,9 @@ std::uint32_t DeviceImageKeys::Retain(const std::function<bool(const Key&)>& kee
     if (dropped == 0u) return 0u;
     words = std::move(kept);
     entries = live;
+#if ANYPS5_UNIFIED
     ++layout;
+#endif
     rebuilt = true;
     changed.clear();
     return dropped;
@@ -146,7 +150,9 @@ bool DeviceImageKeys::grow() {
         }
         if (!complete) continue;
         words = std::move(moved);
+#if ANYPS5_UNIFIED
         ++layout;
+#endif
         rebuilt = true;
         changed.clear();
         return true;
@@ -184,7 +190,9 @@ DeviceImageKeys::Insertion DeviceImageKeys::Insert(const Key& key, const DeviceI
 void DeviceImageKeys::Clear() {
     std::fill(words.begin(), words.end(), 0u);
     entries = 0;
+#if ANYPS5_UNIFIED
     ++layout;
+#endif
     rebuilt = true;
     changed.clear();
 }

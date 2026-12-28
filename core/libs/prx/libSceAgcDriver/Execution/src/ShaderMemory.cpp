@@ -10,6 +10,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
+#endif
 #include "ImageTableAbi.hpp"
 #include "Optimization/RequestMemoryView.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
@@ -495,15 +498,13 @@ struct AllocRangeCache {
     std::array<AllocRangeEntry, 64> entries{};
 };
 
-#if ANYPS5_UNIFIED
-Unified::FastTls<AllocRangeCache> allocCacheTls;
-#else
-thread_local AllocRangeCache allocCache;
-#endif
-
 const AllocRangeEntry* lookupAllocRangeCached(std::uint64_t address, std::uint64_t gen) {
 #if ANYPS5_UNIFIED
-    auto& allocCache = allocCacheTls.Get();
+    static Unified::FastTls<AllocRangeCache> storage;
+    auto& allocCache = storage.Get();
+#else
+    struct AllocRangeStorage;
+    auto& allocCache = HostThreadLocal<AllocRangeCache, AllocRangeStorage>();
 #endif
     if (allocCache.generation != gen) {
         allocCache.generation = gen;
@@ -921,42 +922,20 @@ ShaderMemory::Page& ShaderMemory::page(std::uint64_t base) {
     return page;
 }
 
-bool ShaderMemory::TimesThreadCosts() {
-    static const bool on = std::getenv("APS5_RECODE_TRACE_LANE_WAITS") != nullptr;
-    return on;
-}
-
 void ShaderMemory::preparePage(Page& page, std::uint64_t base) {
-    struct PrepareTimer {
-        bool on;
-        std::chrono::steady_clock::time_point started;
-        ~PrepareTimer() {
-            if (!on) return;
-            auto& costs = ThreadCostsOf();
-            costs.pages++;
-            costs.prepareNanoseconds += NanosecondsSince(started);
-        }
-    } prepareTimer{TimesThreadCosts(), TimesThreadCosts() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
     // A page is either mapped whole or read word by word where the guest mapped less than a page,
     // or where recorded GPU work writes into it (a whole-page read would wait for that work).
     if (GuestMemory::Accessible(reinterpret_cast<const void*>(base), PageBytes)) {
         if (WordwisePages() && pendingSpan != nullptr && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoCaptureKnownLabels) && GuestMemory::RecordQueuedWrites(base, PageBytes)) queuedWritesRecorded = true;
-        const auto spanStarted = prepareTimer.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const bool spanPending = WordwisePages() && pendingSpan != nullptr && pendingSpan(base, PageBytes, {}) != PendingWrite::None;
-        if (prepareTimer.on) ThreadCostsOf().spanNanoseconds += NanosecondsSince(spanStarted);
-        if (spanPending) {
+        if (WordwisePages() && pendingSpan != nullptr && pendingSpan(base, PageBytes, {}) != PendingWrite::None) {
             page.wordwise = true;
             ++CaptureTotals().pagesWordwise;
             return;
         }
         const auto started = CaptureProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const auto guardStarted = prepareTimer.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         GuestMemory::GuardRead(base, PageBytes);
-        const auto flushStarted = prepareTimer.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        if (prepareTimer.on) ThreadCostsOf().guardNanoseconds += NanosecondsSince(guardStarted);
         page.unflushed = defersKnownFlushes() && knownStamp(base, PageBytes) != 0u;
         if (!page.unflushed) GuestMemory::FlushGpuWrites(base, PageBytes);
-        if (prepareTimer.on) ThreadCostsOf().flushNanoseconds += NanosecondsSince(flushStarted);
         if (CaptureProfiled()) CaptureTotals().pageReadNanoseconds += NanosecondsSince(started);
         page.lazy = true;
     }
@@ -1043,16 +1022,6 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             return true;
         }
     }
-    struct SlowTimer {
-        bool on;
-        std::chrono::steady_clock::time_point started;
-        ~SlowTimer() {
-            if (!on) return;
-            auto& costs = ThreadCostsOf();
-            costs.slowReads++;
-            costs.slowNanoseconds += NanosecondsSince(started);
-        }
-    } slowTimer{TimesThreadCosts(), TimesThreadCosts() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
     if (!self.initial.empty() && address + sizeof(*value) > self.initial.begin()->first && address < InitialEnd(self.initial)) {
         const auto next = std::upper_bound(self.initial.begin(), self.initial.end(), address, [](std::uint64_t value, const auto& entry) { return value < entry.first; });
         if (next != self.initial.begin()) {

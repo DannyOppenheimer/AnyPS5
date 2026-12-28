@@ -6,7 +6,9 @@
 #include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include <algorithm>
 #include <atomic>
+#if ANYPS5_UNIFIED
 #include <bit>
+#endif
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -22,9 +24,13 @@
 #include <span>
 #include <string>
 #include <thread>
+#if ANYPS5_UNIFIED
 #include <unordered_map>
 #include <vector>
 #include <zstd.h>
+#else
+#include <vector>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -155,11 +161,13 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
         else if (loadFromFile) load(initialData);
         if (!skipLoad && !saving) std::fprintf(stderr, "[pipeline-cache] not saving to %s (APS5_PIPELINE_CACHE_NO_SAVE)\n", path.string().c_str());
     }
+#if ANYPS5_UNIFIED
     if (!initialData.empty() && StripNvidiaPipelineCacheDict(initialData)) {
         loadedBytes = initialData.size();
         strippedOnLoad = true;
         std::fprintf(stderr, "[pipeline-cache] stripped _NVDICT_ from %s -> %.1f KiB\n", path.string().c_str(), static_cast<double>(initialData.size()) / 1024.0);
     }
+#endif
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     info.initialDataSize = initialData.size();
     info.pInitialData = initialData.empty() ? nullptr : initialData.data();
@@ -542,7 +550,11 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return;
     }
     const auto onDisk = readHeader();
+#if ANYPS5_UNIFIED
     if (!strippedOnLoad && pendingSeed.empty() && liveBytes == settledBytes && onDisk == settledFile) return;
+#else
+    if (pendingSeed.empty() && liveBytes == settledBytes && onDisk == settledFile) return;
+#endif
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
     const auto started = std::chrono::steady_clock::now();
@@ -578,7 +590,11 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return;
     }
     if (disk.state == FileState::Invalid) std::fprintf(stderr, "[pipeline-cache] replacing %s: %s\n", path.string().c_str(), disk.invalidReason);
+#if ANYPS5_UNIFIED
     std::size_t floor = fileUnchanged ? (strippedOnLoad ? loadedBytes : std::max<std::size_t>(loadedBytes, settledFile->dataBytes)) : 0;
+#else
+    std::size_t floor = fileUnchanged ? std::max<std::size_t>(loadedBytes, settledFile->dataBytes) : 0;
+#endif
     VkPipelineCache merged = VK_NULL_HANDLE;
     bool mergedWithFile = false;
     struct DestroyMerged {
@@ -672,6 +688,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         settle(fileUnchanged ? *settledFile : disk.header);
         return;
     }
+#if ANYPS5_UNIFIED
 #ifdef _WIN32
     if (mapped == nullptr && size >= 36u) {
 #else
@@ -685,6 +702,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             contents = file.data();
         }
     }
+#endif
     const FileHeader header{FileMagic, FileFormat, size, ShaderRecompiler::HashBytes(std::span<const std::byte>(contents + sizeof(FileHeader), size))};
     if ((disk.state == FileState::Valid && header == disk.header) || (fileUnchanged && pendingSeed.empty() && header == *settledFile)) {
         settle(header);
@@ -718,7 +736,9 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         }
     }
     settle(header);
+#if ANYPS5_UNIFIED
     strippedOnLoad = false;
+#endif
     if (source == cache) holdsFile = true;
     markPersistedSeed();
     if (retried) std::fprintf(stderr, "[pipeline-cache] saved after a skipped save: %.1f KiB to %s in %.1f ms\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
@@ -766,6 +786,7 @@ void PipelineCache::SaveUnlessBusy() {
     save(false, false);
 }
 
+#if ANYPS5_UNIFIED
 void PipelineCache::RequestSave() {
     if (path.empty()) return;
     {
@@ -775,6 +796,7 @@ void PipelineCache::RequestSave() {
     wake.notify_one();
 }
 
+#endif
 std::chrono::seconds PipelineCache::SaveInterval(std::uint64_t lastSaveBytes) {
     constexpr auto saveIntervalName = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
     constexpr std::uint64_t longestSeconds = 100ull * 365u * 24u * 60u * 60u;
@@ -784,25 +806,43 @@ std::chrono::seconds PipelineCache::SaveInterval(std::uint64_t lastSaveBytes) {
 
 void PipelineCache::run() {
     std::unique_lock lock(mutex);
+#if ANYPS5_UNIFIED
     const auto woken = [&] { return stopping || saveRequested || skippedSave.load(std::memory_order_acquire); };
+#else
+    const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
+#endif
     for (;;) {
         if (skippedSave.load(std::memory_order_acquire)) {
+#if ANYPS5_UNIFIED
             static_cast<void>(wake.wait_for(lock, std::chrono::milliseconds(SkippedSaveRetryMilliseconds), [&] { return stopping || saveRequested; }));
+#else
+            static_cast<void>(wake.wait_for(lock, std::chrono::milliseconds(SkippedSaveRetryMilliseconds), [&] { return stopping; }));
+#endif
         } else {
             const auto interval = SaveInterval(copiedBytes.load(std::memory_order_relaxed));
             bool interrupted = true;
             if (interval.count() == 0) wake.wait(lock, woken);
             else interrupted = wake.wait_for(lock, interval, woken);
+#if ANYPS5_UNIFIED
             if (interrupted && !stopping && !saveRequested) continue;
+#else
+            if (interrupted && !stopping) continue;
+#endif
         }
         if (stopping) break;
+#if ANYPS5_UNIFIED
         saveRequested = false;
         lock.unlock();
         SaveUnlessBusy();
+#else
+        lock.unlock();
+        save(false, false);
+#endif
         lock.lock();
     }
 }
 
+#if ANYPS5_UNIFIED
 namespace {
 
 std::uint32_t readLe32(const std::byte* data, std::size_t offset) {
@@ -993,4 +1033,5 @@ bool StripNvidiaPipelineCacheDict(std::vector<std::byte>& blob) {
     return true;
 }
 
+#endif
 }

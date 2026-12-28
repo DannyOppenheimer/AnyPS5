@@ -162,6 +162,7 @@ int main() {
         auto* secondOutput = GuestBlock();
         std::memcpy(code, AppendProgram.data(), sizeof(AppendProgram));
 
+#if ANYPS5_UNIFIED
         if (std::getenv("APS5_TEST_RECODE_GDS_COPY") != nullptr) {
             const std::array<std::uint32_t, 4> initial{500u, 500u, 500u, 500u};
             AgcDriver::GuestMemory::Write(AgcDriver::Pm4::GdsAddress() + CounterOffset, std::as_bytes(std::span(initial)), 4);
@@ -215,6 +216,7 @@ int main() {
             return 0;
         }
 
+#endif
         std::vector<std::uint32_t> words;
         AppendDispatch(words, code, output);
         Submit(std::move(words));

@@ -3029,14 +3029,6 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
     }
     Require(color.tileMode != ColorTileMode::D64KBX || (color.pipeBankXor & ~0xcf00u) == 0, "unsupported display color pipe/bank XOR column bits");
     color.arrayAddress = color.arrayLastSlice != 0 ? color.surfaceAddress : 0;
-    color.bytes = colorLayout.Bytes();
-#if ANYPS5_UNIFIED
-    if (color.samples > 1u) {
-        const auto bytes = MultisampledColorBytes(color);
-        Require(bytes != 0u && !volume, "unsupported multisampled color layout");
-        color.bytes = bytes;
-    }
-#endif
     std::uint64_t sliceBytes = 0;
     if (slice != 0 && !volume) {
         sliceBytes = color.samples > 1u ? MultisampledColorBytes(color) : ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
@@ -3045,6 +3037,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
         if (color.arrayLastSlice == 0 && ColorTileModeIsXor(color.tileMode)) color.pipeBankXor ^= ColorSliceXor(color, slice);
     }
     color.address = color.surfaceAddress + mipOffset;
+    color.bytes = colorLayout.Bytes();
     GuestMemory::CheckRange(reinterpret_cast<const void*>(color.address), color.bytes, colorLayout.Alignment(), true);
     color.format = decoded.format;
     color.componentMapping = decoded.componentMapping;
@@ -3055,6 +3048,14 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
         const char* kind = color.packing != ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 ? "" : color.samples > 1u ? "multisampled " : "mipmapped ";
         throw std::runtime_error("AGC graphics: DCC-compressed " + std::string(kind) + PackedColorTargetName(color.packing) + " color targets are unsupported" + detail);
     }
+#if ANYPS5_UNIFIED
+    if (color.samples > 1u) {
+        const auto bytes = MultisampledColorBytes(color);
+        Require(bytes != 0u && !volume, "unsupported multisampled color layout");
+        color.bytes = bytes;
+        GuestMemory::CheckRange(reinterpret_cast<const void*>(color.address), color.bytes, colorLayout.Alignment(), true);
+    }
+#endif
     if (WordPacked(color.packing) && (info & 0x10000000u) != 0) {
         static bool reported = false;
         if (!reported) {

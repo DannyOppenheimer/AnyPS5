@@ -77,7 +77,6 @@ public:
     bool Known(Slot slot) const { return (valid & Mask(slot)) != 0; }
     VkPipeline BoundPipeline() const { return pipelineKnown ? pipeline : VK_NULL_HANDLE; }
     void BindPipeline(const Context& context, VkPipeline pipeline, std::uint32_t dynamicSlots);
-    bool TrySkipComputePipeline(VkPipeline pipeline) noexcept;
     void ExecuteCommands(const Context& context, std::uint32_t count, const VkCommandBuffer* buffers);
     void SetViewport(const Context& context, const VkViewport& viewport);
     void SetScissor(const Context& context, const VkRect2D& scissor);
@@ -127,7 +126,6 @@ private:
     std::uint32_t dynamicSlots = 0;
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool pipelineKnown = false;
-    VkPipeline computePipeline = VK_NULL_HANDLE;
     VkViewport viewport{};
     VkRect2D scissor{};
     DepthBiasFactors depthBias{};
@@ -187,6 +185,7 @@ public:
     static bool DispatchOverlapEnabled();
     static void SetDispatchOrder(std::uint32_t queueKey, bool unordered);
     static std::uint32_t TakeDispatchOrder(bool& unordered);
+#if ANYPS5_UNIFIED
     static constexpr std::uint64_t RunAccessWritten = 1, RunAccessImage = 2, RunAccessBuffer = 4, RunAccessIndirect = 8;
     using RunAccess = std::array<std::uint64_t, 3>;
     struct RunImageReader {
@@ -197,10 +196,20 @@ public:
     static std::uint32_t PeekUnorderedDispatch();
     VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy, VkPipelineStageFlags* coveredStages = nullptr, RunImageReader imageReader = {nullptr, nullptr}, std::uint64_t barrierEpoch = 0);
     void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr}, std::uint64_t barrierEpoch = 0);
+#else
+    static constexpr std::uint64_t RunAccessWritten = 1, RunAccessImage = 2, RunAccessBuffer = 4;
+    using RunAccess = std::array<std::uint64_t, 3>;
+    static constexpr RunAccess RunAccessAnyImageRead{0, ~std::uint64_t{0}, RunAccessImage};
+    static std::uint32_t PeekUnorderedDispatch();
+    VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy, VkPipelineStageFlags* coveredStages = nullptr);
+    void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses);
+#endif
     VkCommandBuffer RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess, PassBreak closedBy, VkPipelineStageFlags* coveredStages = nullptr);
     void OpenBatch() { ensureOpen(); }
     bool RunOpen() const { return open != nullptr && open->deferredDispatchQueue != 0; }
+#if ANYPS5_UNIFIED
     bool RunOpenIn(std::uint32_t queueKey, std::uint64_t barrierEpoch) const { return RunOpen() && open->deferredDispatchQueue == queueKey && open->deferredDispatchEpoch == barrierEpoch; }
+#endif
     void AfterRun(std::function<void(Recorder&)> work);
     bool CloseRunOwing(const void* owner);
     struct OverlapStatistics {
@@ -215,12 +224,16 @@ public:
     };
     DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
+#if ANYPS5_UNIFIED
     VkCommandBuffer ContinueDrawPass(std::uint64_t key, bool fenced, const PassAccess& access);
+#endif
     void AfterRenderPass(std::function<void(Recorder&)> work);
     static constexpr std::size_t MaxDeferredPastPass = 256;
     bool DeferPastPass(std::pair<std::uint64_t, std::uint64_t> writes, std::function<void(Recorder&)> work);
     void SealPassWriteOnly();
+#if ANYPS5_UNIFIED
     [[nodiscard]] bool PassHoldsWrites() const { return open != nullptr && open->renderPass.open && open->passHazards.HoldsWrites(); }
+#endif
     static bool HasWriteOnlyHazards();
     // DCC "uncompressed" key stores (DccMetadata.cpp StoreUncompressedOnGpu): queued on the open
     // batch and recorded as one run (one barrier pair for every queued fill) at Submit, before a
@@ -237,7 +250,9 @@ public:
     void FlushKeyStores();
     void FlushKeyStoresOverlapping(std::uint64_t address, std::size_t bytes) { if (HasQueuedKeyStores() && QueuedKeyStoreOverlaps(address, bytes)) FlushKeyStores(); }
     bool Recording() const { return open != nullptr; }
+#if ANYPS5_UNIFIED
     bool RecordingInto(VkCommandBuffer commands) const { return open != nullptr && open->commands == commands; }
+#endif
     bool Idle() const { return open == nullptr && inFlight.empty(); }
     std::uint64_t OpenSerial() const { return submissions + 1; }
     const StalledBatches& FaultBatchProgress() const { return faultBatchProgress; }
@@ -275,7 +290,9 @@ public:
     static constexpr VkPipelineStageFlags UploadScratchReuseStages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     std::size_t OpenKeptBytes() const { return open != nullptr ? open->keptBytes : 0; }
     void FlushDeferredReleases();
+#if ANYPS5_UNIFIED
     void DrainDeferredReleases(bool clearHold = false);
+#endif
     static void ReleaseFinishedKeeps();
     static constexpr std::size_t KeptBytesBudget = std::size_t{512} << 20u;
     void BoundKeptBytes();
@@ -348,6 +365,7 @@ public:
     void KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t forgetSerial, std::optional<std::uint32_t> highest, std::uint32_t lowest = 0);
     void OweHostRead();
     void OnComplete(std::function<void()> action);
+#if ANYPS5_UNIFIED
     void OnBeforeSubmit(std::function<void(const Context&, VkCommandBuffer)> action);
     using Validation = std::function<void()>;
     void OnValidated(Validation validation);
@@ -357,6 +375,10 @@ public:
     };
     StampPlace Stamp(VkPipelineStageFlagBits stage, bool endsPass);
     void NoteUrgent();
+#else
+    using Validation = std::function<void()>;
+    void OnValidated(Validation validation);
+#endif
     void OnDiscard(std::function<void()> action);
     void ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo);
     void OnWriteComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action);
@@ -477,6 +499,7 @@ public:
     // ever submitted); WaitSerial(serial) then covers all recorded work.
     std::uint64_t SubmitAndEpoch();
     std::uint64_t OpenBatchSerial();
+#if ANYPS5_UNIFIED
     [[nodiscard]] std::pair<std::uint64_t, std::size_t> OpenCompletionTail() const {
         if (!open) return {};
         return {open->sampleBatch, open->completions.size()};
@@ -504,6 +527,9 @@ public:
     static_assert(sizeof(DrawArgumentBatchItem) == 64u);
     bool RecordDrawArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const DrawArgumentRules& rules, bool emitBarriers = true);
     bool RecordDrawArgumentsBatch(VkCommandBuffer commands, VkDeviceAddress itemsAddress, std::uint32_t itemCount, bool emitBarriers = true);
+#else
+    bool HasTimeline() const { return timeline != VK_NULL_HANDLE; }
+#endif
     struct IndirectSite {
         std::uint64_t program = 0;
         std::uint64_t variant = 0;
@@ -514,8 +540,12 @@ public:
     static std::string IndirectFault();
     static std::string TakeIndirectFault();
     bool DispatchArgumentsReady();
+#if ANYPS5_UNIFIED
     bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr, const IndirectSite* site = nullptr, std::uint32_t maxTotal = 0u, bool leadingBarrier = true, bool trailingBarrier = true);
     bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup, std::uint32_t maxTotal, bool leadingBarrier = true, bool trailingBarrier = true) { return RecordDispatchArguments(commands, source, arguments, threadGroup, nullptr, maxTotal, leadingBarrier, trailingBarrier); }
+#else
+    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr, const IndirectSite* site = nullptr);
+#endif
     struct StorePageGather {
         VkDeviceAddress fault = 0;
         VkDeviceAddress pages = 0;
@@ -532,7 +562,9 @@ public:
     // HasTimeline(); the debug switch APS5_NO_TIMELINE makes the device create the recorder without one.
     void WaitSerial(std::uint64_t serial);
     bool WaitSerialFor(std::uint64_t serial, std::uint64_t timeoutNanos);
+#if ANYPS5_UNIFIED
     std::uint64_t TimelineValue() const;
+#endif
     // Under the mutex: finishes (completions, release) the in-flight batches up to `serial`, from the
     // front only; tolerates batches another thread finished meanwhile. Later batches stay in flight.
     void FinishUpTo(std::uint64_t serial);
@@ -540,9 +572,13 @@ public:
     void Sync();
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
+#if ANYPS5_UNIFIED
     bool SamplesRunning() const { return open != nullptr && (open->segmentActive || open->sampleActive); }
     bool CountsSamplesInSegments() const { return segmentMode(); }
     bool RecordMeshRestartTable(VkCommandBuffer commands, VkDeviceAddress indices, VkDeviceAddress arguments, std::uint32_t indexCount, std::uint32_t indexSize);
+#else
+    bool CountsSamplesInSegments() const { return segmentMode(); }
+#endif
     bool CountsDraw(bool enabled) const { return countingSamples && (enabled || !segmentMode()); }
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules);
     bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0);
@@ -566,7 +602,6 @@ public:
     void ResumeSampledDraws();
     void RecordUncounted(const std::function<void(CommandState&)>& record);
     CommandState& GraphicsState();
-    static bool TrySkipComputePipeline(Recorder* recorder, VkCommandBuffer commands, VkPipeline pipeline) noexcept;
     struct SampleDumpStatistics {
         std::uint64_t queued;
         std::uint64_t queuedInPass;
@@ -601,7 +636,9 @@ public:
     std::uint64_t TimingPoolsCreated() const { return timingPoolsCreated; }
     // Batches submitted and not yet finished (what a full Sync() waits for); under GuestMemory::GpuMutex.
     std::size_t InFlightBatches() const { return inFlight.size(); }
+#if ANYPS5_UNIFIED
     std::string StampProgress(std::uint64_t serial);
+#endif
     bool SubmittedWorkRunning() const;
     // Reaps that retired at least one batch so far (the [recorder] line's 'with work' count).
     static std::uint64_t ReapsWithWork();
@@ -752,7 +789,11 @@ public:
     // completion store would land on memory the game may have reused by then (a stale label value
     // over a fresh command buffer). Debug aid: APS5_LABEL_STORE_ALWAYS=1 stores unconditionally.
     void AfterCompletions(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool storedOnGpu);
+#if ANYPS5_UNIFIED
     bool AfterRecordedWork(std::function<void()> action, bool urgent = false);
+#else
+    bool AfterRecordedWork(std::function<void()> action);
+#endif
     // A CPU store of GPU results into guest memory (GuestBufferMemory::WriteBack): recorded so a
     // completion label store can tell whether its bytes were overwritten. Under GuestMemory::
     // GpuMutex (every write-back runs inside finish() or a synchronous draw's wait): the first
@@ -770,7 +811,9 @@ public:
     // when the open batch received its first label (nullopt: none pending), so the label's
     // submission can be bounded (APS5_LABEL_FLUSH_US) without taking the mutex to look;
     static std::optional<std::chrono::steady_clock::time_point> PendingLabelSince();
+#if ANYPS5_UNIFIED
     static std::optional<std::chrono::steady_clock::time_point> PendingUrgentSince();
+#endif
     static std::optional<std::chrono::steady_clock::time_point> PendingUncoveredLabelSince();
     static bool UncoverPendingLabels();
     // bumped by every note of a pending write into the open batch, so a poller learns that the
@@ -783,7 +826,9 @@ public:
     // labels waiting in completion actions (the CPU must reap their batch for them to land);
     static std::uint64_t PendingCompletionLabels();
     static std::uint64_t PendingCompletionStores();
+#if ANYPS5_UNIFIED
     static bool HasCompletedInFlight();
+#endif
     // write-back completions (OnComplete) of unfinished batches: a reaper retires them when every
     // worker sleeps, as for the labels above;
     static std::uint64_t PendingWriteBackCompletions();
@@ -804,10 +849,12 @@ public:
     // The recorder of the current device, for code that only has guest addresses (the flush hook)
     // and for helpers that must not recycle resources the recorded work still uses.
     static Recorder* Active();
+#if ANYPS5_UNIFIED
     using BatchEndHook = void (*)(Recorder& recorder, const Context& context, VkCommandBuffer commands, std::uint64_t serial);
     static void SetBatchEndHook(BatchEndHook hook);
     using ProgressHook = void (*)();
     static void SetProgressHook(ProgressHook hook);
+#endif
     static bool CanReadWithoutFlush(std::uint64_t address, std::size_t bytes);
     bool RenderPassOpen() const;
     std::uint64_t RenderPassGeneration() const { return passGeneration; }
@@ -1005,7 +1052,9 @@ private:
         std::shared_ptr<Buffer> dispatchArguments;
         VkDeviceSize dispatchArgumentsUsed = 0;
         std::vector<std::function<void()>> completions;
+#if ANYPS5_UNIFIED
         std::vector<std::function<void(const Context&, VkCommandBuffer)>> beforeSubmits;
+#endif
         std::vector<Validation> validations;
         std::uint32_t validationCount = 0;
         std::vector<std::function<void()>> discards;
@@ -1039,7 +1088,9 @@ private:
         std::vector<IndirectSite> indirectSites;
         std::uint64_t traceId = 0;
         bool submitted = false;
+#if ANYPS5_UNIFIED
         bool recycleCommands = true;
+#endif
         bool guestWork = false;
         std::atomic<bool> submitStarted{false};
         // The GpuMutex queue tag of the thread that opened the batch, and when it was submitted
@@ -1048,8 +1099,10 @@ private:
         std::chrono::steady_clock::time_point submittedAt{};
         VkQueryPool queries = VK_NULL_HANDLE;
         std::vector<VkQueryPool> morePools;
+#if ANYPS5_UNIFIED
         std::vector<VkQueryPool> stampPools;
         std::uint32_t stamps = 0;
+#endif
         VkQueryPool samples = VK_NULL_HANDLE;
         std::shared_ptr<void> samplePool;
         std::vector<VkQueryPool> endedSamples;
@@ -1118,11 +1171,16 @@ private:
         VkAccessFlags coveredAccess = 0;
         VkPipelineStageFlags coveredStages = 0;
         std::uint32_t deferredDispatchQueue = 0;
+#if ANYPS5_UNIFIED
         std::uint64_t deferredDispatchEpoch = 0;
         bool deferredGraphicsBarrier = false;
         std::vector<const void*> deferredRun;
         std::vector<RunAccess> runAccess;
         RunImageReader runImageReader{nullptr, nullptr};
+#else
+        std::vector<const void*> deferredRun;
+        std::vector<RunAccess> runAccess;
+#endif
         std::vector<std::function<void(Recorder&)>> afterRun;
         // The hazard tracker's accesses since its last simulated barrier (see NoteAccess).
         struct Tracker {
@@ -1150,7 +1208,9 @@ private:
             std::vector<std::function<void(Recorder&)>> afterEnd;
             std::size_t deferredPastPass = 0;
             PassBreak closedBy = PassBreak::NewBatch;
+#if ANYPS5_UNIFIED
             std::uint64_t continued = 0;
+#endif
         } renderPass;
         PassHazards passHazards;
         // A pass ended in this batch: Submit records the host-read barrier its draws left out.
@@ -1194,7 +1254,9 @@ private:
     };
     void readGpuTiming(Batch& batch);
     VkQueryPool timingPool();
+#if ANYPS5_UNIFIED
     void addStampPool();
+#endif
     static VkQueryPool timingQueries(const Batch& batch, std::size_t index);
     void beginSamples(Batch& batch);
     void readSamples(Batch& batch);
@@ -1230,9 +1292,11 @@ private:
     int meshArgumentState = 0;
     VkPipelineLayout meshArgumentLayout = VK_NULL_HANDLE;
     VkPipeline meshArgumentPipeline = VK_NULL_HANDLE;
+#if ANYPS5_UNIFIED
     int meshRestartState = 0;
     VkPipelineLayout meshRestartLayout = VK_NULL_HANDLE;
     VkPipeline meshRestartPipeline = VK_NULL_HANDLE;
+#endif
     int changedCopyState = 0;
     std::shared_ptr<Buffer> onesBuffer;
     VkPipelineLayout changedCopyLayout = VK_NULL_HANDLE;
@@ -1250,12 +1314,14 @@ private:
     VkPipelineLayout dumpLayout = VK_NULL_HANDLE;
     VkPipeline dumpPipeline = VK_NULL_HANDLE;
     std::shared_ptr<void> segmentPools;
+#if ANYPS5_UNIFIED
     int drawArgumentState = 0;
     VkPipelineLayout drawArgumentLayout = VK_NULL_HANDLE;
     VkPipeline drawArgumentPipeline = VK_NULL_HANDLE;
     int drawArgumentBatchState = 0;
     VkPipelineLayout drawArgumentBatchLayout = VK_NULL_HANDLE;
     VkPipeline drawArgumentBatchPipeline = VK_NULL_HANDLE;
+#endif
     int dispatchArgumentState = 0;
     VkPipelineLayout dispatchArgumentLayout = VK_NULL_HANDLE;
     VkPipeline dispatchArgumentPipeline = VK_NULL_HANDLE;
@@ -1297,9 +1363,14 @@ private:
     // Opens a batch when none is open, without closing a store run (Commands() does both).
     void ensureOpen();
     void flushDeferredDispatch();
+#if ANYPS5_UNIFIED
     void flushDeferredDispatchComputeOnly();
     bool runConflict(std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr}, bool sameBarrierEpoch = false) const;
     bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr}, std::uint64_t barrierEpoch = 0) const;
+#else
+    bool runConflict(std::span<const RunAccess> accesses) const;
+    bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const;
+#endif
     void dropStaleHoldKept();
     // Records the run's pending store (vkCmdUpdateBuffer), if any.
     void flushPendingStore();
@@ -1317,6 +1388,7 @@ private:
     // it is the target), the timeline wait with the mutex released, then the completions up to it.
     // Returns false when the locked path must run instead (no timeline, nested acquisition, off).
     bool syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int source, const void* site);
+#if ANYPS5_UNIFIED
     struct ReadyBatch {
         std::unique_ptr<Batch> batch;
         VkResult result;
@@ -1325,6 +1397,10 @@ private:
     // `source` is the CountSync source the wait is attributed to.
     ReadyBatch takeFinished(bool wait, int source);
     void finish(ReadyBatch ready, bool releaseNow, bool publishActions = true);
+#else
+    // `source` is the CountSync source the wait is attributed to.
+    void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false, bool publishActions = true);
+#endif
     void DrainValidationFailure();
     void latchIndirectFault(const Batch& batch);
     void discard(std::unique_ptr<Batch> batch) noexcept;
@@ -1336,7 +1412,9 @@ private:
     bool signaled(const Batch& batch) const;
     // Rebuilds the lock-free snapshot of pending writes from open, inFlight and finishing.
     void publishPendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> additions = {}) const;
+#if ANYPS5_UNIFIED
     void publishOldestInFlight() const;
+#endif
     void publishSettleState() const;
     void publishSubmitted(const Batch& batch) const;
     void noteOpenWrite(std::uint64_t address, std::uint64_t end) const;
@@ -1400,7 +1478,6 @@ private:
     // table is empty (most of the time between label groups).
     std::atomic<std::size_t> recordedLabels{0};
     std::unique_ptr<Batch> open;
-    std::atomic<VkCommandBuffer> openCommands{VK_NULL_HANDLE};
     struct RetentionSlot {
         const void* object = nullptr;
         std::uint64_t epoch = 0;
@@ -1419,12 +1496,14 @@ private:
     std::vector<std::shared_ptr<void>> holdKept;
     std::uint64_t holdKeptSerial = 0;
     std::deque<std::unique_ptr<Batch>> inFlight;
+#if ANYPS5_UNIFIED
     struct StampedBatch {
         VkQueryPool pool = VK_NULL_HANDLE;
         std::vector<std::uint64_t> keys;
     };
     std::mutex stampProgressMutex;
     std::map<std::uint64_t, StampedBatch> stamped;
+#endif
     std::exception_ptr validationFailure;
     bool storageReclaimRequested = false;
     // Batches popped from inFlight whose completions have not run yet: their writes stay in the
@@ -1439,10 +1518,14 @@ private:
     std::size_t captureItemBytes = 0;
     VkDeviceSize drawUploadUsed = 0;
     std::vector<VkFence> spare;
+#if ANYPS5_UNIFIED
     std::vector<VkCommandBuffer> spareCommands;
     std::vector<VkQueryPool> sparePools;
     std::vector<VkQueryPool> spareStampPools;
     std::uint32_t stampBatches = 0;
+#else
+    std::vector<VkQueryPool> sparePools;
+#endif
     std::uint64_t timingPoolsCreated = 0;
     mutable AgcDriver::Mutex completedMutex;
     std::array<Completed, CompletedRingSize> completed;

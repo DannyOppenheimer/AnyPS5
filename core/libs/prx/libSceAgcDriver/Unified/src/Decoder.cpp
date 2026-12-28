@@ -2,7 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
-#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DepthCopyDraw.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DepthCopyDraw.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include <algorithm>
 #include <atomic>

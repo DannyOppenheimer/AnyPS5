@@ -12,7 +12,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#if ANYPS5_UNIFIED
 #include <condition_variable>
+#endif
 #include <cstdint>
 #include <optional>
 #include <cstdio>
@@ -24,7 +26,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#if ANYPS5_UNIFIED
 #include <utility>
+#endif
 #include <vector>
 
 namespace AgcDriver {
@@ -59,6 +63,7 @@ public:
     using PipelineUseLock = std::shared_lock<std::shared_mutex>;
     using SnapshotLock = std::unique_lock<std::shared_mutex>;
 
+#if ANYPS5_UNIFIED
     class GraphicsPipelineCreateLock {
     public:
         GraphicsPipelineCreateLock() = default;
@@ -84,9 +89,11 @@ public:
         const PipelineCacheSynchronization* owner = nullptr;
     };
 
+#endif
     PipelineUseLock LockForPipelineUse() const { return PipelineUseLock(mutex); }
     SnapshotLock LockForSnapshot() const { return SnapshotLock(mutex); }
     SnapshotLock TryLockForSnapshot() const { return SnapshotLock(mutex, std::try_to_lock); }
+#if ANYPS5_UNIFIED
     GraphicsPipelineCreateLock LockForGraphicsPipelineCreate() const {
         std::unique_lock lock(graphicsCreateGate);
         ++foregroundGraphicsWaiters;
@@ -116,6 +123,11 @@ private:
     mutable std::condition_variable graphicsCreateReady;
     mutable std::uint32_t foregroundGraphicsWaiters = 0;
     mutable bool graphicsCreateBusy = false;
+#else
+
+private:
+    mutable PrimedSharedMutex mutex;
+#endif
 };
 
 struct OverBudgetReclaimScope {
@@ -271,7 +283,9 @@ private:
 // record site otherwise. Null members (tests, APS5_NO_PROC_TABLE=1) resolve per call (Resolved).
 struct DeviceFunctions {
     PFN_vkCmdPipelineBarrier cmdPipelineBarrier = nullptr;
+#if ANYPS5_UNIFIED
     PFN_vkCmdPipelineBarrier2KHR cmdPipelineBarrier2 = nullptr;
+#endif
     PFN_vkCmdCopyBuffer cmdCopyBuffer = nullptr;
     PFN_vkCmdUpdateBuffer cmdUpdateBuffer = nullptr;
     PFN_vkCmdFillBuffer cmdFillBuffer = nullptr;
@@ -434,7 +448,9 @@ struct Context {
     bool partiallyBound = false;
     bool variableDescriptorCount = false;
     bool sampledImageUpdateAfterBind = false;
+#if ANYPS5_UNIFIED
     bool storageImageUpdateAfterBind = false;
+#endif
     bool storageBufferUpdateAfterBind = false;
     std::uint32_t imageTableCapacity = 0;
     std::uint32_t samplerTableCapacity = 0;
@@ -475,9 +491,13 @@ struct Context {
     bool shaderResourceMinLod = false;
     bool shaderImageMinLod = false;
     bool pipelineExecutableInfo = false;
+#if ANYPS5_UNIFIED
     bool pipelineCreationFeedback = false;
     bool maintenance8 = false;
     bool blockTexelViewMultipleLayers = false;
+#else
+    bool maintenance8 = false;
+#endif
     bool pushDescriptors = false;
     bool depthUploadImage = false;
     bool graphicsPipelineLibrary = false;
@@ -507,15 +527,19 @@ struct Context {
     PipelineCacheSynchronization::PipelineUseLock LockPipelineCacheForUse() const {
         return pipelineCacheSynchronization != nullptr ? pipelineCacheSynchronization->LockForPipelineUse() : PipelineCacheSynchronization::PipelineUseLock{};
     }
+#if ANYPS5_UNIFIED
     PipelineCacheSynchronization::GraphicsPipelineCreateLock LockGraphicsPipelineCreate() const {
         return pipelineCacheSynchronization != nullptr && pipelineCache != VK_NULL_HANDLE ? pipelineCacheSynchronization->LockForGraphicsPipelineCreate() : PipelineCacheSynchronization::GraphicsPipelineCreateLock{};
     }
+#endif
     VertexInputCache* vertexInputs = nullptr;
     VertexBufferFormats* vertexFormats = nullptr;
     PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
     StorageImageFormatCache* storageImageFormats = nullptr;
     bool imageViewFormatReinterpretation = true;
+#if ANYPS5_UNIFIED
     bool synchronization2 = false;
+#endif
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {
@@ -532,23 +556,17 @@ struct Context {
     class ComputeBinder {
     public:
         void operator()(VkCommandBuffer commands, VkPipeline pipeline) const {
-            if (skip != nullptr && skip(recorder, commands, pipeline)) return;
             bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         }
 
     private:
         friend struct Context;
-        ComputeBinder(PFN_vkCmdBindPipeline function, Recorder* activeRecorder, bool (*skipFn)(Recorder*, VkCommandBuffer, VkPipeline))
-            : bind(function), recorder(activeRecorder), skip(skipFn) {}
+        explicit ComputeBinder(PFN_vkCmdBindPipeline function) : bind(function) {}
         PFN_vkCmdBindPipeline bind;
-        Recorder* recorder;
-        bool (*skip)(Recorder*, VkCommandBuffer, VkPipeline);
     };
 
-    bool (*trySkipComputePipeline)(Recorder* recorder, VkCommandBuffer commands, VkPipeline pipeline) = nullptr;
-
     ComputeBinder ComputeBinding() const {
-        return ComputeBinder(tracked(&DeviceFunctions::cmdBindPipeline, "vkCmdBindPipeline"), recorder, trySkipComputePipeline);
+        return ComputeBinder(tracked(&DeviceFunctions::cmdBindPipeline, "vkCmdBindPipeline"));
     }
 
     void BindComputePipeline(VkCommandBuffer commands, VkPipeline pipeline) const {

@@ -292,7 +292,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
         throw named(error, request.context.memory);
     }
     timing.Mark("materialize");
-    const auto walked = capture->userDataUse.asValue | capture->userDataUse.asPlain | capture->userDataUse.asBase;
+    const auto walked = capture->userDataUse.asValue | capture->userDataUse.asBase;
     auto interpreted = capture->plan != nullptr && capture->plan->srtPlanComplete ? walked : ~std::uint64_t{0};
     if (vertexInfos[i]) {
         for (const auto reg : {static_cast<std::uint32_t>(vertexInfos[i]->fetchAttribReg), static_cast<std::uint32_t>(vertexInfos[i]->fetchBufferReg)}) {

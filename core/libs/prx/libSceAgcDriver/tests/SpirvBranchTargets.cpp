@@ -467,6 +467,11 @@ std::vector<std::uint32_t> emitWaveWorkgroup(std::uint32_t threads, std::uint32_
     store.AddArgument(&lane);
     store.AddArgument(&truth);
     block.AppendInstruction(&store);
+    auto& again = program.CreateValue(IrOpcode::WriteSharedU32, IrType::Void);
+    again.AddArgument(&zero);
+    again.AddArgument(&lane);
+    again.AddArgument(&truth);
+    block.AppendInstruction(&again);
     MemoryInfo lds;
     lds.kind = ResourceKind::Lds;
     program.Resources().memoryInfo.push_back(lds);

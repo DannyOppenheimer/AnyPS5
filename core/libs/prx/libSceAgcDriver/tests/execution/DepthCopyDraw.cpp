@@ -17,13 +17,12 @@
 #include <utility>
 #include <vector>
 
-#if defined(ANYPS5_UNIFIED)
+#if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Decoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include <string_view>
-#endif
 
 #if defined(__linux__) && defined(ANYPS5_UNIFIED)
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -52,6 +51,7 @@ struct DriverTestAccess {
 }
 #endif
 
+#endif
 namespace {
 
 using AgcDriver::Graphics::Require;
@@ -112,12 +112,15 @@ struct DrawOptions {
     std::uint32_t targetMask = 1;
     std::uint32_t renderControl = 0;
     std::uint32_t depthControl = 0;
+#if ANYPS5_UNIFIED
     std::uint32_t depthSwizzle = 0;
     const std::uint32_t* seedPixel = nullptr;
     float depthScale = 1.0f;
+#endif
     std::uint32_t slice = 0;
 };
 
+#if ANYPS5_UNIFIED
 void AppendDraw(std::vector<std::uint32_t>& commands, const DrawOptions& options, const float* plane = DepthMemory.data()) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(options.seedPixel ? options.seedPixel : WhitePixelCode.data());
@@ -126,6 +129,13 @@ void AppendDraw(std::vector<std::uint32_t>& commands, const DrawOptions& options
     const float yOffset = options.seedPixel ? 0.0f : Height / 2.0f;
     const auto color = reinterpret_cast<std::uintptr_t>(options.color);
     const auto depth = reinterpret_cast<std::uintptr_t>(plane);
+#else
+void AppendDraw(std::vector<std::uint32_t>& commands, const DrawOptions& options) {
+    const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
+    const auto pixel = reinterpret_cast<std::uintptr_t>(WhitePixelCode.data());
+    const auto color = reinterpret_cast<std::uintptr_t>(options.color);
+    const auto depth = reinterpret_cast<std::uintptr_t>(DepthMemory.data());
+#endif
     Require(depth % DepthAlignment == 0, "the test depth plane is not 64 KiB aligned");
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
@@ -142,15 +152,25 @@ void AppendDraw(std::vector<std::uint32_t>& commands, const DrawOptions& options
         {0x81, 0x80000000}, {0x82, (Height << 16u) | Width},
         {0x90, 0x80000000}, {0x91, (Height << 16u) | Width},
         {0x94, 0x80000000}, {0x95, (Height << 16u) | Width},
+#if ANYPS5_UNIFIED
         {0x10f, std::bit_cast<std::uint32_t>(xScale)}, {0x110, std::bit_cast<std::uint32_t>(xScale)},
         {0x111, std::bit_cast<std::uint32_t>(yScale)}, {0x112, std::bit_cast<std::uint32_t>(yOffset)},
         {0x113, std::bit_cast<std::uint32_t>(options.depthScale)}, {0x114, std::bit_cast<std::uint32_t>(DrawnDepth)},
+#else
+        {0x10f, std::bit_cast<std::uint32_t>(Width / 2.0f)}, {0x110, std::bit_cast<std::uint32_t>(Width / 2.0f)},
+        {0x111, std::bit_cast<std::uint32_t>(-(Height / 2.0f))}, {0x112, std::bit_cast<std::uint32_t>(Height / 2.0f)},
+        {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, std::bit_cast<std::uint32_t>(DrawnDepth)},
+#endif
         {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
         {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
         {0x318, static_cast<std::uint32_t>(color >> 8u)}, {0x390, static_cast<std::uint32_t>(color >> 40u)}, {0x292, 2},
         {0x000, options.renderControl}, {0x002, options.slice | (options.slice << 13u)}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
         {0x008, 0}, {0x009, std::bit_cast<std::uint32_t>(1.0f)}, {0x00a, 0}, {0x00b, 0},
+#if ANYPS5_UNIFIED
         {0x010, 3u | ((options.slice != 0u ? DepthSwizzle : options.depthSwizzle) << 4u)}, {0x011, 0},
+#else
+        {0x010, 3u | ((options.slice != 0u ? DepthSwizzle : 0u) << 4u)}, {0x011, 0},
+#endif
         {0x012, static_cast<std::uint32_t>(depth >> 8u)}, {0x014, static_cast<std::uint32_t>(depth >> 8u)},
         {0x01a, static_cast<std::uint32_t>(depth >> 40u)}, {0x01c, static_cast<std::uint32_t>(depth >> 40u)},
     };
@@ -164,7 +184,7 @@ void AppendDraw(std::vector<std::uint32_t>& commands, const DrawOptions& options
     Append(commands, 0x2d, {3, 2});
 }
 
-#if defined(ANYPS5_UNIFIED)
+#if ANYPS5_UNIFIED
 namespace Unified = AgcDriver::Unified;
 
 struct CopySink final : Unified::Sink {
@@ -244,7 +264,6 @@ void CheckDecode() {
                 draws[1].structure.key == draws[3].structure.key, "copy replay keys do not follow the effective shader");
     }
 }
-#endif
 
 void CheckCoverage(std::span<const float> copy, std::span<const float> reference, float inside) {
     std::size_t covered = 0;
@@ -258,6 +277,7 @@ void CheckCoverage(std::span<const float> copy, std::span<const float> reference
     Require(covered != 0 && covered != copy.size(), "the triangle covered " + std::to_string(covered) + " of " + std::to_string(copy.size()) + " texels, expected an edge through the target");
 }
 
+#endif
 void CopyCoversTheDraw(std::uint32_t slice) {
     CopyTarget.fill(Untouched);
     ReferenceTarget.fill(Untouched);
@@ -273,6 +293,7 @@ void CopyCoversTheDraw(std::uint32_t slice) {
     AgcDriverWaitIdle_nid_postfix();
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(CopyTarget.data()), sizeof(CopyTarget));
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ReferenceTarget.data()), sizeof(ReferenceTarget));
+#if ANYPS5_UNIFIED
     CheckCoverage(CopyTarget, ReferenceTarget, DrawnDepth);
 }
 
@@ -473,10 +494,23 @@ int RunContrast(std::string_view mode) {
 }
 #endif
 
+#else
+    std::size_t covered = 0;
+    for (std::size_t index = 0; index < CopyTarget.size(); ++index) {
+        const bool drawn = ReferenceTarget[index] == 1.0f;
+        Require(drawn || ReferenceTarget[index] == Untouched, "the reference draw wrote " + std::to_string(ReferenceTarget[index]) + " at texel " + std::to_string(index));
+        covered += drawn;
+        const auto expected = drawn ? DrawnDepth : Untouched;
+        Require(CopyTarget[index] == expected, "the DB depth copy holds " + std::to_string(CopyTarget[index]) + " at texel " + std::to_string(index) + ", expected " + std::to_string(expected) + (drawn ? " (the triangle covers it)" : " (outside the triangle)"));
+    }
+    Require(covered != 0 && covered != CopyTarget.size(), "the triangle covered " + std::to_string(covered) + " of " + std::to_string(CopyTarget.size()) + " texels, expected an edge through the target");
 }
 
+#endif
+}
+
+#if ANYPS5_UNIFIED
 int main(int argc, char** argv) {
-#if defined(ANYPS5_UNIFIED)
     if (argc == 2 && std::string_view(argv[1]) == "decode") {
         try {
             CheckDecode();
@@ -486,13 +520,13 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-#else
-    static_cast<void>(argv);
-#endif
 #if defined(__linux__) && defined(ANYPS5_UNIFIED)
     if (argc == 2 && (std::string_view(argv[1]) == "control" || std::string_view(argv[1]) == "copy")) return RunContrast(argv[1]);
 #endif
     if (argc != 1) return 1;
+#else
+int main() {
+#endif
     try {
         {
             const auto device = OpenVulkanTestDevice();

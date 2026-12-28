@@ -182,8 +182,8 @@ void PartialResidentAliasRefused(const Context& context, bool left) {
     Require(std::all_of(data, data + allocationBytes, [](std::byte value) { return value == std::byte{0x37}; }), "alias refusal or retry changed guest bytes");
     std::printf("partial resident alias %s: refused without a live import, complete run imported, guest bytes preserved\n", left ? "left" : "right");
 }
-
 #if ANYPS5_UNIFIED
+
 void TrackedPrivateImportReopensCleanPages(const Context& context) {
     Heap heap;
     auto& core = AgcDriver::Unified::MemoryCore::Get();

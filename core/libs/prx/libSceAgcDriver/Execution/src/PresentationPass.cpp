@@ -266,7 +266,11 @@ const PresentationPass::Target& PresentationPass::target(VkFormat format, VkImag
     return targets.emplace(key, created).first->second;
 }
 
+#if ANYPS5_UNIFIED
 void PresentationPass::Bind(std::size_t index, VkImage image, std::uint32_t width, std::uint32_t height, std::uint64_t pixelFormat, float whiteNits, std::uint32_t layer, VkImageLayout imageLayout) {
+#else
+void PresentationPass::Bind(std::size_t index, VkImage image, std::uint32_t width, std::uint32_t height, std::uint64_t pixelFormat, float whiteNits, std::uint32_t layer) {
+#endif
     Graphics::Require(index < slots.size(), "presentation pass slot is out of range");
     Graphics::Require(image != VK_NULL_HANDLE && width != 0 && height != 0, "presentation pass source is unavailable");
     Graphics::Require(!DisplayHalfFloat(pixelFormat), "presentation pass does not decode 16-bit float display buffers");
@@ -278,7 +282,11 @@ void PresentationPass::Bind(std::size_t index, VkImage image, std::uint32_t widt
     slot.height = height;
     slot.mode = (DisplayTenBit(pixelFormat) ? ModeTenBit : 0u) | (DisplayRedLow(pixelFormat) ? ModeRedLow : 0u) | (DisplayPq(pixelFormat) ? ModePq : 0u);
     slot.whiteNits = whiteNits;
+#if ANYPS5_UNIFIED
     const VkDescriptorImageInfo imageInfo{sampler, slot.source, imageLayout};
+#else
+    const VkDescriptorImageInfo imageInfo{sampler, slot.source, VK_IMAGE_LAYOUT_GENERAL};
+#endif
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = slot.set;
     write.dstBinding = 0;

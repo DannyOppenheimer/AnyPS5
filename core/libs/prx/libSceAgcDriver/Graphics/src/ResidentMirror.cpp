@@ -858,7 +858,9 @@ void ResidentBuffer::submit(const std::vector<VkSparseMemoryBind>& binds) {
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
         else gpuLock = std::unique_lock(GuestMemory::GpuMutex());
         const QueueAccess access(ownQueue ? VK_NULL_HANDLE : context.queue);
+#if ANYPS5_UNIFIED
         std::shared_lock gate(GuestMemory::SubmitGate());
+#endif
         submitted = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
         if (submitted == VK_SUCCESS) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
     }

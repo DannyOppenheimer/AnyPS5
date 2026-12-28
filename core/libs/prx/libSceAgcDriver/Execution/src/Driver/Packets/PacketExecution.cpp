@@ -1,4 +1,3 @@
-#include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -29,12 +28,7 @@
 #include <string>
 #include <utility>
 #if ANYPS5_UNIFIED
-#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
-#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
-#include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
-#include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
-#include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #endif
 
 namespace AgcDriver::DriverDetail {
@@ -104,7 +98,6 @@ bool keepsDrawPipeline(std::span<const std::uint32_t> packet, std::uint32_t head
         case 0x46: return packet.size() >= 2 && (packet[1] & 0x3fu) != 0x39u;
         case 0x37: return Pm4::WriteDataToRegister(packet);
         case 0x15: return orderedFills();
-        case 0x16: return orderedFills() && PipelineIndirectItems();
         case 0x40:
             return packet.size() >= 6 && !Pm4::CopyDataToRegister(packet) && Pm4::CopyDataSource(packet) == Pm4::CopyDataGpuClockSource &&
                    !DrawPipeline::Queue0().Overlaps(packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u), Pm4::CopyDataBytes(packet));
@@ -181,9 +174,6 @@ std::uint64_t StatePackets() {
 }
 
 void Driver::deliverGuestEopInterrupt(std::uint32_t queue, std::uint32_t context) {
-#if ANYPS5_UNIFIED
-    Unified::Loop::TraceInterrupt(queue, context);
-#endif
     GuestMemory::NoteGuestSignal();
     AgcDriverDeliverEopInterrupt(queue, context);
 }
@@ -384,25 +374,10 @@ void Driver::execute(Submission& submission) {
         const auto packet = std::span(submission.commands).subspan(cursor, count);
         const auto opcode = (header >> 8u) & 0xffu;
 #if ANYPS5_UNIFIED
-        if (Unified::Loop::OwnsLoop()) {
-            static const bool hooked = [this] {
-                Unified::Loop::SetInterruptHook([](void* owner, std::uint32_t target, std::uint32_t context) { static_cast<Driver*>(owner)->deliverGuestEopInterrupt(target, context); }, this);
-                return true;
-            }();
-            static_cast<void>(hooked);
-            const bool flipHere = submission.flips.contains(cursor);
-            if (!flipHere && header != RenderingWaitPacketHeader && Unified::Loop::Takes(packet, opcode, submission.queue)) {
-                cursor += count;
-                continue;
-            }
-            if (flipHere) {
-                handFlipToRecode(submission, cursor, std::exchange(flipHold.held, false), std::exchange(flipHold.working, false));
-                cursor += count;
-                continue;
-            }
-            Unified::Loop::TraceKept(packet, opcode, submission.queue, submission.serial, cursor, flipHere);
+        if (takeRouted(submission, cursor, packet, flipHold.held, flipHold.working)) {
+            cursor += count;
+            continue;
         }
-        Unified::Record::NoteExistingPacket(packet, submission.queue);
 #endif
         if (executingPacket != nullptr) executingPacket->store((static_cast<std::uint64_t>(cursor + 1) << 8u) | opcode, std::memory_order_relaxed);
         auto nextCursor = cursor + count;
@@ -446,7 +421,7 @@ void Driver::execute(Submission& submission) {
         const auto observePacket = [&] {
             if (observer != nullptr) observer->BeforePacket({submission.queue, submission.serial, cursor, packet, queue, header == FlipPacketHeader || submission.flips.contains(cursor)});
         };
-        if (pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && (enqueueLabelPacket(packet, opcode, submission.queue, releaseInterrupt(packet, opcode, false)) || enqueueDmaPacket(packet, opcode, submission.queue, queue) || enqueueConstantRamDump(packet, opcode, submission.queue, queue) || enqueueClockStore(packet, opcode, submission.queue, queue) || enqueueSampleDumpPacket(packet, opcode, submission.queue, queue.sampleDumpBlocks))) {
+        if (pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && (enqueueLabelPacket(packet, opcode, submission.queue, releaseInterrupt(packet, opcode, false)) || enqueueDmaPacket(packet, opcode, submission.queue, queue) || enqueueConstantRamDump(packet, opcode, submission.queue, queue) || enqueueSampleDumpPacket(packet, opcode, submission.queue, queue.sampleDumpBlocks))) {
             observePacket();
             traceLabel(packet, submission.queue);
             recent.Record(cursor);
@@ -630,29 +605,6 @@ void Driver::execute(Submission& submission) {
             } readying(*this, submission.flipHandles.at(cursor));
             flipHold.Release();
             if (LabelLedgerEnabled()) LedgerFlip("flip reached queue 0x%x serial %llu +0x%zx", submission.queue, static_cast<unsigned long long>(submission.serial), cursor);
-#if ANYPS5_UNIFIED
-            bool flipQueued = false;
-            if (Unified::Releases::FlipsFollowWork()) {
-                const auto flipHandle = submission.flipHandles.at(cursor);
-                beginFlipReady(flipHandle);
-                {
-                    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
-                    std::lock_guard gpuLock(GuestMemory::GpuMutex());
-                    const auto localDevice = device.Load();
-                    flipQueued = localDevice != nullptr && localDevice->AfterRecordedWork([this, flip = submission.flips.at(cursor), frame, flipHandle] {
-                        Unified::Releases::Queue([this, flip, frame, flipHandle] {
-                            flip->GpuReady(frame);
-                            endFlipReady(flipHandle);
-                        });
-                    }, false);
-                }
-                if (!flipQueued) {
-                    endFlipReady(flipHandle);
-                    Unified::Releases::NoteDirect();
-                }
-            }
-            if (!flipQueued)
-#endif
             submission.flips.at(cursor)->GpuReady(frame);
         } else if (opcode == 0x15 || opcode == 0x16) {
             packetCounters.CountDispatch();
@@ -660,12 +612,7 @@ void Driver::execute(Submission& submission) {
             currentPacketOffset() = cursor;
             const bool gateOpen = gateOpened();
             gateOpened() = false;
-#if ANYPS5_UNIFIED
-            const bool routed = submission.queue != 0 && Unified::Resolve::DispatchesRoutedOn(submission.queue);
-#else
-            constexpr bool routed = false;
-#endif
-            if ((gateOpen || submission.queue == 0) && !routed) timed(&WorkerProfile::dispatchMs, [&] { resolveGroupAhead(submission, queue, cursor, gateOpen); });
+            if (gateOpen || submission.queue == 0) timed(&WorkerProfile::dispatchMs, [&] { resolveGroupAhead(submission, queue, cursor, gateOpen); });
             const bool ringOverlap = Graphics::Recorder::DispatchOverlapEnabled();
             if (ringOverlap) Graphics::Recorder::SetDispatchOrder(submission.queue + 1u, ringOrder.afterDispatch);
             struct ClearOrder {
@@ -714,22 +661,14 @@ void Driver::execute(Submission& submission) {
                 const auto color = (static_cast<std::uint64_t>(readRegister(queue.context, 0x390)) << 40u) | (static_cast<std::uint64_t>(readRegister(queue.context, 0x318)) << 8u);
                 const auto started = profileDraws ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const auto countSkip = [&](Graphics::DrawSkip kind) {
-                    if (kind == Graphics::DrawSkip::Nothing) StorySkipped_nid_no_patch("draws nothing", false);
-                    else StorySkipped_nid_no_patch(kind == Graphics::DrawSkip::Prechecked ? "rejected by precheck" : "refused or not compiled", true);
                     if (profileDraws) Graphics::CountDrawSkip(kind, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count());
                 };
 
                 try {
                     std::string rejected;
-#if ANYPS5_UNIFIED
-                    const auto recorded = Unified::Intake::RecordedState(submission, cursor);
-                    auto& drawState = recorded != nullptr ? *recorded : queue;
-#else
-                    auto& drawState = queue;
-#endif
                     DrawSplit split;
-                    auto verdict = draw(drawState, packet, submission, cursor, rejected, split);
-                    if (verdict == DrawVerdict::Split) verdict = drawLateTestMergeSplit(drawState, packet, submission, cursor, split, rejected);
+                    auto verdict = draw(queue, packet, submission, cursor, rejected, split);
+                    if (verdict == DrawVerdict::Split) verdict = drawLateTestMergeSplit(queue, packet, submission, cursor, split, rejected);
                     drawn = verdict == DrawVerdict::Drawn;
                     empty = verdict == DrawVerdict::Nothing;
                     CaptureTrace::Log("draw submission=%llu queue=%x offset=%zu target=%llx mask=%x verdict=%d reason=%.256s", static_cast<unsigned long long>(submission.serial), submission.queue, cursor, static_cast<unsigned long long>(color), readRegister(queue.context, 0x8e), static_cast<int>(verdict), rejected.c_str());

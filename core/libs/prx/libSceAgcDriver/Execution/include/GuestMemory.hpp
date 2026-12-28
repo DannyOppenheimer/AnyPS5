@@ -9,7 +9,9 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#if ANYPS5_UNIFIED
 #include <shared_mutex>
+#endif
 #include <optional>
 #include <span>
 #include <string>
@@ -142,6 +144,7 @@ void SetImportWalkFailureForTest(int walk, std::uint64_t span = 0);
 using FreshCollectHook = bool (*)(std::uintptr_t address, std::size_t bytes, void (*written)(void*, std::uintptr_t, std::uintptr_t), void* context);
 void SetFreshCollectHook(FreshCollectHook hook);
 #endif
+#if ANYPS5_UNIFIED
 struct CoreWriteHooks {
     bool (*covers)(std::uintptr_t address, std::size_t bytes) = nullptr;
     bool (*collect)(std::uintptr_t address, std::size_t bytes, void (*written)(void*, std::uintptr_t, std::uintptr_t), void* context) = nullptr;
@@ -149,6 +152,7 @@ struct CoreWriteHooks {
 };
 void SetCoreWriteHooks(const CoreWriteHooks* hooks);
 #ifdef _WIN32
+#endif
 #endif
 bool Watched(std::uint64_t address, std::size_t bytes);
 bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
@@ -293,6 +297,7 @@ private:
     std::uint64_t count = 0;
     ProofBreakTrace* previous = nullptr;
 };
+#if ANYPS5_UNIFIED
 using StoreHook = void (*)(std::uint64_t address, std::uint64_t bytes);
 void SetStoreHook(StoreHook hook);
 void SetGpuWriteHook(StoreHook hook);
@@ -302,6 +307,7 @@ struct ViewWriteHooks {
     void (*stored)(std::uint64_t address, std::uint64_t bytes) = nullptr;
 };
 void SetViewWriteHooks(const ViewWriteHooks* hooks);
+#endif
 void MarkProofThread();
 std::uint64_t CollectEpoch();
 std::uint64_t CollectEpochBumps();
@@ -392,7 +398,9 @@ private:
     std::uint32_t depth = 0;
 };
 GpuMutexType& GpuMutex();
+#if ANYPS5_UNIFIED
 std::shared_mutex& SubmitGate();
+#endif
 void SetGpuMutexBlockHookForTest(void (*hook)());
 std::function<bool()> YieldToGpuMutexWaiters(std::function<bool()> stop);
 // Called on the thread that just gave up its outermost hold, right after the mutex was released:
@@ -419,9 +427,11 @@ std::uint32_t GpuLockThreadTag();
 // the line shows who holds the mutex, not only who waits for it.
 enum class GpuLockSite : std::uint8_t { Other = 0, Dispatch, Indirect, Draw, Hook, Wait, Label, Flush, Present, Fill, Copy, End, Try, Count };
 void TagGpuLockSite(GpuLockSite site);
+#if ANYPS5_UNIFIED
 using GpuSectionRunner = bool (*)(void (*section)(void*), void* context);
 void SetGpuSectionRunner(GpuSectionRunner runner);
 void RunGpuSection(GpuLockSite site, void (*section)(void*), void* context);
+#endif
 // A GPU wait (a fence or timeline wait that found its work unfinished) made while the calling
 // thread holds GpuMutex: counted on the thread's [lock] line as 'locked GPU waits' (APS5_PROFILE_DRAW).
 void NoteLockedGpuWait(double ms);

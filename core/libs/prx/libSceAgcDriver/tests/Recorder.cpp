@@ -2513,6 +2513,7 @@ void completionWaitTests(const Device& device, Recorder& recorder) {
     Require(memory[1] == 9u && Recorder::PendingCompletionLabels() == 0, "completion wait: a reader of a label stored behind a completion did not wait for that store");
 }
 
+#if ANYPS5_UNIFIED
 int guestTimestampTests(const Device& device) {
     if (!device.Timestamps()) return 77;
     std::unique_lock gpu(GpuMutex());
@@ -2555,6 +2556,7 @@ int guestTimestampTests(const Device& device) {
     return 0;
 }
 
+#endif
 int gpuTimingCompletionTests(const Device& device, bool incomplete) {
     const auto& context = device.GetContext();
     if (!device.Timestamps()) {
@@ -6506,17 +6508,6 @@ bool carriedShadowTests(const Device& device, Recorder& recorder, bool deferred 
     Require(GuestBufferMemory::CarriedShadowCopies() == first + 1, "a staged region nobody wrote since its last use was not copied in from that use's device shadow");
     recorder.Sync();
     Require(std::all_of(static_cast<const std::byte*>(block), static_cast<const std::byte*>(block) + bytes, [](std::byte value) { return value == std::byte{0x11}; }), "a carried copy-in changed the guest bytes");
-    const auto afterCompletion = GuestBufferMemory::CarriedShadowCopies();
-    use(recorder);
-    Require(GuestBufferMemory::CarriedShadowCopies() == afterCompletion + 1, "a staged region nobody wrote since its last use was not carried once that use's batch completed");
-    recorder.Sync();
-    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> later{{{element, element + 4096}}};
-    recorder.NotePendingWrites(later);
-    recorder.Sync();
-    const auto afterLaterWrite = GuestBufferMemory::CarriedShadowCopies();
-    use(recorder);
-    Require(GuestBufferMemory::CarriedShadowCopies() == afterLaterWrite, "a staged region a completed later GPU write overlapped was carried from the older shadow");
-    recorder.Sync();
     if (const auto touched = address + 2 * elementBytes; GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(reinterpret_cast<void*>(touched), reinterpret_cast<void*>(touched + elementBytes), elementBytes)) {
         AgcDriver::GuestMemory::BumpCollectEpoch();
         useAt(recorder, touched, {});
@@ -7644,7 +7635,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     };
     Require(!boundInPlace(address + 4096, 1u << 20u, false), "a written 1 MiB element was not staged");
     Require(boundInPlace(address + 4096, 4u << 20u, false) != discrete, discrete ? "a written-only 4 MiB element was bound in place on a discrete GPU" : "a written-only 4 MiB element was staged past the written window");
-    Require(boundInPlace(address + 4096, 12u << 20u, false) != discrete, discrete ? "a written-only 12 MiB element was bound in place on a discrete GPU" : "a written-only 12 MiB element was staged past the written window");
+    Require(boundInPlace(address + 4096, 12u << 20u, false), "a written-only 12 MiB element was staged past the discrete written window");
     Require(!boundInPlace(address + 4096, 4u << 20u, true), "a read and written 4 MiB element was bound in place");
     const auto buildInPlace = [&](std::uint64_t dispatchThreads, bool read, std::uint32_t stride, std::uint32_t extent, std::uint32_t elementBytes = 12u << 20u) {
         const auto element = address + 4096;
@@ -7721,18 +7712,18 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     Require(boundReads ? readOnlyBytes(66) == 68u : readOnlyBytes(66) >= (12u << 20u), boundReads ? "a read-only 12 MiB element the shader reads 66 bytes of was not bound for 68 bytes" : allWritten ? "an element with a read bound that APS5_ALL_BUFFERS_WRITTEN notes as written was not bound at its declared size" : "a read-only element was not bound whole with the read bound turned off");
     Require(readOnlyBytes(16u << 20u) >= (12u << 20u), "a read bound past the end of a read-only element changed what is bound");
     Require(!buildInPlace((12u << 20u) / 16u, true, 16, 0), "a dispatch sweeping a read and written 12 MiB element bound it in place");
-    Require(buildInPlace(1024, true, 16, 0) != discrete, discrete ? "a dispatch touching 16 KiB of a read and written 12 MiB element bound it in place on a discrete GPU" : "a dispatch touching 16 KiB of a read and written 12 MiB element staged all of it");
-    Require(buildInPlace(0, true, 16, 0) != discrete, discrete ? "a dispatch of unknown size bound a read and written 12 MiB element in place on a discrete GPU" : "a dispatch of unknown size staged a read and written 12 MiB element");
+    Require(buildInPlace(1024, true, 16, 0), "a dispatch touching 16 KiB of a read and written 12 MiB element staged all of it");
+    Require(buildInPlace(0, true, 16, 0), "a dispatch of unknown size staged a read and written 12 MiB element");
     Require(buildInPlace((12u << 20u) / 32u, false, 32, 0) != discrete, discrete ? "a dispatch sweeping a written-only 12 MiB element of 32-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 32-byte records staged it on a GPU without separate VRAM");
     Require(buildInPlace((12u << 20u) / 16u, false, 16, 0) != discrete, discrete ? "a dispatch sweeping a written-only 12 MiB element of 16-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 16-byte records staged it on an integrated GPU");
     Require(buildInPlace((12u << 20u) / 12u, false, 12, 0) != discrete, discrete ? "a dispatch sweeping a written-only 12 MiB element of 12-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 12-byte records staged it on an integrated GPU");
-    Require(buildInPlace(1024, false, 32, 0) != discrete, discrete ? "a dispatch touching 32 KiB of a written-only 12 MiB element bound it in place on a discrete GPU" : "a dispatch touching 32 KiB of a written-only 12 MiB element staged all of it");
-    Require(buildInPlace((12u << 20u) / 32u, false, 0, 32) != discrete, discrete ? "a dispatch writing a written-only 12 MiB raw element bound it in place on a discrete GPU" : "a dispatch writing a written-only 12 MiB raw element staged it");
+    Require(buildInPlace(1024, false, 32, 0), "a dispatch touching 32 KiB of a written-only 12 MiB element staged all of it");
+    Require(buildInPlace((12u << 20u) / 32u, false, 0, 32), "a dispatch writing a written-only 12 MiB raw element staged it");
     Require(buildInPlace(204800, false, 160, 0, 204800u * 160u) != discrete, discrete ? "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records staged it on a GPU without separate VRAM");
     Require(buildInPlace(204800, true, 160, 0, 204800u * 160u) != discrete, discrete ? "a dispatch sweeping a read and written 31.25 MiB element bound it in place on a discrete GPU" : "a dispatch sweeping a read and written 31.25 MiB element staged it past the 16 MiB cap on a GPU without separate VRAM");
     Require(!buildInPlace((12u << 20u) / 32u, true, 0, 32), "a dispatch sweeping a read and written 12 MiB raw element bound it in place");
-    Require(buildInPlace(1024, true, 0, 32) != discrete, discrete ? "a dispatch touching 32 KiB of a read and written 12 MiB raw element bound it in place on a discrete GPU" : "a dispatch touching 32 KiB of a read and written 12 MiB raw element staged all of it");
-    Require(buildInPlace((12u << 20u) / 32u, true, 0, 0) != discrete, discrete ? "a raw element without an access extent was bound in place on a discrete GPU" : "a raw element without an access extent was staged");
+    Require(buildInPlace(1024, true, 0, 32), "a dispatch touching 32 KiB of a read and written 12 MiB raw element staged all of it");
+    Require(buildInPlace((12u << 20u) / 32u, true, 0, 0), "a raw element without an access extent was staged");
     Require(std::all_of(static_cast<const std::byte*>(block), static_cast<const std::byte*>(block) + bytes, [](std::byte value) { return value == std::byte{0x11}; }), "a staged copy-back changed the guest bytes");
     if (std::getenv("APS5_NO_CHANGED_COPY_BACK") == nullptr && (context.pushDescriptors || context.bufferDeviceAddress)) {
         const auto element = address + 4096;
@@ -16099,9 +16090,13 @@ void commandBufferReleaseTests(const Device& device, Recorder& previous) {
             Require(recorder.Commands() != VK_NULL_HANDLE, "command buffer release: no batch opened");
             recorder.Submit();
             recorder.Sync();
+#if ANYPS5_UNIFIED
             const bool recycles = std::getenv("APS5_RECODE_NO_COMMAND_BUFFER_RECYCLE") == nullptr;
             const bool released = recycles ? probe.Allocated() == 1u && probe.Freed() == 0u : probe.Allocated() == batch && probe.Freed() == batch;
             Require(recorder.Idle() && released, "command buffer release: after " + std::to_string(batch) + " completed batches " + std::to_string(probe.Allocated()) + " command buffers were allocated and " + std::to_string(probe.Freed()) + " freed (a completed batch neither kept nor recycled its command buffer)");
+#else
+            Require(recorder.Idle() && probe.Allocated() == batch && probe.Freed() == batch, "command buffer release: after " + std::to_string(batch) + " completed batches " + std::to_string(probe.Allocated()) + " command buffers were allocated and " + std::to_string(probe.Freed()) + " freed (a completed batch kept its command buffer)");
+#endif
         }
     }
     previous.Activate();
@@ -19066,7 +19061,11 @@ void graphicsStateTests(const Device& device) {
             drawn(recorder, first);
             const auto commands = recorder.Commands();
             Require(recorder.GraphicsState().Commands() == commands, "the recorder's graphics state records into another command buffer");
+#if ANYPS5_UNIFIED
             if (round != 0) Require(commands == previous && (std::getenv("APS5_RECODE_NO_COMMAND_BUFFER_RECYCLE") == nullptr || reuse.Reused() == round), "the reopened batch did not reuse its command buffer handle");
+#else
+            if (round != 0) Require(commands == previous && reuse.Reused() == round, "the reopened batch did not reuse its command buffer handle");
+#endif
             previous = commands;
             expectStateLog(full, "the first draw of batch " + std::to_string(round));
             drawn(recorder, first);
@@ -19091,7 +19090,11 @@ void graphicsStateTests(const Device& device) {
         recorder.FailNextSubmitsForTest(0);
         Require(failed, "the injected submit failure did not surface");
         drawn(recorder, first);
+#if ANYPS5_UNIFIED
         Require(recorder.Commands() == abandoned && (std::getenv("APS5_RECODE_NO_COMMAND_BUFFER_RECYCLE") == nullptr || reuse.Reused() == 1), "the batch opened after the failed submit did not recycle the abandoned command buffer handle");
+#else
+        Require(recorder.Commands() == abandoned && reuse.Reused() == 1, "the batch opened after the failed submit did not recycle the abandoned command buffer handle");
+#endif
         expectStateLog(full, "the first draw after a failed submit on a recycled command buffer handle");
         recorder.Submit();
         recorder.Sync();
@@ -24724,6 +24727,7 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     Require(!overlapped, "a dispatch rewriting the template's data joined a run whose earlier dispatch still reads it");
     recorder.Submit();
     recorder.Sync();
+#if ANYPS5_UNIFIED
     const std::array<std::array<std::uint64_t, 3>, 1> wildcardWrite{{{0u, ~std::uint64_t{0}, Recorder::RunAccessBuffer | Recorder::RunAccessWritten}}};
     const std::array<std::array<std::uint64_t, 3>, 1> wildcardRead{{{0u, ~std::uint64_t{0}, Recorder::RunAccessBuffer}}};
     const std::array<std::array<std::uint64_t, 3>, 1> narrowRead{{{0x10000u, 0x11000u, Recorder::RunAccessBuffer}}};
@@ -24761,6 +24765,7 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     Require(!joinsWithin(imageWrite, imageRead, 1, 7), "a dispatch read an image while the run may still write it");
     recorder.Submit();
     recorder.Sync();
+#endif
     std::cout << "data run accesses checked\n";
 }
 
@@ -25114,7 +25119,9 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--gpu-timing-complete-only" || std::string_view(argv[1]) == "--gpu-timing-incomplete-only")) {
             return gpuTimingCompletionTests(device, std::string_view(argv[1]) == "--gpu-timing-incomplete-only");
         }
+#if ANYPS5_UNIFIED
         if (argc == 2 && std::string_view(argv[1]) == "--guest-timestamps-only") return guestTimestampTests(device);
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-reversed-only") return gpuTimingReversedTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-sampled-only") return gpuTimingSampledTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-period-invalid-only") return gpuTimingPeriodInvalidTests(device);

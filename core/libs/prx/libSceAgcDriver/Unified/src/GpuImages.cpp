@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ShaderStages.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
@@ -422,8 +423,6 @@ bool PrepareOnceEnabled() {
     }();
     return on;
 }
-
-constexpr VkPipelineStageFlags TableShaderStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 
 bool Lowers(const Settings& settings, ShaderRecompiler::ShaderStage stage, std::uint64_t programHash) {
     if (!settings.enabled) return false;
@@ -1644,11 +1643,11 @@ std::array<std::uint32_t, 3> DeviceTable::assignRing(Graphics::Recorder& recorde
 void DeviceTable::recordTableBarrier(void* commands, bool before) const {
     auto commandBuffer = static_cast<VkCommandBuffer>(commands);
     if (before) {
-        const auto srcStage = coalesce ? (TableShaderStages | VK_PIPELINE_STAGE_TRANSFER_BIT) : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        const auto srcStage = coalesce ? (GuestShaderStages(context) | VK_PIPELINE_STAGE_TRANSFER_BIT) : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         Graphics::RecordMemoryBarrier(context, commandBuffer, srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         return;
     }
-    const auto dstStage = coalesce ? TableShaderStages : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const auto dstStage = coalesce ? GuestShaderStages(context) : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     Graphics::RecordMemoryBarrier(context, commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 

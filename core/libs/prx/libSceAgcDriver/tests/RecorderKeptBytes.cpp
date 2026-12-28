@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#if ANYPS5_UNIFIED
 #include <functional>
+#endif
 #include <iterator>
 #include <map>
 #include <memory>
@@ -18,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#if ANYPS5_UNIFIED
 #ifdef AGC_LABEL_SEQUENCE_TEST
 #include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
 #include <cstdlib>
@@ -30,6 +33,7 @@ void DrainHostCopies();
 }
 #endif
 
+#endif
 using namespace AgcDriver::Graphics;
 
 namespace {
@@ -168,6 +172,7 @@ Context mockContext() {
     return context;
 }
 
+#if ANYPS5_UNIFIED
 #ifdef AGC_LABEL_SEQUENCE_TEST
 void CheckFeedbackRelease(bool prime) {
     alignas(64) static std::uint32_t progress;
@@ -245,6 +250,7 @@ void CheckLabelSequence(std::array<std::uint32_t, 3> queues, const std::string& 
 }
 #endif
 
+#endif
 void OpenBatchUnderBudget() {
     mock = MockDevice{};
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -583,6 +589,7 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
 
 }
 
+#if ANYPS5_UNIFIED
 int main(int argc, char** argv) {
     try {
 #ifdef AGC_LABEL_SEQUENCE_TEST
@@ -603,6 +610,10 @@ int main(int argc, char** argv) {
 #else
         static_cast<void>(argc);
         static_cast<void>(argv);
+#endif
+#else
+int main() {
+    try {
 #endif
         {
             mock = MockDevice{};

@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/KnownBuffers.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/EarlyResolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
@@ -1168,7 +1169,6 @@ struct JobCosts {
     std::uint64_t waitedBuilding = 0;
     std::uint64_t parked = 0;
     std::uint64_t readBack = 0;
-    ShaderMemory::ThreadCosts memory;
     MemoryCore::FlushCosts flush;
 };
 
@@ -1251,7 +1251,7 @@ public:
         return *analyzer;
     }
 
-    void Submit(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownDword, std::uint32_t knownCount, std::vector<Graphics::KnownBufferGuestBase> guestBases) {
+    void Submit(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownDword, std::uint32_t knownCount, std::vector<Unified::KnownBufferGuestBase> guestBases) {
         std::lock_guard lock(mutex);
         if (!started) {
             std::thread([this] {
@@ -1269,7 +1269,7 @@ private:
         ShaderRecompiler::SharedSpirv spirv;
         std::uint32_t knownDword = 0;
         std::uint32_t knownCount = 0;
-        std::vector<Graphics::KnownBufferGuestBase> guestBases;
+        std::vector<Unified::KnownBufferGuestBase> guestBases;
     };
 
     void run() {
@@ -1282,7 +1282,7 @@ private:
                 queue.pop_front();
             }
             try {
-                static_cast<void>(Graphics::ShaderAnalyzeKnownBuffers(job->spirv, job->knownDword, job->knownCount, job->guestBases));
+                static_cast<void>(Unified::ShaderAnalyzeKnownBuffers(job->spirv, job->knownDword, job->knownCount, job->guestBases));
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[recode-resolve] shader analysis ahead failed: %s\n", error.what());
             }
@@ -1409,7 +1409,7 @@ private:
         JobCosts before;
         if (traces) {
             job->startedAt.store(watchNow(), std::memory_order_relaxed);
-            before = {0u, 0u, MemoryCore::ThreadParkedNanoseconds(), MemoryCore::ThreadReadBackNanoseconds(), ShaderMemory::ThreadCostsOf(), MemoryCore::ThreadFlushCosts()};
+            before = {0u, 0u, MemoryCore::ThreadParkedNanoseconds(), MemoryCore::ThreadReadBackNanoseconds(), MemoryCore::ThreadFlushCosts()};
         }
         setResolvingQueue(job->operation.queue);
         const TableUpdates::PointScope tablePoint({job->operation.queue, job->operation.submission, job->operation.packetOffset});
@@ -1425,13 +1425,11 @@ private:
         }
         setResolvingQueue(~0u);
         if (traces) {
-            const auto& memory = ShaderMemory::ThreadCostsOf();
             const auto& flush = MemoryCore::ThreadFlushCosts();
             job->costs = std::make_unique<JobCosts>();
             job->costs->parked = MemoryCore::ThreadParkedNanoseconds() - before.parked;
             job->costs->readBack = MemoryCore::ThreadReadBackNanoseconds() - before.readBack;
             job->costs->flush = {flush.lockWait - before.flush.lockWait, flush.staged - before.flush.staged, flush.protect - before.flush.protect};
-            job->costs->memory = {memory.slowReads - before.memory.slowReads, memory.slowNanoseconds - before.memory.slowNanoseconds, memory.prepareNanoseconds - before.memory.prepareNanoseconds, memory.pages - before.memory.pages, memory.spanNanoseconds - before.memory.spanNanoseconds, memory.guardNanoseconds - before.memory.guardNanoseconds, memory.flushNanoseconds - before.memory.flushNanoseconds, memory.mirrorNanoseconds - before.memory.mirrorNanoseconds};
         }
         job->buildNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startedAt).count());
         {
@@ -2758,7 +2756,6 @@ private:
         std::uint64_t parked = 0;
         std::uint64_t slow = 0;
         std::array<std::uint64_t, PhaseCount> phases{};
-        ShaderMemory::ThreadCosts memory;
         std::uint64_t readBack = 0;
         MemoryCore::FlushCosts flush;
     };
@@ -2783,14 +2780,6 @@ private:
             entry.build += job.buildNanoseconds;
             entry.parked += costs.parked;
             for (std::size_t phase = 0; phase < PhaseCount && job.programSet != nullptr; ++phase) entry.phases[phase] += job.programSet->nanoseconds[phase];
-            entry.memory.slowReads += costs.memory.slowReads;
-            entry.memory.slowNanoseconds += costs.memory.slowNanoseconds;
-            entry.memory.prepareNanoseconds += costs.memory.prepareNanoseconds;
-            entry.memory.pages += costs.memory.pages;
-            entry.memory.spanNanoseconds += costs.memory.spanNanoseconds;
-            entry.memory.guardNanoseconds += costs.memory.guardNanoseconds;
-            entry.memory.flushNanoseconds += costs.memory.flushNanoseconds;
-            entry.memory.mirrorNanoseconds += costs.memory.mirrorNanoseconds;
             entry.readBack += costs.readBack;
             entry.flush.lockWait += costs.flush.lockWait;
             entry.flush.staged += costs.flush.staged;
@@ -2809,9 +2798,8 @@ private:
         for (std::size_t index = 0; index < order.size() && index < 12u; ++index) {
             const auto& entry = laneWaits[order[index].second];
             const auto each = [&](std::uint64_t value) { return entry.jobs != 0u ? value / 1e3 / static_cast<double>(entry.jobs) : 0.0; };
-            const auto count = [&](std::uint64_t value) { return entry.jobs != 0u ? static_cast<double>(value) / static_cast<double>(entry.jobs) : 0.0; };
             char text[640];
-            std::snprintf(text, sizeof(text), "; %016llx %llu jobs waited %.1f ms (queued %.1f), build %.0f us each (parked %.0f; decode %.0f, prepare %.0f, capture %.0f, materialize %.0f, variant %.0f; slow reads %.1f taking %.0f, pages %.1f prepared in %.0f: span %.0f, guard %.0f, flush %.0f, mirror %.0f; read back %.0f, lock wait %.0f, staged %.0f, protect %.0f)",static_cast<unsigned long long>(order[index].second), static_cast<unsigned long long>(entry.jobs), entry.waited / 1e6, entry.queued / 1e6, each(entry.build), each(entry.parked), each(entry.phases[PhaseDecode]), each(entry.phases[PhasePrepare]), each(entry.phases[PhaseCapture]), each(entry.phases[PhaseMaterialize]), each(entry.phases[PhaseVariant]), count(entry.memory.slowReads), each(entry.memory.slowNanoseconds), count(entry.memory.pages), each(entry.memory.prepareNanoseconds), each(entry.memory.spanNanoseconds), each(entry.memory.guardNanoseconds), each(entry.memory.flushNanoseconds), each(entry.memory.mirrorNanoseconds), each(entry.readBack), each(entry.flush.lockWait), each(entry.flush.staged), each(entry.flush.protect));
+            std::snprintf(text, sizeof(text), "; %016llx %llu jobs waited %.1f ms (queued %.1f), build %.0f us each (parked %.0f; decode %.0f, prepare %.0f, capture %.0f, materialize %.0f, variant %.0f; read back %.0f, lock wait %.0f, staged %.0f, protect %.0f)",static_cast<unsigned long long>(order[index].second), static_cast<unsigned long long>(entry.jobs), entry.waited / 1e6, entry.queued / 1e6, each(entry.build), each(entry.parked), each(entry.phases[PhaseDecode]), each(entry.phases[PhasePrepare]), each(entry.phases[PhaseCapture]), each(entry.phases[PhaseMaterialize]), each(entry.phases[PhaseVariant]), each(entry.readBack), each(entry.flush.lockWait), each(entry.flush.staged), each(entry.flush.protect));
             line += text;
         }
         std::fprintf(stderr, "[recode-lane-waits] 10 s: %llu jobs (%llu of them built in 200 us or more, %.1f ms parked in all), build %.0f us and start delay %.0f us each; lane waited %.1f ms on %zu programs (%.1f ms on jobs not yet started)%s\n", static_cast<unsigned long long>(all.jobs), static_cast<unsigned long long>(all.slow), all.parked / 1e6, all.jobs != 0u ? all.build / 1e3 / static_cast<double>(all.jobs) : 0.0, all.jobs != 0u ? all.delay / 1e3 / static_cast<double>(all.jobs) : 0.0, all.waited / 1e6, laneWaits.size(), all.queued / 1e6, line.c_str());
@@ -3108,7 +3096,7 @@ private:
         auto& entry = preparedTls.Get()[static_cast<std::size_t>(mixed >> 54u)];
         if (entry.result == stage.result.get() && entry.variant == stage.variant.get() && entry.plan == plan) return;
         const auto& bindings = stage.variant->info.bindings;
-        KnownBufferAnalyzer::Get().Submit(stage.result->spirv, bindings.KnownBufferDword(), bindings.knownBufferCount, Graphics::CollectKnownBufferGuestBases(stage.variant->info, plan));
+        KnownBufferAnalyzer::Get().Submit(stage.result->spirv, bindings.KnownBufferDword(), bindings.knownBufferCount, Unified::CollectKnownBufferGuestBases(stage.variant->info, plan));
         entry = {stage.result.get(), stage.variant.get(), plan};
     }
 
@@ -3764,8 +3752,8 @@ private:
             if (entry.valid && entry.variant == variantShared.get() && !entry.variantWeak.expired() && entry.plan == plan && (plan == nullptr || !entry.planWeak.expired()) && entry.hashLo == spirvHash.low && entry.hashHi == spirvHash.high && entry.knownDword == knownDword && entry.knownCount == knownCount) {
                 writeOnlyMask = entry.mask;
             } else {
-                const auto guestBases = Graphics::CollectKnownBufferGuestBases(variant.info, plan);
-                writeOnlyMask = Graphics::ShaderKnownBufferWriteOnlyMask(variant.artifact.spirv, knownDword, knownCount, guestBases);
+                const auto guestBases = Unified::CollectKnownBufferGuestBases(variant.info, plan);
+                writeOnlyMask = Unified::ShaderKnownBufferWriteOnlyMask(variant.artifact.spirv, knownDword, knownCount, guestBases);
                 entry = {variantShared.get(), variantShared, plan, planShared, spirvHash.low, spirvHash.high, knownDword, knownCount, writeOnlyMask, true};
             }
         }

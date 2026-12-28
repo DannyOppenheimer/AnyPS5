@@ -8,6 +8,13 @@
 
 namespace AgcDriver::Unified::Resolve {
 
+[[nodiscard]] inline bool CullRectListNan(const QueueState& queue) {
+    const auto nanInfControl = queue.context.find(0x208);
+    constexpr std::uint32_t vteNanControls = 0xf8u;
+    constexpr std::uint32_t vsNanToInf = (1u << 8u) | (1u << 10u) | (1u << 12u);
+    return nanInfControl == queue.context.end() || (nanInfControl->second & (vteNanControls | vsNanToInf)) == 0u;
+}
+
 class Rectangles {
     using Result = std::shared_ptr<const ShaderRecompiler::RecompileResult>;
 
@@ -50,7 +57,7 @@ public:
             throw std::runtime_error("rect-list requires vertex and optional fragment programs");
         }
         const bool last = draw.state->provokingVertexMode == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
-        const auto& entry = get(stages[0].program.result, hasFragment ? stages[1].program.result : nullptr, last, Graphics::CullRectListNan(queue), target);
+        const auto& entry = get(stages[0].program.result, hasFragment ? stages[1].program.result : nullptr, last, CullRectListNan(queue), target);
         stages.resize(hasFragment ? 4u : 3u);
         if (hasFragment) stages[3] = std::move(stages[1]);
         stages[1] = ResolvedStage{};

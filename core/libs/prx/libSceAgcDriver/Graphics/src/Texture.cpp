@@ -78,11 +78,6 @@
 #if defined(__APPLE__) || defined(__linux__)
 #include <unistd.h>
 #endif
-#if ANYPS5_UNIFIED
-#include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
-#include "prx/libSceAgcDriver/Unified/include/Events.hpp"
-#include "prx/libSceAgcDriver/Unified/include/Targets.hpp"
-#endif
 
 namespace AgcDriver::Graphics {
 
@@ -641,7 +636,9 @@ static VkDeviceSize BindSparseLevels(const Context& context, OwnedImage& owned, 
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
         else gpuLock = std::unique_lock(GuestMemory::GpuMutex());
         const QueueAccess access(ownQueue ? VK_NULL_HANDLE : context.queue);
+#if ANYPS5_UNIFIED
         std::shared_lock gate(GuestMemory::SubmitGate());
+#endif
         submitted = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
         if (submitted == VK_SUCCESS) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
     }
@@ -3681,9 +3678,6 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
     if (pendingResults) {
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] storage image 0x%llx: guest memory changed while GPU results were pending; keeping the CPU's blocks\n", static_cast<unsigned long long>(descriptor.baseAddress));
-#if ANYPS5_UNIFIED
-        AgcDriver::Unified::Downgrades::NoteImageResultsDropped(descriptor.baseAddress, guestBytes);
-#endif
     }
     if (lost) NoteResultWarning(ResultWarning::ImageResultsDropped);
     if (anyStored) {
@@ -6020,15 +6014,11 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     if (const auto format = ResolveTextureFormat(descriptor.format); format == VK_FORMAT_R8_UINT || format == VK_FORMAT_R8_UNORM) eightBitWrites().fetch_add(1, std::memory_order_release);
     const bool wasLent = std::exchange(lent, false);
     if (dirty) {
-        if (wasLent || newUnits || resolvedRewritten) {
-            BumpPendingSerial();
-            notePendingChange();
-        }
+        if (wasLent || newUnits || resolvedRewritten) BumpPendingSerial();
         return;
     }
     listPending();
     BumpPendingSerial();
-    notePendingChange();
 }
 
 void StorageTexture::reconcilePending() {
@@ -6048,7 +6038,6 @@ void StorageTexture::reconcilePending() {
         pending.textures.remove(this);
     }
     BumpPendingSerial();
-    notePendingChange();
 }
 
 void StorageTexture::returnSlot() {
@@ -6340,7 +6329,6 @@ void StorageTexture::Flush(const char* reason) {
         dirty = false;
         pending.textures.remove(this);
         PublishFlushingChange(pending);
-        notePendingChange();
     }
     struct Unregister {
         StorageTexture* texture;
@@ -6629,7 +6617,6 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
 #endif
         if (!flush.empty()) PublishFlushingChange(pending);
         for (const auto& texture : flush) {
-            texture->notePendingChange();
             if (texture->drawnListed) ownNotes.insert(ownNotes.end(), texture->storeNotes.begin(), texture->storeNotes.end());
             ownNotes.insert(ownNotes.end(), texture->flushNotes.begin(), texture->flushNotes.end());
         }
@@ -7198,7 +7185,7 @@ void StorageTexture::FlushDumpSelected(const char* reason) {
             std::lock_guard lock(live.mutex);
             for (auto* texture : live.textures) {
                 if (selected.size() + captured.size() >= 8) break;
-                if (!StorageDumpSelects(texture->descriptor) || texture->sliceLinearBytes * texture->arrayLayers > (128u << 20u)) continue;
+                if (!StorageDumpSelects(texture->descriptor) || texture->sliceLinearBytes * texture->arrayLayers > (8u << 20u)) continue;
                 if (std::find(captured.begin(), captured.end(), texture->descriptor.baseAddress) != captured.end()) continue;
                 if (auto alive = texture->weak_from_this().lock()) selected.push_back(std::move(alive));
             }
@@ -7234,9 +7221,8 @@ void StorageTexture::FlushDumpSelected(const char* reason) {
                 const auto hostBarrier = WholeBufferBarrier(host.Handle(), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
                 context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hostBarrier, 1, &barrier);
                 batch.SubmitAndWait();
-                char name[512];
-                const char* directory = std::getenv("APS5_DUMP_STORAGE_DIR");
-                std::snprintf(name, sizeof(name), "%s%sstorage_direct_%llx_%zu.raw", directory != nullptr ? directory : "", directory != nullptr ? "/" : "", static_cast<unsigned long long>(texture->descriptor.baseAddress), captured.size());
+                char name[80];
+                std::snprintf(name, sizeof(name), "storage_direct_%llx_%zu.raw", static_cast<unsigned long long>(texture->descriptor.baseAddress), captured.size());
                 std::FILE* file = std::fopen(name, "wb");
                 Require(file != nullptr, "cannot open private image readback file");
                 const auto& mip = texture->mips[0];
@@ -8301,13 +8287,6 @@ void StorageTexture::BumpPendingSerial() {
     HostThreadSlot<std::uint64_t, OwnPendingMovesSlot>::Set(OwnPendingMoves() + 1);
 }
 
-void StorageTexture::notePendingChange() const {
-#if ANYPS5_UNIFIED
-    AgcDriver::Unified::Events::NoteImage(descriptor.baseAddress, guestBytes, reinterpret_cast<std::uintptr_t>(this));
-    AgcDriver::Unified::Images::Targets().Note(weak_from_this(), descriptor.baseAddress);
-#endif
-}
-
 bool StorageTexture::ScanPending(std::span<PendingQuery> queries) {
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
@@ -8464,12 +8443,7 @@ std::size_t StorageTexture::DiscardPendingInside(std::uint64_t address, std::siz
             ++it;
         }
     }
-    if (discarded != 0) {
-        BumpPendingSerial();
-#if ANYPS5_UNIFIED
-        AgcDriver::Unified::Events::NoteImage(address, bytes);
-#endif
-    }
+    if (discarded != 0) BumpPendingSerial();
     return discarded;
 }
 
@@ -8674,7 +8648,6 @@ bool StorageTexture::clearByKeysFill(DccKeys keys, std::uint8_t key) {
             dirty = false;
             pending.textures.remove(this);
             BumpPendingSerial();
-            notePendingChange();
         }
     }
     const auto commands = recorder->Commands(PassBreak::Metadata);
@@ -8735,9 +8708,6 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::bytesBetwee
 }
 
 bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::uint32_t layer, const char*& refusal, bool allowRegisterClear, const FillBytes& fillBetweenTexels) {
-#if ANYPS5_UNIFIED
-    const AgcDriver::Unified::Events::StoreOwner storeOwner(reinterpret_cast<std::uintptr_t>(this));
-#endif
     // Debug aid (APS5_TRACE_FILL_COVER=1): the first layer covers refused, with the surface, the
     // pattern and the generation the refusal was memoized at (ClassifyFill's layerRefusedGeneration).
     static const bool trace = std::getenv("APS5_TRACE_FILL_COVER") != nullptr;
@@ -9146,9 +9116,6 @@ const char* StorageTexture::CopyRefusal(const Context& context, const StorageTex
 }
 
 bool StorageTexture::CopyFrom(StorageTexture& source, const char*& refusal) {
-#if ANYPS5_UNIFIED
-    const AgcDriver::Unified::Events::StoreOwner storeOwner(reinterpret_cast<std::uintptr_t>(this));
-#endif
     refusal = CopyRefusal(context, this, source, descriptor.baseAddress);
     if (refusal != nullptr) return false;
     auto* recorder = Recorder::Active();
@@ -9767,9 +9734,6 @@ void StorageTexture::storeTrappedOverlaps(const char* reason) {
 }
 
 void StorageTexture::writeBack(std::uint64_t address, std::size_t bytes, bool gpuAccess) {
-#if ANYPS5_UNIFIED
-    const AgcDriver::Unified::Events::StoreOwner storeOwner(reinterpret_cast<std::uintptr_t>(this));
-#endif
     if (readTrapped.load(std::memory_order_acquire)) {
         address = descriptor.baseAddress;
         bytes = static_cast<std::size_t>(guestBytes);
@@ -9887,9 +9851,6 @@ std::optional<std::vector<bool>> StorageTexture::withoutUnmapped(const std::vect
 
 void StorageTexture::writeBackLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks) {
     static_cast<void>(LabelDemand::NoteImage(static_cast<std::uintptr_t>(descriptor.baseAddress), static_cast<std::uintptr_t>(descriptor.baseAddress + guestBytes)));
-#if ANYPS5_UNIFIED
-    const AgcDriver::Unified::Events::StoreOwner storeOwner(reinterpret_cast<std::uintptr_t>(this));
-#endif
     if (const auto kept = withoutUnmapped(layers)) {
         writeBackLayers(*kept, accessBlocks);
         return;
@@ -10458,9 +10419,8 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
     countStorageWriteBack(drawn.rect ? storedBytes : guestBytes, false, drawn.drawn);
     if (profile) Profile().storageGpu += timer.lap();
     if (dump) {
-        char name[512];
-        const char* directory = std::getenv("APS5_DUMP_STORAGE_DIR");
-        std::snprintf(name, sizeof(name), "%s%sstorage_%llx_%d.raw", directory != nullptr ? directory : "", directory != nullptr ? "/" : "", static_cast<unsigned long long>(descriptor.baseAddress), dumps++);
+        char name[64];
+        std::snprintf(name, sizeof(name), "storage_%llx_%d.raw", static_cast<unsigned long long>(descriptor.baseAddress), dumps++);
         if (std::FILE* file = std::fopen(name, "wb")) {
             const std::uint32_t header[3] = {mips[0].pitchBytes / static_cast<std::uint32_t>(elementBytes), mips[0].height, static_cast<std::uint32_t>(storageFormat)};
             std::fwrite(header, sizeof(header), 1, file);
@@ -10516,9 +10476,6 @@ StorageTexture::~StorageTexture() {
             dirty = false;
             pending.textures.remove(this);
             BumpPendingSerial();
-#if ANYPS5_UNIFIED
-            AgcDriver::Unified::Events::NoteImage(descriptor.baseAddress, guestBytes);
-#endif
             if (NoteResultWarning(ResultWarning::ImageDestroyedWithResults) < 4) std::fprintf(stderr, "[gpu] storage image 0x%llx destroyed with GPU results pending\n", static_cast<unsigned long long>(descriptor.baseAddress));
         }
     }

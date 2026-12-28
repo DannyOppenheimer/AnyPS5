@@ -278,7 +278,9 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
     const char* directory = std::getenv("APS5_FRAME_CAPTURE");
     check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
     const std::filesystem::path capture(directory);
+#if ANYPS5_UNIFIED
     static_cast<void>(AgcDriver::Pm4::GdsAddress());
+#endif
     const auto layout = allocate();
     const auto first = pattern(3);
     const auto second = pattern(101);

@@ -215,7 +215,9 @@ namespace {
 void AwaitRegisteredPreparation(PreparedShaders& prepared, std::unique_lock<std::mutex>& lock) {
     if (prepared.pending) PrioritizeRegistrationPreparation(prepared);
     const HostStall::Scope stall(prepared.pending);
+#if ANYPS5_UNIFIED
     const HostStall::ClockPauseScope clockPause(prepared.pending);
+#endif
     prepared.settled.wait(lock, [&] { return !prepared.pending; });
     if (prepared.failure != nullptr) std::rethrow_exception(prepared.failure);
 }
@@ -967,11 +969,13 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> SourceHandleFor(const Shad
     NoteOwnPreparation(preparedAtUse);
     ReportPreparedAtUse(snapshot, request);
     lock.unlock();
-    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
-    {
-        const HostStall::ClockPauseScope clockPause;
-        handle = PrepareShaderWithDiagnostics(request);
-    }
+#if ANYPS5_UNIFIED
+    std::optional<HostStall::ClockPauseScope> clockPause(std::in_place);
+    auto handle = PrepareShaderWithDiagnostics(request);
+    clockPause.reset();
+#else
+    auto handle = PrepareShaderWithDiagnostics(request);
+#endif
     lock.lock();
     const auto duplicate = std::ranges::any_of(snapshot.prepared->entries, [&](const auto& existing) { return existing.codeOffset == codeOffset && existing.handle->artifact == handle->artifact; });
     if (!duplicate) snapshot.prepared->entries.push_back({codeOffset, handle});
@@ -1000,10 +1004,12 @@ ShaderRecompiler::RectListShaders DrawRectangle(const ShaderSnapshot& front, con
     return PreparedRectangle(front, vertexId, fragmentId);
 }
 
+#if ANYPS5_UNIFIED
 bool MayContainSwappc(std::span<const std::uint32_t> code) {
     return std::any_of(code.begin(), code.end(), [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe802100u; });
 }
 
+#endif
 struct UserDataCallSites {
     std::shared_ptr<const std::vector<std::uint32_t>> code;
     ShaderRecompiler::RdnaProgram program;
@@ -1280,7 +1286,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
     const bool gcnVertex = ShaderRecompiler::GcnGuestShaders() && request.shader.stage == ShaderRecompiler::ShaderStage::Vertex;
     if (request.shader.stage != ShaderRecompiler::ShaderStage::Compute && !gcnVertex) return nullptr;
     const auto code = request.shader.code;
-    if (!MayContainSwappc(code)) return nullptr;
+    if (std::none_of(code.begin(), code.end(), [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe802100u; })) return nullptr;
     const ShaderRecompiler::SwappcInfo swappc{false, request.context.userDataBaseRegister, static_cast<std::uint32_t>(request.context.userData.size()), request.context.waveSize};
     const auto addressOf = [&](const ShaderRecompiler::UserDataCall& call) {
         const auto slot = call.userDataRegister - swappc.userDataBaseRegister;
@@ -1519,7 +1525,7 @@ std::uint64_t HashWords(std::uint64_t hash, std::span<const std::uint32_t> words
 std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount, const std::function<void()>& beforeRead) {
     if (!SplitTableCallsEnabled() || request.shader.stage != ShaderRecompiler::ShaderStage::Compute) return nullptr;
     const auto code = request.shader.code;
-    if (!MayContainSwappc(code)) return nullptr;
+    if (std::none_of(code.begin(), code.end(), [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe802100u; })) return nullptr;
     const ShaderRecompiler::SwappcInfo swappc{false, request.context.userDataBaseRegister, static_cast<std::uint32_t>(request.context.userData.size()), request.context.waveSize};
     const auto codeHash = HashWords(0xcbf29ce484222325ull, code);
     struct Site {
@@ -2059,21 +2065,22 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     NoteOwnPreparation(preparedAtUse);
     ReportPreparedAtUse(snapshot, source);
     lock.unlock();
-    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
-    std::optional<ShaderRecompiler::PreparedShaderInvocation> invocation;
-    {
-        const HostStall::ClockPauseScope clockPause;
-        handle = PrepareAtUse(snapshot, codeOffset, source, key, deferPreparation);
-        invocationRequest = source;
+#if ANYPS5_UNIFIED
+    std::optional<HostStall::ClockPauseScope> clockPause(std::in_place);
+#endif
+    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle = PrepareAtUse(snapshot, codeOffset, source, key, deferPreparation);
+    invocationRequest = source;
+    invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
+    auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
+    if (!invocation.has_value()) {
+        handle = PrepareShaderWithDiagnostics(source);
         invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
         invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
-        if (!invocation.has_value()) {
-            handle = PrepareShaderWithDiagnostics(source);
-            invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
-            invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
-        }
     }
     if (!invocation.has_value()) throw std::runtime_error("AGC driver: an artifact prepared at use does not match its invocation");
+#if ANYPS5_UNIFIED
+    clockPause.reset();
+#endif
     lock.lock();
     const auto duplicate = std::ranges::any_of(snapshot.prepared->entries, [&](const auto& existing) { return existing.codeOffset == codeOffset && existing.handle->artifact == handle->artifact; });
     if (!duplicate) snapshot.prepared->entries.push_back({codeOffset, std::move(handle)});
@@ -2422,12 +2429,16 @@ PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lo
     auto& prepared = *snapshot.prepared;
     if (prepared.deferredPreparing) {
         const HostStall::Scope stall;
+#if ANYPS5_UNIFIED
         const HostStall::ClockPauseScope clockPause;
+#endif
         prepared.settled.wait(lock, [&] { return !prepared.deferredPreparing; });
         return std::nullopt;
     }
     if (prepared.deferredAbis.empty()) return std::nullopt;
+#if ANYPS5_UNIFIED
     const HostStall::ClockPauseScope clockPause;
+#endif
     std::vector<PreparedShaders::DeferredAbi> deferred;
     deferred.swap(prepared.deferredAbis);
     prepared.deferredPreparing = true;
@@ -3146,10 +3157,12 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
     }
 }
 
+#if ANYPS5_UNIFIED
 void SubmitBackgroundPreparation(std::function<void()> task) {
     RegistrationPreparePool::Instance().SubmitBackground(std::move(task));
 }
 
+#endif
 void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program) {
     RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, false, program);
 }
@@ -3530,11 +3543,13 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
         if (!LazyShaderPreparation()) {
             if (plan == nullptr) return;
             plan->prebuildDevice = localDevice;
-            std::function<void()> background = [resolving = std::make_shared<ResolvingAbi>(snapshot), plan = std::shared_ptr<RegisteredPreparation>(std::move(plan))] { PrepareResolvedAbi(*resolving, *plan); };
 #if ANYPS5_UNIFIED
+            std::function<void()> background = [resolving = std::make_shared<ResolvingAbi>(snapshot), plan = std::shared_ptr<RegisteredPreparation>(std::move(plan))] { PrepareResolvedAbi(*resolving, *plan); };
             background = Unified::HostWrites::TrackPreparation(std::move(background));
-#endif
             RegistrationPreparePool::Instance().SubmitBackground(std::move(background));
+#else
+            RegistrationPreparePool::Instance().SubmitBackground([resolving = std::make_shared<ResolvingAbi>(snapshot), plan = std::shared_ptr<RegisteredPreparation>(std::move(plan))] { PrepareResolvedAbi(*resolving, *plan); });
+#endif
             return;
         }
         PreparedShaders::DeferredAbi deferred{key, {}, {}, localDevice};

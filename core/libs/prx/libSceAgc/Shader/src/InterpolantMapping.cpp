@@ -10,7 +10,9 @@
 #include "SceShaders.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparationScope.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/InterpolantCache.hpp"
+#endif
 #include "prx/libSceAgc/Shader/include/ShaderUtils.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 
@@ -79,7 +81,6 @@ std::vector<ShaderSemantic> ReadSemantics(const ShaderSemantic* semantics, std::
 }
 
 int CreateInterpolantMapping(const char* fn, ShaderRegister* regs, const Shader* gs, const Shader* ps, CreateInterpolantValueFn createValue, bool fillIdentityTail) {
-    if (const auto cached = AgcDriver::Unified::InterpolantCache::Map(regs, gs, ps, createValue, fillIdentityTail)) return *cached;
     if (ps == nullptr && !fillIdentityTail) GuestFault_nid_no_patch(fn);
     const Shader pixel = ps != nullptr ? ReadShader(ps, fn) : Shader{};
     const std::uint32_t inputCount = pixel.num_input_semantics;
@@ -102,6 +103,10 @@ int CreateInterpolantMapping(const char* fn, ShaderRegister* regs, const Shader*
     }
     if (fillIdentityTail) FillIdentityInterpolants(values.data(), inputCount);
 
+#if ANYPS5_UNIFIED
+    AgcDriver::Unified::InterpolantCache::Lookup lookup(createValue, gs, ps, pixel, fillIdentityTail, {values.data(), count});
+    if (!lookup.Known())
+#endif
     {
         AgcDriver::ShaderPreparationScope transaction({gs, ps});
         if (ps != nullptr) {
@@ -109,6 +114,9 @@ int CreateInterpolantMapping(const char* fn, ShaderRegister* regs, const Shader*
             if (gs != nullptr) AgcDriverResolveGraphicsAbi_nid_postfix(gs, ps, 0);
         }
         transaction.Commit();
+#if ANYPS5_UNIFIED
+        lookup.Store();
+#endif
     }
     if (count != 0 && !GuestCopyOut_nid_no_patch(regs, values.data(), count * sizeof(ShaderRegister))) GuestFault_nid_no_patch(fn);
     return 0;

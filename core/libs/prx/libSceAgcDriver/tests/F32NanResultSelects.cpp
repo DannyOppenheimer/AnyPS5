@@ -63,7 +63,9 @@ bool Constant(const Module& module, std::uint32_t id, std::uint32_t value) {
 
 bool NanTest(const Module& module, std::uint32_t id) {
     const auto compare = module.definitions.find(id);
-    if (compare == module.definitions.end() || compare->second.opcode != spv::OpUGreaterThan || compare->second.operands.size() != 2) return false;
+    if (compare == module.definitions.end() || compare->second.operands.size() != 2) return false;
+    if (compare->second.opcode == spv::OpFUnordNotEqual) return compare->second.operands[0] == compare->second.operands[1];
+    if (compare->second.opcode != spv::OpUGreaterThan) return false;
     if (!Constant(module, compare->second.operands[1], 0x7f800000u)) return false;
     const auto magnitude = module.definitions.find(compare->second.operands[0]);
     return magnitude != module.definitions.end() && magnitude->second.opcode == spv::OpBitwiseAnd && magnitude->second.operands.size() == 2 && Constant(module, magnitude->second.operands[1], 0x7fffffffu);
@@ -112,6 +114,7 @@ std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code) {
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
     request.target.maxWorkgroupInvocations = 1024;
     request.target.maxWorkgroupSharedMemoryBytes = 49152;
+    request.target.inlineNanRepairs = true;
     request.layout = {0, 0, 0, 128};
     request.useCache = false;
     const auto result = Recompile(request);
