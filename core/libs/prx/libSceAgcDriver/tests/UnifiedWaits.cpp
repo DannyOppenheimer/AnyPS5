@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -566,6 +567,81 @@ void testTheThreadWithItsOwnCorePresses() {
     Expect(lock.Waiting() == 0u, "nobody counts as waiting once every thread is done");
 }
 
+bool comesTrue(const std::atomic<bool>& given, auto&& ready) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ready()) {
+        if (given.load() || std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+void testALateWakerLosesNoWake() {
+    Waits::SleepFlag flag;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::atomic<std::uint64_t> head{0};
+    std::atomic<std::uint64_t> tail{0};
+    std::atomic<bool> stop{false};
+    std::thread sleeper([&] {
+        while (!stop.load()) {
+            std::unique_lock lock(mutex);
+            flag.Wait(lock, wake, [&] { return stop.load() || head.load(std::memory_order_seq_cst) != tail.load(std::memory_order_relaxed); });
+            tail.store(head.load());
+        }
+    });
+    bool right = true;
+    for (std::uint64_t round = 1; round <= 300u && right; ++round) {
+        right = comesTrue(stop, [&] { return flag.Asleep(); });
+        flag.Wake(mutex, wake, [] {});
+        right = right && comesTrue(stop, [&] { return flag.Asleep(); });
+        head.store(round, std::memory_order_seq_cst);
+        flag.Wake(mutex, wake, [] {});
+        right = right && comesTrue(stop, [&] { return tail.load() == round; });
+    }
+    Expect(right, "a thread that a late waker woke for nothing shows again that it sleeps and gets the next work");
+    stop.store(true);
+    {
+        std::lock_guard lock(mutex);
+    }
+    wake.notify_all();
+    sleeper.join();
+}
+
+void testNoWakeIsLostUnderLoad() {
+    Waits::SleepFlag flag;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::atomic<std::uint64_t> head{0};
+    std::atomic<std::uint64_t> tail{0};
+    std::atomic<bool> stop{false};
+    std::thread sleeper([&] {
+        while (!stop.load()) {
+            std::unique_lock lock(mutex);
+            flag.Wait(lock, wake, [&] { return stop.load() || head.load(std::memory_order_seq_cst) != tail.load(std::memory_order_relaxed); });
+            lock.unlock();
+            tail.store(head.load(std::memory_order_seq_cst), std::memory_order_seq_cst);
+        }
+    });
+    std::vector<std::thread> wakers;
+    for (int thread = 0; thread < 3; ++thread) {
+        wakers.emplace_back([&] {
+            for (int round = 0; round < 20000; ++round) {
+                head.fetch_add(1u, std::memory_order_seq_cst);
+                flag.Wake(mutex, wake, [] {});
+            }
+        });
+    }
+    for (auto& waker : wakers) waker.join();
+    Expect(comesTrue(stop, [&] { return tail.load(std::memory_order_seq_cst) == 60000u; }), "the last work of three threads is seen without another wake");
+    stop.store(true);
+    {
+        std::lock_guard lock(mutex);
+    }
+    wake.notify_all();
+    sleeper.join();
+}
+
 int main() {
     std::thread([] {
         std::this_thread::sleep_for(std::chrono::seconds(300));
@@ -581,6 +657,9 @@ int main() {
     testFaultLabels();
     step("own core");
     testTheThreadWithItsOwnCorePresses();
+    step("sleep flag");
+    testALateWakerLosesNoWake();
+    testNoWakeIsLostUnderLoad();
     step("encoder order");
     startEncoder();
     testEncoderDeliversEveryCommandInOrder();

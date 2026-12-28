@@ -137,7 +137,7 @@ struct Ring {
     std::unique_ptr<std::byte[]> data{new std::byte[RingBytes]};
     alignas(64) std::atomic<std::uint64_t> head{0};
     alignas(64) std::atomic<std::uint64_t> tail{0};
-    alignas(64) std::atomic<bool> sleeping{false};
+    alignas(64) Waits::SleepFlag encoder;
     std::atomic<std::uint32_t> draining{0};
     std::uint64_t pendingHead = 0;
     std::uint32_t batchDepth = 0;
@@ -256,12 +256,9 @@ void runRecords(std::uint64_t until) {
 }
 
 void notifyEncoder(Ring& queue) {
-    if (!queue.sleeping.load(std::memory_order_seq_cst) || !queue.sleeping.exchange(false, std::memory_order_seq_cst)) return;
-    if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Encoder);
-    {
-        std::lock_guard lock(queue.wakeMutex);
-    }
-    queue.headCv.notify_all();
+    queue.encoder.Wake(queue.wakeMutex, queue.headCv, [] {
+        if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Encoder);
+    });
 }
 
 void publishHead(Ring& queue) {
@@ -286,9 +283,7 @@ void sleepEncoder(Ring& queue) {
     const auto sleptAt = Waits::Now();
     {
         std::unique_lock lock(queue.wakeMutex);
-        queue.sleeping.store(true, std::memory_order_seq_cst);
-        queue.headCv.wait(lock, [&] { return queue.head.load(std::memory_order_seq_cst) != tail; });
-        queue.sleeping.store(false, std::memory_order_seq_cst);
+        queue.encoder.Wait(lock, queue.headCv, [&] { return queue.head.load(std::memory_order_seq_cst) != tail; });
     }
     Waits::NoteSleep(Waits::Kind::Encoder, sleptAt);
 }
@@ -312,9 +307,7 @@ void encoderThread() {
             if (head == queue.tail.load(std::memory_order_relaxed)) {
                 {
                     std::unique_lock lock(queue.wakeMutex);
-                    queue.sleeping.store(true, std::memory_order_seq_cst);
-                    queue.headCv.wait(lock, [&] { return queue.head.load(std::memory_order_seq_cst) != queue.tail.load(std::memory_order_relaxed); });
-                    queue.sleeping.store(false, std::memory_order_seq_cst);
+                    queue.encoder.Wait(lock, queue.headCv, [&] { return queue.head.load(std::memory_order_seq_cst) != queue.tail.load(std::memory_order_relaxed); });
                 }
                 continue;
             }
@@ -353,7 +346,7 @@ void waitForRoom(std::uint64_t seen) {
     {
         std::unique_lock lock(queue.wakeMutex);
         queue.draining.fetch_add(1, std::memory_order_seq_cst);
-        if (queue.sleeping.load(std::memory_order_seq_cst)) {
+        if (queue.encoder.Asleep()) {
             if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Encoder);
             queue.headCv.notify_all();
         }
@@ -1450,7 +1443,7 @@ void Drain() {
         std::unique_lock lock(queue.wakeMutex);
         queue.draining.fetch_add(1, std::memory_order_seq_cst);
         while (queue.tail.load(std::memory_order_seq_cst) < head) {
-            if (queue.sleeping.load(std::memory_order_seq_cst)) {
+            if (queue.encoder.Asleep()) {
                 if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Encoder);
                 queue.headCv.notify_all();
             }

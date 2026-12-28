@@ -19,7 +19,7 @@ constexpr unsigned FewestThreads = 8u;
 
 struct Signal {
     std::atomic<std::uint64_t> serial{0};
-    std::atomic<bool> sleeping{false};
+    Waits::SleepFlag sleeper;
     SrwMutex mutex;
     SrwCondVar changed;
 };
@@ -60,10 +60,7 @@ Shared& shared() {
 void wake() noexcept {
     auto& held = signal();
     held.serial.fetch_add(1u, std::memory_order_seq_cst);
-    if (!held.sleeping.exchange(false, std::memory_order_seq_cst)) return;
-    Waits::NoteWake(Waits::Kind::Ahead);
-    { std::lock_guard lock(held.mutex); }
-    held.changed.notify_one();
+    held.sleeper.Wake(held.mutex, held.changed, [] { Waits::NoteWake(Waits::Kind::Ahead); });
 }
 
 void waitForWake(std::uint64_t seen) {
@@ -74,9 +71,7 @@ void waitForWake(std::uint64_t seen) {
     bool woken = true;
     {
         std::unique_lock lock(held.mutex);
-        held.sleeping.store(true, std::memory_order_seq_cst);
-        woken = held.changed.wait_for(lock, SafetyWait, changed);
-        held.sleeping.store(false, std::memory_order_relaxed);
+        woken = held.sleeper.WaitFor(lock, held.changed, SafetyWait, changed);
     }
     Waits::NoteSleep(Waits::Kind::Ahead, sleptAt, !woken);
 }

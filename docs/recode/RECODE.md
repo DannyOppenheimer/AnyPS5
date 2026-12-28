@@ -1323,6 +1323,16 @@ Optimisations have broken these before, so:
   `[recode-short-dispatch]` stays 0. Tests: `agc_driver_unified_dispatch_storm*` (rows of jobs that depend on each other, every result compared
   with the processor's, needs a GPU), `agc_unified_draw_packs`.
 
+- **I75. A thread that sleeps shows it until it has work.** Symptom (007, 28 Dec, in the check run of a build that was not released): the picture
+  stood still 73 seconds into the game, no device loss; the recorder waited for the encoder for ever. Cause: whoever publishes work clears the
+  encoder's sign "asleep", so that it is woken only once. A publisher that was interrupted between reading the sign and clearing it came back when
+  the encoder had already done that work and slept again. It took away the new sign and woke the encoder for nothing. The encoder looked, found
+  nothing and slept on without a sign, and no later work woke it. The clearing had been taken out on 12 December (`e79d5fb248`) for this kind of
+  fault, without a rule here, and came back as an optimisation.
+  Rule: a thread that sleeps for work uses `Waits::SleepFlag`. It sets the sign again under the lock before every look at the work, so a wake for
+  nothing leaves it set. The work is published before the sign is read, both `seq_cst`.
+  Tests: `agc_unified_waits` (`testALateWakerLosesNoWake` forces the order, `testNoWakeIsLostUnderLoad`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

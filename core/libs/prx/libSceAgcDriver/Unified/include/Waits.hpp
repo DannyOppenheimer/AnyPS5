@@ -1,7 +1,9 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_WAITS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_WAITS_HPP
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace AgcDriver::Unified::Waits {
@@ -54,6 +56,42 @@ bool Spin(Kind kind, TReady&& ready) {
     NoteSpinHit(kind);
     return true;
 }
+
+class SleepFlag {
+public:
+    template <typename TLock, typename TCondVar, typename TReady>
+    void Wait(TLock& lock, TCondVar& wake, TReady&& ready) {
+        wake.wait(lock, [&] { return armed(ready); });
+        asleep.store(false, std::memory_order_seq_cst);
+    }
+
+    template <typename TLock, typename TCondVar, typename TDuration, typename TReady>
+    bool WaitFor(TLock& lock, TCondVar& wake, TDuration limit, TReady&& ready) {
+        const bool woken = wake.wait_for(lock, limit, [&] { return armed(ready); });
+        asleep.store(false, std::memory_order_seq_cst);
+        return woken;
+    }
+
+    template <typename TMutex, typename TCondVar, typename TNote>
+    bool Wake(TMutex& mutex, TCondVar& wake, TNote&& note) {
+        if (!asleep.load(std::memory_order_seq_cst) || !asleep.exchange(false, std::memory_order_seq_cst)) return false;
+        note();
+        { std::lock_guard lock(mutex); }
+        wake.notify_all();
+        return true;
+    }
+
+    [[nodiscard]] bool Asleep() const { return asleep.load(std::memory_order_seq_cst); }
+
+private:
+    template <typename TReady>
+    bool armed(TReady& ready) {
+        asleep.store(true, std::memory_order_seq_cst);
+        return ready();
+    }
+
+    std::atomic<bool> asleep{false};
+};
 
 }
 
