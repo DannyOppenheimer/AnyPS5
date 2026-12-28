@@ -1435,7 +1435,7 @@ Optimisations have broken these before, so:
   Rule: before the record thread reads guest memory the graphics card writes, `awaitLandings` (`MemoryCore::LandsLater`).
 - **I89. A load behind the wait for stores sees the stores of the whole wave.** Found by boykopovar's test `agc_driver_wave_store_load`. Our compiler lets the lanes of a wave of 64 run on
   their own when nothing ties them together; a store, `s_waitcnt_vscnt` and a load were not counted as such a tie.
-  Rule: `LoadsWaveStores`; a group barrier behind the wait orders the lanes already, so such programs keep their speed. Test: `agc_wave_store_lanes`.
+  Rule: `LoadsWaveStores`; a group barrier behind the wait orders the lanes already, so such programs keep their speed. Test: `agc_wave_lanes`.
 - **I90. Short forms of the compiler follow the bounds of the general form.** Found by `agc_driver_known_buffer_format`, which did not compile after the merge and so stayed silent. boykopovar's
   `887fda04d9` made a structured buffer check the whole element (`offset + size <= stride`); our loads with a known format still checked its start.
   Rule: a change of the bounds in `SpirvRuntimeBuffer.cpp` is made in `SpirvKnownFormat.cpp` too. After a merge every test program has to build before its results count.
@@ -1443,6 +1443,11 @@ Optimisations have broken these before, so:
   without a lock, which his check for host imports could not see; large memory blocks that were not looked at again after three clean walks; copies onto pages his rule refuses.
   Rule: his core gets his text back. The first is on with `ANYPS5_UNIFIED` only and tied to his check there (`BeginPointerImport`), the second is gone, the third is behind the switch.
   Compare a failing test with his untouched code first (`scripts/mergesuite.sh upstream`).
+- **I92. A block the lanes of a wave enter on their own gets no lane exchange, whoever plans it.** Found on 28 Dec after the merge: 21 of 594 saved shaders, the largest ones of 007 among them,
+  fell back to two lanes per invocation (up to 1.7 times the size), because an exchange sat in a branch the lanes take differently. boykopovar's `fbf697f292` makes scalar branches uniform with
+  an exchange when a barrier hangs on them, and took every wave-mask branch for a barrier, also the ones `LaneRegions` had freed. The barrier of a wait for stores (`835d6c6418`) was not known to `LaneRegions` either.
+  Rule: `independentRegionBlocks` names the blocks that run lane by lane and a planner that adds exchanges skips them; an instruction that brings a barrier is listed in `needsWholeWave` and
+  decided before `PlanIndependentSelectionBranches`. After a merge translate the saved shaders with both compilers (`scripts/lanemodes.sh`): no shader with one wave in its group may run two lanes per invocation. Test: `agc_wave_lanes`.
 
 **Checking a change against these rules**
 

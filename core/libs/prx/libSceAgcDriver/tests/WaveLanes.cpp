@@ -20,6 +20,8 @@ constexpr std::uint32_t StoreOp[] = {0xe0701000u, 0x05000103u};
 constexpr std::uint32_t LoadOp[] = {0xe0301000u, 0x05000104u};
 constexpr std::uint32_t StoreWait = 0xbbfd0000u;
 constexpr std::uint32_t GroupBarrier = 0xbf8a0000u;
+constexpr std::uint32_t ScalarBranchInside[] = {0x7e020300u, 0x34060282u, 0x7e120501u, 0x4a040209u, 0x7d820290u, 0xbe8a246au, 0xbf880008u, 0xbf068004u, 0xbf850006u, 0x7d8202a0u, 0xbe8c246au, 0xbf880002u, 0xe0701000u, 0x80000203u, 0xbefe040cu, 0xbefe040au, 0xbf810000u};
+constexpr std::uint32_t WaitInside[] = {0x7e020300u, 0x34060282u, 0x3a0a02a0u, 0x340c0a82u, 0x7e080280u, 0x7d820290u, 0xbe8a246au, 0xbf880008u, 0xe0701000u, 0x80000103u, 0xbbfd0000u, 0xe0301000u, 0x80000406u, 0xbf8c3f70u, 0xe0701100u, 0x80000403u, 0xbefe040au, 0xbf810000u};
 
 std::vector<std::uint32_t> loopOver(std::initializer_list<std::span<const std::uint32_t>> steps) {
     std::vector<std::uint32_t> code{0x7e020300u, 0x3a0400a0u, 0x34060082u, 0x34080482u, 0xbe840380u, 0xbe850380u};
@@ -34,7 +36,7 @@ std::vector<std::uint32_t> loopOver(std::initializer_list<std::span<const std::u
 RecompileResult compile(std::span<const std::uint32_t> code, std::uint32_t threads) {
     static constexpr std::array<std::uint32_t, 7> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
     static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
-    static constexpr std::array<std::uint32_t, 4> userData{0x00100000u, 0u, 0x00100000u, 0x31016facu};
+    static constexpr std::array<std::uint32_t, 5> userData{0x00100000u, 0u, 0x00100000u, 0x31016facu, 1u};
     RecompileRequest request{};
     request.shader = {ShaderStage::Compute, 0x20000u, code, 0, {}};
     request.context.waveSize = Wave;
@@ -71,6 +73,8 @@ int main() {
         expect("the same load in a group of two waves", waited, 2u * Wave, true);
         expect("a load behind the wait and a group barrier", loopOver({StoreOp, wait, barrier, LoadOp}), Wave, false);
         expect("a load no wait orders", loopOver({StoreOp, LoadOp}), Wave, false);
+        expect("a scalar branch in a block the lanes enter on their own", ScalarBranchInside, Wave, true);
+        expect("a wait for stores in a block only some lanes enter", WaitInside, Wave, true);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

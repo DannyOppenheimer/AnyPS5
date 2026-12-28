@@ -2025,7 +2025,12 @@ public:
         return true;
     }
 
-    [[nodiscard]] std::vector<std::uint32_t> Separable() {
+    struct Separated {
+        std::vector<std::uint32_t> branches;
+        std::vector<std::uint32_t> blocks;
+    };
+
+    [[nodiscard]] Separated Separable() {
         std::vector<bool> accepted(regions.size());
         std::vector<std::map<std::vector<bool>, bool>> known(regions.size());
         for (std::size_t index = 0; index < regions.size(); ++index) accepted[index] = supported && closed(regions[index]) && exchangesNothing(regions[index]);
@@ -2050,12 +2055,13 @@ public:
                 changed = true;
             }
         }
-        std::vector<std::uint32_t> branches;
+        Separated result;
         for (std::size_t index = 0; index < regions.size(); ++index) {
             if (!accepted[index]) continue;
-            for (const auto& exit : regions[index].exits) branches.push_back(infoOf(exit.block).id);
+            for (const auto& exit : regions[index].exits) result.branches.push_back(infoOf(exit.block).id);
+            for (const auto block : regions[index].diverges) result.blocks.push_back(infoOf(block).id);
         }
-        return branches;
+        return result;
     }
 
 private:
@@ -2531,7 +2537,7 @@ private:
     }
 
     [[nodiscard]] bool needsWholeWave(const IrValue* inst) const {
-        return inst->Opcode() == IrOpcode::Barrier || state.waveLdsBarriers.contains(inst);
+        return inst->Opcode() == IrOpcode::Barrier || state.waveLdsBarriers.contains(inst) || (state.waveStoreBarriers && inst->Opcode() == IrOpcode::Waitcnt && inst->Flags<WaitcntFlags>().stores);
     }
 
     [[nodiscard]] bool closed(const Region& region) const {
@@ -3000,6 +3006,7 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
 
 void PlanIndependentSelectionBranches(SpirvEmitterState& state) {
     state.independentSelectionBlocks.clear();
+    state.independentRegionBlocks.clear();
     static const bool enabled = std::getenv("APS5_RECODE_NO_INDEPENDENT_LANE") == nullptr;
     if (!enabled || !state.spannedWave || state.independentLane || state.laneCount != 1u || state.program.WaveSize() != 64u) return;
     if (state.requirements.computeDerivatives || state.program.Metadata().splitState ||
@@ -3008,7 +3015,9 @@ void PlanIndependentSelectionBranches(SpirvEmitterState& state) {
         return;
     }
     prepareLaneFold(state);
-    for (const auto id : LaneRegions(state).Separable()) state.independentSelectionBlocks.insert(id);
+    const auto separated = LaneRegions(state).Separable();
+    state.independentSelectionBlocks.insert(separated.branches.begin(), separated.branches.end());
+    state.independentRegionBlocks.insert(separated.blocks.begin(), separated.blocks.end());
 }
 
 bool EndedWavesMayStay(const IrProgram& program) {
@@ -3249,8 +3258,8 @@ void PlanSpannedUniformBranches(SpirvEmitterState& state) {
             addSucc(term.trueBlock);
             if (term.falseBlock != term.trueBlock) addSucc(term.falseBlock);
             if (IsWaveMaskBranch(term.condition)) {
-                hasBarrier[index] = 1u;
-            } else if (info.condition != nullptr && term.trueBlock != term.falseBlock && SpannedConditionNeedsBroadcast(info.condition)) {
+                hasBarrier[index] = state.independentSelectionBlocks.contains(info.id) ? 0u : 1u;
+            } else if (info.condition != nullptr && term.trueBlock != term.falseBlock && !state.independentRegionBlocks.contains(info.id) && SpannedConditionNeedsBroadcast(info.condition)) {
                 canBroadcast[index] = 1u;
             }
         } else if (term.kind == TerminatorKind::IndirectBranch) {
