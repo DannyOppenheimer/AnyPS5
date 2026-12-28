@@ -102,6 +102,8 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool ReadsUnderRecords();
 [[nodiscard]] bool ReadsBesideRecords();
 [[nodiscard]] bool RecordsRuns();
+[[nodiscard]] bool FollowsWrites();
+[[nodiscard]] bool RunsCrossPacks();
 [[nodiscard]] bool KeepsOverNotes();
 [[nodiscard]] bool FindsPipelines();
 [[nodiscard]] bool NotesTargetsOnce();

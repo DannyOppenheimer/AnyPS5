@@ -139,12 +139,13 @@ void RecordQueue::LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const
     if (taken.size() > from + ListAhead) upcoming.listed = taken[from + ListAhead].resolved.get();
 }
 
-std::size_t RecordQueue::Following(const Item& first, std::span<const Item*> out) const {
+std::size_t RecordQueue::Following(const Item& first, std::span<const Item*> out, bool crosses) const {
     std::size_t count = 0;
     for (auto at = cursor; at < taken.size() && count < out.size(); ++at, ++count) {
         const auto& item = taken[at];
         const auto& operation = item.operation;
-        if (item.pack != first.pack || item.packDraw != first.packDraw + count + 1u || operation.kind != OpKind::Draw || operation.predicated || operation.submission != first.operation.submission) break;
+        if (item.pack == nullptr || (!crosses && (item.pack != first.pack || item.packDraw != first.packDraw + count + 1u))) break;
+        if (operation.kind != OpKind::Draw || operation.predicated || operation.submission != first.operation.submission) break;
         if (item.offsetRefusal != nullptr || !item.guards.empty() || item.ReplacesDraw() || item.resolved == nullptr || !item.parameters.has_value() || item.parameters->indirect.has_value()) break;
         out[count] = &item;
     }

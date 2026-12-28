@@ -728,8 +728,10 @@ bool timesLaneStages() {
     return on;
 }
 
-std::array<LaneWatch, 8>& laneWatches() {
-    static std::array<LaneWatch, 8> watches;
+constexpr std::size_t LaneWatches = 13;
+
+std::array<LaneWatch, LaneWatches>& laneWatches() {
+    static std::array<LaneWatch, LaneWatches> watches;
     return watches;
 }
 
@@ -738,7 +740,7 @@ std::int64_t watchNow() {
 }
 
 LaneWatch& laneWatch(std::uint32_t queue) {
-    return laneWatches()[(queue >> 3u) & 7u];
+    return laneWatches()[queue % LaneWatches];
 }
 
 const char* swapLaneStage(std::uint32_t queue, const char* stage) {
@@ -889,6 +891,14 @@ bool poolsDispatches() {
     return on;
 }
 
+bool passesBehindBuilds() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_PASSES_BEHIND_BUILDS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return on;
+}
+
 bool waitsForRoom() {
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_LANE_ROOM_WAIT");
@@ -906,7 +916,7 @@ std::size_t pendingLimit() {
     static const std::size_t limit = [] {
         const char* value = std::getenv("APS5_RECODE_PENDING_LIMIT");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
-        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{384};
+        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{2048};
     }();
     return limit;
 }
@@ -1236,7 +1246,7 @@ public:
 
     void Submit(std::shared_ptr<BuiltDrawJob> job, const std::function<void(std::uint32_t)>& onDone, const std::function<void(ProgramSet&)>& onBuilt) {
         job->submittedAt = watchNow();
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
         if (!started) {
             committed = onDone;
             prepare = onBuilt;
@@ -1252,10 +1262,52 @@ public:
         }
         if (job->renew) queue.push_front(std::move(job));
         else queue.push_back(std::move(job));
-        cv.notify_one();
+        waiting.store(queue.size(), std::memory_order_release);
+        const bool wakes = sleeping != 0u && queue.size() > watching;
+        lock.unlock();
+        if (wakes) cv.notify_one();
     }
 
 private:
+    static constexpr std::size_t MostWatching = 2;
+    static constexpr std::int64_t WatchNanoseconds = 50000;
+
+    [[nodiscard]] bool watch() const {
+        const auto until = Waits::Now() + WatchNanoseconds;
+        do {
+            for (int round = 0; round < 32; ++round) {
+                if (waiting.load(std::memory_order_acquire) != 0u) return true;
+                Waits::Pause();
+            }
+        } while (Waits::Now() < until);
+        return false;
+    }
+
+    std::shared_ptr<BuiltDrawJob> take() {
+        std::unique_lock lock(mutex);
+        while (queue.empty()) {
+            if (watching < MostWatching && Waits::Enabled()) {
+                ++watching;
+                lock.unlock();
+                const bool found = watch();
+                lock.lock();
+                --watching;
+                if (found) continue;
+            }
+            if (!queue.empty()) break;
+            ++sleeping;
+            cv.wait(lock, [&] { return !queue.empty(); });
+            --sleeping;
+        }
+        auto job = std::move(queue.front());
+        queue.pop_front();
+        waiting.store(queue.size(), std::memory_order_release);
+        const bool wakes = sleeping != 0u && queue.size() > watching;
+        lock.unlock();
+        if (wakes) cv.notify_one();
+        return job;
+    }
+
     static void build(BuiltDrawJob& job) {
         ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *job.context, job.target, job.fixedSlots, job.templates, job.verify};
         if (job.dispatch) {
@@ -1284,13 +1336,7 @@ private:
 
     void worker() {
         for (;;) {
-            std::shared_ptr<BuiltDrawJob> job;
-            {
-                std::unique_lock lock(mutex);
-                cv.wait(lock, [&] { return !queue.empty(); });
-                job = std::move(queue.front());
-                queue.pop_front();
-            }
+            const auto job = take();
             const auto followers = std::move(job->followers);
             const auto resolvingQueue = job->operation.queue;
             const bool batched = !followers.empty();
@@ -1348,6 +1394,9 @@ private:
     SrwMutex mutex;
     SrwCondVar cv;
     std::deque<std::shared_ptr<BuiltDrawJob>> queue;
+    alignas(64) std::atomic<std::size_t> waiting{0};
+    std::size_t watching = 0;
+    std::size_t sleeping = 0;
     std::function<void(std::uint32_t)> committed;
     std::function<void(ProgramSet&)> prepare;
     bool started = false;
@@ -1594,6 +1643,24 @@ public:
         return true;
     }
 
+    void pushBehindBuilds(const Operation& operation, Loop::Item item) {
+        auto job = std::make_shared<BuiltDrawJob>();
+        job->operation = operation;
+        job->passthrough = true;
+        job->item = std::move(item);
+        job->done.store(true, std::memory_order_release);
+        if (auto& held = heldDraws[operation.queue]; !held.Empty()) {
+            held.Hold(std::move(job), false);
+            if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
+            return;
+        }
+        {
+            std::lock_guard pendingLock(pendingMutex);
+            pushPendingLocked(operation.queue, std::move(job));
+        }
+        askCommit(operation.queue);
+    }
+
     void sendHeldDraws(std::uint32_t queue) {
         if (queue >= LaneQueues || heldDraws[queue].Empty()) return;
         auto taken = heldDraws[queue].Take();
@@ -1797,6 +1864,12 @@ public:
         }
         if (operation.resolved) {
             if (const auto metadata = Graphics::DecodeColorMetadataPass(state.Live())) {
+                if (Loop::OwnsLoop() && passesBehindBuilds() && poolsReplays(operation.queue)) {
+                    auto item = loopItem(operation, nullptr, state);
+                    item.colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
+                    pushBehindBuilds(operation, std::move(item));
+                    return;
+                }
                 sendHeldDraws(operation.queue);
                 drainQueue(operation.queue, 0u, false, "awaiting builds: before a color metadata pass");
                 if (Loop::OwnsLoop()) {
@@ -1808,6 +1881,12 @@ public:
                 }
             } else if (operation.kind == OpKind::Draw && Loop::OwnsLoop()) {
                 if (auto expand = depthExpandOf(state.Live())) {
+                    if (passesBehindBuilds() && poolsReplays(operation.queue)) {
+                        auto item = loopItem(operation, nullptr, state);
+                        item.depthExpandPass = std::make_shared<Graphics::DepthExpandPass>(*expand);
+                        pushBehindBuilds(operation, std::move(item));
+                        return;
+                    }
                     sendHeldDraws(operation.queue);
                     drainQueue(operation.queue, 0u, false, "awaiting builds: before a depth expand pass");
                     auto item = loopItem(operation, nullptr, state);
@@ -2708,7 +2787,14 @@ private:
             if (job.dispatch) Record::PrebuildDispatch(*bound, *device, *draw);
             else static_cast<void>(Record::RecordDrawPipelinePending(*bound, *draw, false));
         }
-        if (!job.dispatch && draw != nullptr && job.item.parameters) job.item.offsetRefusal = ApplyDrawOffsets(*draw, *job.item.parameters);
+        if (!job.dispatch && draw != nullptr && job.item.parameters) {
+            if (DrawChain::RunsCrossPacks()) {
+                auto packed = DrawPacks::Add(*draw, *job.item.parameters);
+                job.item.pack = std::move(packed.pack);
+                job.item.packDraw = packed.index;
+            }
+            job.item.offsetRefusal = ApplyDrawOffsets(*draw, *job.item.parameters);
+        }
         job.item.resolved = std::move(draw);
         Loop::QueueFor(queue).Push(std::move(job.item));
         notePushed(job.operation);
@@ -2738,6 +2824,7 @@ private:
 
     void awaitRoom(std::uint32_t queue, std::size_t keepLimit) {
         constexpr auto LongestWait = std::chrono::milliseconds(1);
+        const LaneStage watched(queue, "awaiting room for more builds");
         std::unique_lock lock(roomMutex);
         roomWaiters.fetch_add(1u, std::memory_order_seq_cst);
         roomCv.wait_for(lock, LongestWait, [&] { return pendingQueueCounts[queue].load(std::memory_order_seq_cst) <= keepLimit; });
@@ -2804,6 +2891,7 @@ private:
             const bool queued = tracesLaneWaits() && waitFor->startedAt.load(std::memory_order_relaxed) == 0;
             {
                 const LaneStage watched(queue, why != nullptr ? why : waitFor->dispatch ? "awaiting a pooled dispatch build" : "awaiting a pooled draw build");
+                static_cast<void>(Waits::Enabled() && Waits::Spin(Waits::Kind::Lane, [&] { return waitFor->done.load(std::memory_order_acquire); }));
                 std::unique_lock doneLock(waitFor->doneMutex);
                 waitFor->doneCv.wait(doneLock, [&] { return waitFor->done.load(std::memory_order_acquire); });
             }

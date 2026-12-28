@@ -352,6 +352,16 @@ bool KeepsSetups() {
     return keeps;
 }
 
+bool FollowsWrites() {
+    static const bool follows = DirectOf(std::getenv("APS5_RECODE_FOLLOW_WRITES"));
+    return follows;
+}
+
+bool RunsCrossPacks() {
+    static const bool crosses = DirectOf(std::getenv("APS5_RECODE_RUNS_CROSS_PACKS"));
+    return crosses;
+}
+
 bool RecordsRuns() {
     static const bool records = DirectOf(std::getenv("APS5_RECODE_DRAW_RUNS"));
     return records;

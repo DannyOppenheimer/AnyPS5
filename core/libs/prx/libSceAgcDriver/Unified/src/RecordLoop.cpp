@@ -1523,9 +1523,9 @@ private:
         if (!Record::DrawChainOpen() || context.recorder == nullptr || item.offsetRefusal || RecordTape::CensusActive() || (!context.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*item.parameters))) return false;
         auto& waiting = QueueFor(queue);
         std::array<const Item*, Record::MostRunDraws> items{&item};
-        const auto count = 1u + (Record::RecordsRuns() && item.pack != nullptr && item.guards.empty() ? waiting.Following(item, std::span(items).subspan(1u)) : std::size_t{0});
+        const auto count = 1u + (Record::RecordsRuns() && item.pack != nullptr && item.guards.empty() ? waiting.Following(item, std::span(items).subspan(1u), Record::RunsCrossPacks()) : std::size_t{0});
         std::array<Record::RunDraw, Record::MostRunDraws> run;
-        for (std::size_t index = 0; index < count; ++index) run[index] = {&items[index]->resolved, &*items[index]->parameters};
+        for (std::size_t index = 0; index < count; ++index) run[index] = {&items[index]->resolved, &*items[index]->parameters, items[index]->pack.get(), items[index]->packDraw};
         const auto prefetches = [&waiting](std::size_t index) {
             if (!Touches::Enabled()) return;
             Touches::Upcoming upcoming;
@@ -1537,7 +1537,7 @@ private:
         {
             EncoderBatchGuard encoderBatch(!parkable);
             stage("recording a chained draw");
-            recorded = Record::RecordChainedRun(context, std::span(run).first(count), item.pack.get(), item.packDraw, prefetches);
+            recorded = Record::RecordChainedRun(context, std::span(run).first(count), prefetches);
             if (recorded == 0u) return false;
             totals().draws.fetch_add(recorded, std::memory_order_relaxed);
             drawnSinceSeal = true;

@@ -97,7 +97,7 @@ public:
     [[nodiscard]] std::optional<Item> Pop(std::chrono::milliseconds wait);
     [[nodiscard]] std::optional<Item> TryPop(Touches::Upcoming* upcoming = nullptr);
     [[nodiscard]] Item* Next(Touches::Upcoming* upcoming = nullptr);
-    [[nodiscard]] std::size_t Following(const Item& first, std::span<const Item*> out) const;
+    [[nodiscard]] std::size_t Following(const Item& first, std::span<const Item*> out, bool crosses = true) const;
     void Skip(std::size_t count);
     void LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const;
     [[nodiscard]] std::list<std::deque<Item>>& Passed() { return passed; }

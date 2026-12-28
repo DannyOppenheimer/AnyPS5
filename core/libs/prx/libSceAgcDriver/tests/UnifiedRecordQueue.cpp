@@ -439,6 +439,28 @@ void testAheadBesideAProducerAndAConsumer() {
     Expect(seen + taken.size() + feed.Late() == Items - Items / 97u, "every resolved operation is taken or passed over once");
 }
 
+void testRunsGoOnIntoTheNextBlock() {
+    using AgcDriver::Unified::OpKind;
+    const auto owner = std::make_shared<int>(0);
+    const std::array<std::shared_ptr<const DrawPacks::Pack>, 2> packs{{{owner, reinterpret_cast<const DrawPacks::Pack*>(owner.get())}, {owner, reinterpret_cast<const DrawPacks::Pack*>(owner.get() + 1)}}};
+    const std::shared_ptr<const Resolve::ResolvedDraw> draw(owner, reinterpret_cast<const Resolve::ResolvedDraw*>(owner.get()));
+    Loop::RecordQueue queue;
+    for (std::uint32_t index = 0; index < 6u; ++index) {
+        Loop::Item item;
+        item.operation.kind = OpKind::Draw;
+        item.operation.submission = 1u;
+        item.resolved = draw;
+        item.parameters.emplace();
+        item.pack = packs[index / 3u];
+        item.packDraw = index % 3u;
+        queue.Push(std::move(item));
+    }
+    std::array<const Loop::Item*, 15> out{};
+    const auto* first = queue.Next();
+    Expect(first != nullptr && queue.Following(*first, out) == 5u && out[2]->pack == packs[1] && out[2]->packDraw == 0u, "a run goes on into the next block");
+    Expect(queue.Following(*first, out, false) == 2u, "or ends with its block when asked to");
+}
+
 void testDrawsOfABlockFollow() {
     using AgcDriver::Unified::OpKind;
     const auto owner = std::make_shared<int>(0);
@@ -471,7 +493,7 @@ void testDrawsOfABlockFollow() {
     Expect(fifth != nullptr && fifth->packDraw == 4u && queue.Following(*fifth, out) == 0u, "another operation ends a block");
     Expect(queue.Next()->operation.kind == OpKind::Marker, "operations come out in order behind a block");
     const auto* late = queue.Next();
-    Expect(late != nullptr && late->packDraw == 5u && queue.Following(*late, out) == 0u, "a draw without the block does not follow");
+    Expect(late != nullptr && late->packDraw == 5u && queue.Following(*late, out) == 0u, "a draw without a block does not follow");
     static_cast<void>(queue.Next());
     Expect(queue.FrontSubmission() == 2u && queue.Next()->operation.kind == OpKind::SubmissionEnd, "the front is the operation behind the skipped ones");
     Expect(!queue.FrontSubmission().has_value() && queue.Next() == nullptr && queue.Size() == 0u, "nothing is left");
@@ -534,6 +556,7 @@ int main() {
     testABurstIsTakenWhileOthersPush();
     testCloseEndsAWait();
     testCollectLeadingDraws();
+    testRunsGoOnIntoTheNextBlock();
     testDrawsOfABlockFollow();
     testBlocksAreTakenWhileOthersPush();
     testExpectedSubmissionsEndInOrder();

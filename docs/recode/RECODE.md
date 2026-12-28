@@ -1083,9 +1083,9 @@ Optimisations have broken these before, so:
   lie behind each other in the queue are recorded without going back to the loop between them (`Record::RecordChainedRun`,
   `APS5_RECODE_DRAW_RUNS`). The first one takes the short path as before (I25). What is the same for the ones behind it (the targets count
   as drawn and written, extents, counters) happens once, at the end of the block (`endRun`).
-  Rule: (a) A draw follows only with the setup of the draw before it, and only if it writes no buffer, is neither indirect, predicated nor
-  guarded, and turns on no depth or stencil write that the pass has not noted yet (`Follow::allowed`). Everything else ends the block and
-  takes the usual way.
+  Rule: (a) A draw follows only with a setup the pass still holds, is neither indirect, predicated nor guarded, and turns on no depth or
+  stencil write that the pass has not noted yet (`Follow::allowed`). If it writes buffers, they have to be ranges the setup registered (I69).
+  Everything else ends the block and takes the usual way.
   (b) Nothing else may be recorded or asked between the draws of a block: "what was drawn so far" is right again only after `endRun`.
   (c) A draw that fails inside the block counts as dropped only if its commands had begun. If not, it goes the usual way.
   (d) The queue hands operations out where they lie (`Next`, `Following`, `Skip`). They stay valid until the recorder's burst ends, then the
@@ -1222,6 +1222,28 @@ Optimisations have broken these before, so:
   Looking later, or at every range a draw names, gives false alarms: small ones are copied, and the game goes on writing. Tests:
   `agc_unified_page_table` (`testUnreadPagesFallAsleep`, `testSleepingPagesWakeForReads`, `testAskedPagesStayAwake`,
   `testSleepPausesWhereLittleSleeps`, `testReadersNeverMissAWrite` and others), `agc_unified_images` (`testMemoryUnderRecordsStaysAwake`).
+
+- **I69. A row of draws goes on past the end of its pack, and draws that write buffers may follow in it.** No picture fault behind it. Rows
+  (I62) used to end with their pack of 16 draws and at every draw that writes a buffer.
+  Rule: (a) Every draw of a row brings its own pack (`RunDraw::pack`, `packDraw`). What was asked for the draws of one pack says nothing about
+  the next (`PackUse`, by the pack's number).
+  (b) A draw that writes follows only if each range it writes is one the setup registered when it opened (`notePackWrites`) and guest memory was
+  not allocated or freed since. It ends the row if its place in the order of writes (`barrierEpoch`) differs and the pass already holds writes.
+  (c) Draws the lane resolves in full get a pack as well, when they are committed, before their offsets are applied (`DrawPacks::Add` in
+  `commitJob`).
+  Switches: `APS5_RECODE_RUNS_CROSS_PACKS=0`, `APS5_RECODE_FOLLOW_WRITES=0`. Tests: `agc_unified_record_queue`
+  (`testRunsGoOnIntoTheNextBlock`), `agc_unified_draw_packs`.
+
+- **I70. The lane that decodes never waits for the builders just to keep the order.** No picture fault behind it. In Astro Bot lane 0 stood still
+  for 11 of its 25 ms a frame: at every colour metadata and depth expand pass until all draws before it were built, and whenever more than 384
+  draws were pending.
+  Rule: (a) Such a pass goes through the same queue as the draws, as an entry that is ready at once (`pushBehindBuilds`). The commit thread hands
+  entries on in the order of the queue, so it still comes after the draws before it. Nothing may be pushed straight to the recorder while
+  entries are pending.
+  (b) The limit of pending entries (2,048, `APS5_RECODE_PENDING_LIMIT`) only bounds memory. Nothing may depend on how far builders lag behind.
+  (c) A job for the builders wakes a sleeping one only if none is watching already (`ProgramBuilderPool`). A watcher that gives up looks at the
+  queue once more under the lock, so no job is left lying.
+  Switch: `APS5_RECODE_PASSES_BEHIND_BUILDS=0`.
 
 **Checking a change against these rules**
 

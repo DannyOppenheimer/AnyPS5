@@ -8,7 +8,7 @@ For the complete low-level variable reference, see [ENVIRONMENT.md](../dev/ENVIR
 
 ## 1. Quick Start (Copy-Paste)
 
-All 7 performance optimization switches (`STREAM_MEMORY`, `RECORD_REPLAY`, `FAST_HOST_WRITES`, `VECTOR_LOADS`, `BLOCKING_WAITS`, `GPU_IMAGE_TABLE`, `READBACK_AHEAD`) and Cycle 2–7 improvements are now **ON by default** on `recode/main`, so you only need the core route variables:
+All 6 performance optimization switches (`RECORD_REPLAY`, `FAST_HOST_WRITES`, `VECTOR_LOADS`, `BLOCKING_WAITS`, `GPU_IMAGE_TABLE`, `READBACK_AHEAD`) and Cycle 2–7 improvements are now **ON by default** on `recode/main`, so you only need the core route variables:
 
 ### Windows (PowerShell)
 ```powershell
@@ -63,7 +63,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 
 | Variable | Default | Override | What it does |
 |---|---|---|---|
-| `APS5_RECODE_STREAM_MEMORY` | `on` | `0` (`census` counts only) | Promotes hot CPU-written streaming buffers to direct host-visible/streaming copies instead of write-faulting every lap. |
+| `APS5_RECODE_STREAM_MEMORY` | `off` | `1` (`census` counts only) | Promotes hot CPU-written streaming buffers to direct host-visible/streaming copies instead of write-faulting every lap. |
 | `APS5_RECODE_RECORD_REPLAY` | `on` | `0` | Enables lane structural-key replay and record-tape replay/emit (`RecordPlans`), skipping full resolve/record on repeated draws and dispatches. |
 | `APS5_RECODE_FAST_HOST_WRITES` | `on` | `0` | Uses lock-free/fast host-write preparation (`tryPrepareGuestHostWrite`) before HLE guest memory writes. |
 | `APS5_RECODE_VECTOR_LOADS` | `on` | `0` | Enables vectorized/batched guest buffer and descriptor loading. |
@@ -135,6 +135,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_CHAIN_TESSELLATION` | `on` | `0` | Tessellated draws take the short draw path. |
 | `APS5_RECODE_CHAIN_UNNAMED_READS` | `on` | `0` | Draws that read memory nobody can name take the short draw path while nothing waits to be written. |
 | `APS5_RECODE_CHAIN_KNOWN_MAPPED` | `on` | `0` | The short draw path reads known buffers the GPU wrote from their GPU copy. |
+| `APS5_RECODE_RUNS_CROSS_PACKS` | `on` | `0` | Rows of repeated draws go on past the end of a draw pack and of a queue block. |
+| `APS5_RECODE_FOLLOW_WRITES` | `on` | `0` | Draws that write buffers may follow in a row of repeated draws. |
 | `APS5_RECODE_PASS_STEPS` | `on` | `0` | Buffer writes of draws end the render pass only for draws after the game's next synchronisation. |
 | `APS5_RECODE_KEY_DATA_WORDS` | `on` | `0` | Clear colours and the base vertex of a draw are data: they no longer make a new key or a new plan. |
 | `APS5_RECODE_TABLE_FOLLOW` | `on` | `0` | Bound images and the element index of an image table move with entries that only change position. |
@@ -167,8 +169,9 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_IDLE_SUBMIT_US` | `1500` | Microseconds `settleIdle()` defers submitting an open batch when no urgent EOP interrupt is pending (`0`/unset keeps `1500`). |
 | `APS5_RECODE_POOL_WORKERS` | `4` | Builder pool worker thread count (`1–16`). |
 | `APS5_RECODE_POOL_REPLAYS` | `16` | Draws handed to a builder thread at once to replay their lane plans; `0` replays on the decode thread. |
-| `APS5_RECODE_PENDING_LIMIT` | `384` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
+| `APS5_RECODE_PENDING_LIMIT` | `2048` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
 | `APS5_RECODE_LANE_ROOM_WAIT` | `on` | `0` | A lane that is too far ahead waits for room, not for the lock of the commit thread. |
+| `APS5_RECODE_PASSES_BEHIND_BUILDS` | `on` | `0` | Metadata and depth expand passes no longer make the decode lane wait for the draws before them. |
 | `APS5_RECODE_NO_KNOWN_FORMATS` | `off` | any value | Buffer descriptors are decoded while the shader runs instead of being constants of the pipeline. |
 | `APS5_RECODE_NO_SHORT_SCALAR_LOADS` | `off` | any value | Constant buffer reads at moving offsets check every dword against the descriptor in the shader, as before. |
 | `APS5_RECODE_SLEEPING_PAGES` | `on` | `0` | Written pages nobody reads are compared and uploaded in every frame again. |

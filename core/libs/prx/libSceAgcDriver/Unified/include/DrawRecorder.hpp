@@ -90,12 +90,15 @@ bool RecordChained(const Graphics::Context& context, const std::shared_ptr<const
 struct RunDraw {
     const std::shared_ptr<const Resolve::ResolvedDraw>* draw = nullptr;
     const Pm4::DrawParameters* parameters = nullptr;
+    const DrawPacks::Pack* pack = nullptr;
+    std::uint32_t packDraw = 0;
 };
-inline constexpr std::size_t MostRunDraws = 16;
+inline constexpr std::size_t MostRunDraws = 64;
 [[nodiscard]] bool PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission);
 [[nodiscard]] bool RecordsRuns();
+[[nodiscard]] bool RunsCrossPacks();
 [[nodiscard]] std::uint64_t FollowedDraws();
-[[nodiscard]] std::size_t RecordChainedRun(const Graphics::Context& context, std::span<const RunDraw> run, const DrawPacks::Pack* pack, std::uint32_t packDraw, const std::function<void(std::size_t)>& prefetches);
+[[nodiscard]] std::size_t RecordChainedRun(const Graphics::Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches);
 [[nodiscard]] bool DrawChainOpen();
 void BreakDrawChain();
 bool RecordColorMetadataPass(const Graphics::Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason);
