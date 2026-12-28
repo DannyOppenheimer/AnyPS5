@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
@@ -39,6 +40,12 @@ bool revivesFromWords() {
 }
 
 std::atomic<MemoryReliefHook> memoryReliefHook{nullptr};
+
+void checkAwake(const Events::ChangeLog& log, const SurfaceKey& key) {
+    static const bool checks = std::getenv("APS5_RECODE_SLEEP_VERIFY") != nullptr;
+    if (!checks || !log.SleepsIn(key.address, key.bytes) || RouteMemory::Counts().sleepMisses.fetch_add(1, std::memory_order_relaxed) >= 32u) return;
+    std::fprintf(stderr, "[recode-sleep-verify] image record 0x%llx+0x%llx is drawn into while memory under it sleeps\n", static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes));
+}
 
 struct LifeWatch {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
@@ -863,6 +870,7 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
 }
 
 void SurfaceTable::MarkGpuWritten(Surface& surface) {
+    checkAwake(shared, surface.key);
     std::lock_guard lock(mutex);
     if (!surface.gpuNewer) {
         if (const auto found = surfaces.find(surface.key); found != surfaces.end() && found->second.get() == &surface) {
@@ -1406,6 +1414,7 @@ void SurfaceTable::ClearStorageShapes() {
 }
 
 void SurfaceTable::indexSurface(const std::shared_ptr<Surface>& surface) {
+    shared.Watch(surface->key.address, surface->key.bytes);
     occupancy.Add(surface->key.address, surface->key.bytes);
     if (surface->key.bytes == 0u) return;
     const auto firstBucket = surface->key.address >> AddressBucketShift;

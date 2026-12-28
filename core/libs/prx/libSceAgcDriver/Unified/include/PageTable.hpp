@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_PAGETABLE_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_PAGETABLE_HPP
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -66,6 +67,9 @@ struct PageTableCounts {
     std::uint64_t rearmed = 0;
     std::uint64_t unchangedBusy = 0;
     std::uint64_t busyLeftForFrame = 0;
+    std::uint64_t fellAsleep = 0;
+    std::uint64_t woken = 0;
+    std::uint64_t leftAsleep = 0;
     std::uint64_t gpuOwnedPages = 0;
     std::uint64_t gpuWrittenPages = 0;
     std::uint64_t adjacentFaults = 0;
@@ -125,6 +129,49 @@ struct TakeNotice {
     void (*takes)(void* context, std::span<const std::uint64_t> pages) = nullptr;
 };
 
+struct SleepRules {
+    std::uint32_t restlessFrames = 2048;
+    std::uint32_t worthwhilePages = 0;
+};
+
+class SleepFilter {
+public:
+    void Mark(std::uint64_t address) {
+        const auto block = blockOf(address);
+        if (counts[block]++ == 0u) bits[block / 64u].fetch_or(std::uint64_t{1} << (block % 64u), std::memory_order_seq_cst);
+    }
+    void Unmark(std::uint64_t address) {
+        const auto block = blockOf(address);
+        if (--counts[block] == 0u) bits[block / 64u].fetch_and(~(std::uint64_t{1} << (block % 64u)), std::memory_order_seq_cst);
+    }
+    [[nodiscard]] bool MayHold(std::uint64_t address) const noexcept {
+        const auto block = blockOf(address);
+        return (bits[block / 64u].load(std::memory_order_acquire) >> (block % 64u) & 1u) != 0u;
+    }
+    [[nodiscard]] bool MayOverlap(std::uint64_t address, std::uint64_t size) const noexcept {
+        const auto last = (address + size - 1u) >> Shift;
+        auto at = address >> Shift;
+        if (last - at >= Blocks) return true;
+        while (at <= last) {
+            const auto bit = at % 64u;
+            const auto many = std::min<std::uint64_t>(64u - bit, last - at + 1u);
+            const auto mask = (many == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << many) - 1u) << bit;
+            if ((bits[at / 64u % (Blocks / 64u)].load(std::memory_order_acquire) & mask) != 0u) return true;
+            at += many;
+        }
+        return false;
+    }
+
+private:
+    static constexpr std::uint32_t Shift = 21;
+    static constexpr std::size_t Blocks = 4096;
+
+    [[nodiscard]] static std::size_t blockOf(std::uint64_t address) noexcept { return static_cast<std::size_t>(address >> Shift) & (Blocks - 1u); }
+
+    std::array<std::atomic<std::uint64_t>, Blocks / 64> bits{};
+    std::array<std::uint32_t, Blocks> counts{};
+};
+
 class PageTable {
 public:
     static constexpr std::uint32_t MaxGapPages = 3;
@@ -132,6 +179,10 @@ public:
     static constexpr std::uint32_t BusyConsumes = 256;
     static constexpr std::uint32_t QuietEpochs = 2;
     static constexpr std::uint32_t HistoryFrames = 8;
+    static constexpr std::uint32_t UnreadFrames = 8;
+    static constexpr int SleepAfterWrites = 3;
+    static constexpr std::uint32_t PoorSleepRounds = 16;
+    static constexpr std::uint32_t RestFrames = 2048;
 
     std::vector<ProtectionChange> Register(std::uint64_t address, std::uint64_t size);
     void Reserve(std::uint64_t address, std::uint64_t size);
@@ -142,6 +193,21 @@ public:
     [[nodiscard]] bool OwnedBy(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<std::uint64_t> BusyPages() const;
     [[nodiscard]] bool BusyHashDue() const;
+    void SetSleeping(bool enabled, SleepRules rules = {}) {
+        sleeps = enabled;
+        sleepRules = rules;
+    }
+    [[nodiscard]] bool AnySleeping() const noexcept { return sleepingPages.load(std::memory_order_acquire) != 0u; }
+    [[nodiscard]] std::uint64_t SleepingCount() const noexcept { return sleepingPages.load(std::memory_order_acquire); }
+    [[nodiscard]] bool SleepingIn(std::uint64_t address, std::uint64_t size, std::uint64_t busyFloor = 0) const noexcept;
+    [[nodiscard]] std::uint64_t SleepingHalf(std::uint64_t address) const noexcept { return sleepFilter.MayHold(address) ? sleepingHalf(address) : 0u; }
+    [[nodiscard]] std::uint64_t SleepGeneration() const noexcept { return sleepGeneration.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint64_t SleepRounds() const noexcept { return sleepRounds.load(std::memory_order_acquire); }
+    [[nodiscard]] bool AskedAsleep(std::uint64_t address, std::uint64_t size) const noexcept;
+    void AppendSleeping(std::uint64_t address, std::uint64_t size, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
+    void KeepAwake(std::uint64_t address);
+    void Watch(std::uint64_t address, std::uint64_t size) const noexcept;
+    void SetWakeNote(std::function<void(std::uint64_t)> note) { wakeNote = std::move(note); }
     bool HandleWrite(std::uint64_t address, std::vector<ProtectionChange>& changes);
     using WriteCheck = std::function<bool(std::uint64_t page, bool proven)>;
     struct ConsumeCallbacks {
@@ -292,6 +358,13 @@ private:
         std::array<std::uint64_t, RegionPages / 64> device{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> gpuWritten{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> mirrorAhead{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> asleep{};
+        mutable std::array<std::atomic<std::uint64_t>, RegionPages / 64> readNow{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> readBefore{};
+        mutable std::array<std::atomic<std::uint64_t>, RegionPages / 64> watchedReads{};
+        std::array<std::uint64_t, RegionPages / 64> restless{};
+        std::atomic<std::uint32_t> asleepPages{0};
+        std::atomic<std::uint8_t> awakeHalves{0};
         std::uint32_t trackedPages = 0;
         std::uint32_t writablePages = 0;
         std::atomic<std::uint32_t> untrackedPages{RegionPages};
@@ -345,6 +418,14 @@ private:
         auto& word = leaf->dirty[regInLeaf / 64u];
         if ((word.load(std::memory_order_seq_cst) & bit) == 0u) word.fetch_or(bit, std::memory_order_seq_cst);
     }
+
+    static void noteRead(const Region& region, std::size_t word, std::uint64_t mask) noexcept;
+    template <typename Visit>
+    void eachWordIn(std::uint64_t address, std::uint64_t size, Visit&& visit) const noexcept;
+    void putToSleep(std::vector<std::uint64_t>& found);
+    void takeSleeping(std::vector<std::uint64_t>& found);
+    [[nodiscard]] std::uint64_t sleepingHalf(std::uint64_t address) const noexcept;
+    void wake(Region& region, std::uint64_t page);
 
     void maybeClearRegionDirtyLocked(const Region& region) noexcept {
         if (region.regionIndex >= LeafCount * LeafRegions) return;
@@ -532,6 +613,16 @@ private:
     std::atomic<std::uint64_t> chunkFirstFaults{0};
     std::vector<std::uint64_t> dirty;
     std::vector<std::uint64_t> parkedBusy;
+    std::function<void(std::uint64_t)> wakeNote;
+    std::atomic<std::uint64_t> sleepingPages{0};
+    std::atomic<std::uint64_t> sleepGeneration{0};
+    std::atomic<std::uint64_t> sleepRounds{0};
+    SleepFilter sleepFilter;
+    SleepRules sleepRules;
+    std::uint32_t poorRounds = 0;
+    std::uint32_t restsUntil = 0;
+    bool endsSleep = false;
+    bool sleeps = false;
     [[nodiscard]] std::span<const std::uint64_t> walkRest() const noexcept { return std::span(walkPages).subspan(walkNext); }
     std::vector<std::uint64_t> walkPages;
     std::size_t walkNext = 0;

@@ -1,11 +1,14 @@
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
+#include <array>
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
 #include <map>
 #include <random>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -1038,7 +1041,280 @@ void testSlicesHashEveryBusyPage() {
     Expect(checked.empty(), "a later consume of the frame leaves them alone");
 }
 
+struct SleepBench {
+    using Spans = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    PageTable::WriteCheck written = [](std::uint64_t, bool) { return true; };
+
+    static constexpr std::uint32_t Restless = 64;
+
+    SleepBench(std::uint64_t pages, bool sleeps = true, std::uint32_t worthwhile = 0) {
+        table.SetSleeping(sleeps, {.restlessFrames = Restless, .worthwhilePages = worthwhile});
+        static_cast<void>(table.Register(Base, pages * PageBytes));
+        static_cast<void>(table.ConsumeDirty(changes, written));
+    }
+
+    void Write(std::uint64_t page) {
+        changes.clear();
+        if (table.StateOf(Base + page * PageBytes) == PageState::CpuClean) static_cast<void>(table.HandleWrite(Base + page * PageBytes, changes));
+    }
+
+    std::vector<DirtyRange> Submission() {
+        changes.clear();
+        return table.ConsumeDirty(changes, written);
+    }
+
+    std::vector<DirtyRange> Read(std::uint64_t page, std::uint64_t pages = 1) {
+        const Spans span{{Base + page * PageBytes, pages * PageBytes}};
+        if (table.NoDirtyIn(span, 1024u)) return {};
+        changes.clear();
+        return table.ConsumeDirtyIn(span, changes, written);
+    }
+
+    void Frames(std::uint32_t count) {
+        for (std::uint32_t frame = 0; frame < count; ++frame) {
+            table.AdvanceFrame();
+            Write(0);
+            Write(1);
+            static_cast<void>(Submission());
+            static_cast<void>(Read(1));
+        }
+    }
+
+    [[nodiscard]] static bool Holds(std::span<const DirtyRange> ranges, std::uint64_t page) {
+        const auto address = Base + page * PageBytes;
+        return std::ranges::any_of(ranges, [&](const DirtyRange& range) { return range.address <= address && address < range.address + range.size; });
+    }
+
+    [[nodiscard]] bool Sleeps(std::uint64_t page) const { return table.SleepingIn(Base + page * PageBytes, PageBytes); }
+};
+
+void testUnreadPagesFallAsleep() {
+    SleepBench bench(3);
+    bench.Frames(PageTable::UnreadFrames);
+    Expect(!bench.Sleeps(0) && !bench.table.AnySleeping(), "a page registered a moment ago does not sleep");
+    bench.Frames(PageTable::UnreadFrames * 2u);
+    Expect(bench.Sleeps(0) && bench.table.SleepingCount() == 1, "a page that is written every frame and never read falls asleep");
+    Expect(!bench.Sleeps(1), "a page an operation reads every frame stays awake");
+    Expect(!bench.Sleeps(2) && bench.table.StateOf(Base + 2 * PageBytes) == PageState::CpuClean, "a page nobody writes stays armed");
+    const auto faults = bench.table.Counts().writeFaults;
+    for (int frame = 0; frame < 5; ++frame) {
+        bench.table.AdvanceFrame();
+        bench.Write(0);
+        Expect(!SleepBench::Holds(bench.Submission(), 0) && std::ranges::none_of(bench.changes, [](const ProtectionChange& change) { return change.address <= Base; }), "a sleeping page is neither reported nor protected");
+    }
+    Expect(bench.table.Counts().writeFaults == faults && bench.table.StateOf(Base) == PageState::CpuDirty, "a sleeping page stays open and does not fault");
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> asleep;
+    bench.table.AppendSleeping(Base + 16u, 2 * PageBytes, asleep);
+    Expect(asleep.size() == 1 && asleep.front() == std::pair{Base + 16u, Base + PageBytes}, "the sleeping part of a range is listed for the change log");
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> span{{Base, PageBytes}};
+    Expect(!bench.table.NoDirtyIn(span, 16u) && !bench.table.AlreadyCheckedIn(span, 1u, 16u) && !bench.table.CleanIn(Base, PageBytes), "every question about a sleeping page says it may have changed");
+}
+
+void testSleepingPagesWakeForReads() {
+    SleepBench bench(4);
+    bench.Frames(PageTable::UnreadFrames * 3u);
+    Expect(bench.Sleeps(0), "the unread page sleeps");
+    const auto read = bench.Read(0);
+    Expect(read.size() == 1 && read.front() == DirtyRange{Base, PageBytes}, "the first operation that reads a sleeping page gets its bytes");
+    Expect(!bench.Sleeps(0) && !bench.table.AnySleeping(), "a page that was read is awake");
+    bench.table.AdvanceFrame();
+    bench.Write(0);
+    const auto after = bench.Submission();
+    Expect(SleepBench::Holds(after, 0), "the next collection reports the woken page again");
+    bench.Frames(PageTable::UnreadFrames * 4u);
+    Expect(!bench.Sleeps(0), "a page a read had to wake does not sleep again at once");
+    bench.Frames(SleepBench::Restless + PageTable::UnreadFrames * 3u);
+    Expect(bench.Sleeps(0), "a page nobody reads any more falls asleep again");
+    static_cast<void>(bench.table.MarkGpuOwned(Base, PageBytes));
+    Expect(!bench.table.AnySleeping(), "a page the GPU takes over does not sleep");
+}
+
+void testAskedPagesStayAwake() {
+    SleepBench bench(2);
+    std::vector<std::uint64_t> noted;
+    bench.table.SetWakeNote([&](std::uint64_t address) {
+        Expect(bench.table.SleepingIn(address, PageBytes), "a page still counts as asleep while its waking is noted");
+        noted.push_back(address);
+    });
+    bench.Frames(PageTable::UnreadFrames * 3u);
+    Expect(bench.table.AskedAsleep(Base, PageBytes) && !bench.table.AskedAsleep(Base + PageBytes, PageBytes), "whoever asks about a sleeping page hears that it may have changed");
+    Expect(noted.empty(), "asking does not wake a page by itself");
+    static_cast<void>(bench.Read(0));
+    Expect(noted.size() == 1 && noted.front() == Base, "a page that wakes is noted once");
+    for (std::uint32_t frame = 0; frame < PageTable::UnreadFrames * 4u; ++frame) {
+        bench.Frames(1);
+        Expect(!bench.table.AskedAsleep(Base, PageBytes), "a page somebody asks about every frame does not fall asleep");
+    }
+    bench.table.Watch(Base, PageBytes);
+    bench.Frames(PageTable::UnreadFrames * 4u);
+    Expect(!bench.table.AnySleeping(), "a page with a standing reader never sleeps");
+}
+
+void testRegionsKeptAwake() {
+    SleepBench bench(2);
+    bench.Frames(PageTable::UnreadFrames * 3u);
+    Expect(bench.table.SleepingHalf(Base + 0x123456u) == Base && bench.table.SleepingHalf(Base + StreamRegionBytes) == 0u, "a pointer finds the 2 MiB with sleeping pages it points into");
+    bench.table.KeepAwake(Base + 0x123456u);
+    static_cast<void>(bench.Read(0));
+    bench.Frames(PageTable::UnreadFrames * 3u);
+    Expect(!bench.table.AnySleeping(), "pages beside memory with unknown readers never sleep");
+    SleepBench plain(2, false);
+    plain.Frames(PageTable::UnreadFrames * 3u);
+    Expect(!plain.table.AnySleeping(), "nothing sleeps unless it is switched on");
+}
+
+void testMemoryWrittenNowAndThenStaysAwake() {
+    SleepBench bench(3);
+    for (std::uint32_t frame = 0; frame < PageTable::UnreadFrames * 12u; ++frame) {
+        bench.table.AdvanceFrame();
+        if (frame % 4u == 0u) bench.Write(0);
+        bench.Write(1);
+        const auto found = bench.Submission();
+        if (frame % 4u == 0u) Expect(SleepBench::Holds(found, 0), "a page written in every fourth frame goes over with the collection of its frame");
+    }
+    Expect(!bench.Sleeps(0) && bench.Sleeps(1), "only a page changed in several of the last frames falls asleep");
+}
+
+void testSleepPausesWhereLittleSleeps() {
+    SleepBench bench(3, true, 100);
+    bench.Frames(PageTable::UnreadFrames * 3u);
+    Expect(bench.Sleeps(0), "a page sleeps at first");
+    const auto rounds = PageTable::UnreadFrames * (PageTable::PoorSleepRounds + 2u);
+    bool reported = false;
+    for (std::uint32_t frame = 0; frame < rounds; ++frame) {
+        bench.table.AdvanceFrame();
+        bench.Write(0);
+        const auto slept = bench.Sleeps(0);
+        const auto found = bench.Submission();
+        if (slept && !bench.Sleeps(0)) reported = SleepBench::Holds(found, 0);
+    }
+    Expect(reported && !bench.table.AnySleeping(), "where few pages sleep they all wake with a collection that takes them");
+    bench.Frames(PageTable::UnreadFrames * 4u);
+    Expect(!bench.table.AnySleeping(), "and nothing sleeps for a while");
+    bench.Frames(PageTable::RestFrames);
+    Expect(bench.table.AnySleeping(), "after the pause it is tried again");
+}
+
+void testFilterNeverHidesASleeper() {
+    constexpr std::uint64_t Far = Base + (std::uint64_t{4096} << 21u);
+    PageTable table;
+    table.SetSleeping(true);
+    std::vector<ProtectionChange> changes;
+    const PageTable::WriteCheck written = [](std::uint64_t, bool) { return true; };
+    static_cast<void>(table.Register(Base, PageBytes));
+    static_cast<void>(table.Register(Far, PageBytes));
+    static_cast<void>(table.ConsumeDirty(changes, written));
+    const auto write = [&](std::uint64_t address) {
+        changes.clear();
+        if (table.StateOf(address) == PageState::CpuClean) static_cast<void>(table.HandleWrite(address, changes));
+    };
+    for (std::uint32_t frame = 0; frame < PageTable::UnreadFrames * 4u; ++frame) {
+        table.AdvanceFrame();
+        write(Base);
+        write(Far);
+        changes.clear();
+        static_cast<void>(table.ConsumeDirty(changes, written));
+    }
+    Expect(table.SleepingIn(Base, PageBytes) && table.SleepingIn(Far, PageBytes) && table.SleepingCount() == 2u, "two pages that share a place in the filter both sleep");
+    Expect(table.SleepingIn(Base, std::uint64_t{16384} << 21u) && !table.SleepingIn(Base + StreamRegionBytes, StreamRegionBytes), "a range wider than the filter is searched, a block without a sleeper is not");
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> span{{Base, PageBytes}};
+    changes.clear();
+    static_cast<void>(table.ConsumeDirtyIn(span, changes, written));
+    Expect(!table.SleepingIn(Base, PageBytes) && table.SleepingIn(Far, PageBytes) && table.SleepingHalf(Far) == Far && table.SleepingHalf(Base) == 0u, "waking one leaves the other asleep");
+}
+
+void testUnregisteredPagesLeaveNoSleeper() {
+    SleepBench bench(2);
+    bench.Frames(PageTable::UnreadFrames * 3u);
+    Expect(bench.Sleeps(0), "the page sleeps before it is unmapped");
+    static_cast<void>(bench.table.Unregister(Base, 2 * PageBytes));
+    Expect(!bench.table.AnySleeping() && bench.Submission().empty(), "unmapped memory leaves no sleeping page behind");
+}
+
+void testReadersNeverMissAWrite() {
+    constexpr std::uint32_t Pages = 24;
+    constexpr std::uint32_t Rounds = 60000;
+    PageTable table;
+    table.SetSleeping(true, {.restlessFrames = 16u});
+    std::vector<ProtectionChange> first;
+    static_cast<void>(table.Register(Base, Pages * PageBytes));
+    std::array<std::atomic<std::uint32_t>, Pages> memory{};
+    std::array<std::atomic<std::uint32_t>, Pages> mirror{};
+    const PageTable::WriteCheck written = [&](std::uint64_t page, bool proven) {
+        const auto slot = page - Base / PageBytes;
+        return proven || memory[slot].load(std::memory_order_acquire) != mirror[slot].load(std::memory_order_acquire);
+    };
+    std::mutex copies;
+    const auto upload = [&](const std::vector<DirtyRange>& ranges) {
+        for (const auto& range : ranges) {
+            for (auto address = range.address; address < range.address + range.size; address += PageBytes) {
+                const auto slot = (address - Base) / PageBytes;
+                if (slot < Pages) mirror[slot].store(memory[slot].load(std::memory_order_acquire), std::memory_order_release);
+            }
+        }
+    };
+    {
+        std::lock_guard lock(copies);
+        upload(table.ConsumeDirty(first, written));
+    }
+    std::atomic<bool> stops{false};
+    std::thread lane([&] {
+        while (!stops.load(std::memory_order_acquire)) {
+            std::vector<ProtectionChange> changes;
+            {
+                std::lock_guard lock(copies);
+                upload(table.ConsumeDirty(changes, written));
+            }
+            std::this_thread::yield();
+        }
+    });
+    std::mt19937 random(11);
+    std::uint64_t stale = 0;
+    std::uint64_t asleep = 0;
+    for (std::uint32_t round = 0; round < Rounds; ++round) {
+        const auto slot = random() % (round % 8u == 0u ? Pages : 2u);
+        const auto address = Base + slot * PageBytes;
+        {
+            std::lock_guard lock(copies);
+            std::vector<ProtectionChange> changes;
+            if (round % 8u == 0u) {
+                table.AdvanceFrame();
+                upload(table.ConsumeDirty(changes, written));
+                changes.clear();
+            }
+            if (table.StateOf(address) == PageState::CpuClean) static_cast<void>(table.HandleWrite(address, changes));
+            memory[slot].store(round + 1u, std::memory_order_release);
+        }
+        if (random() % 256u != 0u) continue;
+        const auto wanted = random() % 2u;
+        const std::vector<std::pair<std::uint64_t, std::uint64_t>> span{{Base + wanted * PageBytes, PageBytes}};
+        std::lock_guard lock(copies);
+        asleep += table.SleepingIn(span.front().first, PageBytes) ? 1u : 0u;
+        if (!table.NoDirtyIn(span, 16u)) {
+            std::vector<ProtectionChange> changes;
+            upload(table.ConsumeDirtyIn(span, changes, written));
+        }
+        if (mirror[wanted].load(std::memory_order_acquire) != memory[wanted].load(std::memory_order_acquire)) ++stale;
+    }
+    stops.store(true, std::memory_order_release);
+    lane.join();
+    Expect(stale == 0, "an operation never reads bytes from before a write to a sleeping page");
+    Expect(table.Counts().fellAsleep > Pages && asleep > Pages, "pages fall asleep and are read asleep during the test");
+}
+
 int main() {
+    testUnreadPagesFallAsleep();
+    testSleepingPagesWakeForReads();
+    testRegionsKeptAwake();
+    testAskedPagesStayAwake();
+    testMemoryWrittenNowAndThenStaysAwake();
+    testSleepPausesWhereLittleSleeps();
+    testFilterNeverHidesASleeper();
+    testUnregisteredPagesLeaveNoSleeper();
+    testReadersNeverMissAWrite();
     testOpenGpuWritesChangeNothing();
     testSlicesTakeEveryPageOnce();
     testWholeConsumeTakesOverAWalk();

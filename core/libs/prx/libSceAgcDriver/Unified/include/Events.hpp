@@ -12,6 +12,12 @@
 #include <utility>
 #include <vector>
 
+namespace AgcDriver::Unified {
+
+class PageTable;
+
+}
+
 namespace AgcDriver::Unified::Events {
 
 inline constexpr std::uint64_t BucketBytes = 0x10000;
@@ -92,12 +98,16 @@ public:
     ChangeLog(const ChangeLog&) = delete;
     ChangeLog& operator=(const ChangeLog&) = delete;
 
+    void AskAbout(const PageTable* pages) noexcept { sleepers.store(pages, std::memory_order_release); }
+    void Watch(std::uint64_t address, std::uint64_t bytes) const noexcept;
+    [[nodiscard]] bool SleepsIn(std::uint64_t address, std::uint64_t bytes) const noexcept;
     [[nodiscard]] std::uint64_t Serial() const { return state.load(std::memory_order_acquire) >> WriterBits; }
     [[nodiscard]] std::uint64_t SettledSerial() const;
     std::uint64_t Note(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner = 0, const char* source = nullptr);
     [[nodiscard]] const char* SourceWithoutOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::uintptr_t* changedOwner = nullptr) const;
     [[nodiscard]] bool ChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner = 0, bool* exempted = nullptr) const;
+    [[nodiscard]] bool RecordChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner) const;
     [[nodiscard]] bool ChangedRangesSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
     [[nodiscard]] ChangeLogCounts Counts() const;
     [[nodiscard]] std::uintptr_t ChangedOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
@@ -189,6 +199,9 @@ private:
     [[nodiscard]] Exact exactSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner) const;
     void compareWithNotes(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool answer, std::uint64_t before) const;
     std::uint64_t noteImpl(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source, bool isCpu, bool found = false);
+    [[nodiscard]] bool sleptIn(std::uint64_t address, std::uint64_t bytes) const noexcept;
+    [[nodiscard]] bool changedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool* exempted) const;
+    std::atomic<const PageTable*> sleepers{nullptr};
     static bool moved(const Seen& seen, std::uint64_t stamp, std::uintptr_t owner, bool& exempted);
     Seen read(const Bucket& bucket) const;
 

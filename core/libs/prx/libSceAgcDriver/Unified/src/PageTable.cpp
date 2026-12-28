@@ -145,12 +145,157 @@ void PageTable::list(std::uint64_t page) {
     dirtyMutationEpoch.fetch_add(1, std::memory_order_release);
 }
 
+void PageTable::noteRead(const Region& region, std::size_t word, std::uint64_t mask) noexcept {
+    if (mask != 0u && (region.readNow[word].load(std::memory_order_relaxed) & mask) != mask) region.readNow[word].fetch_or(mask, std::memory_order_relaxed);
+}
+
+template <typename Visit>
+void PageTable::eachWordIn(std::uint64_t address, std::uint64_t size, Visit&& visit) const noexcept {
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end;) {
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        if (const auto* region = tracked(page); region != nullptr) {
+            for (auto word = slot / 64u; word <= (stop - 1u) / 64u; ++word) {
+                auto mask = ~std::uint64_t{0};
+                if (word == slot / 64u) mask &= ~std::uint64_t{0} << (slot % 64u);
+                if (word == (stop - 1u) / 64u) mask &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
+                if (visit(*region, word, mask)) return;
+            }
+        }
+        page += stop - slot;
+    }
+}
+
+bool PageTable::SleepingIn(std::uint64_t address, std::uint64_t size, std::uint64_t busyFloor) const noexcept {
+    if (size == 0u || !AnySleeping() || !sleepFilter.MayOverlap(address, size)) return false;
+    bool found = false;
+    eachWordIn(address, size, [&](const Region& region, std::size_t word, std::uint64_t mask) {
+        const auto bits = region.asleep[word].load(std::memory_order_acquire) & mask;
+        return found = bits != 0u && (busyFloor == 0u || anyWrittenBefore(region, word, bits, busyFloor));
+    });
+    return found;
+}
+
+bool PageTable::AskedAsleep(std::uint64_t address, std::uint64_t size) const noexcept {
+    if (size == 0u || !sleeps) return false;
+    const auto first = firstPage(address);
+    const auto end = endPage(address, size);
+    const bool looks = AnySleeping() && sleepFilter.MayOverlap(address, size);
+    bool found = false;
+    static_cast<void>(forEachDirtyRegion(first / RegionPages, (end - 1u) / RegionPages + 1u, [&](std::uint64_t regionIndex, const Region& region) {
+        if (region.dirtyPages.load(std::memory_order_acquire) == 0u) return false;
+        const auto regionStart = regionIndex * RegionPages;
+        const auto slot = static_cast<std::size_t>(std::max(first, regionStart) - regionStart);
+        const auto last = static_cast<std::size_t>(std::min(end, regionStart + RegionPages) - regionStart) - 1u;
+        for (auto word = slot / 64u; word <= last / 64u; ++word) {
+            auto mask = region.listed[word].load(std::memory_order_acquire);
+            if (word == slot / 64u) mask &= ~std::uint64_t{0} << (slot % 64u);
+            if (word == last / 64u) mask &= ~std::uint64_t{0} >> (63u - last % 64u);
+            noteRead(region, word, mask);
+            if (looks && (region.asleep[word].load(std::memory_order_acquire) & mask) != 0u) found = true;
+        }
+        return false;
+    }));
+    return found;
+}
+
+void PageTable::AppendSleeping(std::uint64_t address, std::uint64_t size, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
+    if (size == 0u || !AnySleeping()) return;
+    eachWordIn(address, size, [&](const Region& region, std::size_t word, std::uint64_t mask) {
+        for (auto bits = region.asleep[word].load(std::memory_order_acquire) & mask; bits != 0u; bits &= bits - 1u) {
+            const auto begin = (region.regionIndex * RegionPages + word * 64u + static_cast<std::size_t>(std::countr_zero(bits))) * PageBytes;
+            ranges.emplace_back(std::max(begin, address), std::min(begin + PageBytes, address + size));
+        }
+        return false;
+    });
+}
+
+void PageTable::Watch(std::uint64_t address, std::uint64_t size) const noexcept {
+    if (size == 0u || !sleeps) return;
+    eachWordIn(address, size, [](const Region& region, std::size_t word, std::uint64_t mask) {
+        if ((region.watchedReads[word].load(std::memory_order_relaxed) & mask) != mask) region.watchedReads[word].fetch_or(mask, std::memory_order_release);
+        return false;
+    });
+}
+
+std::uint64_t PageTable::sleepingHalf(std::uint64_t address) const noexcept {
+    const auto base = address & ~(StreamRegionBytes - 1u);
+    const auto page = base / PageBytes;
+    const auto* region = tracked(page);
+    if (region == nullptr || region->asleepPages.load(std::memory_order_acquire) == 0u) return 0u;
+    const auto first = slotOf(page) / 64u;
+    for (auto word = first; word < first + StreamRegionBytes / PageBytes / 64u; ++word) {
+        if (region->asleep[word].load(std::memory_order_acquire) != 0u) return base;
+    }
+    return 0u;
+}
+
+void PageTable::KeepAwake(std::uint64_t address) {
+    std::lock_guard lock(mutex);
+    const auto page = firstPage(address);
+    if (auto* region = regionOf(page, false); region != nullptr) region->awakeHalves.fetch_or(static_cast<std::uint8_t>(1u << (slotOf(page) * PageBytes / StreamRegionBytes)), std::memory_order_release);
+}
+
+void PageTable::wake(Region& region, std::uint64_t page) {
+    const auto slot = slotOf(page);
+    const auto bit = std::uint64_t{1} << (slot % 64);
+    if ((region.asleep[slot / 64].load(std::memory_order_relaxed) & bit) == 0u) return;
+    if (wakeNote) wakeNote(page * PageBytes);
+    region.asleep[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
+    region.asleepPages.fetch_sub(1u, std::memory_order_acq_rel);
+    sleepingPages.fetch_sub(1u, std::memory_order_acq_rel);
+    sleepFilter.Unmark(page * PageBytes);
+    ++counts.woken;
+}
+
+void PageTable::putToSleep(std::vector<std::uint64_t>& found) {
+    if (!sleeps || !framePaced || frameEpoch < std::max(UnreadFrames * 2u, restsUntil)) return;
+    sleepRounds.fetch_add(1u, std::memory_order_seq_cst);
+    std::erase_if(found, [&](std::uint64_t page) {
+        auto* region = regionOf(page, false);
+        if (region == nullptr) return false;
+        const auto slot = slotOf(page);
+        const auto word = slot / 64;
+        const auto bit = std::uint64_t{1} << (slot % 64);
+        if ((region->listed[word].load(std::memory_order_relaxed) & bit) == 0u || region->states[slot] != PageState::CpuDirty || streamPage(*region, slot)) return false;
+        if (((region->readNow[word].load(std::memory_order_relaxed) | region->readBefore[word].load(std::memory_order_relaxed) | region->watchedReads[word].load(std::memory_order_acquire) | region->restless[word]) & bit) != 0u) return false;
+        if (((region->gpuWritten[word].load(std::memory_order_acquire) | region->unproven[word].load(std::memory_order_acquire) | region->failedOpen[word].load(std::memory_order_acquire) | region->mirrorAhead[word].load(std::memory_order_acquire)) & bit) != 0u) return false;
+        if ((region->awakeHalves.load(std::memory_order_acquire) >> (slot * PageBytes / StreamRegionBytes) & 1u) != 0u) return false;
+        const auto gap = frameEpoch - region->lastConsume[slot];
+        if (gap >= HistoryFrames || std::popcount(static_cast<std::uint8_t>(region->history[slot] << gap)) < SleepAfterWrites) return false;
+        setBusy(*region, slot, 0u);
+        forget(*region, slot);
+        sleepFilter.Mark(page * PageBytes);
+        region->asleep[word].fetch_or(bit, std::memory_order_acq_rel);
+        if (region->asleepPages.fetch_add(1u, std::memory_order_acq_rel) == 0u) sleepGeneration.fetch_add(1u, std::memory_order_acq_rel);
+        sleepingPages.fetch_add(1u, std::memory_order_acq_rel);
+        ++counts.fellAsleep;
+        return true;
+    });
+    sleepRounds.fetch_add(1u, std::memory_order_seq_cst);
+    counts.leftAsleep += sleepingPages.load(std::memory_order_relaxed);
+}
+
+void PageTable::takeSleeping(std::vector<std::uint64_t>& found) {
+    for (const auto& [index, region] : regions) {
+        for (std::size_t word = 0; word < region->asleep.size() && region->asleepPages.load(std::memory_order_relaxed) != 0u; ++word) {
+            for (auto bits = region->asleep[word].load(std::memory_order_relaxed); bits != 0u; bits &= bits - 1u) {
+                const auto page = index * RegionPages + word * 64u + static_cast<std::size_t>(std::countr_zero(bits));
+                wake(*region, page);
+                found.push_back(page);
+            }
+        }
+    }
+}
+
 void PageTable::unlist(std::uint64_t page) {
     auto* region = regionOf(page, false);
     if (region == nullptr) return;
     const auto slot = slotOf(page);
     auto& word = region->listed[slot / 64];
     const auto bit = std::uint64_t{1} << (slot % 64);
+    wake(*region, page);
     const auto prev = word.load(std::memory_order_relaxed);
     if ((prev & bit) == 0) return;
     word.store(prev & ~bit, std::memory_order_release);
@@ -551,6 +696,7 @@ std::vector<ProtectionChange> PageTable::MakeResident(std::uint64_t address, std
         setState(page, PageState::CpuDirty);
         setBusy(*region, slotOf(page), 0u);
         forget(*region, slotOf(page));
+        noteRead(*region, slotOf(page) / 64u, std::uint64_t{1} << (slotOf(page) % 64u));
         list(page);
     }
     return {};
@@ -628,6 +774,18 @@ void PageTable::AdvanceFrame() {
     std::lock_guard lock(mutex);
     framePaced = true;
     ++frameEpoch;
+    if (!sleeps || frameEpoch % UnreadFrames != 0u) return;
+    const bool settles = frameEpoch % sleepRules.restlessFrames == 0u;
+    for (const auto& [index, region] : regions) {
+        if (settles) region->restless.fill(0u);
+        for (std::size_t word = 0; word < region->readNow.size(); ++word) region->readBefore[word].store(region->readNow[word].exchange(0u, std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+    const auto asleep = sleepingPages.load(std::memory_order_relaxed);
+    poorRounds = asleep != 0u && asleep < sleepRules.worthwhilePages ? poorRounds + 1u : 0u;
+    if (poorRounds < PoorSleepRounds) return;
+    poorRounds = 0;
+    endsSleep = true;
+    restsUntil = frameEpoch + RestFrames;
 }
 
 std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written, const TakeNotice& notice, ConsumeSlice* slice) {
@@ -663,8 +821,10 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
                 return true;
             });
         }
+        if (written && std::exchange(endsSleep, false)) takeSleeping(found);
         std::sort(found.begin(), found.end());
         found.erase(std::unique(found.begin(), found.end()), found.end());
+        if (written) putToSleep(found);
         walkPages = std::move(found);
         walkNext = 0;
         walkLeavesBusy = leaves;
@@ -873,6 +1033,12 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
                         const auto bit = static_cast<std::size_t>(std::countr_zero(bits));
                         const auto bitSlot = word * 64u + bit;
                         if (region->states[bitSlot] == PageState::CpuDirty && !streamPage(*region, bitSlot) && !writtenLater(*region, bitSlot, callbacks.busyFloor)) {
+                            noteRead(*region, word, std::uint64_t{1} << bit);
+                            if ((region->asleep[word].load(std::memory_order_relaxed) & (std::uint64_t{1} << bit)) != 0u) {
+                                wake(*region, regionBase + bitSlot);
+                                region->restless[word] |= std::uint64_t{1} << bit;
+                                dirty.push_back(regionBase + bitSlot);
+                            }
                             pages.push_back(regionBase + bitSlot);
                             regionsScratch.push_back(region);
                             slotsScratch.push_back(static_cast<std::uint16_t>(bitSlot));
@@ -1810,8 +1976,15 @@ bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::u
                     bits &= ~written;
                     if (listed) {
                         auto dirty = region.listed[word].load(std::memory_order_acquire);
+                        const auto kept = dirty;
                         if (hasSkip) dirty &= ~region.busyChecked[word].load(std::memory_order_acquire);
                         written |= dirty;
+                        if (sleeps) {
+                            auto asked = kept;
+                            if (word == firstWord) asked &= ~std::uint64_t{0} << (slot % 64u);
+                            if (word == lastWord) asked &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
+                            noteRead(region, word, asked);
+                        }
                     }
                     if (watched) bits |= region.watched[word].load(std::memory_order_acquire);
                     auto mask = ~std::uint64_t{0};
@@ -1830,6 +2003,7 @@ bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::u
 }
 
 bool PageTable::NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit) const {
+    if (SleepingIn(address, size)) return false;
     if (size == 0u) return true;
     const auto first = firstPage(address);
     const auto end = endPage(address, size);

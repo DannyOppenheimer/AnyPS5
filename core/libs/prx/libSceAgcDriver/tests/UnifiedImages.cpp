@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImageDetile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
 #include <array>
 #include <atomic>
@@ -242,6 +243,42 @@ void testOwnGpuWritesKeepTheSurface() {
     Expect(table.Find(key, words, reason)->ready, "repeated own writes keep it served");
     const auto counts = table.TakeCounts();
     Expect(counts.ownWrites == 2u && counts.ownServed == 2u && counts.gpuWritten == 0u, "own writes and serves are counted");
+}
+
+void testMemoryUnderRecordsStaysAwake() {
+    constexpr std::uint64_t Address = 0x900000000ull;
+    constexpr std::uint64_t Beside = Address + 0x200000ull;
+    PageTable pages;
+    pages.SetSleeping(true);
+    std::vector<ProtectionChange> changes;
+    const PageTable::WriteCheck written = [](std::uint64_t, bool) { return true; };
+    static_cast<void>(pages.Register(Address, 0x10000u));
+    static_cast<void>(pages.Register(Beside, 0x10000u));
+    static_cast<void>(pages.ConsumeDirty(changes, written));
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    shared.AskAbout(&pages);
+    SurfaceTable table(device, shared, gpuWrites);
+    std::string reason;
+    const auto key = Key(Address);
+    const auto created = table.Find(key, words, reason);
+    auto work = table.TakeWork();
+    table.MarkReady(*work.front(), shared.Serial(), gpuWrites.Serial());
+    table.MarkGpuWritten(*created->surface);
+    for (std::uint32_t frame = 0; frame < PageTable::UnreadFrames * 4u; ++frame) {
+        pages.AdvanceFrame();
+        for (const auto address : {Address, Beside}) {
+            changes.clear();
+            if (pages.StateOf(address) == PageState::CpuClean) static_cast<void>(pages.HandleWrite(address, changes));
+        }
+        changes.clear();
+        static_cast<void>(pages.ConsumeDirty(changes, written));
+    }
+    Expect(pages.SleepingIn(Beside, PageBytes), "memory nobody reads falls asleep");
+    Expect(!pages.SleepingIn(key.address, key.bytes), "memory under an image record never does");
+    const auto served = table.Find(key, words, reason);
+    Expect(served.has_value() && served->ready && served->surface == created->surface && served->surface->gpuNewer, "a drawn record beside sleeping memory stays served");
 }
 
 void testForeignWritesHandTheSurfaceBack() {
@@ -983,6 +1020,7 @@ int main() {
     testWritesMakeSurfacesStale();
     testRefusals();
     testOwnGpuWritesKeepTheSurface();
+    testMemoryUnderRecordsStaysAwake();
     testForeignWritesHandTheSurfaceBack();
     testFindDoesNotClearGpuNewerForFutureWrites();
     testCpuReuseMakesARecordStale();

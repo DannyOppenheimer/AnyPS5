@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
@@ -152,7 +153,25 @@ ChangeLog::Walk ChangeLog::walkNotes(std::uint64_t next, std::uint64_t stamp, Vi
     return next <= RecentCount ? Walk::Ended : Walk::Lost;
 }
 
+bool ChangeLog::sleptIn(std::uint64_t address, std::uint64_t bytes) const noexcept {
+    const auto* pages = sleepers.load(std::memory_order_acquire);
+    return pages != nullptr && !isWide(address, bytes) && pages->AskedAsleep(address, bytes);
+}
+
+bool ChangeLog::SleepsIn(std::uint64_t address, std::uint64_t bytes) const noexcept {
+    const auto* pages = sleepers.load(std::memory_order_acquire);
+    return pages != nullptr && !isWide(address, bytes) && pages->SleepingIn(address, bytes);
+}
+
+void ChangeLog::Watch(std::uint64_t address, std::uint64_t bytes) const noexcept {
+    if (const auto* pages = sleepers.load(std::memory_order_acquire); pages != nullptr && bytes != 0u && !isWide(address, bytes)) pages->Watch(address, bytes);
+}
+
 bool ChangeLog::ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::uintptr_t* changedOwner) const {
+    if (bytes != 0u && sleptIn(address, bytes)) {
+        if (changedOwner != nullptr) *changedOwner = 0;
+        return true;
+    }
     if (!ChangedSince(address, bytes, stamp, owner)) return false;
     const auto coarse = [&] {
         if (changedOwner != nullptr) *changedOwner = ChangedOwner(address, bytes, stamp);
@@ -198,6 +217,7 @@ void ChangeLog::compareWithNotes(std::uint64_t address, std::uint64_t bytes, std
 
 bool ChangeLog::ChangedRangesSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
     if (!recent || bytes == 0u) return false;
+    if (sleptIn(address, bytes)) sleepers.load(std::memory_order_acquire)->AppendSleeping(address, bytes, ranges);
     const auto end = address + bytes;
     const auto walk = walkNotes(recentNext.load(std::memory_order_acquire), stamp, [&](const RecentEntry& entry) {
         if (entry.begin < end && entry.end > address && (owner == 0u || entry.owner != owner)) ranges.emplace_back(std::max(entry.begin, address), std::min(entry.end, end));
@@ -457,6 +477,19 @@ ChangeLog::Seen ChangeLog::read(const Bucket& bucket) const {
 
 bool ChangeLog::ChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool* exemptedOut) const {
     if (bytes == 0) return false;
+    if (!sleptIn(address, bytes)) return changedSince(address, bytes, stamp, owner, exemptedOut);
+    const auto stripe = StripedCount::Stripe();
+    queries.Add(stripe);
+    changed.Add(stripe);
+    if (exemptedOut != nullptr) *exemptedOut = false;
+    return true;
+}
+
+bool ChangeLog::RecordChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner) const {
+    return bytes != 0u && changedSince(address, bytes, stamp, owner, nullptr);
+}
+
+bool ChangeLog::changedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool* exemptedOut) const {
     const auto stripe = StripedCount::Stripe();
     queries.Add(stripe);
     if (stamp >= Serial()) {
@@ -499,7 +532,7 @@ std::uintptr_t ChangeLog::ChangedOwner(std::uint64_t address, std::uint64_t byte
 
 bool ChangeLog::ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
     if (bytes == 0) return false;
-    return isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return mark.bucket.epochWithoutOwner.load(std::memory_order_acquire) > stamp; });
+    return sleptIn(address, bytes) || isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return mark.bucket.epochWithoutOwner.load(std::memory_order_acquire) > stamp; });
 }
 
 std::uint64_t ChangeLog::NoteCpu(std::uint64_t address, std::uint64_t bytes, const char* source) {
@@ -517,7 +550,7 @@ bool ChangeLog::StoredSince(std::uint64_t address, std::uint64_t bytes, std::uin
 
 bool ChangeLog::ChangedByCpuSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
     if (bytes == 0) return false;
-    return isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return mark.bucket.epochCpu.load(std::memory_order_acquire) > stamp; });
+    return sleptIn(address, bytes) || isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return mark.bucket.epochCpu.load(std::memory_order_acquire) > stamp; });
 }
 
 bool ChangeLog::RegionsChangedSince(std::span<const std::uint32_t> regionIndices, std::uint64_t stamp) const {
@@ -534,6 +567,7 @@ ChangeLog::NoteRead ChangeLog::NoteAt(std::uint64_t position, Noted& note) const
 
 void ChangeLog::AppendRegions(std::uint64_t address, std::uint64_t bytes, std::vector<std::uint32_t>& regionIndices) {
     if (bytes == 0) return;
+    Shared().Watch(address, bytes);
     if (isWide(address, bytes)) {
         for (std::uint32_t region = 0; region < RegionCount; ++region) regionIndices.push_back(region);
         return;

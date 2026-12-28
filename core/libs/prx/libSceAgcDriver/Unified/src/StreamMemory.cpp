@@ -183,6 +183,7 @@ void ConsumeDemoted() {
 }
 
 void Demote(std::uint64_t address, std::uint64_t bytes, StreamReason reason) {
+    RouteMemory::WakeFor(address, bytes);
     if (!Classifying()) return;
     auto& pages = MemoryCore::Get().Pages();
     if (!pages.StreamOrCandidateIn(address, bytes)) return;

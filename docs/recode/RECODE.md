@@ -1158,6 +1158,7 @@ Optimisations have broken these before, so:
   Counter: `[recode-upload-scatter]`. Switches: `APS5_RECODE_UPLOAD_SCATTER=0`, `APS5_RECODE_SHARED_RUN_WORDS=0`. Tests: `agc_unified_residency`
   (`testScatterDescribesEveryByte`, `testNewestPieceWins`), `agc_unified_gpu_written` (`testSharedPagesSendWholeWords`),
   `agc_driver_unified_upload_scatter` (every byte on the card and the time both ways, needs a GPU).
+
 - **I67. A buffer load knows its descriptor before the shader runs.** No picture fault behind it. The shader worked out stride, bounds mode,
   format and selectors of a buffer descriptor (V#) for every load while it ran, and read a formatted element one component after the other in a
   loop. The vertex program of Stray's heaviest draws did 96 reads one after the other that way, and a skinning job took 114 us whatever its
@@ -1188,6 +1189,39 @@ Optimisations have broken these before, so:
   Switches: `APS5_RECODE_NO_KNOWN_FORMATS=1`, `APS5_RECODE_NO_SHORT_SCALAR_LOADS=1`, `APS5_KEEP_UNCALLED_FUNCTIONS=1`. Tests:
   `agc_driver_known_buffer_format` (all 77 formats, plain, typed and constant buffer loads, moving and misaligned offsets, uneven element sizes,
   needs a GPU), `spanned_uniformity`, `agc_spirv_module` (`testUncalledFunctionsAreDropped`).
+- **I68. Memory that is written all the time and read by nobody sleeps.** No picture fault behind it. Small GPU buffers often lie in the same
+  pages as ordinary program memory. Stray changed about 4,400 such pages in every frame, and four fifths of them had not been read by any draw or
+  dispatch for a second. All of them were compared, protected and uploaded at the start of each frame, 7 ms during which nothing else went on,
+  and 700 of them took a write fault again. Now an open page falls asleep when it was changed in at least three of the last eight frames and no
+  operation read it for 8 to 16 frames: it stays open, listed and dirty, and no collection looks at it.
+  Rule: (a) A sleeping page may have changed at any time without a word. So nothing may use its bytes, or decide that they are unchanged, before
+  it is awake. `wakeFor` wakes every range in `ResolvedDraw::uses` before a draw or dispatch is recorded, chained draws ask through
+  `ConsumeIn`, copies and arguments through `StreamMemory::Demote`. A new way to read the mirror needs one of these three. Small constants and
+  inputs that are copied straight from the game's memory need none: the copy is always the current content.
+  (b) The change log answers "changed" for a range with a sleeping page (`ChangeLog::sleptIn`), in every question it has. A page that wakes is
+  noted while it still counts as asleep; the other way round a lane could ask in between and hear "unchanged".
+  (c) Whoever follows the notes, or remembers whole regions instead of asking for a range, has to register its memory first
+  (`ChangeLog::Watch`, done by `AppendRegions` and `ChangeFeed::Watch`). Such pages never sleep.
+  (d) A question about an open page counts as a read. So memory somebody asks about in every frame stays awake and is followed exactly.
+  (e) Falling asleep takes the busy mark away. The check for newly written memory ignores busy pages because a collection compared them, which
+  nobody does for a sleeping one.
+  (f) Pages with GPU results, driver stores, or bytes the mirror got ahead never sleep.
+  (g) A shader that reads through addresses it works out itself (`shaderHasUnattributedBdaAccess`) names no range. The 2 MiB around every
+  pointer it is given stay awake for good, except where the pointer is the start of a buffer with a known size.
+  (h) Memory under an image or depth record never sleeps (`SurfaceTable::indexSurface` and `DepthRecords` register it). For most readers a
+  wrong "changed" only costs time. For an image the GPU drew into it means "the CPU overwrote it", and the drawn picture is dropped. Only such
+  records may ask with `RecordChangedSince`, which does not look for sleepers.
+  (i) A page that a read had to wake stays awake for up to 2,048 frames. Reads of a closed page are not seen, so memory that is written and read
+  now and then would otherwise fall asleep again and again and be collected by the recorder each time.
+  (j) The questions stand in front of every draw, so they must cost next to nothing. `SleepFilter` (one bit for each 2 MiB, 512 bytes in all)
+  answers first. Without it the searches cost 5.7 ms a frame in Age of Mythology and 1.8 ms in 007, more than the sleeping saved. Where fewer
+  than 1,024 pages sleep, all of them wake with a collection that takes them, and nothing sleeps for 2,048 frames. Marking them awake without
+  taking them would lose their last changes.
+  Switch: `APS5_RECODE_SLEEPING_PAGES=0`. Self-check: `APS5_RECODE_SLEEP_VERIFY=1` looks at the memory of an operation right after it was asked
+  for and counts pages that still sleep, except those the game opened for a later submission (I24); `[recode-sleeping]` must say `NOT WOKEN 0`.
+  Looking later, or at every range a draw names, gives false alarms: small ones are copied, and the game goes on writing. Tests:
+  `agc_unified_page_table` (`testUnreadPagesFallAsleep`, `testSleepingPagesWakeForReads`, `testAskedPagesStayAwake`,
+  `testSleepPausesWhereLittleSleeps`, `testReadersNeverMissAWrite` and others), `agc_unified_images` (`testMemoryUnderRecordsStaysAwake`).
 
 **Checking a change against these rules**
 
@@ -1584,13 +1618,15 @@ host queues.
 - Recorder: two threads or two halves; several threads for single draws; a memory stage in front; `rc ahead` beside the recorder on one core;
   a shorter lead for `rc ahead`; copying constants once a frame (only 4 % of them repeat);
   collecting changed memory on a helper thread before the lane needs it (27 Dec, switched inside one run: Astro Bot -0.48 ms, error
-  0.19; 007 +0.33, error 0.14; the others nothing);
+  0.19; 007 +0.33, error 0.14; the others nothing; again on 28 Dec in Stray, also while the lane is idle and with other busy windows: nothing.
+  What helped was not collecting memory nobody reads, I68);
   whole-block replay; a short path for repeated dispatches; draw shapes; more plan coverage alone; skipping its own
   memory check; extending `rc ahead`; a longer decode queue; recording runs of equal draws as one job (built and switched
   inside one run in Astro Bot, 3,080 draws a frame took it: frame -0.10 ms, error 0.14; a draw that repeats the setup before it is
   already cheap, the expensive ones change it).
 - Lookups: Vulkan names, image records by address, a cheaper hash for image tables, "unchanged" checks for image tables,
   sharing resolved image tables or template builds, large pages, 32-bit address halves.
+- Shader builds: `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT` for a first quick version (the NVIDIA driver takes as long as without it).
 - GPU: image clears, grouped clears, merged or narrowed barriers, direct image copies, skipped image unpacks, constants
   for fog and reflections, uniform control flow, merged vertex and pixel helpers.
 - Builds: linker order, `-O2`, x86-64-v3, link-time optimisation, `spirv-opt -O`.

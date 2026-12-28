@@ -223,6 +223,20 @@ void consumeMemory(std::size_t pagesPerSlice) {
 
 }
 
+bool SleepsUnread() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_SLEEPING_PAGES");
+        return (value == nullptr || std::string_view(value) != "0") && Mirror::WritesEnabled();
+    }();
+    return on;
+}
+
+void WakeFor(std::uint64_t address, std::uint64_t bytes) {
+    if (!MemoryCore::Get().Pages().SleepingIn(address, bytes)) return;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
+    static_cast<void>(ConsumeIn(span, true));
+}
+
 void RegisterUses(std::span<const GuestUse> uses) {
     if (!Installed()) return;
     for (const auto& use : uses) registerRange(use.address, use.address + use.size);

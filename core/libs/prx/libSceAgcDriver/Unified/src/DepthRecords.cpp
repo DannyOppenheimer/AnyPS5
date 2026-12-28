@@ -1206,7 +1206,11 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
         earlyGpuHtileNext = std::min(earlyGpuHtileNext, earlyGpuHtileWrites.size());
     }
     records.emplace(key, created);
-    if (key.stencilAddress != 0u) byStencil[key.stencilAddress].insert(key);
+    Events::Shared().Watch(key.address, created->PlaneBytes());
+    if (key.stencilAddress != 0u) {
+        Events::Shared().Watch(key.stencilAddress, created->StencilBytes());
+        byStencil[key.stencilAddress].insert(key);
+    }
     invalidateExtentsLocked();
     generation.fetch_add(1, std::memory_order_release);
     counts.created++;

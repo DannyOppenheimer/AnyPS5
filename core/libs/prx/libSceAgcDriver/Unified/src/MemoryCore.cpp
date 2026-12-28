@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawReadCosts.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
@@ -356,6 +357,9 @@ bool MemoryCore::Install() {
     pages.SetWindowed(std::getenv("APS5_RECODE_NO_BUSY_WINDOW") == nullptr);
     pages.SetStreamMemory(StreamMemory::Classifying(), StreamMemory::Enabled());
     pages.SetStreamFinalRefusal(StreamMemory::FinalRefusalEnabled());
+    pages.SetSleeping(RouteMemory::SleepsUnread(), {.worthwhilePages = 1024u});
+    pages.SetWakeNote([](std::uint64_t address) { Events::Shared().NoteCpuFound(address, PageBytes, "a page that woke"); });
+    Events::Shared().AskAbout(RouteMemory::SleepsUnread() ? &pages : nullptr);
     pages.SetStreamIdleDemote(StreamMemory::IdleDemoteEnabled());
     FaultSites::Install();
     LibcRegisterFailureReport_nid_no_patch(reportDeclinedFaults);

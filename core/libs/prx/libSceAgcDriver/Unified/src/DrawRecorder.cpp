@@ -8814,7 +8814,107 @@ private:
         }
     }
 
+    bool readsUnknownAddresses(const Resolve::ResolvedDraw& operation) {
+        if (std::ranges::none_of(operation.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; })) return false;
+        return std::ranges::any_of(operation.stages, [this](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); });
+    }
+
+    void sleepingAt(const PageTable& pages, std::span<const std::byte> bytes) {
+        for (std::size_t offset = 0; offset + 8u <= bytes.size(); offset += 4u) {
+            std::uint64_t value = 0;
+            std::memcpy(&value, bytes.data() + offset, sizeof(value));
+            const auto address = value & 0xffffffffffffull;
+            const auto base = pages.SleepingHalf(address);
+            if (base == 0u || std::ranges::find(describedStarts, address) != describedStarts.end()) continue;
+            if (std::ranges::find(sleepingHalves, base) == sleepingHalves.end()) sleepingHalves.push_back(base);
+        }
+    }
+
+    [[nodiscard]] bool chainReadsUnnamed() const { return chain->pageTable != VK_NULL_HANDLE && (chain->unnamedReads || chain->unnamedImages); }
+
+    void wakePointed(PageTable& pages, const Resolve::ResolvedDraw& operation) {
+        sleepingHalves.clear();
+        describedStarts.clear();
+        for (const auto& stage : operation.stages) {
+            for (const auto& known : stage.knownBuffers) {
+                if (!known.pointer && known.address != 0u) describedStarts.push_back(known.address);
+            }
+        }
+        if (!operation.stages.empty()) {
+            for (const auto& attribute : operation.stages.front().program.vertexAttributes) describedStarts.push_back(DrawInputs::VertexAddress(attribute));
+        }
+        for (const auto& stage : operation.stages) {
+            if (stage.program.capture == nullptr) continue;
+            sleepingAt(pages, std::as_bytes(std::span(stage.program.capture->snapshot.userData)));
+            sleepingAt(pages, std::as_bytes(std::span(stage.program.capture->snapshot.flattenedSrt)));
+        }
+        auto budget = StreamMemory::ScanLimitBytes;
+        const auto submission = operation.operation.submission;
+        const auto stamp = Events::Shared().SettledSerial();
+        const auto generation = pages.SleepGeneration();
+        for (const auto& [address, size] : operation.decodeReads) {
+            if (address == 0u || size == 0u || budget == 0u) continue;
+            const auto bytes = std::min(size, budget);
+            auto& memo = sleepScans[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 55u) & (sleepScans.size() - 1u)];
+            if (memo.address == address && memo.bytes == bytes && memo.generation == generation && (memo.submission == submission || !Events::Shared().ChangedSince(address, bytes, memo.stamp))) {
+                memo.submission = submission;
+                continue;
+            }
+            if (!rangeReadableCached(address, bytes) || !pages.NoGpuOwnedIn(address, bytes)) continue;
+            budget -= bytes;
+            const auto before = sleepingHalves.size();
+            sleepingAt(pages, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)));
+            if (sleepingHalves.size() == before) memo = {address, bytes, stamp, generation, submission};
+        }
+        for (const auto base : sleepingHalves) {
+            pages.KeepAwake(base);
+            sleepingSpans.emplace_back(base, StreamRegionBytes);
+        }
+    }
+
+    bool wakeFor(const Resolve::ResolvedDraw& operation) {
+        auto& pages = MemoryCore::Get().Pages();
+        if (!pages.AnySleeping()) return false;
+        sleepingSpans.clear();
+        for (const auto& use : operation.uses) {
+            if (use.size != 0u && pages.SleepingIn(use.address, use.size)) sleepingSpans.emplace_back(use.address, use.size);
+        }
+        if (readsUnknownAddresses(operation)) wakePointed(pages, operation);
+        if (sleepingSpans.empty()) return false;
+        static_cast<void>(RouteMemory::ConsumeIn(sleepingSpans, true));
+        return true;
+    }
+
+    [[nodiscard]] static bool countsSleepers(std::uint64_t rounds) {
+        static const bool checks = std::getenv("APS5_RECODE_SLEEP_VERIFY") != nullptr;
+        if (!checks) return false;
+        RouteMemory::Counts().sleepChecks.fetch_add(1, std::memory_order_relaxed);
+        return rounds % 2u == 0u && MemoryCore::Get().Pages().AnySleeping();
+    }
+
+    static void noteSleeper(const Resolve::ResolvedDraw& operation, const char* path, const char* what, std::uint64_t address, std::uint64_t bytes) {
+        if (RouteMemory::Counts().sleepMisses.fetch_add(1, std::memory_order_relaxed) >= 32u) return;
+        std::fprintf(stderr, "[recode-sleep-verify] %s of %016llx reads %s at 0x%llx+0x%llx, which sleeps\n", path, static_cast<unsigned long long>(operation.stages.empty() ? 0u : Downgrades::ProgramHash(operation.stages.back().program.codeAddress)), what, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
+    }
+
+    void checkAwake(const Resolve::ResolvedDraw& operation, const char* path, std::uint64_t rounds) {
+        if (!countsSleepers(rounds)) return;
+        auto& core = MemoryCore::Get();
+        const auto found = std::ranges::find_if(operation.uses, [&](const auto& use) { return use.size != 0u && core.Pages().SleepingIn(use.address, use.size, core.BusyCheckFloor()); });
+        if (found != operation.uses.end() && core.Pages().SleepRounds() == rounds) noteSleeper(operation, path, "memory", found->address, found->size);
+    }
+
+    void checkAsked(std::span<const std::pair<std::uint64_t, std::uint64_t>> asked, std::uint64_t rounds) {
+        if (!countsSleepers(rounds)) return;
+        auto& core = MemoryCore::Get();
+        const auto found = std::ranges::find_if(asked, [&](const auto& range) { return core.Pages().SleepingIn(range.first, range.second, core.BusyCheckFloor()); });
+        if (found != asked.end() && core.Pages().SleepRounds() == rounds) noteSleeper(chainReader != nullptr ? *chainReader : *chain->opener, "chained draw", "memory it asked for", found->first, found->second);
+    }
+
     void guardStream(const Resolve::ResolvedDraw& operation, bool dispatch) {
+        const auto rounds = MemoryCore::Get().Pages().SleepRounds();
+        static_cast<void>(wakeFor(operation));
+        checkAwake(operation, dispatch ? "dispatch" : "draw", rounds);
         static const bool classifying = StreamMemory::Classifying();
         if (!classifying) return;
         auto& pages = MemoryCore::Get().Pages();
@@ -13366,7 +13466,7 @@ private:
         if (record->gpuNewer || record->mirrorStale) {
             memo.cleanStamp = 0u;
         } else if (refreshesRecords() && memo.sharedStamp != latest) {
-            if ((memo.cleanStamp == 0u || Events::Shared().ChangedSince(record->key.address, record->key.bytes, memo.cleanStamp, Images::OwnerOf(*record))) && table.RefreshIfChanged(record)) {
+            if ((memo.cleanStamp == 0u || Events::Shared().RecordChangedSince(record->key.address, record->key.bytes, memo.cleanStamp, Images::OwnerOf(*record))) && table.RefreshIfChanged(record)) {
                 totals.recordsRefreshed++;
                 return false;
             }
@@ -13751,6 +13851,11 @@ private:
     DrawChain::Miss guardChainStream(const Resolve::ResolvedDraw& draw) {
         const auto& pages = MemoryCore::Get().Pages();
         chainStreams = StreamMemory::Classifying() && pages.AnyStreamOrCandidate();
+        if (!chainStreams && chainReadsUnnamed() && pages.AnySleeping()) {
+            const auto rounds = pages.SleepRounds();
+            static_cast<void>(wakeFor(draw));
+            checkAwake(draw, "chained draw with unnamed reads", rounds);
+        }
         if (!chainStreams) return DrawChain::Miss::None;
         const auto generation = pages.StreamGeneration();
         guardStream(draw, false);
@@ -14039,17 +14144,22 @@ private:
         }
         if (spans.empty()) return Miss::None;
         auto& dirty = dirtyDecodeReadsScratch;
+        const auto rounds = pages.SleepRounds();
         const auto floor = core.BusyCheckFloor();
         bool skippedBusy = false;
         pages.DirtyRangesIn(spans, true, dirty, totals.quietDecodeReads, totals.lockedDecodeReads, floor, &skippedBusy);
         if (skippedBusy && core.BusyCheckFloor() != floor) pages.DirtyRangesIn(spans, true, dirty, totals.quietDecodeReads, totals.lockedDecodeReads, 0u, nullptr);
-        if (dirty.empty()) return Miss::None;
+        if (dirty.empty()) {
+            checkAsked(spans, rounds);
+            return Miss::None;
+        }
         for (const auto& wanted : chainWanted) {
             if (!wanted.input || std::ranges::none_of(dirty, [&](const auto& range) { return range.first < wanted.first + wanted.bytes && wanted.first < range.first + range.second; })) continue;
             if (!pages.NoGpuOwnedIn(wanted.first, wanted.bytes) || gpuPending(wanted.first, wanted.bytes) || recorder.PendingWriteOverlaps(wanted.first, static_cast<std::size_t>(wanted.bytes))) return Miss::LiveInput;
         }
         chainCounts.consumed += dirty.size();
         static_cast<void>(RouteMemory::ConsumeIn(dirty, true, nullptr, core.BusyCheckFloor()));
+        checkAsked(spans, rounds);
         return Miss::None;
     }
 
@@ -14176,6 +14286,7 @@ private:
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{known.address, known.address + known.bytes}}};
             if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(range)) return Miss::Uploads;
         }
+        if (pages.SleepingIn(known.address, known.bytes)) return Miss::KnownCopy;
         known.device = mapped;
         ++chainCounts.knownMapped;
         return Miss::None;
@@ -14600,11 +14711,15 @@ private:
 
     std::string packDifference(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, const ChainDraw& mine, const ChainDraw& usual) {
         const auto held = ring->Bytes();
-        const auto sameInput = [&](const DrawInput& left, const DrawInput& right, std::uint64_t bytes) {
+        const auto sameInput = [&](std::uint32_t index, const DrawInput& left, const DrawInput& right, std::uint64_t address, std::uint64_t bytes) {
             if (left.buffer == right.buffer && left.offset == right.offset) return true;
             if (left.buffer != ring->Handle() && right.buffer != ring->Handle()) return false;
             ++chainCounts.compareCopies;
-            return left.buffer != right.buffer || std::memcmp(held.data() + left.offset, held.data() + right.offset, static_cast<std::size_t>(bytes)) == 0;
+            if (left.buffer != right.buffer || std::memcmp(held.data() + left.offset, held.data() + right.offset, static_cast<std::size_t>(bytes)) == 0) return true;
+            const auto& input = pack.inputs[entry.inputsBegin + index];
+            const bool samePlace = pack.spans[input.span].address + input.offset == address;
+            if (samePlace && packMoments++ < 16u) std::fprintf(stderr, "[recode-draw-pack-moment] input %u of %016llx at 0x%llx+0x%llx was written between the two copies\n", index, static_cast<unsigned long long>(Downgrades::ProgramHash(draw.stages.back().program.codeAddress)), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
+            return samePlace;
         };
         if (mine.vertexCount != usual.vertexCount) return "vertex buffer count";
         for (std::uint32_t index = 0; index < mine.vertexCount; ++index) {
@@ -14612,9 +14727,9 @@ private:
             const auto address = DrawInputs::VertexAddress(attribute);
             const auto end = address + Graphics::VertexBufferExtent(attribute);
             const auto bytes = DrawInputs::StreamClamped(address, end, DrawInputs::UnclampedEnd(attribute, address, end)) - address;
-            if (!sameInput({mine.vertexBuffers[index], mine.vertexOffsets[index]}, {usual.vertexBuffers[index], usual.vertexOffsets[index]}, bytes)) return "vertex buffer " + std::to_string(index);
+            if (!sameInput(index, {mine.vertexBuffers[index], mine.vertexOffsets[index]}, {usual.vertexBuffers[index], usual.vertexOffsets[index]}, address, bytes)) return "vertex buffer " + std::to_string(index);
         }
-        if (mine.indexType != usual.indexType || !sameInput(mine.index, usual.index, static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize)) return "index buffer";
+        if (mine.indexType != usual.indexType || !sameInput(mine.vertexCount, mine.index, usual.index, parameters.indexAddress, static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize)) return "index buffer";
         std::array<std::vector<std::byte>, 2> copies;
         const auto copyOf = [&](std::size_t which, std::uint32_t at, std::size_t bytes) {
             const auto from = held.subspan(at, bytes);
@@ -14802,6 +14917,7 @@ private:
         auto shape = Miss::None;
         if (chainCurrent(context, draw, shape) != Miss::None || shape != Miss::None || !chain->prepared) return false;
         if (StreamMemory::Classifying() && MemoryCore::Get().Pages().AnyStreamOrCandidate()) return false;
+        if (chainReadsUnnamed() && wakeFor(draw)) return false;
         chainStreams = false;
         openChainRanges(draw, recorder);
         const auto* const packed = packedDraw(context, recorder, source);
@@ -17685,7 +17801,7 @@ private:
                     const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
                     const bool refreshes = hoist != nullptr ? hoist->refreshes : refreshesRecords();
                     if (refreshes && !held->gpuNewer && !held->mirrorStale && memoEntry->sharedStamp != latestShared) {
-                        if (memoEntry->cleanStamp != 0u && !Events::Shared().ChangedSince(held->key.address, held->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*held))) {
+                        if (memoEntry->cleanStamp != 0u && !Events::Shared().RecordChangedSince(held->key.address, held->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*held))) {
                             memoEntry->cleanStamp = currentShared;
                         } else if (table->RefreshIfChanged(held)) {
                             totals.recordsRefreshed++;
@@ -18169,7 +18285,7 @@ private:
                 const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
                 const bool refreshes = hoist != nullptr ? hoist->refreshes : refreshesRecords();
                 if (refreshes && !record->gpuNewer && !record->mirrorStale && memoEntry->sharedStamp != latestShared) {
-                    if (memoEntry->cleanStamp != 0u && !Events::Shared().ChangedSince(record->key.address, record->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*record))) {
+                    if (memoEntry->cleanStamp != 0u && !Events::Shared().RecordChangedSince(record->key.address, record->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*record))) {
                         memoEntry->cleanStamp = currentShared;
                     } else if (table->RefreshIfChanged(record)) {
                         totals.recordsRefreshed++;
@@ -19808,6 +19924,10 @@ private:
         std::uint64_t submission = 0;
     };
     std::array<StreamScan, 512> streamScans{};
+    std::array<StreamScan, 512> sleepScans{};
+    std::vector<std::uint64_t> sleepingHalves;
+    std::vector<std::uint64_t> describedStarts;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> sleepingSpans;
     struct VertexInputAttrKey {
         std::uint32_t location = 0;
         std::uint32_t meta = 0;
@@ -20077,6 +20197,7 @@ private:
     DrawPacks::Counts packCountsBefore;
     std::uint64_t packCompareTurn = 0;
     std::uint32_t packDifferences = 0;
+    std::uint32_t packMoments = 0;
     DrawChain::Counts chainCounts;
     DrawChain::Counts chainCountsBefore;
     std::vector<ChainAsk> chainAsks;

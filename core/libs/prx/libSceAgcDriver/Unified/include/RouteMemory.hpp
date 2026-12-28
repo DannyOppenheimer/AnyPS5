@@ -41,6 +41,8 @@ struct Totals {
     std::atomic<std::uint64_t> consumes{0};
     std::atomic<std::uint64_t> consumesSkipped{0};
     std::atomic<std::uint64_t> consumesCovered{0};
+    std::atomic<std::uint64_t> sleepChecks{0};
+    std::atomic<std::uint64_t> sleepMisses{0};
     std::atomic<std::uint64_t> ranges{0};
     std::atomic<std::uint64_t> dirtyBytes{0};
     std::atomic<std::uint64_t> consumeNanoseconds{0};
@@ -69,6 +71,8 @@ bool Installed();
 bool Refused();
 Totals& Counts();
 void RegisterUses(std::span<const GuestUse> uses);
+[[nodiscard]] bool SleepsUnread();
+void WakeFor(std::uint64_t address, std::uint64_t bytes);
 void RegisterMapping(const GuestAllocations::Mapped& ranges);
 void RegisterAccess(GuestRanges reads, GuestRanges writes, bool unknown);
 bool RegisterProofRanges(GuestRanges ranges);
