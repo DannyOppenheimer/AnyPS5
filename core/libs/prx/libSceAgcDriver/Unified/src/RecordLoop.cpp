@@ -1043,8 +1043,7 @@ public:
             if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
                 parkedWarned = now;
                 const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size));
-                const bool readable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size));
-                std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx; guest 0x%llx, label table %s0x%llx, pending %d; parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask), readable ? static_cast<unsigned long long>(Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size))) : 0ull, latest ? "" : "none ", latest ? static_cast<unsigned long long>(latest->value) : 0ull, LabelsPending(operation.address, static_cast<std::size_t>(operation.size)) ? 1 : 0, static_cast<unsigned long long>(operation.submission));
+                std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx; guest 0x%llx, label table %s0x%llx, pending %d; parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask), static_cast<unsigned long long>(guestValue(operation)), latest ? "" : "none ", latest ? static_cast<unsigned long long>(latest->value) : 0ull, LabelsPending(operation.address, static_cast<std::size_t>(operation.size)) ? 1 : 0, static_cast<unsigned long long>(operation.submission));
             }
             return false;
         }
@@ -1442,6 +1441,16 @@ private:
         Record::DrainHostCopies();
     }
 
+    void awaitLandings(VulkanDevice& device, std::uint64_t address, std::uint64_t bytes) {
+        if (!MemoryCore::Get().LandsLater(address, bytes)) return;
+        stage("waiting for landings");
+        {
+            std::lock_guard lock(RecordMutex());
+            if (auto* recorder = device.graphicsContextRef().recorder; recorder != nullptr) static_cast<void>(recorder->Reap());
+        }
+        Record::WaitForPriorHostCopies();
+    }
+
     bool evaluate(const OperationGuard& guard) {
         totals().conditionsRead.fetch_add(1, std::memory_order_relaxed);
         const auto conditionAddress = guard.condition ? (static_cast<std::uint64_t>(guard.words[1]) | (static_cast<std::uint64_t>(guard.words[2]) << 32u)) : guard.predication.address;
@@ -1449,6 +1458,7 @@ private:
         static const bool settlesEveryCondition = std::getenv("APS5_RECODE_SETTLE_CONDITIONS") != nullptr;
         if (const auto device = Resolve::AttachedDevice(); device != nullptr && settlesEveryCondition) settle(*device, "settling for every condition");
         else if (const auto device = Resolve::AttachedDevice(); device != nullptr && (guard.predication.operation == 1u || MemoryCore::Get().GpuWritesPending(conditionAddress, conditionBytes) || LabelsPending(conditionAddress, conditionBytes))) settle(*device, guard.predication.operation == 1u ? "settling for a Z-pass condition" : MemoryCore::Get().GpuWritesPending(conditionAddress, conditionBytes) ? "settling for a GPU-written condition" : "settling for a label condition");
+        else if (device != nullptr) awaitLandings(*device, conditionAddress, conditionBytes);
         stage("reading a condition");
         if (guard.condition) {
             const auto address = static_cast<std::uint64_t>(guard.words[1]) | (static_cast<std::uint64_t>(guard.words[2]) << 32u);
@@ -1980,6 +1990,7 @@ private:
         if (copy) {
             const bool sourceReadable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(copy->source)), static_cast<std::size_t>(copy->bytes));
             if (MemoryCore::Get().GpuWritesPending(copy->source, copy->bytes) || LabelsPending(copy->source, copy->bytes) || !sourceReadable) settle(device, "settling for a copy source");
+            else awaitLandings(device, copy->source, copy->bytes);
             stage("landing a copy source");
             MemoryCore::Get().FlushGpuWrites(copy->source, copy->bytes);
             stage("reading a copy source");
@@ -2182,7 +2193,6 @@ private:
         }
         const StoryWaitScope story("WaitRegMem", reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), "gpu label");
         auto warned = started;
-        const auto readable = [&] { return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size)); };
         static const bool polls = std::getenv("APS5_RECODE_WAITS_POLL") != nullptr;
         for (;;) {
             const auto seen = labelChanges().serial.load();
@@ -2200,11 +2210,17 @@ private:
             if (const auto now = TickClock::now(); now - warned > WaitReport) {
                 warned = now;
                 const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size));
-                std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx; guest 0x%llx, label table %s0x%llx, pending %d, submission %llu)\n", queue, std::chrono::duration<double>(now - started).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask), readable() ? static_cast<unsigned long long>(Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size))) : 0ull, latest ? "" : "none ", latest ? static_cast<unsigned long long>(latest->value) : 0ull, LabelsPending(operation.address, static_cast<std::size_t>(operation.size)) ? 1 : 0, static_cast<unsigned long long>(operation.submission));
+                std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx; guest 0x%llx, label table %s0x%llx, pending %d, submission %llu)\n", queue, std::chrono::duration<double>(now - started).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask), static_cast<unsigned long long>(guestValue(operation)), latest ? "" : "none ", latest ? static_cast<unsigned long long>(latest->value) : 0ull, LabelsPending(operation.address, static_cast<std::size_t>(operation.size)) ? 1 : 0, static_cast<unsigned long long>(operation.submission));
             }
             if (polls) std::this_thread::sleep_for(std::chrono::microseconds(100));
             else awaitLabelChange(seen, WaitLongest);
         }
+    }
+
+    static std::uint64_t guestValue(const Operation& operation) {
+        const auto bytes = static_cast<std::size_t>(operation.size);
+        const bool readable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), bytes);
+        return readable && MemoryCore::Get().WriterAwaited(operation.address) == 0u ? Pm4::LoadLabel(operation.address, bytes) : 0u;
     }
 
     bool probeWait(const Operation& operation, TickClock::time_point started) {
@@ -2213,6 +2229,11 @@ private:
         const bool pending = LabelsPending(operation.address, static_cast<std::size_t>(operation.size));
         if (!pending) {
             if (!readable()) return false;
+            if (const auto writer = MemoryCore::Get().WriterAwaited(operation.address); writer != 0u) {
+                RequestSubmit(writer);
+                honourSubmitRequest();
+                return false;
+            }
             static const bool skipsOwnStores = std::getenv("APS5_RECODE_OWN_LABEL_CHECKS") == nullptr;
             const auto latest = skipsOwnStores ? Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)) : std::nullopt;
             const auto guest = Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size));
@@ -2238,7 +2259,7 @@ private:
         if (const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)); latest && compares(latest->value)) {
             totals().waitsFromTable.fetch_add(1, std::memory_order_relaxed);
             MemoryCore::Get().BumpStateEpoch();
-            noteWait(operation, 't', readable() ? Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)) : 0u, started);
+            noteWait(operation, 't', latest->value, started);
             return true;
         }
         return false;

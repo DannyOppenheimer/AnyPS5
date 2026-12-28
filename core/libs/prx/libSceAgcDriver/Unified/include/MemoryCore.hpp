@@ -381,6 +381,8 @@ public:
     bool SettleGpuWrites(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> SettleFailures() const { return {settleWaitsFailed.load(std::memory_order_relaxed), settleStillPending.load(std::memory_order_relaxed)}; }
     [[nodiscard]] bool GpuWritesPending(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] std::uint64_t WriterAwaited(std::uint64_t address) const;
+    [[nodiscard]] bool LandsLater(std::uint64_t address, std::uint64_t size);
     struct MirrorPiece {
         std::uint64_t address = 0;
         std::span<const std::byte> bytes;
@@ -480,6 +482,7 @@ private:
     void recordLandedRange(std::uint64_t address, const std::byte* view, std::span<const std::byte> data, std::uint64_t serial, std::uint64_t generation);
     void recordLandedPage(std::uint64_t page, const std::byte* view, const std::byte* data, std::uint64_t serial, std::uint64_t generation);
     void evictLandedPagesIfNeeded();
+    void takeOpenPieces(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial);
     void openWithPreImage(std::uint64_t page, std::byte* preResolvedView = nullptr);
     void keepSharedPreImage(std::uint64_t page);
     struct CleaningScope {

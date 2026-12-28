@@ -35,6 +35,7 @@ namespace AgcDriver::Unified::Mirror {
 namespace {
 
 constexpr auto RecordWait = std::chrono::milliseconds(200);
+constexpr auto LoopSubmitPatience = std::chrono::milliseconds(2);
 
 std::chrono::milliseconds ownedWaitLimit() {
     static const auto limit = [] {
@@ -138,7 +139,7 @@ public:
                 if (spins < 64u) {
                     ++spins;
                     std::this_thread::yield();
-                } else {
+                } else if (std::chrono::steady_clock::now() - started < LoopSubmitPatience || !submitForLoop(*held, serial)) {
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
                 }
             }
@@ -157,6 +158,13 @@ public:
         }
         if (held->SubmittedEpoch() < serial) return finish(false);
         return finish(held->WaitRecordedFor(serial, waitNanoseconds));
+    }
+
+    static bool submitForLoop(VulkanDevice& held, std::uint64_t serial) {
+        if (ResidencyService::Get().BindFailure() != VK_SUCCESS || !Loop::RecordMutex().try_lock()) return false;
+        const std::lock_guard lock(Loop::RecordMutex(), std::adopt_lock);
+        if (held.SubmittedEpoch() < serial) held.SubmitRecorded(false);
+        return true;
     }
 
     Mapping CurrentMapping() override {

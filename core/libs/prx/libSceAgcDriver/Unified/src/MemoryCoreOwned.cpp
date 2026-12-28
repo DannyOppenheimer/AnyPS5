@@ -1061,7 +1061,7 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std:
     diffChainedBytes.fetch_add(chained, std::memory_order_relaxed);
     diffForeignBytes.fetch_add(foreign, std::memory_order_relaxed);
     if (chains) changed += chained;
-    written.Take(address, bytes, serial);
+    takeOpenPieces(address, bytes, serial);
     diffLandedBytes.fetch_add(changed, std::memory_order_relaxed);
     diffUnchangedBytes.fetch_add(bytes - changed, std::memory_order_relaxed);
     if (changed != 0) {
@@ -1082,6 +1082,24 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std:
     const auto uploads = !foreignRanges.empty() ? withoutUnlandedWrites(std::move(foreignRanges)) : std::vector<DirtyRange>{};
     lock.unlock();
     for (const auto& upload : uploads) current.Upload(upload.address, upload.size);
+}
+
+void MemoryCore::takeOpenPieces(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial) {
+    if (pages.NoGpuOwnedIn(address, bytes)) {
+        written.Take(address, bytes, serial);
+        return;
+    }
+    const auto end = address + bytes;
+    auto begin = address;
+    for (auto at = address; at < end;) {
+        const auto next = std::min(end, pageOf(at) + PageBytes);
+        if (pages.StateOf(at) == PageState::GpuOwned) {
+            if (at > begin) written.Take(begin, at - begin, serial);
+            begin = next;
+        }
+        at = next;
+    }
+    if (end > begin) written.Take(begin, end - begin, serial);
 }
 
 void MemoryCore::openWithPreImage(std::uint64_t page, std::byte* preResolvedView) {
@@ -2180,6 +2198,25 @@ bool MemoryCore::GpuWritesPending(std::uint64_t address, std::uint64_t size) con
     return written.Pending(address, size) > current->Completed();
 }
 
+std::uint64_t MemoryCore::WriterAwaited(std::uint64_t address) const {
+    const auto page = pageOf(address);
+    auto* current = host.load(std::memory_order_acquire);
+    if (current == nullptr || pages.StateOf(page) != PageState::GpuOwned) return 0;
+    const auto serial = written.Pending(page, PageBytes);
+    return serial > current->Completed() ? serial : 0;
+}
+
+bool MemoryCore::LandsLater(std::uint64_t address, std::uint64_t size) {
+    if (size == 0 || !written.Any(address, size)) return false;
+    MemoryCoreHold lock(mutex);
+    return std::ranges::any_of(written.In(address, size), [&](const WrittenRange& piece) {
+        for (auto page = pageOf(piece.begin); page < piece.end; page += PageBytes) {
+            if (pages.StateOf(page) != PageState::GpuOwned && !preImages.contains(page)) return true;
+        }
+        return false;
+    });
+}
+
 bool MemoryCore::SettleGpuWrites(std::uint64_t address, std::uint64_t size) {
     if (size == 0 || !written.Any(address, size)) return true;
     auto* current = host.load(std::memory_order_acquire);
@@ -2296,7 +2333,8 @@ bool MemoryCore::PrepareHostRead(std::uint64_t address, std::uint64_t size) {
 }
 
 void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
-    if (size == 0 || !written.Any(address, size) || pages.UnchangedOpenIn(address, size)) return;
+    const bool holdsOwned = !pages.NoGpuOwnedIn(address, size);
+    if (size == 0 || (!holdsOwned && !written.Any(address, size)) || pages.UnchangedOpenIn(address, size)) return;
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr) return;
     flushes.fetch_add(1, std::memory_order_relaxed);
@@ -2307,7 +2345,7 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
     const auto lastPage = pageOf(end - 1u);
     const auto span = (lastPage - firstPage) <= std::numeric_limits<std::uint64_t>::max() - PageBytes ? (lastPage - firstPage) + PageBytes : std::numeric_limits<std::uint64_t>::max() - firstPage;
     const auto pieces = written.In(firstPage, span);
-    if (pieces.empty()) return;
+    if (pieces.empty() && !holdsOwned) return;
     const auto completed = current->Completed();
     const bool notesWriteBack = size <= WriteBackNoteBytes;
     const auto landFallbackOpen = [&](std::span<const std::uint64_t> fallbackPages) {
@@ -2373,6 +2411,14 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
         }
         if (page == lastPage) break;
         page += PageBytes;
+    }
+    if (holdsOwned) {
+        const auto held = candidateOwned.size();
+        for (auto page = firstPage;; page += PageBytes) {
+            if (pages.StateOf(page) == PageState::GpuOwned && !pages.UnchangedOpenIn(page, PageBytes) && !written.Any(page, PageBytes)) candidateOwned.push_back(page);
+            if (page == lastPage) break;
+        }
+        if (held != 0u && candidateOwned.size() != held) std::ranges::sort(candidateOwned);
     }
     if (!openCandidates.empty()) {
         static_cast<void>(landOpenBatch(*current, openCandidates, completed, notesWriteBack || openCandidates.size() <= WriteBackNotePages, pendingBytes));

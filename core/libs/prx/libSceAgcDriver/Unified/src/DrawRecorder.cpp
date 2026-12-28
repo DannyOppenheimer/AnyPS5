@@ -22229,7 +22229,7 @@ bool TransferGds(const Context& context, Graphics::Recorder& recorder, std::span
         }
         if (overlapped && landed == nullptr) return refuse();
         if (landed == nullptr) {
-            if (MemoryCore::Get().GpuWritesPending(sourceAddress, bytes)) {
+            if (MemoryCore::Get().Written().Any(sourceAddress, bytes)) {
                 const std::array range{DirtyRange{sourceAddress, bytes}};
                 if (!MemoryCore::Get().WithoutGpuWritten(range).empty()) return refuse();
                 mirrored = ResidencyService::Get().MirrorSpan(sourceAddress, bytes);

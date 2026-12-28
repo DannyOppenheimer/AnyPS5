@@ -1420,6 +1420,29 @@ Optimisations have broken these before, so:
   values between its lanes through shared memory. Ours writes two halves in turn, which saves a barrier and takes 512 bytes instead of 256, but the check whether a shader's shared memory fits the
   device (`SpannedWaveWorkgroupBytes`) only knew the 256.
   Rule: `spannedExchangeDoubles` is on only with 1.5 KiB to spare. Anything else we add to a workgroup's memory needs the same check.
+- **I86. The record thread never waits for its own open batch.** No picture fault proven behind it; our test `agc_driver_unified_memory_copy` found it on 28 Dec, in the version
+  pushed that afternoon as well. A wait the label table had already answered still read the label from guest memory, only for the wait history. With the label on a page the open
+  batch writes, that read faulted and waited for the batch, which only the record thread itself could have sent: 15 s of standstill, then a crash.
+  Rule: a passed wait notes the table's value. A wait on a page an unfinished batch writes asks for that batch and parks (`MemoryCore::WriterAwaited`). A read fault that gets
+  no answer from the loop for 2 ms sends the batch itself if the record mutex is free (`MirrorHost.cpp`, `submitForLoop`). Reports read guest memory through `guestValue` only.
+- **I87. A page the graphics card owns keeps the note of what was written there until it lands.** Found by the same test: a copied buffer held the shader's word where a label had been
+  stored after it. The short path for compute jobs may note a job's writes and then step back, and the usual path notes them again; two jobs of one batch writing the same fresh buffer do the
+  same. The first note leaves the pages open, the second takes them over, and the landing of the first removed the notes of all of them. A label stored on such a page was
+  replaced by the older page from the mirror at the next read.
+  Rule: the landing of open pages leaves owned pages alone (`takeOpenPieces`), and `FlushGpuWrites` lands an owned page even without a note, because every store of the driver relies on it.
+- **I88. A finished batch is not yet a landed batch.** Same test, new case "a buffer behind a wait on a word a shader wrote". A page written in part lands a moment after its batch, on the
+  host copy thread. Copies, conditions and GDS transfers on the record thread only asked whether the batch was finished and read the old bytes in between.
+  Rule: before the record thread reads guest memory the graphics card writes, `awaitLandings` (`MemoryCore::LandsLater`).
+- **I89. A load behind the wait for stores sees the stores of the whole wave.** Found by boykopovar's test `agc_driver_wave_store_load`. Our compiler lets the lanes of a wave of 64 run on
+  their own when nothing ties them together; a store, `s_waitcnt_vscnt` and a load were not counted as such a tie.
+  Rule: `LoadsWaveStores`; a group barrier behind the wait orders the lanes already, so such programs keep their speed. Test: `agc_wave_store_lanes`.
+- **I90. Short forms of the compiler follow the bounds of the general form.** Found by `agc_driver_known_buffer_format`, which did not compile after the merge and so stayed silent. boykopovar's
+  `887fda04d9` made a structured buffer check the whole element (`offset + size <= stride`); our loads with a known format still checked its start.
+  Rule: a change of the bounds in `SpirvRuntimeBuffer.cpp` is made in `SpirvKnownFormat.cpp` too. After a merge every test program has to build before its results count.
+- **I91. What only our core needs does not run in his.** Three of his tests failed on his own core in our tree on 28 Dec, all through changes of ours in shared files: driver stores booked
+  without a lock, which his check for host imports could not see; large memory blocks that were not looked at again after three clean walks; copies onto pages his rule refuses.
+  Rule: his core gets his text back. The first is on with `ANYPS5_UNIFIED` only and tied to his check there (`BeginPointerImport`), the second is gone, the third is behind the switch.
+  Compare a failing test with his untouched code first (`scripts/mergesuite.sh upstream`).
 
 **Checking a change against these rules**
 
@@ -1819,8 +1842,9 @@ case: draws whose setup and memory need nothing change no shared state, which is
 
 ### 6.3 Tidy core: unused code out, large files split (user, 28 Dec)
 
-Order: the merge of boykopovar's main first (built, tested, pushed), then unused code and unused switches out, then the list of switches (`docs/dev/ENVIRONMENT.md`) in three
-blocks (boykopovar's core, both cores, our core), then the split. Each step is its own commit and changes no behaviour.
+Order (user, 28 Dec): the merge of boykopovar's main first. Then a state in which both cores work and neither has lost frame time: all tests of both, 007 and Astro Bot timed against the
+accepted runs, his core from our tree timed against his untouched code. That state is pushed and kept, its libraries too. Only then unused code and unused switches out, then the list of
+switches (`docs/dev/ENVIRONMENT.md`) in three blocks (boykopovar's core, both cores, our core), then the split. Each step is its own commit and changes no behaviour.
 
 **Unused switches.** 573 `APS5_RECODE_` names are read, 84 of them by a test or a script (`work/clean/switches.py`). A switch proves a change; once the change is accepted, the switch and the old
 way behind it go. What stays: switches of tests and scripts, diagnostics in use, hardware fallbacks, `APS5_RECODE_ROUTE=0`, overlapping compute work.

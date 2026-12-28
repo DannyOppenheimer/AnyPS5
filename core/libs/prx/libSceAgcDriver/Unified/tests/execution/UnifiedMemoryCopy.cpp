@@ -256,6 +256,19 @@ public:
         return seen(commands, destination, written);
     }
 
+    std::string AfterWaitOnStore(std::uint32_t round) {
+        const GuestBlock source(2u * TileBytes);
+        const GuestBlock destination(2u * TileBytes);
+        const auto written = pattern(round + 800u, FeedbackBytes);
+        input.Write(0, written);
+        std::vector<std::uint32_t> commands;
+        copyByShader(commands, input.At(), source.At(), FeedbackBytes);
+        const auto place = source.At(StampWord * 4u);
+        Append(commands, 0x3c, {0x13u, Low(place), High(place), written[StampWord], 0xffffffffu, 0x10u});
+        copyByPacket(commands, source.At(), destination.At(), FeedbackBytes);
+        return seen(commands, destination, written);
+    }
+
 private:
     static std::vector<std::uint32_t> pattern(std::uint32_t seed, std::uint32_t bytes) {
         std::vector<std::uint32_t> words(bytes / 4u);
@@ -402,6 +415,7 @@ int main() {
             {"new CPU bytes in a former image", [](Scene& held, std::uint32_t round) { return held.OutOfFormerImage(round); }, true},
             {"a buffer with a label in flight", [](Scene& held, std::uint32_t round) { return held.BesideLabel(round); }, false},
             {"a buffer with a landed label", [](Scene& held, std::uint32_t round) { return held.BesideLandedLabel(round); }, false},
+            {"a buffer behind a wait on a word a shader wrote", [](Scene& held, std::uint32_t round) { return held.AfterWaitOnStore(round); }, false},
         };
         std::uint32_t failed = 0;
         for (const auto& test : cases) {
