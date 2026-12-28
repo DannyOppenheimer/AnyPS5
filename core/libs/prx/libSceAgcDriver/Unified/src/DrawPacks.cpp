@@ -32,6 +32,7 @@ constexpr std::uint64_t LineBytes = 64;
 constexpr std::uint64_t InputLimitBytes = std::uint64_t{1} << 31u;
 constexpr std::uint64_t TouchedDataBytes = 1024;
 constexpr std::uint64_t TouchedConstantBytes = 128;
+constexpr std::uint64_t DispatchArgumentBytes = 3 * WordBytes;
 
 constexpr std::uint64_t alignUp(std::uint64_t value, std::uint64_t alignment) {
     return (value + alignment - 1u) & ~(alignment - 1u);
@@ -648,6 +649,18 @@ std::uint32_t Writer::constantFor(std::uint64_t address, std::uint32_t bytes, bo
     return constants++;
 }
 
+Span Writer::notedPart(std::uint64_t address, std::uint64_t bytes) const {
+    auto first = address + bytes;
+    auto last = address;
+    for (std::size_t index = 0; index < writeCount; ++index) {
+        const auto& write = wantedWrites[index];
+        if (write.address < address || write.address + write.bytes > address + bytes) continue;
+        first = std::min(first, write.address);
+        last = std::max(last, write.address + write.bytes);
+    }
+    return first < last ? Span{first, last - first} : Span{address, bytes};
+}
+
 void Writer::addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte* words) {
     std::array<KnownWord, 2 * MaxKnown> placed;
     std::size_t placedCount = 0;
@@ -664,7 +677,7 @@ void Writer::addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte*
             const auto bytes = empty ? 0u : static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu));
             if (span.written) {
                 auto& target = pack->written[written++];
-                target = {span.address, span.bytes};
+                target = {span.address, span.bytes, notedPart(span.address, span.bytes)};
                 for (std::size_t place = 0; place < target.at.size() && layout.stages[stage].known[place] != NoPlace; ++place) {
                     target.at[place] = layout.stages[stage].known[place] + static_cast<std::uint32_t>(index * ShaderRecompiler::KnownBufferDwords * WordBytes);
                     const std::array<std::uint32_t, KnownWords> size{0u, 0u, bytes};
@@ -697,17 +710,18 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
         tally().refusals[static_cast<std::size_t>(why)].fetch_add(1u, std::memory_order_relaxed);
         return Reference{};
     };
-    if (!draw.complete || draw.state == nullptr || draw.stages.empty() || draw.stages.size() > MaxStages || !draw.readPages.prepared) return refuse(Refusal::Incomplete);
+    const bool computes = draw.state == nullptr && IsDispatch(draw.operation.kind);
+    if (!draw.complete || (draw.state == nullptr && !computes) || draw.stages.empty() || draw.stages.size() > MaxStages || !draw.readPages.prepared) return refuse(Refusal::Incomplete);
     if (!packsArguments(parameters)) return refuse(Refusal::Indirect);
     if (const auto why = writesOf(draw); why != Refusal::None) return refuse(why);
-    if (!DrawChain::MeshFits(*draw.state, parameters)) return refuse(Refusal::Inputs);
+    if (!computes && !DrawChain::MeshFits(*draw.state, parameters)) return refuse(Refusal::Inputs);
     const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     std::size_t many = 0;
     if (const auto why = knownOf(draw, many); why != Refusal::None) return refuse(why);
     if (const auto why = inputsOf(draw, parameters); why != Refusal::None) return refuse(why);
     const Arena::Visit visit(*seat);
     const bool joins = pack != nullptr && draws != Pack::Draws && facts.generation == arena.Generation() && pack->allocations == allocations && submission == draw.operation.submission && queue == draw.operation.queue &&
-        (state == draw.state || DrawChain::SamePass(*state, *draw.state) == DrawChain::Miss::None);
+        (state == draw.state || (state != nullptr && !computes && DrawChain::SamePass(*state, *draw.state) == DrawChain::Miss::None));
     if (!joins) begin(draw, allocations);
     if (facts.generation == 0u) return refuse(Refusal::Off);
     if (!LayOut(draw, facts.alignment, layout)) return refuse(Refusal::Words);
@@ -723,6 +737,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     addInputs(entry);
     entry.decodes = readsPageTable(draw);
     if (parameters.indirect.has_value()) addRead(parameters.indirect->arguments, parameters.indirect->RangeBytes(), DrawChain::Level::Ordered, false);
+    if (computes && draw.operation.dispatch.indirect && draw.operation.dispatch.indirectAddress != 0u) addRead(draw.operation.dispatch.indirectAddress, DispatchArgumentBytes, DrawChain::Level::Ordered, false);
     entry.writesBegin = static_cast<std::uint8_t>(writes);
     for (std::size_t index = 0; index < writeCount; ++index) {
         const auto& write = wantedWrites[index];
@@ -754,6 +769,20 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
 
 Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
     return Chosen() == DrawChain::Mode::Off ? Reference{} : threadWriter().Add(draw, parameters);
+}
+
+bool TakesDispatch(const Resolve::ResolvedDraw& dispatch) {
+    if (Chosen() == DrawChain::Mode::Off || DrawChain::ShortDispatches() == DrawChain::Mode::Off || !IsDispatch(dispatch.operation.kind)) return false;
+    return dispatch.complete && dispatch.stages.size() == 1u && dispatch.stages.front().tableMap == nullptr && std::ranges::none_of(dispatch.stages.front().deferredImages, [](const auto& image) { return (image.request.flags & Heap::RequestFlag::Storage) != 0u; });
+}
+
+Reference AddDispatch(const Resolve::ResolvedDraw& dispatch) {
+    static const Pm4::DrawParameters none = [] {
+        Pm4::DrawParameters parameters{};
+        parameters.indexed = false;
+        return parameters;
+    }();
+    return dispatch.readPages.prepared && TakesDispatch(dispatch) ? threadWriter().Add(dispatch, none) : Reference{};
 }
 
 void Close() {

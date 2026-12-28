@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_FASTLOCK_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_FASTLOCK_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/LockTurns.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -48,19 +49,14 @@ private:
 
 class CountedMutex {
 public:
-    void lock() {
-        if (native.try_lock()) return;
-        waiting.fetch_add(1u, std::memory_order_seq_cst);
-        native.lock();
-        waiting.fetch_sub(1u, std::memory_order_release);
-    }
+    void lock() { turns.Take([this] { return native.try_lock(); }, [this] { native.lock(); }); }
     [[nodiscard]] bool try_lock() { return native.try_lock(); }
     void unlock() { native.unlock(); }
-    [[nodiscard]] std::uint32_t Waiting() const noexcept { return waiting.load(std::memory_order_seq_cst); }
+    [[nodiscard]] std::uint32_t Waiting() const noexcept { return turns.Waiting(); }
 
 private:
     SrwMutex native;
-    std::atomic<std::uint32_t> waiting{0};
+    LockTurns turns;
 };
 
 class SrwCondVar {

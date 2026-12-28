@@ -136,10 +136,10 @@ public:
     bool try_lock();
     void unlock();
     static bool HeldByThisThread() noexcept;
-    [[nodiscard]] std::uint32_t Waiting() const noexcept { return waiting.load(std::memory_order_seq_cst); }
+    [[nodiscard]] std::uint32_t Waiting() const noexcept { return turns.Waiting(); }
 
 private:
-    std::atomic<std::uint32_t> waiting{0};
+    LockTurns turns;
 #ifdef _WIN32
     void* native = nullptr;
 #else

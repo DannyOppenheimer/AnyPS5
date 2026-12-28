@@ -312,6 +312,11 @@ bool ClosesOnlyNoted() {
     return closes;
 }
 
+bool KeepsOverTargets() {
+    static const bool keeps = DirectOf(std::getenv("APS5_RECODE_CHAIN_KEEP_OVER_TARGETS"));
+    return keeps;
+}
+
 bool OpensInRuns() {
     static const bool opens = DirectOf(std::getenv("APS5_RECODE_CHAIN_OPEN_IN_RUNS"));
     return opens;
@@ -325,6 +330,16 @@ bool OpensFromPass() {
 bool RemembersArrays() {
     static const bool remembers = DirectOf(std::getenv("APS5_RECODE_ARRAY_MEMO"));
     return remembers;
+}
+
+Mode ShortDispatches() {
+    static const auto mode = Chosen() == Mode::Off || !AsksPages() ? Mode::Off : ModeOf(std::getenv("APS5_RECODE_SHORT_DISPATCH"));
+    return mode;
+}
+
+std::uint32_t CompareDispatchEvery() {
+    static const std::uint32_t every = CompareEveryOf(std::getenv("APS5_RECODE_SHORT_DISPATCH"));
+    return every;
 }
 
 bool FindsPipelines() {

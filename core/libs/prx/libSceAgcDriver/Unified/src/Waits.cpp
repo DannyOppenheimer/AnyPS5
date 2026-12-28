@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include <array>
 #include <atomic>
@@ -40,6 +41,7 @@ std::array<std::atomic<std::uint64_t>, TimedCount>& timedCounts() {
 }
 
 std::atomic<int> forced{-1};
+std::atomic<std::uint32_t> ownCoreThread{0};
 
 bool fromEnvironment() {
     static const bool on = [] {
@@ -90,6 +92,14 @@ void Pause() {
 #else
     std::this_thread::yield();
 #endif
+}
+
+void MarkOwnCore() {
+    ownCoreThread.store(CurrentThreadIdFast(), std::memory_order_relaxed);
+}
+
+bool OnOwnCore() {
+    return CurrentThreadIdFast() == ownCoreThread.load(std::memory_order_relaxed);
 }
 
 void NoteSpinHit(Kind kind) {

@@ -2314,7 +2314,11 @@ int guestTimestampTests(const Device& device) {
     Recorder recorder(device.GetContext());
     recorder.Activate();
     const auto record = [&](unsigned index) {
-        recorder.RecordTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, [&, index](std::uint64_t ticks) {
+        const auto place = recorder.Stamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, index != 2u);
+        recorder.OnComplete([&, index, place] {
+            const auto& context = device.GetContext();
+            std::uint64_t ticks = 0;
+            Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, place.pool, place.index, 1, sizeof(ticks), &ticks, sizeof(ticks), VK_QUERY_RESULT_64_BIT), "vkGetQueryPoolResults guest timestamp");
             stamps.push_back(ticks);
             order.push_back(index);
         });

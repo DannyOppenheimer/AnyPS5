@@ -61,6 +61,7 @@ struct Profile {
 [[nodiscard]] bool NtUploadEnabled();
 [[nodiscard]] bool SimdEnabled();
 std::uint64_t PinStageThread(StageThread role, const char* name);
+[[nodiscard]] bool RecordCoreReserved();
 void PinPipelineBuilder(const char* name);
 void CopyNonTemporal(void* dst, const void* src, std::size_t bytes);
 void CopyNonTemporalWith(void* dst, const void* src, std::size_t bytes, NtCopyIsa isa, std::size_t thresholdBytes);

@@ -494,6 +494,16 @@ std::optional<CpuTopology::CoreReservation> RecorderCore(const Profile& profile,
     return CpuTopology::ChooseReservedCore(sets, {}, static_cast<unsigned>(std::countr_zero(mask)));
 }
 
+namespace {
+
+std::atomic<bool> recordCoreReserved{false};
+
+}
+
+bool RecordCoreReserved() {
+    return recordCoreReserved.load(std::memory_order_acquire);
+}
+
 #ifdef _WIN32
 namespace {
 
@@ -529,6 +539,7 @@ void reserveCore(const Profile& profile, const char* name) {
     const ULONG own = reservation->chosen.id;
     const std::vector<ULONG> others(reservation->others.begin(), reservation->others.end());
     const bool kept = setSelected(GetCurrentThread(), &own, 1u) != 0 && setDefault(GetCurrentProcess(), others.data(), static_cast<ULONG>(others.size())) != 0;
+    recordCoreReserved.store(kept, std::memory_order_release);
     std::fprintf(stderr, "[recode-cpu-cache] %s keeps the core of logical processor %u to itself, %zu processors for the other threads%s\n", name, static_cast<unsigned>(reservation->chosen.logical), others.size(), kept ? "" : " (refused)");
 }
 

@@ -44,6 +44,7 @@
 #include <span>
 #include <string>
 #if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #endif
 #include <system_error>
@@ -5319,7 +5320,7 @@ void RecordMutexType::lock() {
     waiters.fetch_add(1, std::memory_order_relaxed);
     const auto turn = timedTurns.load(std::memory_order_acquire);
     if (timedWaiters.load(std::memory_order_acquire) != 0) WaitWhile(timedTurns, turn);
-    mutex.lock();
+    if (!Waits::OnOwnCore() || !Waits::SpinUntil(Waits::Now() + Waits::OwnCoreSpinNanoseconds, [this] { return mutex.try_lock(); })) mutex.lock();
     waiters.fetch_sub(1, std::memory_order_relaxed);
     owner.store(recordThreadToken(), std::memory_order_relaxed);
     ++depth;

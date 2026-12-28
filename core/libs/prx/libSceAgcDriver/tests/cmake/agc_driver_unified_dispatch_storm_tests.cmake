@@ -1,0 +1,22 @@
+if(TARGET agc_driver_unified_dispatch_storm_tests)
+    set_property(TEST agc_driver_unified_dispatch_storm APPEND PROPERTY ENVIRONMENT "APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1;AGC_EXPECTS_SHORT=1")
+    set_tests_properties(agc_driver_unified_dispatch_storm PROPERTIES TIMEOUT 90)
+    foreach(agcStormTest quiet compared usual)
+        add_test(NAME agc_driver_unified_dispatch_storm_${agcStormTest} COMMAND agc_driver_unified_dispatch_storm_tests)
+        set(agcStormEnvironment "ANYPS5_NO_SHADER_CACHE=1;APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1")
+        if(agcStormTest STREQUAL "quiet")
+            list(APPEND agcStormEnvironment "AGC_STORM_QUIET=1")
+        elseif(agcStormTest STREQUAL "compared")
+            list(APPEND agcStormEnvironment "APS5_RECODE_SHORT_DISPATCH=compare:5")
+        else()
+            list(APPEND agcStormEnvironment "APS5_RECODE_SHORT_DISPATCH=0")
+        endif()
+        set_tests_properties(agc_driver_unified_dispatch_storm_${agcStormTest} PROPERTIES
+            TIMEOUT 90 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            ENVIRONMENT "${agcStormEnvironment}")
+        if(WIN32)
+            set_tests_properties(agc_driver_unified_dispatch_storm_${agcStormTest} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()

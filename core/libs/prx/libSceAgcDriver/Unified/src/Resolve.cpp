@@ -800,14 +800,26 @@ bool parallelResolveEnabled() {
     return on;
 }
 
+bool recyclesJobs() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_JOB_RECYCLING");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return on;
+}
+
 struct SharedBank {
     std::uint64_t version = 0;
     std::shared_ptr<const Registers> registers;
+    Plans::Recycled<Registers> copies;
 
     [[nodiscard]] std::shared_ptr<const Registers> Of(const Registers& live, std::uint64_t now) {
         if (now == 0u) return std::make_shared<const Registers>(live);
         if (registers == nullptr || version != now) {
-            registers = std::make_shared<const Registers>(live);
+            registers.reset();
+            auto copy = recyclesJobs() ? copies.Take() : std::make_shared<Registers>();
+            *copy = live;
+            registers = std::move(copy);
             version = now;
         }
         return registers;
@@ -823,6 +835,7 @@ class JobState {
 public:
     void Take(const QueueState& live, const BankVersions& versions, SharedBanks& shared) {
         static const bool full = std::getenv("APS5_RECODE_FULL_BUILD_STATE") != nullptr;
+        whole.reset();
         shader.CopyValues(live.shader);
         if (full) {
             whole = std::make_unique<QueueState>(live);
@@ -840,6 +853,12 @@ public:
         sampleDumpBlocks = live.sampleDumpBlocks;
         splitRenderExtent = live.splitRenderExtent;
         splitPrepare = live.splitPrepare;
+    }
+
+    void Release() {
+        context.reset();
+        userConfig.reset();
+        whole.reset();
     }
 
     [[nodiscard]] const Registers& Shader() const { return shader; }
@@ -1134,47 +1153,82 @@ std::vector<EarlyResolve::Range> readsOf(const ResolvedDraw& resolved) {
     return readsOf(resolved.decodeReads, resolved.stages, [](const ResolvedStage& stage) -> const StageProgram& { return stage.program; });
 }
 
-struct BuiltDrawJob {
-    Operation operation;
-    JobState state;
-    const DriverDetail::Submission* submission = nullptr;
-    Loop::Item item;
+struct BuildTargets {
     const Graphics::Context* context = nullptr;
-    ShaderRecompiler::SpirvTarget target;
-    bool fixedSlots = false;
+    ShaderRecompiler::SpirvTarget graphics;
+    ShaderRecompiler::SpirvTarget wave32;
+    ShaderRecompiler::SpirvTarget wave64;
     TemplateTable* templates = nullptr;
+    bool fixedSlots = false;
     bool verify = false;
-    bool dispatch = false;
-    bool passthrough = false;
-    bool replayed = false;
-    bool learn = false;
+};
+
+struct JobCosts {
+    std::uint64_t waitedQueued = 0;
+    std::uint64_t waitedBuilding = 0;
+    std::uint64_t parked = 0;
+    std::uint64_t readBack = 0;
+    ShaderMemory::ThreadCosts memory;
+    MemoryCore::FlushCosts flush;
+};
+
+struct BuiltDrawJob;
+
+struct JobFacts {
+    const DriverDetail::Submission* submission = nullptr;
+    const BuildTargets* targets = nullptr;
     std::shared_ptr<const ResolvedDraw> check;
     std::shared_ptr<EarlyDispatch> early;
     std::function<void(BuiltDrawJob&)> renew;
     bool (*replay)(void*, BuiltDrawJob&) = nullptr;
     void* replayer = nullptr;
     std::vector<std::shared_ptr<BuiltDrawJob>> followers;
-    std::vector<PatchWord> patch;
     std::vector<Plans::StageLearn> learned;
-    ShaderRecompiler::SpirvTarget wave32;
-    ShaderRecompiler::SpirvTarget wave64;
-    std::optional<ProgramSet> programSet;
+    std::unique_ptr<ProgramSet> programSet;
+    std::unique_ptr<JobCosts> costs;
     std::string reason;
-    bool built = false;
     std::uint64_t buildNanoseconds = 0;
     std::int64_t submittedAt = 0;
+    bool dispatch = false;
+    bool passthrough = false;
+    bool replayed = false;
+    bool learn = false;
+    bool built = false;
+};
+
+struct BuiltDrawJob : JobFacts {
+    Loop::Item item;
+    Operation& operation = item.operation;
+    JobState state;
+    std::vector<PatchWord> patch;
     std::atomic<std::int64_t> startedAt{0};
-    std::uint64_t laneWaitQueued = 0;
-    std::uint64_t laneWaitBuilding = 0;
-    std::uint64_t parkedNanoseconds = 0;
-    ShaderMemory::ThreadCosts memoryCosts;
-    std::uint64_t readBackNanoseconds = 0;
-    MemoryCore::FlushCosts flushCosts;
     std::atomic<bool> done{false};
     SrwMutex doneMutex;
     SrwCondVar doneCv;
 
-    [[nodiscard]] ProgramSet& Programs() { return programSet.has_value() ? *programSet : programSet.emplace(); }
+    BuiltDrawJob() = default;
+    BuiltDrawJob(const BuiltDrawJob&) = delete;
+    BuiltDrawJob& operator=(const BuiltDrawJob&) = delete;
+
+    void Renew() {
+        static_cast<JobFacts&>(*this) = JobFacts{};
+        patch.clear();
+        startedAt.store(0, std::memory_order_relaxed);
+        done.store(false, std::memory_order_relaxed);
+    }
+
+    void Release() {
+        state.Release();
+        check.reset();
+        early.reset();
+        programSet.reset();
+        learned.clear();
+    }
+
+    [[nodiscard]] ProgramSet& Programs() {
+        if (programSet == nullptr) programSet = std::make_unique<ProgramSet>();
+        return *programSet;
+    }
     [[nodiscard]] const ProgramSet& Programs() const { return *programSet; }
 };
 
@@ -1309,10 +1363,11 @@ private:
     }
 
     static void build(BuiltDrawJob& job) {
-        ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *job.context, job.target, job.fixedSlots, job.templates, job.verify};
+        const auto& targets = *job.targets;
+        ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *targets.context, targets.graphics, targets.fixedSlots, targets.templates, targets.verify};
         if (job.dispatch) {
-            inputs.computeWave32 = &job.wave32;
-            inputs.computeWave64 = &job.wave64;
+            inputs.computeWave32 = &targets.wave32;
+            inputs.computeWave64 = &targets.wave64;
             job.built = BuildComputeProgram(inputs, job.operation.dispatch, job.Programs(), job.reason);
         } else {
             job.built = BuildPrograms(inputs, job.operation.draw, job.Programs(), job.reason);
@@ -1350,11 +1405,12 @@ private:
     bool run(const std::shared_ptr<BuiltDrawJob>& job, bool batched) {
         const auto startedAt = std::chrono::steady_clock::now();
         bool replayed = false;
-        job->startedAt.store(watchNow(), std::memory_order_relaxed);
-        const auto parkedBefore = MemoryCore::ThreadParkedNanoseconds();
-        const auto costsBefore = ShaderMemory::ThreadCostsOf();
-        const auto readBackBefore = MemoryCore::ThreadReadBackNanoseconds();
-        const auto flushBefore = MemoryCore::ThreadFlushCosts();
+        const bool traces = tracesLaneWaits();
+        JobCosts before;
+        if (traces) {
+            job->startedAt.store(watchNow(), std::memory_order_relaxed);
+            before = {0u, 0u, MemoryCore::ThreadParkedNanoseconds(), MemoryCore::ThreadReadBackNanoseconds(), ShaderMemory::ThreadCostsOf(), MemoryCore::ThreadFlushCosts()};
+        }
         setResolvingQueue(job->operation.queue);
         const TableUpdates::PointScope tablePoint({job->operation.queue, job->operation.submission, job->operation.packetOffset});
         try {
@@ -1368,12 +1424,15 @@ private:
             job->reason = error.what();
         }
         setResolvingQueue(~0u);
-        job->parkedNanoseconds = MemoryCore::ThreadParkedNanoseconds() - parkedBefore;
-        const auto& costsAfter = ShaderMemory::ThreadCostsOf();
-        job->readBackNanoseconds = MemoryCore::ThreadReadBackNanoseconds() - readBackBefore;
-        const auto& flushAfter = MemoryCore::ThreadFlushCosts();
-        job->flushCosts = {flushAfter.lockWait - flushBefore.lockWait, flushAfter.staged - flushBefore.staged, flushAfter.protect - flushBefore.protect};
-        job->memoryCosts = {costsAfter.slowReads - costsBefore.slowReads, costsAfter.slowNanoseconds - costsBefore.slowNanoseconds, costsAfter.prepareNanoseconds - costsBefore.prepareNanoseconds, costsAfter.pages - costsBefore.pages, costsAfter.spanNanoseconds - costsBefore.spanNanoseconds, costsAfter.guardNanoseconds - costsBefore.guardNanoseconds, costsAfter.flushNanoseconds - costsBefore.flushNanoseconds, costsAfter.mirrorNanoseconds - costsBefore.mirrorNanoseconds};
+        if (traces) {
+            const auto& memory = ShaderMemory::ThreadCostsOf();
+            const auto& flush = MemoryCore::ThreadFlushCosts();
+            job->costs = std::make_unique<JobCosts>();
+            job->costs->parked = MemoryCore::ThreadParkedNanoseconds() - before.parked;
+            job->costs->readBack = MemoryCore::ThreadReadBackNanoseconds() - before.readBack;
+            job->costs->flush = {flush.lockWait - before.flush.lockWait, flush.staged - before.flush.staged, flush.protect - before.flush.protect};
+            job->costs->memory = {memory.slowReads - before.memory.slowReads, memory.slowNanoseconds - before.memory.slowNanoseconds, memory.prepareNanoseconds - before.memory.prepareNanoseconds, memory.pages - before.memory.pages, memory.spanNanoseconds - before.memory.spanNanoseconds, memory.guardNanoseconds - before.memory.guardNanoseconds, memory.flushNanoseconds - before.memory.flushNanoseconds, memory.mirrorNanoseconds - before.memory.mirrorNanoseconds};
+        }
         job->buildNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startedAt).count());
         {
             std::lock_guard doneLock(job->doneMutex);
@@ -1436,6 +1495,7 @@ public:
         memo.reset();
         hasRefill.store(false, std::memory_order_release);
         refill.reset();
+        buildTargets.store(nullptr, std::memory_order_release);
         if (device == nullptr) {
             context.reset();
             return;
@@ -1445,6 +1505,8 @@ public:
         computeWave32 = HeapTarget(device->ComputeTarget(32u));
         computeWave64 = HeapTarget(device->ComputeTarget(64u));
         fixedSlots = device->GraphicsPipelineLibraries();
+        allTargets.push_back(std::make_unique<const BuildTargets>(BuildTargets{context.get(), target, computeWave32, computeWave64, &templates, fixedSlots, verifyTemplates()}));
+        buildTargets.store(allTargets.back().get(), std::memory_order_release);
         try {
             if (!Heap::VulkanHeapDevice::Supported(*context)) {
                 std::fprintf(stderr, "[recode-resolve] descriptor heap unsupported: indexing %d, runtime arrays %d, partially bound %d, sampled update after bind %d\n", context->descriptorIndexing, context->runtimeDescriptorArray, context->partiallyBound, context->sampledImageUpdateAfterBind);
@@ -1584,34 +1646,30 @@ public:
         return queue < LaneQueues ? sharedBanks[queue] : elsewhere.Get();
     }
 
+    [[nodiscard]] std::shared_ptr<BuiltDrawJob> newJob(std::uint32_t queue) {
+        if (queue >= LaneQueues || !recyclesJobs()) return std::make_shared<BuiltDrawJob>();
+        auto job = laneJobs[queue].Take();
+        job->Renew();
+        return job;
+    }
+
     std::shared_ptr<BuiltDrawJob> dispatchJob(const Operation& operation, const ResolveInput& state) {
         auto job = std::make_shared<BuiltDrawJob>();
         job->operation = operation;
         job->state.Take(state.Live(), state.versions, banksFor(operation.queue));
         job->submission = state.CurrentSubmission();
         job->item.submission = state.Held();
-        job->context = context.get();
-        job->target = target;
-        job->fixedSlots = fixedSlots;
-        job->templates = &templates;
-        job->verify = verifyTemplates();
+        job->targets = buildTargets.load(std::memory_order_acquire);
         job->dispatch = true;
-        job->wave32 = computeWave32;
-        job->wave64 = computeWave64;
         return job;
     }
 
     std::shared_ptr<BuiltDrawJob> drawJob(const Operation& operation, const ResolveInput& state) {
-        auto job = std::make_shared<BuiltDrawJob>();
-        job->operation = operation;
+        auto job = newJob(operation.queue);
         job->state.Take(state.Live(), state.versions, banksFor(operation.queue));
         job->submission = state.CurrentSubmission();
         job->item = loopItem(operation, nullptr, state);
-        job->context = context.get();
-        job->target = target;
-        job->fixedSlots = fixedSlots;
-        job->templates = &templates;
-        job->verify = verifyTemplates();
+        job->targets = buildTargets.load(std::memory_order_acquire);
         return job;
     }
 
@@ -1632,8 +1690,7 @@ public:
 
     bool holdMarker(const Operation& operation, const ResolveInput& state) {
         if (operation.kind != OpKind::Marker || operation.queue >= LaneQueues || heldDraws[operation.queue].Empty()) return false;
-        auto job = std::make_shared<BuiltDrawJob>();
-        job->operation = operation;
+        auto job = newJob(operation.queue);
         job->passthrough = true;
         job->item = loopItem(operation, nullptr, state);
         job->done.store(true, std::memory_order_release);
@@ -1644,8 +1701,7 @@ public:
     }
 
     void pushBehindBuilds(const Operation& operation, Loop::Item item) {
-        auto job = std::make_shared<BuiltDrawJob>();
-        job->operation = operation;
+        auto job = newJob(operation.queue);
         job->passthrough = true;
         job->item = std::move(item);
         job->done.store(true, std::memory_order_release);
@@ -1677,11 +1733,10 @@ public:
 
     static bool replayHeld(void* resolver, BuiltDrawJob& job) {
         auto& self = *static_cast<Resolver*>(resolver);
-        const auto patch = std::move(job.patch);
         ResolveInput state;
         state.shader = &job.state.Shader();
         state.submission = job.submission;
-        state.patch = patch;
+        state.patch = job.patch;
         auto attempt = self.attemptReplay(job.operation, state, false, false, job.item.parameters ? &*job.item.parameters : nullptr);
         if (attempt.resolved == nullptr || attempt.verify) {
             takeAttempt(job, std::move(attempt));
@@ -1804,7 +1859,7 @@ public:
                 auto early = earlyDispatch(operation, state);
                 auto attempt = attemptDispatch(operation, state, early.get());
                 if (attempt.resolved != nullptr && !attempt.verify) {
-                    pushReplayed(operation, state, std::move(attempt.resolved), true, std::move(early));
+                    pushReplayed(operation, state, std::move(attempt.resolved), true, std::move(early), std::move(attempt.packed));
                     return;
                 }
                 auto job = dispatchJob(operation, state);
@@ -2179,13 +2234,14 @@ private:
     void checkBuiltDraw(BuiltDrawJob& job) {
         ProgramSet serial;
         std::string reason;
-        const ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *job.context, job.target, job.fixedSlots, job.templates, job.verify};
+        const auto& targets = *job.targets;
+        const ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *targets.context, targets.graphics, targets.fixedSlots, targets.templates, targets.verify};
         bool built = false;
         try {
             if (job.dispatch) {
                 ProgramInputs computeInputs = inputs;
-                computeInputs.computeWave32 = &job.wave32;
-                computeInputs.computeWave64 = &job.wave64;
+                computeInputs.computeWave32 = &targets.wave32;
+                computeInputs.computeWave64 = &targets.wave64;
                 built = BuildComputeProgram(computeInputs, job.operation.dispatch, serial, reason);
             } else {
                 built = BuildPrograms(inputs, job.operation.draw, serial, reason);
@@ -2312,6 +2368,7 @@ private:
     }
 
     std::array<Plans::HeldBatch<BuiltDrawJob>, LaneQueues> heldDraws;
+    std::array<Plans::Recycled<BuiltDrawJob>, LaneQueues> laneJobs;
     std::array<SharedBanks, LaneQueues> sharedBanks;
     std::array<std::uint64_t, LaneQueues> tableAwaited{};
     std::array<std::uint64_t, LaneQueues> tableMissed{};
@@ -2378,8 +2435,9 @@ private:
                                 }
                             }
                             if (RecordPlans::Enabled()) out.lanePlan = found.plans[index];
-                            if (!dispatch && DrawChain::AsksPages()) DrawChain::CollectReadPages(out);
+                            if (DrawChain::AsksPages() && (!dispatch || DrawPacks::TakesDispatch(out))) DrawChain::CollectReadPages(out);
                             if (packs != nullptr) attempt.packed = DrawPacks::Add(out, *packs);
+                            else if (dispatch) attempt.packed = DrawPacks::AddDispatch(out);
                             if (Touches::Enabled()) {
                                 if (attempt.packed) DrawPacks::CollectTouches(attempt.packed, out);
                                 else Touches::Collect(out);
@@ -2438,10 +2496,12 @@ private:
         else static_cast<void>(Record::RecordDrawPipelinePending(*bound, draw, false));
     }
 
-    void pushReplayed(const Operation& operation, const ResolveInput& state, std::shared_ptr<const ResolvedDraw> resolved, bool dispatch, std::shared_ptr<EarlyDispatch> early = nullptr) {
+    void pushReplayed(const Operation& operation, const ResolveInput& state, std::shared_ptr<const ResolvedDraw> resolved, bool dispatch, std::shared_ptr<EarlyDispatch> early = nullptr, DrawPacks::Reference packed = {}) {
         const auto queue = operation.queue;
         auto item = loopItem(operation, resolved, state);
         item.early = std::move(early);
+        item.pack = std::move(packed.pack);
+        item.packDraw = packed.index;
         if (queue < FastQueueCounts && inFlightQueueCounts[queue].load(std::memory_order_acquire) == 0u) {
             finishReplayed(operation, *resolved, dispatch);
             Loop::QueueFor(queue).Push(std::move(item));
@@ -2460,8 +2520,7 @@ private:
             return found != self.resolver->pendingBuilds.end() && !found->second.empty();
         };
         Plans::PushInOrder(commitMutexFor(queue), +builds, &pending, [&] {
-            auto job = std::make_shared<BuiltDrawJob>();
-            job->operation = operation;
+            auto job = newJob(queue);
             job->passthrough = true;
             job->replayed = true;
             job->dispatch = dispatch;
@@ -2620,15 +2679,14 @@ private:
 
     bool deferBehindBuilds(const Operation& operation, const ResolveInput& state) {
         if (operation.queue < FastQueueCounts && pendingQueueCounts[operation.queue].load(std::memory_order_acquire) == 0u) return false;
-        auto job = std::make_shared<BuiltDrawJob>();
-        job->operation = operation;
-        job->passthrough = true;
-        job->done.store(true, std::memory_order_release);
         {
             std::lock_guard pendingLock(pendingMutex);
             auto found = pendingBuilds.find(operation.queue);
             if (found == pendingBuilds.end() || found->second.empty()) return false;
         }
+        auto job = newJob(operation.queue);
+        job->passthrough = true;
+        job->done.store(true, std::memory_order_release);
         job->item = loopItem(operation, nullptr, state);
         {
             std::lock_guard pendingLock(pendingMutex);
@@ -2705,33 +2763,35 @@ private:
         auto& all = laneWaitTotals;
         all.jobs++;
         all.build += job.buildNanoseconds;
-        all.parked += job.parkedNanoseconds;
+        static const JobCosts none;
+        const auto& costs = job.costs != nullptr ? *job.costs : none;
+        all.parked += costs.parked;
         if (job.buildNanoseconds >= 200'000u) all.slow++;
         const auto started = job.startedAt.load(std::memory_order_relaxed);
         if (started > job.submittedAt) all.delay += static_cast<std::uint64_t>(started - job.submittedAt);
-        const auto waited = job.laneWaitQueued + job.laneWaitBuilding;
+        const auto waited = costs.waitedQueued + costs.waitedBuilding;
         if (waited != 0u) {
             auto& entry = laneWaits[Downgrades::ProgramHash(codeAddress)];
             entry.jobs++;
             entry.waited += waited;
-            entry.queued += job.laneWaitQueued;
+            entry.queued += costs.waitedQueued;
             entry.build += job.buildNanoseconds;
-            entry.parked += job.parkedNanoseconds;
-            for (std::size_t phase = 0; phase < PhaseCount && job.programSet.has_value(); ++phase) entry.phases[phase] += job.programSet->nanoseconds[phase];
-            entry.memory.slowReads += job.memoryCosts.slowReads;
-            entry.memory.slowNanoseconds += job.memoryCosts.slowNanoseconds;
-            entry.memory.prepareNanoseconds += job.memoryCosts.prepareNanoseconds;
-            entry.memory.pages += job.memoryCosts.pages;
-            entry.memory.spanNanoseconds += job.memoryCosts.spanNanoseconds;
-            entry.memory.guardNanoseconds += job.memoryCosts.guardNanoseconds;
-            entry.memory.flushNanoseconds += job.memoryCosts.flushNanoseconds;
-            entry.memory.mirrorNanoseconds += job.memoryCosts.mirrorNanoseconds;
-            entry.readBack += job.readBackNanoseconds;
-            entry.flush.lockWait += job.flushCosts.lockWait;
-            entry.flush.staged += job.flushCosts.staged;
-            entry.flush.protect += job.flushCosts.protect;
+            entry.parked += costs.parked;
+            for (std::size_t phase = 0; phase < PhaseCount && job.programSet != nullptr; ++phase) entry.phases[phase] += job.programSet->nanoseconds[phase];
+            entry.memory.slowReads += costs.memory.slowReads;
+            entry.memory.slowNanoseconds += costs.memory.slowNanoseconds;
+            entry.memory.prepareNanoseconds += costs.memory.prepareNanoseconds;
+            entry.memory.pages += costs.memory.pages;
+            entry.memory.spanNanoseconds += costs.memory.spanNanoseconds;
+            entry.memory.guardNanoseconds += costs.memory.guardNanoseconds;
+            entry.memory.flushNanoseconds += costs.memory.flushNanoseconds;
+            entry.memory.mirrorNanoseconds += costs.memory.mirrorNanoseconds;
+            entry.readBack += costs.readBack;
+            entry.flush.lockWait += costs.flush.lockWait;
+            entry.flush.staged += costs.flush.staged;
+            entry.flush.protect += costs.flush.protect;
             all.waited += waited;
-            all.queued += job.laneWaitQueued;
+            all.queued += costs.waitedQueued;
         }
         const auto now = watchNow();
         if (laneWaitReported == 0) laneWaitReported = now;
@@ -2795,6 +2855,11 @@ private:
             }
             job.item.offsetRefusal = ApplyDrawOffsets(*draw, *job.item.parameters);
         }
+        if (job.dispatch && draw != nullptr) {
+            auto packed = DrawPacks::AddDispatch(*draw);
+            job.item.pack = std::move(packed.pack);
+            job.item.packDraw = packed.index;
+        }
         job.item.resolved = std::move(draw);
         Loop::QueueFor(queue).Push(std::move(job.item));
         notePushed(job.operation);
@@ -2818,6 +2883,7 @@ private:
                 Loop::QueueFor(queue).Push(std::move(job->item));
                 notePushed(job->operation);
             }
+            job->Release();
         }
         setResolvingQueue(previous);
     }
@@ -2884,6 +2950,7 @@ private:
                     if (job == nullptr) break;
                     const InFlightRelease release{this, queue};
                     commitJob(queue, *job);
+                    job->Release();
                 }
             }
             if (waitFor == nullptr || onlyReady) return;
@@ -2895,16 +2962,16 @@ private:
                 std::unique_lock doneLock(waitFor->doneMutex);
                 waitFor->doneCv.wait(doneLock, [&] { return waitFor->done.load(std::memory_order_acquire); });
             }
-            if (tracesLaneWaits()) {
+            if (tracesLaneWaits() && waitFor->costs != nullptr) {
                 const auto waited = elapsed(wallStarted);
                 if (queued) {
                     const auto started = waitFor->startedAt.load(std::memory_order_relaxed);
                     const auto now = watchNow();
                     const auto building = started > 0 && now > started ? static_cast<std::uint64_t>(now - started) : 0u;
-                    waitFor->laneWaitBuilding += std::min(building, waited);
-                    waitFor->laneWaitQueued += waited - std::min(building, waited);
+                    waitFor->costs->waitedBuilding += std::min(building, waited);
+                    waitFor->costs->waitedQueued += waited - std::min(building, waited);
                 } else {
-                    waitFor->laneWaitBuilding += waited;
+                    waitFor->costs->waitedBuilding += waited;
                 }
             }
             StageCosts::Note(StageCosts::Stage::Resolve, elapsed(wallStarted), 0u);
@@ -3503,7 +3570,7 @@ private:
         counts.uses += draw.uses.size();
         if (!draw.complete) counts.incomplete++;
         counts.resolved++;
-        if (draw.state != nullptr && DrawChain::AsksPages()) DrawChain::CollectReadPages(draw);
+        if (DrawChain::AsksPages() && (draw.state != nullptr || DrawPacks::TakesDispatch(draw))) DrawChain::CollectReadPages(draw);
         if (Touches::Enabled()) Touches::Collect(draw);
         return std::make_shared<const ResolvedDraw>(std::move(draw));
     }
@@ -3975,6 +4042,8 @@ private:
     ShaderRecompiler::SpirvTarget computeWave32;
     ShaderRecompiler::SpirvTarget computeWave64;
     bool fixedSlots = false;
+    std::vector<std::unique_ptr<const BuildTargets>> allTargets;
+    std::atomic<const BuildTargets*> buildTargets{nullptr};
     std::unique_ptr<GpuImages::DeviceTable> gpuImages;
     std::unique_ptr<Heap::VulkanHeapDevice> heap;
     std::atomic<const Heap::VulkanHeapDevice*> published{nullptr};
@@ -4311,6 +4380,7 @@ bool TakeRenewed(Loop::Item& item) {
     if (item.early == nullptr || item.early->again != nullptr) return true;
     if (!item.early->done.load(std::memory_order_acquire)) return false;
     item.resolved = std::move(item.early->renewed);
+    item.pack.reset();
     item.early.reset();
     return true;
 }

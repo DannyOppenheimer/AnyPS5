@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
@@ -533,6 +534,38 @@ void testFaultLabels() {
 
 }
 
+void testTheThreadWithItsOwnCorePresses() {
+    constexpr std::uint64_t Rounds = 20000;
+    CountedMutex lock;
+    std::uint64_t counter = 0;
+    std::atomic<bool> marked{false};
+    std::atomic<std::uint32_t> strangers{0};
+    std::vector<std::thread> threads;
+    threads.emplace_back([&] {
+        Waits::MarkOwnCore();
+        marked.store(true);
+        if (!Waits::OnOwnCore()) strangers.fetch_add(1);
+        for (std::uint64_t round = 0; round < Rounds; ++round) {
+            std::lock_guard held(lock);
+            ++counter;
+        }
+    });
+    for (int other = 0; other < 4; ++other) {
+        threads.emplace_back([&] {
+            while (!marked.load()) std::this_thread::yield();
+            if (Waits::OnOwnCore()) strangers.fetch_add(1);
+            for (std::uint64_t round = 0; round < Rounds; ++round) {
+                std::lock_guard held(lock);
+                ++counter;
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    Expect(strangers.load() == 0u, "only the marked thread counts as the one with its own core");
+    Expect(counter == 5u * Rounds, "one thread at a time holds a lock that another one presses on");
+    Expect(lock.Waiting() == 0u, "nobody counts as waiting once every thread is done");
+}
+
 int main() {
     std::thread([] {
         std::this_thread::sleep_for(std::chrono::seconds(300));
@@ -546,6 +579,8 @@ int main() {
         std::fflush(stderr);
     };
     testFaultLabels();
+    step("own core");
+    testTheThreadWithItsOwnCorePresses();
     step("encoder order");
     startEncoder();
     testEncoderDeliversEveryCommandInOrder();

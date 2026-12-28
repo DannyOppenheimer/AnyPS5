@@ -118,6 +118,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_CHAIN_BESIDE_RECORDS` | `on` | `0` | Draws that only share a page with an unsaved image keep the short draw path. |
 | `APS5_RECODE_CHAIN_KEEP_NOTED` | `on` | `0` | Newly written memory closes only the setups whose images lie in it. |
 | `APS5_RECODE_CHAIN_CLOSE_NOTED` | `on` | `0` | Newly written memory under an image of the draw closes only the setups that use it, not all of the pass. |
+| `APS5_RECODE_CHAIN_KEEP_OVER_TARGETS` | `on` | `0` | Newly written memory under a target of the pass leaves the draw setups open. |
 | `APS5_RECODE_CHAIN_OPEN_IN_RUNS` | `on` | `0` | A block of draws opens missing setups itself and goes on. |
 | `APS5_RECODE_CHAIN_FROM_PASS` | `on` | `0` | A setup can open on the short draw path when the pass holds no other. |
 | `APS5_RECODE_ARRAY_MEMO` | `on` | `0` | Sampled depth arrays and single layers are remembered with their view. |
@@ -140,6 +141,9 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_CHAIN_UNNAMED_READS` | `on` | `0` | Draws that read memory nobody can name take the short draw path while nothing waits to be written. |
 | `APS5_RECODE_CHAIN_KNOWN_MAPPED` | `on` | `0` | The short draw path reads known buffers the GPU wrote from their GPU copy. |
 | `APS5_RECODE_RUNS_CROSS_PACKS` | `on` | `0` | Rows of repeated draws go on past the end of a draw pack and of a queue block. |
+| `APS5_RECODE_SHORT_DISPATCH` | `on` | `0`, `compare:N` | Compute jobs without written images are recorded from data laid out ahead. |
+| `APS5_RECODE_JOB_RECYCLING` | `on` | `0` | The decode lanes use the job of a finished draw again instead of allocating a new one. |
+| `APS5_RECODE_RECORDER_FIRST` | `on` | `0` | The record thread keeps trying for a taken lock instead of sleeping; the others hold back meanwhile (needs a processor core kept free for it). |
 | `APS5_RECODE_FOLLOW_WRITES` | `on` | `0` | Draws that write buffers may follow in a row of repeated draws. |
 | `APS5_RECODE_LAND_TOGETHER` | `on` | `0` | Labels, clock stamps and interrupts behind the same work land together. |
 | `APS5_RECODE_STAMPS_IN_PASS` | `on` | `0` | GPU clock stamps no longer end the render pass. |

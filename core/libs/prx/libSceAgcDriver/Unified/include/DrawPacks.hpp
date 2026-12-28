@@ -155,6 +155,7 @@ struct KnownWord {
 struct Written {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
+    Span noted;
     std::array<std::uint32_t, 2> at{NoPlace, NoPlace};
 };
 
@@ -297,6 +298,7 @@ private:
     std::uint16_t addRead(std::uint64_t address, std::uint64_t bytes, DrawChain::Level level, bool decode);
     void markRead(std::uint16_t read);
     void addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte* words);
+    [[nodiscard]] Span notedPart(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::uint32_t constantFor(std::uint64_t address, std::uint32_t bytes, bool owned);
     [[nodiscard]] std::uint32_t spanFor(std::uint64_t first, std::uint64_t last);
     [[nodiscard]] bool copyable(std::uint64_t address, std::uint64_t bytes, std::array<std::uint16_t, 2>& reads, std::array<std::uint8_t, 2>& places);
@@ -346,6 +348,8 @@ private:
 };
 
 [[nodiscard]] Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
+[[nodiscard]] bool TakesDispatch(const Resolve::ResolvedDraw& dispatch);
+[[nodiscard]] Reference AddDispatch(const Resolve::ResolvedDraw& dispatch);
 void Close();
 void CollectTouches(const Reference& reference, Resolve::ResolvedDraw& draw);
 

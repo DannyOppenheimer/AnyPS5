@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -299,6 +300,10 @@ public:
     [[nodiscard]] bool Full(std::size_t limit) const { return work.size() >= limit || ordered.size() >= 4u * limit; }
 
     void Hold(std::shared_ptr<Job> job, bool works) {
+        if (ordered.capacity() == 0u) {
+            ordered.reserve(Room);
+            work.reserve(Room);
+        }
         if (works) work.push_back(job);
         ordered.push_back(std::move(job));
     }
@@ -306,8 +311,57 @@ public:
     [[nodiscard]] Taken Take() { return {std::exchange(ordered, {}), std::exchange(work, {})}; }
 
 private:
+    static constexpr std::size_t Room = 32;
+
     std::vector<std::shared_ptr<Job>> ordered;
     std::vector<std::shared_ptr<Job>> work;
+};
+
+template <typename Object>
+class Recycled {
+public:
+    explicit Recycled(std::size_t most = 4096) : most(most) {}
+
+    [[nodiscard]] std::shared_ptr<Object> Take() {
+        for (std::size_t tried = 0; tried < std::min(MostPassed, kept.size()); ++tried) {
+            if (next >= kept.size()) {
+                next = 0;
+                shrink();
+            }
+            if (isFree(next)) return kept[next++];
+            ++next;
+        }
+        if (kept.size() >= most) return std::make_shared<Object>();
+        next = std::min(next, kept.size());
+        kept.insert(kept.begin() + static_cast<std::ptrdiff_t>(next), std::make_shared<Object>());
+        return kept[next++];
+    }
+
+    [[nodiscard]] std::size_t Kept() const { return kept.size(); }
+
+private:
+    static constexpr std::size_t LeastKept = 64;
+    static constexpr std::size_t MostPassed = 4;
+
+    void shrink() {
+        const auto size = kept.size();
+        if (size <= LeastKept) return;
+        const auto begin = kept.begin() + static_cast<std::ptrdiff_t>(size / 2u);
+        const auto end = begin + static_cast<std::ptrdiff_t>(size / 4u);
+        const auto idle = [](const auto& object) { return object.use_count() == 1; };
+        if (static_cast<std::size_t>(std::count_if(begin, end, idle)) * 8u < size / 4u * 7u) return;
+        kept.erase(std::remove_if(begin, end, idle), end);
+    }
+
+    [[nodiscard]] bool isFree(std::size_t index) const {
+        if (index >= kept.size() || kept[index].use_count() != 1) return false;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return true;
+    }
+
+    std::vector<std::shared_ptr<Object>> kept;
+    std::size_t next = 0;
+    std::size_t most;
 };
 
 }

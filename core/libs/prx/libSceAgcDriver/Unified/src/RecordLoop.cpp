@@ -1322,7 +1322,10 @@ private:
             tracedSubmission = item.operation.submission;
             FrameTimeline::Trace(FrameTimeline::Event::RecordBegins, tracedSubmission, queue);
         }
-        if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker && !(landsTogether() && item.operation.function == 0u && Pm4::PlainRelease(item.words))) Record::BreakDrawChain();
+        if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker && !(landsTogether() && item.operation.function == 0u && Pm4::PlainRelease(item.words))) {
+            Record::BreakDrawChain();
+            if (!IsDispatch(item.operation.kind)) Record::BreakDispatchChain();
+        }
         if (Record::RunNotesPending()) {
             const auto kind = item.operation.kind;
             const bool operation = item.resolved != nullptr && item.guards.empty() && (kind == OpKind::Draw || kind == OpKind::DrawIndirect || kind == OpKind::Dispatch || kind == OpKind::DispatchIndirect);
@@ -1723,6 +1726,30 @@ private:
         startAhead(device);
     }
 
+    [[nodiscard]] Record::DispatchesAhead dispatchesAhead(const Item& item) {
+        return [this, &item](const Record::DispatchVisitor& visit) {
+            std::size_t scanned = 0;
+            static_cast<void>(QueueFor(queue).TryForEachLeading([&](const Item& next) {
+                if (++scanned > Record::ArgumentChecks::Limit || !IsDispatch(next.operation.kind) || !next.guards.empty() || next.resolved == nullptr) return false;
+                if (next.operation.submission != item.operation.submission || next.operation.barrierEpoch != item.operation.barrierEpoch) return false;
+                return visit(*next.resolved);
+            }));
+        };
+    }
+
+    bool shortDispatch(const Graphics::Context& context, const Item& item) {
+        if (item.pack == nullptr || context.recorder == nullptr) return false;
+        std::lock_guard lock(RecordMutex());
+        {
+            EncoderBatchGuard encoderBatch(!parkable);
+            stage("recording a short dispatch");
+            if (!Record::RecordShortDispatch(context, item.resolved, item.groups, *item.pack, item.packDraw, dispatchesAhead(item))) return false;
+        }
+        totals().dispatches.fetch_add(1, std::memory_order_relaxed);
+        context.recorder->BoundKeptBytes();
+        return true;
+    }
+
     void dispatch(VulkanDevice& device, const Item& item) {
         if (item.early != nullptr && !Resolve::EarlyHolds(item)) {
             parkForBuild(device);
@@ -1747,6 +1774,7 @@ private:
                 std::fprintf(stderr, "[recode-read-check] queue 0x%x submission %llu program %016llx: read 0x%llx+0x%llx changed between resolve and record\n", queue, static_cast<unsigned long long>(item.operation.submission), static_cast<unsigned long long>(Downgrades::ProgramHash(item.resolved->stages.empty() ? 0u : item.resolved->stages.front().program.codeAddress)), static_cast<unsigned long long>(uses[index].address), static_cast<unsigned long long>(uses[index].size));
             }
         }
+        if (shortDispatch(context, item)) return;
         if (parkable && Record::RecordDispatchPipelinePending(context, device, *item.resolved)) {
             parkForBuild(device);
             return;
@@ -1764,15 +1792,7 @@ private:
         {
             EncoderBatchGuard encoderBatch(!parkable);
             stage("recording a dispatch");
-            const Record::DispatchesAhead ahead = [this, &item](const Record::DispatchVisitor& visit) {
-                std::size_t scanned = 0;
-                static_cast<void>(QueueFor(queue).TryForEachLeading([&](const Item& next) {
-                    if (++scanned > Record::ArgumentChecks::Limit || !IsDispatch(next.operation.kind) || !next.guards.empty() || next.resolved == nullptr) return false;
-                    if (next.operation.submission != item.operation.submission || next.operation.barrierEpoch != item.operation.barrierEpoch) return false;
-                    return visit(*next.resolved);
-                }));
-            };
-            if (Record::RecordDispatch(device.graphicsContextRef(), *item.resolved, item.groups, reason, ahead)) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
+            if (Record::RecordDispatch(device.graphicsContextRef(), *item.resolved, item.groups, reason, dispatchesAhead(item))) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
         }
         if (auto* recorder = device.graphicsContextRef().recorder; recorder != nullptr) recorder->BoundKeptBytes();
     }
@@ -2573,6 +2593,7 @@ void runSharedThread() {
     AgcDriver::DriverDetail::NameDriverThread("rc record");
     HostStall::MarkGuestBlockingThread();
     CpuCacheProfile::PinStageThread(CpuCacheProfile::StageThread::Record, "rc record");
+    if (CpuCacheProfile::RecordCoreReserved() && switchedOn("APS5_RECODE_RECORDER_FIRST")) Waits::MarkOwnCore();
     CommandEncoder::AttachThisThread();
     auto& shared = sharedThread();
     StartLoopSampler(0);

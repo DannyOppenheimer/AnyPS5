@@ -21,11 +21,14 @@ struct Counts {
 };
 
 constexpr std::int64_t SpinNanoseconds = 15000;
+constexpr std::int64_t OwnCoreSpinNanoseconds = 200000;
 
 [[nodiscard]] bool Enabled();
 void SetEnabled(bool enabled);
 [[nodiscard]] std::int64_t Now();
 void Pause();
+void MarkOwnCore();
+[[nodiscard]] bool OnOwnCore();
 void NoteSpinHit(Kind kind);
 void NoteWake(Kind kind);
 void NoteSleep(Kind kind, std::int64_t sleptAt, bool timedOut = false);
@@ -35,18 +38,21 @@ void NoteTimed(Timed reason);
 [[nodiscard]] std::string CensusLine();
 
 template <typename TReady>
-bool Spin(Kind kind, TReady&& ready) {
-    const auto until = Now() + SpinNanoseconds;
+bool SpinUntil(std::int64_t until, TReady&& ready) {
     for (;;) {
         for (int round = 0; round < 32; ++round) {
-            if (ready()) {
-                NoteSpinHit(kind);
-                return true;
-            }
+            if (ready()) return true;
             Pause();
         }
         if (Now() >= until) return false;
     }
+}
+
+template <typename TReady>
+bool Spin(Kind kind, TReady&& ready) {
+    if (!SpinUntil(Now() + (OnOwnCore() ? OwnCoreSpinNanoseconds : SpinNanoseconds), ready)) return false;
+    NoteSpinHit(kind);
+    return true;
 }
 
 }

@@ -715,6 +715,55 @@ void testOrder() {
     Expect(ordered, "order: replayed operations reach the record queue in submission order behind pending builds (" + std::to_string(output.size()) + " pushed)");
 }
 
+void testRecycledObjects() {
+    Plans::Recycled<std::vector<int>> objects(200);
+    std::vector<std::shared_ptr<std::vector<int>>> held;
+    for (int index = 0; index < 160; ++index) held.push_back(objects.Take());
+    auto places = held;
+    std::ranges::sort(places);
+    Expect(objects.Kept() == 160u && std::ranges::adjacent_find(places) == places.end(), "objects in use are all different");
+    for (int index = 0; index < 60; ++index) held.push_back(objects.Take());
+    Expect(objects.Kept() == 200u && held.back().use_count() == 1, "beyond its limit it makes objects it does not keep");
+    places.clear();
+    held.clear();
+    const auto stays = objects.Take();
+    stays->assign(3, 7);
+    bool apart = true;
+    for (int index = 0; index < 10000; ++index) apart = apart && objects.Take() != stays;
+    Expect(apart && stays->size() == 3u, "an object that stays in use is not handed out");
+    Expect(objects.Kept() <= 64u, "a ring that lies idle shrinks, also around an object in use");
+
+    Plans::Recycled<std::atomic<std::uint64_t>> numbers;
+    std::mutex mutex;
+    std::deque<std::pair<std::shared_ptr<std::atomic<std::uint64_t>>, std::uint64_t>> queue;
+    std::atomic<bool> stop{false};
+    std::uint64_t wrong = 0;
+    std::thread reader([&] {
+        for (;;) {
+            std::pair<std::shared_ptr<std::atomic<std::uint64_t>>, std::uint64_t> next;
+            {
+                std::lock_guard lock(mutex);
+                if (queue.empty()) {
+                    if (stop.load()) return;
+                    continue;
+                }
+                next = std::move(queue.front());
+                queue.pop_front();
+            }
+            if (next.first->load(std::memory_order_relaxed) != next.second) ++wrong;
+        }
+    });
+    for (std::uint64_t number = 1; number <= 200000u; ++number) {
+        auto object = numbers.Take();
+        object->store(number, std::memory_order_relaxed);
+        std::lock_guard lock(mutex);
+        queue.emplace_back(std::move(object), number);
+    }
+    stop.store(true);
+    reader.join();
+    Expect(wrong == 0u, "an object changes only when nobody else holds it");
+}
+
 void testHeldBatch() {
     Plans::HeldBatch<int> held;
     Expect(held.Empty() && !held.Full(2u), "batch: starts empty");
@@ -1577,6 +1626,7 @@ int main() {
     testSync();
     testImagesAndOwners();
     testOrder();
+    testRecycledObjects();
     testHeldBatch();
     testPoisonAndDifference();
     testEviction();

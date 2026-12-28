@@ -541,9 +541,11 @@ Optimisations have broken these before, so:
   whether any depth record lies there, and the normal path then found nothing to save.
   (y) Memory noted by this thread (e) closes only the setups whose images lie in it, and those with image tables (`closeNotedSetups`,
   `APS5_RECODE_CHAIN_KEEP_NOTED`, `APS5_RECODE_CHAIN_CLOSE_NOTED`). The thread remembers its last 1,024 notes for it
-  (`Events::ThreadNotesSince`, sorted, touching ones joined). If a note lies over a target of the pass, or if there were more, all setups
-  and the pass itself (ee) are dropped. A draw notes its own targets as written when it is done; that is not meant here, so what to close is
-  decided before its commands are written.
+  (`Events::ThreadNotesSince`, sorted, touching ones joined). If there were more, all setups and the pass itself (ee) are dropped. A note over
+  a target of the pass counts like any other (`APS5_RECODE_CHAIN_KEEP_OVER_TARGETS`): it comes from a target the draw prepared for itself, and
+  a setup that samples a target the pass writes does not exist. Until 28 Dec it dropped everything, which sent about 1,000 draws a second in
+  Astro Bot down the normal path. A draw notes its own targets as written when it is done; that is not meant here, so what to close is decided
+  before its commands are written.
   (z) If `rc ahead` has not reached a draw yet, the recorder looks its pipeline up itself before it tries the short path
   (`APS5_RECODE_CHAIN_FIND_PIPELINE`). It does so under its own lock, which `Detach` holds as well, and without `aheadMutex`: waiting for
   `rc ahead` there cost 0.7 ms a frame. Where both locks are taken, `aheadMutex` comes first.
@@ -561,7 +563,7 @@ Optimisations have broken these before, so:
   (dd) The path asks about memory page by page. When a page lies partly under an unsaved image, the draw's own reads decide, as on the
   normal path (`readsBesideUnsaved`). Such a page is never marked as asked, or the next draw could read the image's bytes unseen.
   (ee) A setup can open in a pass that holds no other (`passBase`, `standOnBase`, `APS5_RECODE_CHAIN_FROM_PASS`). The normal path leaves the
-  state of the pass there (targets, pass key, record memo) if its draw noted nothing over a target. Nothing that was checked is taken over
+  state of the pass there (targets, pass key, record memo) unless (y) had to drop everything. Nothing that was checked is taken over
   from it: the first setup asks about every read and every image like (l). It holds for this pass, batch and target memo only, also after a
   raised break, and is dropped with them.
   (ff) A block of draws (I62) opens the setup of a draw that has none and goes on (`openInRun`, `APS5_RECODE_CHAIN_OPEN_IN_RUNS`). If the
@@ -954,8 +956,10 @@ Optimisations have broken these before, so:
   (e) An answer is good for one `chainRangesEpoch`. Whatever clears or removes checked ranges has to raise it.
   (f) The memory a pack was copied into is kept by the batch that uses it (`recorder.Keep`), and nothing is written to it after
   `Detach`, which waits for builders that still write.
-  (g) A pack holds draws of one thread in the order of the stream; a thread that switches between building ahead and committing closes its
-  pack in between. Stream memory stays on the usual path; so does a draw whose layout key differs from the recorder's.
+  (g) A pack holds draws of one thread, but not always in the order of the stream: a thread that commits between two draws it builds ahead puts
+  both kinds into one pack (I69 c). The recorder therefore remembers draw by draw what it asked for (`PackUse::Asked`), never "up to here".
+  Found by the stress test of I74 before it was in any release: about 5 of 13,000 jobs read the buffer of a job from an older pack.
+  Stream memory stays on the usual path; so does a draw whose layout key differs from the recorder's.
   (i) Draws that write join packs if every written range is named, at most 8 a draw, and every written known buffer holds one of them.
   The recorder still compares each range with those of the setup (I25 i) and fills in the buffer's address (`notePackWrites`). Constants
   copied early stay right: the range is registered before the setup opens, so its pages count as written by the GPU when the pack is asked.
@@ -1279,6 +1283,45 @@ Optimisations have broken these before, so:
   In-run switch together with I25 (ee) and (ff): Astro Bot 0.89 ms a frame less (error 0.14), recorder 2.1 ms; 007 0.43 ms (error 0.15).
   Switches: `APS5_RECODE_LAND_TOGETHER=0`, `APS5_RECODE_STAMPS_IN_PASS=0`, `APS5_RECODE_PLAIN_RELEASES=0`. Tests:
   `agc_unified_label_sequence_*`, `agc_driver_unified_draw_storm*` (stamps rise and land before the label behind them, needs a GPU).
+
+- **I72. The recorder does not go to sleep for a lock that is held for microseconds.** No picture fault behind it. Lanes, builders and the
+  recorder share the locks of the memory core. They are held for 2 to 20 microseconds, but a thread that finds one taken sleeps in Windows and
+  comes back after 35 to 88.
+  Rule (`LockTurns`): (a) The recorder tries for up to 200 microseconds before it sleeps, but only on a processor core kept free for it
+  (`APS5_RECODE_RESERVE_CORE`, `Waits::MarkOwnCore`). Without one it would take the time from the threads it waits for.
+  (b) While it tries, a thread that finds the lock taken as well holds back, for 50 microseconds at most, and then queues as before. So nobody
+  waits for ever, also when the recorder comes back again and again.
+  (c) Both kinds of waiting count in `Waiting()`: whoever holds a lock for a long list gives it up when somebody waits.
+  (d) Only one thread may be marked. In-run switch: 007 0.60 ms a frame less (error 0.18), Astro Bot 0.53 (error 0.27).
+  Switch: `APS5_RECODE_RECORDER_FIRST=0`. Test: `agc_shader_memory` (`testTheThreadWithItsOwnCorePresses`).
+
+- **I73. The lane uses the job of a finished draw again only when nobody else holds it.** No picture fault behind it. The lane allocated a
+  job and copies of the register banks for every draw.
+  Rule: (a) `Recycled` hands an object out only if its own reference is the last one, and reads that count before anything in the object
+  (acquire). A builder, the commit thread or the recorder that still needs the job keeps a reference, never a plain pointer.
+  (b) Everything that says something about one draw belongs into `JobFacts`, which `Renew` resets as a whole, or into `item` and `state`, which
+  are assigned as a whole. A field elsewhere in the job would bring the last draw's value along.
+  (c) Up to 4 busy objects are passed over, then a new one is made; a store that is mostly idle shrinks.
+  Switch: `APS5_RECODE_JOB_RECYCLING=0`. Test: `agc_unified_replay` (`testRecycledObjects`).
+
+- **I74. A compute job may skip the checks of the job before it only inside one barrier group.** No picture fault behind it; it holds the
+  conditions of the short path for compute jobs (`APS5_RECODE_SHORT_DISPATCH`, `recordShortDispatch`). 007 records about
+  24,000 compute jobs a second and Astro Bot 9,000, and the usual path took 13 to 17 microseconds for each.
+  Rule: (a) The builder lays the job out in a pack like a draw (I53). It must be complete, have one stage, name all it reads and writes, write no
+  image and use no image table, no GDS and no workgroup memory buffer. A job whose first of its kind failed one of these stays on the usual path.
+  (b) A row of jobs has to be open (I28). The first job after anything else takes the usual path, which ends passes, uploads and takes over
+  images; so does a job when images wait to leave a target's layout, tiling work waits or stores of tables are queued.
+  (c) What was asked for reads holds for one submission, batch, queue and barrier group (`openComputeRanges`), because jobs of one group are
+  unordered in the game as well. A new group forgets it all, also the copies of constants, and first makes known what the jobs before it wrote.
+  Every operation that is neither a draw nor a compute job raises `BreakDispatchChain`.
+  (d) Written ranges are asked for each time: no unsaved image or depth plane, no replaced image and no waiting upload may lie over them. After
+  the job they are noted as on the usual path (`noteComputeWrites`, `mirrorKnownWrite`), before the next group looks at anything.
+  (e) Sampled images follow I25 (l): record current, no clear waiting, sampling layout, no newer write.
+  (f) Pipeline, descriptor set and layout are kept per shader variant, the set for one batch only.
+  (g) Any doubt sends the job to the usual path before a command is written.
+  Check: `APS5_RECODE_SHORT_DISPATCH=compare:N` builds every N-th job both ways and records it on the usual path; `DIFFERED` in
+  `[recode-short-dispatch]` stays 0. Tests: `agc_driver_unified_dispatch_storm*` (rows of jobs that depend on each other, every result compared
+  with the processor's, needs a GPU), `agc_unified_draw_packs`.
 
 **Checking a change against these rules**
 
