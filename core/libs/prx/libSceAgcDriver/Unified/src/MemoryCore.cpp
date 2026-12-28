@@ -1420,7 +1420,7 @@ static std::size_t sharedRunUnit() {
 }
 
 std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges, bool useView) {
-    if (sharedPages.empty() && sharedPreImages.empty()) return ranges;
+    if (!anySharedPage() && sharedPreImages.empty()) return ranges;
     auto* currentHost = useView ? host.load(std::memory_order_acquire) : nullptr;
     std::vector<DirtyRange> narrowed;
     narrowed.reserve(ranges.size());
@@ -1434,18 +1434,12 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
         for (auto at = range.address; at < end;) {
             const std::uint64_t page = at & ~(PageBytes - 1u);
             const auto stop = std::min(end, page + PageBytes);
-            if (!isSharedPageFast(page)) {
+            if (!isSharedPage(page)) {
                 emit(at, stop - at);
                 at = stop;
                 continue;
             }
             const auto found = sharedPreImages.find(page);
-            const bool isShared = found != sharedPreImages.end() || sharedPages.contains(page);
-            if (!isShared) {
-                emit(at, stop - at);
-                at = stop;
-                continue;
-            }
             static FastTls<std::array<std::byte, PageBytes>> pageCopyTls;
             auto& pageCopy = pageCopyTls.Get();
             const auto* src = useView ? (currentHost != nullptr ? currentHost->View(page, PageBytes) : nullptr) : reinterpret_cast<const std::byte*>(page);
@@ -1593,11 +1587,7 @@ void MemoryCore::TrackGpuShared(std::uint64_t address, std::uint64_t size) {
     MemoryCoreHold lock(mutex);
     const std::uint64_t startPage = address & ~(PageBytes - 1u);
     const std::uint64_t endPage = (address + size + PageBytes - 1u) & ~(PageBytes - 1u);
-    for (std::uint64_t page = startPage; page < endPage; page += PageBytes) {
-        sharedPages.insert(page);
-        const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
-        sharedFilter[bit / 64u].fetch_or(std::uint64_t{1} << (bit % 64u), std::memory_order_seq_cst);
-    }
+    if (const auto marked = pages.MarkShared(startPage, endPage - startPage); marked != 0u) sharedPageCount.fetch_add(marked, std::memory_order_acq_rel);
     if (pages.AnyWatched()) {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{startPage, endPage - startPage}}};
         const auto watchedRuns = pages.WatchedRunsIn(span);
@@ -1634,8 +1624,12 @@ void MemoryCore::TrackGpuShared(std::uint64_t address, std::uint64_t size) {
     }
 }
 
+MemoryCore::SharedFaultCounts MemoryCore::SharedFaults() const {
+    return {sharedFaults.load(std::memory_order_relaxed), sharedPageCount.load(std::memory_order_relaxed)};
+}
+
 void MemoryCore::keepSharedPreImage(std::uint64_t page) {
-    if (!sharedPages.contains(page) || sharedPreImages.contains(page) || !Protector::Readable(page)) return;
+    if (!isSharedPage(page) || sharedPreImages.contains(page) || !Protector::Readable(page)) return;
     std::vector<std::byte> image(PageBytes);
     if (!tryCopyGuest(page, image.data(), PageBytes)) return;
     sharedPreImages.emplace(page, std::move(image));
@@ -1696,13 +1690,11 @@ void MemoryCore::tryPromoteToWatch(std::vector<ProtectionChange>& changes) {
     for (std::size_t index = 0; index < changes.size(); ++index) {
         const auto& change = changes[index];
         bool hasShared = false;
-        if (!sharedPages.empty() && change.protection == Protection::ReadOnly && change.size != 0u) {
+        if (anySharedPage() && change.protection == Protection::ReadOnly && change.size != 0u) {
             const std::uint64_t startPage = change.address & ~(PageBytes - 1u);
             const std::uint64_t stopPage = (change.address + change.size + PageBytes - 1u) & ~(PageBytes - 1u);
             for (std::uint64_t page = startPage; page < stopPage; page += PageBytes) {
-                const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
-                if ((sharedFilter[bit / 64u].load(std::memory_order_relaxed) & (std::uint64_t{1} << (bit % 64u))) != 0u
-                    && sharedPages.contains(page)) {
+                if (isSharedPage(page)) {
                     hasShared = true;
                     break;
                 }
@@ -1766,7 +1758,7 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
     if (CoreMutex::HeldByThisThread()) return declined(address, write, PageState::Untracked, "while this thread already holds the memory core's lock");
     const auto entered = std::chrono::steady_clock::now();
     const auto writeEpoch = write ? firstWriteEpoch() : std::uint64_t{0};
-    if (write && lockFreeFaults() && !isSharedPageFast(address & ~(PageBytes - 1u)) && pages.BeginWriteFault(address, writeEpoch)) {
+    if (write && lockFreeFaults() && !isSharedPage(address & ~(PageBytes - 1u)) && pages.BeginWriteFault(address, writeEpoch)) {
         writeFaultEpoch.fetch_add(1, std::memory_order_release);
         const auto page = address & ~(PageBytes - 1);
         Downgrades::WatchTouch("a CPU write fault", page, PageBytes);
@@ -1846,7 +1838,8 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
     Downgrades::WatchTouch("a CPU write fault", address & ~(PageBytes - 1), PageBytes);
     Events::Shared().NoteCpuFound(address & ~(PageBytes - 1), PageBytes, "write faults");
     faultTableNanoseconds.fetch_add(since(tableStart), std::memory_order_relaxed);
-    if (!sharedPages.empty()) {
+    if (isSharedPage(address & ~(PageBytes - 1u))) sharedFaults.fetch_add(1, std::memory_order_relaxed);
+    if (anySharedPage()) {
         for (const auto& change : changes) {
             for (auto page = change.address; page < change.address + change.size; page += PageBytes) keepSharedPreImage(page);
         }
@@ -1927,7 +1920,7 @@ bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
         if (pages.OpeningForWrite(page)) GuestArena::GuestArenaAssistHostOpen_nid_no_patch(page, address, size);
 #endif
     }
-    if (!sharedPages.empty()) {
+    if (anySharedPage()) {
         for (const auto& change : changes) {
             for (auto at = change.address; at < change.address + change.size; at += PageBytes) keepSharedPreImage(at);
         }
@@ -1946,7 +1939,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
         return false;
     }
     const auto end = address + size;
-    const auto shared = [&](std::uint64_t page) { return isSharedPageFast(page); };
+    const auto shared = [&](std::uint64_t page) { return isSharedPage(page); };
     const auto raced = [&](PageState state, std::uint64_t page) {
         if (state == PageState::CpuDirty && pages.OpeningForWrite(page) && !CoreMutex::HeldByThisThread()) {
             note(FastHostWrite::Raced);
@@ -2043,7 +2036,7 @@ void MemoryCore::FinishHostWrite(std::uint64_t address, std::uint64_t size) {
     for (auto page = firstPage; page < end && !reopens; page += PageBytes) {
         const auto state = pages.StateOf(page);
         tracked = tracked || state == PageState::CpuClean || state == PageState::CpuDirty;
-        reopens = state == PageState::CpuClean || (state == PageState::CpuDirty && isSharedPageFast(page));
+        reopens = state == PageState::CpuClean || (state == PageState::CpuDirty && isSharedPage(page));
     }
     if (!tracked) return;
     if (reopens) {
@@ -2057,7 +2050,7 @@ void MemoryCore::FinishHostWrite(std::uint64_t address, std::uint64_t size) {
             if (first == 0u && last == PageBytes) {
                 sharedPreImages.erase(page);
                 landedInShared.erase(page);
-            } else if (sharedPages.contains(page)) {
+            } else if (isSharedPage(page)) {
                 keepSharedPreImage(page);
                 landedInShared[page].emplace_back(first, last);
             }
@@ -2089,7 +2082,7 @@ bool MemoryCore::OpenCleanForImport(std::uint64_t address, std::uint64_t size) {
         static_cast<void>(pages.HandleWrite(page, changes));
     }
     if (changes.empty()) return false;
-    if (!sharedPages.empty()) {
+    if (anySharedPage()) {
         for (const auto& change : changes) {
             for (auto at = change.address; at < change.address + change.size; at += PageBytes) keepSharedPreImage(at);
         }

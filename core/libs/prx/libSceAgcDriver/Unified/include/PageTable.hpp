@@ -248,6 +248,8 @@ public:
     [[nodiscard]] bool CleanIn(std::uint64_t address, std::uint64_t size) const;
     void NoteGpuWritten(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool GpuWrittenIn(std::uint64_t address, std::uint64_t size) const;
+    std::size_t MarkShared(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] bool SharedPage(std::uint64_t address) const;
     void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool TakeMirrorAhead(std::uint64_t page);
     [[nodiscard]] std::uint64_t GpuWrittenEpoch() const { return gpuWrittenEpoch.load(std::memory_order_acquire); }
@@ -367,6 +369,7 @@ private:
         std::array<std::uint64_t, RegionPages / 64> written{};
         std::array<std::uint64_t, RegionPages / 64> device{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> gpuWritten{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> shared{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> mirrorAhead{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> asleep{};
         mutable std::array<std::atomic<std::uint64_t>, RegionPages / 64> readNow{};

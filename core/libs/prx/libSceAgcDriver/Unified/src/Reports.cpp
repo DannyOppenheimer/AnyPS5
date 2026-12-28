@@ -100,9 +100,14 @@ std::string frameLine() {
     char clusters[448];
     std::snprintf(clusters, sizeof(clusters), "[recode-frame] write faults next to a page opened since the last consume %.1f per frame, first in their 64 KiB chunk %.1f per frame; faults that opened more pages %.1f (%.1f of them over an image source), pages opened without their own fault %.1f, found unchanged at consume %.1f, changed %.1f\n",
         each(table.adjacentFaults, lastTable.adjacentFaults), each(table.chunkFirstFaults, lastTable.chunkFirstFaults), each(table.grownFaults, lastTable.grownFaults), each(table.wholeFaults, lastTable.wholeFaults), each(table.grownPages, lastTable.grownPages), each(table.unprovenUnchanged, lastTable.unprovenUnchanged), each(table.unprovenChanged, lastTable.unprovenChanged));
+    static MemoryCore::SharedFaultCounts lastShared;
+    const auto shared = MemoryCore::Get().SharedFaults();
+    char marks[192];
+    std::snprintf(marks, sizeof(marks), "[recode-frame] write faults on pages shared with the GPU %.1f per frame; %llu shared pages\n", each(shared.faults, lastShared.faults), static_cast<unsigned long long>(shared.pages));
+    lastShared = shared;
     lastTable = table;
     last = now;
-    return std::string(line) + clusters;
+    return std::string(line) + clusters + marks;
 }
 
 std::string footprintLine() {

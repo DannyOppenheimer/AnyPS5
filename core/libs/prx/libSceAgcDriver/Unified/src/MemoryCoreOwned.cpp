@@ -518,7 +518,7 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
             }
         }
     }
-    if (!take.dirty.empty() && (!sharedPages.empty() || !sharedPreImages.empty())) take.dirty = narrowShared(std::move(take.dirty), true);
+    if (!take.dirty.empty() && (anySharedPage() || !sharedPreImages.empty())) take.dirty = narrowShared(std::move(take.dirty), true);
     std::uint64_t owned = 0;
     for (const auto& range : take.owned) owned += range.size / PageBytes;
     std::uint64_t open = 0;
@@ -1090,7 +1090,7 @@ void MemoryCore::openWithPreImage(std::uint64_t page, std::byte* preResolvedView
     if (view != nullptr) {
         std::vector<std::byte> image(PageBytes);
         if (tryCopyGuest(reinterpret_cast<std::uintptr_t>(view), image.data(), PageBytes)) {
-            if (sharedPages.contains(page)) sharedPreImages[page] = image;
+            if (isSharedPage(page)) sharedPreImages[page] = image;
             preImages[page] = std::move(image);
             activePreImages.store(preImages.size(), std::memory_order_release);
             preImageCount.fetch_add(1, std::memory_order_relaxed);
@@ -1805,7 +1805,7 @@ bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryH
         }
     }
     if (write) {
-        if (sharedPages.contains(page)) sharedPreImages[page].assign(view, view + PageBytes);
+        if (isSharedPage(page)) sharedPreImages[page].assign(view, view + PageBytes);
     } else {
         sharedPreImages.erase(page);
     }
@@ -1993,7 +1993,7 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
                 }
             }
             if (at == page && write) {
-                if (sharedPages.contains(at)) sharedPreImages[at].assign(view, view + PageBytes);
+                if (isSharedPage(at)) sharedPreImages[at].assign(view, view + PageBytes);
                 reclaimedWrite = true;
                 consumeEpoch.fetch_add(1, std::memory_order_release);
                 writeFaultEpoch.fetch_add(1, std::memory_order_release);

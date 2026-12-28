@@ -368,6 +368,11 @@ public:
     std::uint64_t NoteStoredBytes(std::uint64_t address, std::span<const std::byte> before, std::uint64_t serial);
     void ReleaseStoredBytes(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);
     void TrackGpuShared(std::uint64_t address, std::uint64_t size);
+    struct SharedFaultCounts {
+        std::uint64_t faults = 0;
+        std::uint64_t pages = 0;
+    };
+    [[nodiscard]] SharedFaultCounts SharedFaults() const;
     void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
     void NoteStoredBeside(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool HoldsStoredBeside(std::uint64_t address, std::uint64_t size);
@@ -484,10 +489,8 @@ private:
         CleaningScope& operator=(const CleaningScope&) = delete;
         MemoryCore& core;
     };
-    [[nodiscard]] bool isSharedPageFast(std::uint64_t page) const noexcept {
-        const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
-        return (sharedFilter[bit / 64u].load(std::memory_order_seq_cst) & (std::uint64_t{1} << (bit % 64u))) != 0u;
-    }
+    [[nodiscard]] bool isSharedPage(std::uint64_t page) const noexcept { return pages.SharedPage(page); }
+    [[nodiscard]] bool anySharedPage() const noexcept { return sharedPageCount.load(std::memory_order_acquire) != 0u; }
     struct OpenCandidate {
         std::uint64_t page = 0;
         std::uint64_t begin = 0;
@@ -586,9 +589,8 @@ private:
         std::vector<std::byte> bytes;
         std::uint64_t sequence = 0;
     };
-    std::unordered_set<std::uint64_t> sharedPages;
-    static constexpr std::size_t SharedFilterWords = 16384;
-    std::array<std::atomic<std::uint64_t>, SharedFilterWords> sharedFilter{};
+    std::atomic<std::uint64_t> sharedFaults{0};
+    std::atomic<std::uint64_t> sharedPageCount{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(FastHostWrite::Count)> fastHostWrites{};
     std::unordered_map<std::uint64_t, std::vector<std::byte>> sharedPreImages;
     std::unordered_map<std::uint64_t, std::vector<std::pair<std::size_t, std::size_t>>> landedInShared;

@@ -1359,6 +1359,14 @@ Optimisations have broken these before, so:
   writes the entry again. What is known about an entry outlives its image (`registrations`), so an image made again is judged the same way.
   Switch: `APS5_RECODE_BURY_IMAGES=0`. Report: `[recode-image-kinds]`. Test: `agc_unified_images` (`testNewTexturesBuryTheOnesUnderThem`).
 
+- **I77. A quick look-up may not take one page for another.** No picture fault behind it. A page that both the CPU and the GPU write needs care: the CPU's changes are found word
+  by word against a copy taken at the write fault, and each fault takes the memory core's lock. Which pages those are was asked of a filter that knew page numbers
+  only modulo 4 GiB. A game uses far more memory than that, so most pages looked shared: of 557 write faults a frame in 007 about 470 took the slow way
+  for nothing and 10 were on shared pages (28 Dec); Stray had 800 on that way. The game's threads waited 4 to 18 ms a frame for the lock, together.
+  Rule: the page table holds one bit for each page (`PageTable::MarkShared`, `SharedPage`), set under the memory core's lock before the range counts as marked, and
+  nothing else decides it. A new quick look-up is exact, or it counts its false hits.
+  Tried and dropped: taking a mark back once the GPU has left a page alone for 64 frames. The GPU came back to 2,270 of 2,308 pages.
+  Report: the last line of `[recode-frame]`. Test: `agc_unified_page_table` (`testSharedMarksAreExact`).
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

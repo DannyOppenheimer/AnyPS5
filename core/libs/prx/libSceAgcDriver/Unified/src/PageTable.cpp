@@ -1525,6 +1525,28 @@ bool PageTable::cleanLocked(std::uint64_t address, std::uint64_t size) const {
     return true;
 }
 
+std::size_t PageTable::MarkShared(std::uint64_t address, std::uint64_t size) {
+    std::lock_guard lock(mutex);
+    std::size_t marked = 0;
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end;) {
+        const auto slot = slotOf(page);
+        const auto count = std::min<std::uint64_t>(end - page, 64u - slot % 64u);
+        const auto mask = (count == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << count) - 1u) << (slot % 64u);
+        marked += static_cast<std::size_t>(std::popcount(mask & ~regionOf(page, true)->shared[slot / 64u].fetch_or(mask, std::memory_order_seq_cst)));
+        page += count;
+    }
+    return marked;
+}
+
+bool PageTable::SharedPage(std::uint64_t address) const {
+    const auto page = firstPage(address);
+    const auto* region = tracked(page);
+    if (region == nullptr) return false;
+    const auto slot = slotOf(page);
+    return (region->shared[slot / 64u].load(std::memory_order_seq_cst) & (std::uint64_t{1} << (slot % 64u))) != 0u;
+}
+
 void PageTable::NoteGpuWritten(std::uint64_t address, std::uint64_t size) {
     const auto end = endPage(address, size);
     static const bool checksFirst = std::getenv("APS5_RECODE_LOCKED_GPU_WRITTEN_NOTE") == nullptr;

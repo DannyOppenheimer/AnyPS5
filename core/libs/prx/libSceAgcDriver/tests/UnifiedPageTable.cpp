@@ -1132,6 +1132,21 @@ void testSleepingPagesWakeForReads() {
     Expect(!bench.table.AnySleeping(), "a page the GPU takes over does not sleep");
 }
 
+void testSharedMarksAreExact() {
+    constexpr std::uint64_t Page = 0x4320010000ull;
+    constexpr std::uint64_t Apart = std::uint64_t{4} << 30u;
+    PageTable pages;
+    Expect(!pages.SharedPage(Page), "a page nobody marked is not shared");
+    Expect(pages.MarkShared(Page, PageBytes) == 1u && pages.MarkShared(Page, PageBytes) == 0u, "a page is counted once");
+    Expect(pages.SharedPage(Page) && pages.SharedPage(Page + 8u), "a marked page is shared");
+    Expect(!pages.SharedPage(Page + PageBytes) && !pages.SharedPage(Page + Apart) && !pages.SharedPage(Page - Apart) && !pages.SharedPage(Page + 16u * Apart), "neither its neighbour nor a page 4 GiB away is taken for it");
+    constexpr std::uint64_t Pages = 1200;
+    const auto first = Page - 3u * PageBytes;
+    Expect(pages.MarkShared(first + 5u, Pages * PageBytes - 5u) == Pages - 1u, "a range marks every page it touches once");
+    for (std::uint64_t page = 0; page < Pages; ++page) Expect(pages.SharedPage(first + page * PageBytes), "each page of the range is shared");
+    Expect(!pages.SharedPage(first - PageBytes) && !pages.SharedPage(first + Pages * PageBytes), "the pages around the range are not");
+}
+
 void testAskedPagesStayAwake() {
     SleepBench bench(2);
     std::vector<std::uint64_t> noted;
@@ -1365,6 +1380,7 @@ int main() {
     testUnreadPagesFallAsleep();
     testSleepingPagesWakeForReads();
     testRegionsKeptAwake();
+    testSharedMarksAreExact();
     testAskedPagesStayAwake();
     testMemoryWrittenNowAndThenStaysAwake();
     testSleepPausesWhereLittleSleeps();
