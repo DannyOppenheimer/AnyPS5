@@ -1626,6 +1626,7 @@ public:
         job.item.packDraw = attempt.packed.index;
         job.passthrough = true;
         job.replayed = true;
+        job.item.prepared = Record::PrepareOnBuilder(*job.item.resolved, job.operation.submission);
         return true;
     }
 

@@ -169,6 +169,11 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_POOL_REPLAYS` | `16` | Draws handed to a builder thread at once to replay their lane plans; `0` replays on the decode thread. |
 | `APS5_RECODE_PENDING_LIMIT` | `384` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
 | `APS5_RECODE_LANE_ROOM_WAIT` | `on` | `0` | A lane that is too far ahead waits for room, not for the lock of the commit thread. |
+| `APS5_RECODE_PREPARE_ON_BUILDERS` | `on` | `0` | The builder that replayed a draw also takes its changed memory and finds its pipeline. |
+| `APS5_RECODE_POOL_RESET_LOCKED` | `off` | any value | Resets finished descriptor pools under the lock of the command pools, as before. |
+| `APS5_RECODE_PLAN_TAKES_SIZES` | `on` | `0` | A stored plan serves draws whose constant buffers have other lengths. |
+| `APS5_RECODE_PLAN_TAKES_IMAGE_SIZES` | `on` | `0` | A stored plan serves draws whose plain 2D textures have other sizes. |
+| `APS5_RECODE_KEEP_REGISTER_KEYS` | `on` | `0`, `compare` | A command lane computes the register parts of a draw's key only after they changed. |
 | `APS5_RECODE_OPEN_TAKE_LOCKED` | `0` | `1`, `compare` | GPU writes that take over no page are noted without the memory core's lock. |
 | `APS5_RECODE_PARKED_RECORDS` / `PARKED_MIB` | `256` / `384` | Caps unused parked retired device images by record count and total MiB (lowered from `512` / `1024`). |
 | `APS5_RECODE_VIDEO_MB` | `12800` | Most video memory the game process should use; idle images, buffers and parked images are released to stay below it. A card smaller than about 12 GB uses its size less 1 GiB. `0` = only when the card is 92 % full. |

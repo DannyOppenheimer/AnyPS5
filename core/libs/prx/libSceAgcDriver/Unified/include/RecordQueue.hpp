@@ -60,6 +60,7 @@ struct Item {
     std::shared_ptr<Resolve::EarlyDispatch> early;
     std::shared_ptr<const DrawPacks::Pack> pack;
     std::uint32_t packDraw = 0;
+    bool prepared = false;
     [[nodiscard]] bool ReplacesDraw() const { return colorMetadataPass != nullptr || depthExpandPass != nullptr; }
 };
 

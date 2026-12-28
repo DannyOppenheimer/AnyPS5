@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_GPUWRITTEN_HPP
 
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -63,9 +64,39 @@ private:
     };
     using Pieces = std::map<std::uint64_t, Piece>;
 
-    static constexpr std::uint32_t RegionShift = 18u;
-    static constexpr std::size_t RegionBuckets = 4096u;
-    static constexpr std::size_t RegionWords = RegionBuckets / 64u;
+    template <std::uint32_t Shift, std::size_t Buckets>
+    class Filter {
+    public:
+        [[nodiscard]] static bool Fits(std::uint64_t begin, std::uint64_t end) { return ((end - 1u) >> Shift) - (begin >> Shift) < Buckets; }
+        void Mark(std::uint64_t begin, std::uint64_t end, std::int32_t delta) {
+            for (auto at = begin >> Shift; at <= (end - 1u) >> Shift; ++at) {
+                const auto bucket = static_cast<std::size_t>(at & (Buckets - 1u));
+                const auto mask = std::uint64_t{1} << (bucket & 63u);
+                if (delta > 0) {
+                    if (counts[bucket]++ == 0u) bits[bucket >> 6u].fetch_or(mask, std::memory_order_release);
+                } else if (--counts[bucket] == 0u) {
+                    bits[bucket >> 6u].fetch_and(~mask, std::memory_order_release);
+                }
+            }
+        }
+        [[nodiscard]] bool MayOverlap(std::uint64_t begin, std::uint64_t end) const {
+            const auto last = (end - 1u) >> Shift;
+            for (auto at = begin >> Shift; at <= last;) {
+                const auto bit = at & 63u;
+                const auto many = std::min<std::uint64_t>(64u - bit, last - at + 1u);
+                const auto mask = (many == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << many) - 1u) << bit;
+                if ((bits[static_cast<std::size_t>((at & (Buckets - 1u)) >> 6u)].load(std::memory_order_acquire) & mask) != 0u) return true;
+                at += many;
+            }
+            return false;
+        }
+
+    private:
+        std::vector<std::uint32_t> counts = std::vector<std::uint32_t>(Buckets);
+        std::array<std::atomic<std::uint64_t>, Buckets / 64u> bits{};
+    };
+
+    static constexpr std::uint64_t SmallPieceBytes = std::uint64_t{1} << 18u;
 
     Pieces::iterator firstOverlapping(std::uint64_t begin);
     Pieces::const_iterator firstOverlapping(std::uint64_t begin) const;
@@ -77,8 +108,8 @@ private:
     Pieces pieces;
     std::atomic<bool> hasPieces{false};
     std::atomic<bool> tracksHostWrites{false};
-    std::array<std::uint32_t, RegionBuckets> regionCounts{};
-    std::array<std::atomic<std::uint64_t>, RegionWords> regionBits{};
+    Filter<18u, 4096u> regions;
+    Filter<14u, 65536u> blocks;
     std::atomic<std::uint32_t> widePieces{0};
     std::uint64_t nextSequence = 0;
     std::uint64_t heldBytes = 0;

@@ -3424,7 +3424,8 @@ public:
     }
 
     bool FindPipelineAhead(const Context& context, const Resolve::ResolvedDraw& draw) {
-        std::lock_guard aheadLock(aheadMutex);
+        if (draw.aheadPipeline.Get() != nullptr) return true;
+        std::shared_lock aheadLock(aheadMutex);
         return findPipeline(context, draw);
     }
 
@@ -10270,6 +10271,18 @@ private:
         return tail;
     }
 
+    [[nodiscard]] static bool takenBefore(const Heap::Span& memory, std::uint64_t noted, std::uint64_t pulled) {
+        constexpr std::uint64_t LookedBack = 4096u;
+        const auto listed = [&](std::uint64_t from, std::uint64_t to) {
+            Events::ChangeLog::Noted note;
+            for (auto at = from; at < to; ++at) {
+                if (Events::Shared().NoteAt(at, note) == Events::ChangeLog::NoteRead::Read && note.begin < memory.address + memory.bytes && memory.address < note.end) return true;
+            }
+            return false;
+        };
+        return !listed(noted, pulled) && listed(noted > LookedBack ? noted - LookedBack : 0u, noted);
+    }
+
     void compareTouched(const TableImages& held, std::span<const TouchedElement> touched, std::uint64_t noted, std::uint64_t stamp, std::uint64_t pulled) {
         static const auto every = DrawChain::CompareEveryOf(std::getenv("APS5_RECODE_TABLE_CHANGES"));
         if (tableCompareTurn++ % every != 0u || stamp == 0u || !tableChanges.Knows(noted) || Events::Shared().NotesTaken() != pulled) return;
@@ -10285,6 +10298,7 @@ private:
         });
         if (Events::Shared().NotesTaken() != pulled) return;
         totals.tableChangesCompared++;
+        std::erase_if(wanted, [&](std::uint32_t position) { return takenBefore(held.index.Memory(position), noted, pulled); });
         if (wanted.empty()) return;
         const auto& memory = held.index.Memory(wanted.front());
         if (totals.tableChangesMissed++ < 32u) std::fprintf(stderr, "[recode-table-change-missed] %llu notes after the last bind %zu changed elements were not found, the first is %u at 0x%llx+0x%llx (lineage %llu)\n", static_cast<unsigned long long>(pulled - noted), wanted.size(), wanted.front(), static_cast<unsigned long long>(memory.address), static_cast<unsigned long long>(memory.bytes), static_cast<unsigned long long>(held.lineage));
@@ -21608,6 +21622,12 @@ RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint6
     if (again || !IsDraw(work.operation.kind)) return prepared;
     if (const auto device = Resolve::AttachedDevice(); device != nullptr) prepared.pipeline = shared().FindPipelineAhead(device->graphicsContextRef(), work);
     return prepared;
+}
+
+bool PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission) {
+    if (!RecordAhead::OnBuilders()) return false;
+    const auto prepared = PrepareAhead(work, submission, false);
+    return prepared.pipeline && !prepared.busy;
 }
 
 bool RecordDispatchPrecheck(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::string& reason) {

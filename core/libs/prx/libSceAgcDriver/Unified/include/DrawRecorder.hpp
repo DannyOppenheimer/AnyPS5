@@ -92,6 +92,7 @@ struct RunDraw {
     const Pm4::DrawParameters* parameters = nullptr;
 };
 inline constexpr std::size_t MostRunDraws = 16;
+[[nodiscard]] bool PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission);
 [[nodiscard]] bool RecordsRuns();
 [[nodiscard]] std::uint64_t FollowedDraws();
 [[nodiscard]] std::size_t RecordChainedRun(const Graphics::Context& context, std::span<const RunDraw> run, const DrawPacks::Pack* pack, std::uint32_t packDraw, const std::function<void(std::size_t)>& prefetches);

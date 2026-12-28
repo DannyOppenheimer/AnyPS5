@@ -29,45 +29,16 @@ GpuWritten::Pieces::const_iterator GpuWritten::firstOverlapping(std::uint64_t be
 
 void GpuWritten::markRange(std::uint64_t begin, std::uint64_t end, std::int32_t delta) {
     if (end <= begin) return;
-    const auto first = begin >> RegionShift;
-    const auto last = (end - 1) >> RegionShift;
-    if (last - first >= RegionBuckets) {
-        if (delta > 0) {
-            widePieces.fetch_add(1, std::memory_order_acq_rel);
-        } else {
-            widePieces.fetch_sub(1, std::memory_order_acq_rel);
-        }
-        return;
-    }
-    for (auto b = first; b <= last; ++b) {
-        const auto bucket = static_cast<std::size_t>(b & (RegionBuckets - 1));
-        const auto word = bucket >> 6;
-        const auto mask = std::uint64_t{1} << (bucket & 63u);
-        if (delta > 0) {
-            if (regionCounts[bucket]++ == 0) {
-                regionBits[word].fetch_or(mask, std::memory_order_release);
-            }
-        } else {
-            if (--regionCounts[bucket] == 0) {
-                regionBits[word].fetch_and(~mask, std::memory_order_release);
-            }
-        }
-    }
+    if (end - begin <= SmallPieceBytes) blocks.Mark(begin, end, delta);
+    else if (decltype(regions)::Fits(begin, end)) regions.Mark(begin, end, delta);
+    else if (delta > 0) widePieces.fetch_add(1, std::memory_order_acq_rel);
+    else widePieces.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 bool GpuWritten::mayOverlap(std::uint64_t address, std::uint64_t end) const {
     if (end <= address) return false;
-    if (widePieces.load(std::memory_order_acquire) != 0) return true;
-    const auto first = address >> RegionShift;
-    const auto last = (end - 1) >> RegionShift;
-    if (last - first >= RegionBuckets) return true;
-    for (auto b = first; b <= last; ++b) {
-        const auto bucket = static_cast<std::size_t>(b & (RegionBuckets - 1));
-        const auto word = bucket >> 6;
-        const auto mask = std::uint64_t{1} << (bucket & 63u);
-        if ((regionBits[word].load(std::memory_order_acquire) & mask) != 0) return true;
-    }
-    return false;
+    if (widePieces.load(std::memory_order_acquire) != 0 || !decltype(blocks)::Fits(address, end)) return true;
+    return regions.MayOverlap(address, end) || blocks.MayOverlap(address, end);
 }
 
 std::uint64_t GpuWritten::carve(std::uint64_t begin, std::uint64_t end, std::uint64_t completed, std::vector<WrittenRange>* removed, std::uint64_t onlySequence, std::uint64_t through) {

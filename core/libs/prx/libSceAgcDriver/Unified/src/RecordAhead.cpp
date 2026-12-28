@@ -247,6 +247,14 @@ bool PassesWaits() {
     return passes;
 }
 
+bool OnBuilders() {
+    static const bool prepares = [] {
+        const char* value = RouteValue("APS5_RECODE_PREPARE_ON_BUILDERS");
+        return Enabled() && (value == nullptr || value[0] != '0');
+    }();
+    return prepares;
+}
+
 void FloorRaised() noexcept {
     if (Enabled() && PassesWaits()) wake();
 }

@@ -160,6 +160,7 @@ std::mutex& poolMutex() {
 alignas(64) constinit std::atomic<std::uint32_t> ownerThread{0};
 
 PFN_vkGetDeviceProcAddr innerProc = nullptr;
+std::atomic<std::uint32_t> installs{0};
 VkDevice encoderDevice = VK_NULL_HANDLE;
 std::uint32_t encoderFamily = 0;
 VkCommandPool privatePool = VK_NULL_HANDLE;
@@ -192,7 +193,7 @@ bool onOwner() {
     CUSTOM(vkCmdPipelineBarrier2) CUSTOM(vkCmdPipelineBarrier2KHR) LOCKED(vkCmdWaitEvents) LOCKED(vkCmdWaitEvents2) LOCKED(vkCmdWaitEvents2KHR) \
     LOCKED(vkCmdSetEvent2) LOCKED(vkCmdSetEvent2KHR) LOCKED(vkCmdPushDescriptorSetKHR) LOCKED(vkCmdBindShadersEXT) LOCKED(vkCmdTraceRaysKHR) \
     CUSTOM(vkEndCommandBuffer) CUSTOM(vkQueueSubmit) CUSTOM(vkQueuePresentKHR) CUSTOM(vkWaitForFences) CUSTOM(vkWaitSemaphores) CUSTOM(vkWaitSemaphoresKHR) CUSTOM(vkCmdSetCheckpointNV) \
-    LOCKED(vkCmdSetDepthBias2EXT) LOCKED(vkCmdSetBlendConstants) LOCKED(vkCmdSetLineWidth) LOCKED(vkResetCommandBuffer) \
+    LOCKED(vkCmdSetDepthBias2EXT) LOCKED(vkCmdSetBlendConstants) LOCKED(vkCmdSetLineWidth) CUSTOM(vkResetCommandBuffer) \
     LOCKED(vkResetCommandPool) LOCKED(vkTrimCommandPool) LOCKED(vkDestroyCommandPool) \
     LOCKED(vkFreeDescriptorSets) \
     UNLOCKED(vkResetDescriptorPool) UNLOCKED(vkAllocateMemory) UNLOCKED(vkQueueBindSparse) \
@@ -489,6 +490,29 @@ void replayBeginCommandBuffer(const std::byte* at) {
     info.flags = in.value<VkCommandBufferUsageFlags>();
     const auto result = real<PFN_vkBeginCommandBuffer>(K_vkBeginCommandBuffer)(commands, &info);
     if (result != VK_SUCCESS) failDeferred("vkBeginCommandBuffer", result);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL resetCommandBuffer(VkCommandBuffer commands, VkCommandBufferResetFlags flags) {
+    if (deferSubmits() && onOwner()) {
+        Out out{reserve(32u, K_vkResetCommandBuffer)};
+        out.value(commands);
+        out.value(flags);
+        commit();
+        return VK_SUCCESS;
+    }
+    if (onOwner()) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
+    else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+    Drain();
+    std::lock_guard lock(poolMutex());
+    return real<PFN_vkResetCommandBuffer>(K_vkResetCommandBuffer)(commands, flags);
+}
+
+void replayResetCommandBuffer(const std::byte* at) {
+    In in{at};
+    const auto commands = in.value<VkCommandBuffer>();
+    const auto flags = in.value<VkCommandBufferResetFlags>();
+    const auto result = real<PFN_vkResetCommandBuffer>(K_vkResetCommandBuffer)(commands, flags);
+    if (result != VK_SUCCESS) failDeferred("vkResetCommandBuffer", result);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL endCommandBuffer(VkCommandBuffer commands) {
@@ -1260,6 +1284,7 @@ PFN_vkVoidFunction customThunk(std::uint32_t kind) {
     case K_vkAllocateCommandBuffers: return reinterpret_cast<PFN_vkVoidFunction>(&allocateCommandBuffers);
     case K_vkFreeCommandBuffers: return reinterpret_cast<PFN_vkVoidFunction>(&freeCommandBuffers);
     case K_vkBeginCommandBuffer: replays[kind] = &replayBeginCommandBuffer; return reinterpret_cast<PFN_vkVoidFunction>(&beginCommandBuffer);
+    case K_vkResetCommandBuffer: replays[kind] = &replayResetCommandBuffer; return reinterpret_cast<PFN_vkVoidFunction>(&resetCommandBuffer);
     case K_vkEndCommandBuffer: replays[kind] = &replayEndCommandBuffer; return reinterpret_cast<PFN_vkVoidFunction>(&endCommandBuffer);
     case K_vkQueueSubmit: replays[kind] = &replayQueueSubmit; return reinterpret_cast<PFN_vkVoidFunction>(&queueSubmit);
     case K_vkQueuePresentKHR: return reinterpret_cast<PFN_vkVoidFunction>(&queuePresent);
@@ -1300,8 +1325,34 @@ const std::vector<Entry>& entries() {
     return table;
 }
 
+struct KnownName {
+    const char* name = nullptr;
+    VkDevice device = VK_NULL_HANDLE;
+    std::uint32_t install = 0;
+    PFN_vkVoidFunction function = nullptr;
+    std::array<char, 48> text{};
+};
+
+PFN_vkVoidFunction lookUp(VkDevice device, const char* name);
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL encoderDeviceProc(VkDevice device, const char* name) {
     if (innerProc == nullptr || name == nullptr) return nullptr;
+    static FastTls<std::array<KnownName, 256>> knownTls;
+    auto& known = knownTls.Get()[static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(name) * 0x9e3779b97f4a7c15ull) >> 56u)];
+    const auto install = installs.load(std::memory_order_acquire);
+    if (known.name == name && known.device == device && known.install == install && std::strcmp(known.text.data(), name) == 0) return known.function;
+    const auto function = lookUp(device, name);
+    const auto length = std::strlen(name);
+    if (function == nullptr || length >= known.text.size()) return function;
+    known.name = name;
+    known.device = device;
+    known.install = install;
+    known.function = function;
+    std::memcpy(known.text.data(), name, length + 1u);
+    return function;
+}
+
+PFN_vkVoidFunction lookUp(VkDevice device, const char* name) {
     const auto realFunction = innerProc(device, name);
     if (realFunction == nullptr) return nullptr;
     for (const auto& entry : entries()) {
@@ -1326,6 +1377,7 @@ PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, 
     Drain();
     std::lock_guard lock(poolMutex());
     innerProc = inner;
+    installs.fetch_add(1u, std::memory_order_acq_rel);
     if (device != encoderDevice) privatePool = VK_NULL_HANDLE;
     encoderDevice = device;
     encoderFamily = queueFamily;
@@ -1369,7 +1421,9 @@ void Flush() {
 VkResult ResetCompletedDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags, PFN_vkResetDescriptorPool fallback) {
     if (enabledMode()) {
         if (const auto fn = real<PFN_vkResetDescriptorPool>(K_vkResetDescriptorPool); fn != nullptr) {
-            std::lock_guard lock(poolMutex());
+            static const bool locks = std::getenv("APS5_RECODE_POOL_RESET_LOCKED") != nullptr;
+            std::unique_lock lock(poolMutex(), std::defer_lock);
+            if (locks) lock.lock();
             return fn(device, pool, flags);
         }
     }

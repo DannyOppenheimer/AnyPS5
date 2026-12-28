@@ -853,7 +853,7 @@ Optimisations have broken these before, so:
 
 - **I48. Draws are replayed on the builder threads, and only the commit order makes them real.** No picture fault stands
   behind this one; it holds the conditions of `APS5_RECODE_POOL_REPLAYS` (`holdDraw`, `sendHeldDraws`, `replayHeld`).
-  (a) A builder reads only the job's own copy (`copyBuildState`, the patch words, the submission), never the live state
+  (a) A builder reads only the job's own copy (`JobState`, the patch words, the submission), never the live state
   of the decode lane: the lane is already further on.
   (b) What a draw leaves behind for later ones (written targets, writers, its pipeline) is noted when it is committed, in
   queue order (`finishReplayed` from `commitJob`), never on the builder.
@@ -900,7 +900,8 @@ Optimisations have broken these before, so:
   (`Mirror::keepsTail`) and every slot that changed since is in the bind's own list. Whatever changes a slot elsewhere, moves elements
   to other positions or binds without a tail drops the kept one (`tail.reset()`).
   Checks: `APS5_RECODE_TABLE_CHANGES=compare`, `APS5_RECODE_TABLE_TAILS=compare`; `[recode-table-change-missed]` and
-  `[recode-table-tail-differs]` never appear.
+  `[recode-table-tail-differs]` never appear. An element whose change the bind before already took is not a missed one: while a large note
+  is being written, the settled number (I56) stays below smaller ones that are done, so they are looked at twice (`takenBefore`).
   Tests: `agc_unified_table_mirror` (`testListedChangesBuildTheSameMirror`, `testEveryChainHasItsLineage`,
   `testMirrorsListWhatChangedSinceTheOneBefore`, `testSharedColumnsMatchPlainVectors`, `testOwnerRunsMatchTheirElements`),
   `agc_shader_memory` (every changed element is listed).
@@ -1092,6 +1093,54 @@ Optimisations have broken these before, so:
   such a pointer.
   Tests: `agc_unified_record_queue` (`testDrawsOfABlockFollow`, `testBlocksAreTakenWhileOthersPush`), `agc_driver_unified_draw_runs` (every
   pixel of 3,072 draws, needs a GPU).
+
+- **I63. The key of a stored plan holds what decides, not what varies.** No picture fault behind it. A plan is replayed when the words its draw
+  reads from memory match the plan's key. Until 28 Dec that key held the length of every constant buffer and all words of every texture. In
+  Astro Bot draws with one shader differ in just these, even in the number of a usage counter that every texture has, so the 32 plans of a
+  key pushed each other out and 13 % of the draws were built from scratch.
+  Rule: (a) The length of a constant buffer is data (`LeafKind::Size`) unless the shader's own address arithmetic uses it. Empty against not
+  empty stays a key: an empty buffer names no memory.
+  (b) Of a texture these bits are data (`ImageKeyBits`): address, width, height, first and last level shown, highest level, usage counter.
+  Format, type, channel order, tile mode, minimum level, layers and metadata stay keys, because the shader variant or the binding depends on
+  them.
+  (c) That holds only for textures the shader samples as plain 2D, without depth compare, gather with a level, single-level conversion or a
+  table (`resizesFreely`), learned as a plain 2D texture (`keepImageKeys`), on devices that take a view's minimum level themselves
+  (`AllowImageSizes`).
+  (d) A replayed draw with another texture takes all words of the request and asks for its memory the way the full build does
+  (`Live::imageSpan`). If the learned request was not the plain descriptor, or levels change under unnormalized coordinates, it is built.
+  (e) With pipeline libraries a shader gets a copy of each texture descriptor as data. The copy keeps the size of the learned texture. No
+  shader reads that, only format, type and channel order. Whoever lets a shader read more has to patch it in `RefillTemplate`.
+  Check: `APS5_RECODE_REPLAY_VERIFY=61` builds every replayed draw of each 61st frame again and compares. Switches:
+  `APS5_RECODE_PLAN_TAKES_SIZES=0`, `APS5_RECODE_PLAN_TAKES_IMAGE_SIZES=0`. Tests: `agc_unified_read_list` (`testKnownBufferLength`,
+  `testImageSizes`), `agc_unified_replay` (`testResizedImage`).
+
+- **I64. A command lane keeps what no packet has touched.** No picture fault behind it. Lane 0 computed every part of a draw's key and copied
+  every register for each draw (25 of 31 ms a frame in Astro Bot, 17 after it).
+  Rule: (a) Every packet that writes registers marks their banks (`touchedBanks`, `markDirty`). The next draw or dispatch raises the version of
+  each marked bank (`takeVersions`), and a key part or shared copy is good for one version. A new packet that changes registers has to be in
+  `touchedBanks`; so has anything that swaps them (`ScopedDrawRegisters`).
+  (b) A job holds its own copy of the shader registers and shares those of the context and user config (`JobState`, `SharedBanks`). The whole
+  state is put together only for a draw that has to be built. A shared copy is never written and never asked for its fingerprint, since that
+  writes into it.
+  (c) The register key of a draw is computed only for the record verifier, its only reader (`SetKeys`).
+  Switch: `APS5_RECODE_KEEP_REGISTER_KEYS=0`; `compare` computes everything again and reports differences. Test: `agc_unified_struct_key`
+  (`testKeptPartsEqualFreshOnes`, 160,000 random packets).
+
+- **I65. A builder takes a draw's memory and pipeline ahead, and the recorder asks for both again.** No picture fault behind it. `rc ahead` did
+  this alone for every draw (17.6 ms a frame in Astro Bot) and ran so close to the recorder that the recorder met changed memory first and
+  ended the pass for the upload. Now the builder that has replayed a draw does it at once (`Record::PrepareOnBuilder`, called in
+  `replayHeld`): uploads that end a pass went from 14,700 to 760 per 10 s.
+  Rule: (a) The builders are bound by I16 like `rc ahead`: the draw's submission is set first (`MemoryCore::RecordingSubmission`), and the
+  recorder repeats every check. A check made too early costs time, never a wrong picture.
+  (b) A draw counts as prepared only if its pipeline exists and none of its pages was busy. Every other draw still goes to `rc ahead`, which
+  looks again after a raised floor.
+  (c) `FindPipelineAhead` now runs on many threads at once: they hold `aheadMutex` shared, `Detach` holds it alone.
+  (d) The quick answer of the write log, "the GPU wrote nothing here" (`GpuWritten::mayOverlap`), may only err towards "maybe". Pieces of up to
+  256 KiB are counted in blocks of 16 KiB, larger ones in regions of 256 KiB, and a question looks at both. A piece leaves the filter with
+  the bounds it came with, and new bounds are marked before the old ones go.
+  (e) A finished descriptor pool is reset without the lock of the command pools (`ResetCompletedDescriptorPool`): only the recorder fills it,
+  and it is finished when the GPU is. `vkResetCommandBuffer` goes through the encoder's ring in order, like the begin after it.
+  Switches: `APS5_RECODE_PREPARE_ON_BUILDERS=0`, `APS5_RECODE_POOL_RESET_LOCKED=1`. Tests: `agc_unified_gpu_owned`, `agc_unified_record_queue`.
 
 **Checking a change against these rules**
 
