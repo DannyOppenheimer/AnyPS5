@@ -193,7 +193,7 @@ bool onOwner() {
     CUSTOM(vkCmdPipelineBarrier2) CUSTOM(vkCmdPipelineBarrier2KHR) LOCKED(vkCmdWaitEvents) LOCKED(vkCmdWaitEvents2) LOCKED(vkCmdWaitEvents2KHR) \
     LOCKED(vkCmdSetEvent2) LOCKED(vkCmdSetEvent2KHR) LOCKED(vkCmdPushDescriptorSetKHR) LOCKED(vkCmdBindShadersEXT) LOCKED(vkCmdTraceRaysKHR) \
     CUSTOM(vkEndCommandBuffer) CUSTOM(vkQueueSubmit) CUSTOM(vkQueuePresentKHR) CUSTOM(vkWaitForFences) CUSTOM(vkWaitSemaphores) CUSTOM(vkWaitSemaphoresKHR) CUSTOM(vkCmdSetCheckpointNV) \
-    LOCKED(vkCmdSetDepthBias2EXT) LOCKED(vkCmdSetBlendConstants) LOCKED(vkCmdSetLineWidth) CUSTOM(vkResetCommandBuffer) \
+    CUSTOM(vkCmdSetDepthBias2EXT) LOCKED(vkCmdSetBlendConstants) LOCKED(vkCmdSetLineWidth) CUSTOM(vkResetCommandBuffer) \
     LOCKED(vkResetCommandPool) LOCKED(vkTrimCommandPool) LOCKED(vkDestroyCommandPool) \
     LOCKED(vkFreeDescriptorSets) \
     UNLOCKED(vkResetDescriptorPool) UNLOCKED(vkAllocateMemory) UNLOCKED(vkQueueBindSparse) \
@@ -208,6 +208,21 @@ enum Kind : std::uint32_t {
     KindCount
 };
 #undef APS5_ENCODER_KIND
+
+#define APS5_ENCODER_NAME(name) #name,
+constexpr std::array<const char*, KindCount> kindNames{APS5_ENCODER_COMMANDS(APS5_ENCODER_NAME, APS5_ENCODER_NAME, APS5_ENCODER_NAME, APS5_ENCODER_NAME, APS5_ENCODER_NAME)};
+#undef APS5_ENCODER_NAME
+
+constinit std::array<std::atomic<std::uint64_t>, KindCount> stoppedBy{};
+
+void countDirect(std::uint32_t kind) {
+    if (!onOwner()) {
+        stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
+    stoppedBy[kind].fetch_add(1, std::memory_order_relaxed);
+}
 
 std::array<PFN_vkVoidFunction, KindCount> reals{};
 std::array<void (*)(const std::byte*), KindCount> replays{};
@@ -431,8 +446,7 @@ struct DrainedCall<R (VKAPI_PTR*)(A...)> {
 
     template<std::uint32_t Kind, bool Locked>
     static R VKAPI_CALL thunk(A... args) {
-        if (onOwner()) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
-        else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        countDirect(Kind);
         Drain();
         if (Locked || deferSubmits()) {
             std::lock_guard lock(poolMutex());
@@ -444,8 +458,7 @@ struct DrainedCall<R (VKAPI_PTR*)(A...)> {
 
 template<std::uint32_t Kind, typename Pfn, typename... A>
 void direct(A... args) {
-    if (onOwner()) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
-    else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+    countDirect(Kind);
     Drain();
     std::lock_guard lock(poolMutex());
     real<Pfn>(Kind)(args...);
@@ -467,8 +480,7 @@ VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer commands, cons
         commit();
         return VK_SUCCESS;
     }
-    if (own) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
-    else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+    countDirect(K_vkBeginCommandBuffer);
     Drain();
     std::lock_guard lock(poolMutex());
     if (own && !syncMode() && privateBuffers != nullptr && privateBuffers->find(commands) == privateBuffers->end()) stats().foreignBegins.fetch_add(1, std::memory_order_relaxed);
@@ -493,8 +505,7 @@ VKAPI_ATTR VkResult VKAPI_CALL resetCommandBuffer(VkCommandBuffer commands, VkCo
         commit();
         return VK_SUCCESS;
     }
-    if (onOwner()) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
-    else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+    countDirect(K_vkResetCommandBuffer);
     Drain();
     std::lock_guard lock(poolMutex());
     return real<PFN_vkResetCommandBuffer>(K_vkResetCommandBuffer)(commands, flags);
@@ -510,8 +521,7 @@ void replayResetCommandBuffer(const std::byte* at) {
 
 VKAPI_ATTR VkResult VKAPI_CALL endCommandBuffer(VkCommandBuffer commands) {
     if (!deferSubmits() || !onOwner()) {
-        if (onOwner()) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
-        else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        countDirect(K_vkEndCommandBuffer);
         Drain();
         std::lock_guard lock(poolMutex());
         return real<PFN_vkEndCommandBuffer>(K_vkEndCommandBuffer)(commands);
@@ -542,8 +552,7 @@ bool deferrableSubmits(std::uint32_t count, const VkSubmitInfo* submits) {
 
 VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
     if (!deferSubmits() || !onOwner() || !deferrableSubmits(count, submits)) {
-        if (onOwner()) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
-        else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        countDirect(K_vkQueueSubmit);
         Drain();
         if (deferSubmits()) {
             std::lock_guard lock(poolMutex());
@@ -559,7 +568,7 @@ VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(VkQueue queue, std::uint32_t count, c
         if (timeline != nullptr) bytes += arrayBytes<std::uint64_t>(timeline->waitSemaphoreValueCount) + arrayBytes<std::uint64_t>(timeline->signalSemaphoreValueCount);
     }
     if (!fitsInRing(bytes)) {
-        stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
+        countDirect(K_vkQueueSubmit);
         Drain();
         std::lock_guard lock(poolMutex());
         return real<PFN_vkQueueSubmit>(K_vkQueueSubmit)(queue, count, submits, fence);
@@ -722,6 +731,36 @@ void replayBindVertexBuffers(const std::byte* at) {
     const auto* buffers = in.array<VkBuffer>(count);
     const auto* offsets = in.array<VkDeviceSize>(count);
     real<PFN_vkCmdBindVertexBuffers>(K_vkCmdBindVertexBuffers)(commands, first, count, buffers, offsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL setDepthBias2(VkCommandBuffer commands, const VkDepthBiasInfoEXT* info) {
+    const auto* shape = static_cast<const VkDepthBiasRepresentationInfoEXT*>(info->pNext);
+    const bool known = shape == nullptr || (shape->sType == VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT && shape->pNext == nullptr);
+    if (!onOwner() || !known) return direct<K_vkCmdSetDepthBias2EXT, PFN_vkCmdSetDepthBias2EXT>(commands, info);
+    Out out{reserve(7u * 16u, K_vkCmdSetDepthBias2EXT)};
+    out.value(commands);
+    out.value(info->depthBiasConstantFactor);
+    out.value(info->depthBiasClamp);
+    out.value(info->depthBiasSlopeFactor);
+    out.value(shape != nullptr);
+    out.value(shape != nullptr ? shape->depthBiasRepresentation : VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT);
+    out.value(shape != nullptr ? shape->depthBiasExact : VkBool32{VK_FALSE});
+    commit();
+}
+
+void replaySetDepthBias2(const std::byte* at) {
+    In in{at};
+    const auto commands = in.value<VkCommandBuffer>();
+    VkDepthBiasInfoEXT info{VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT};
+    info.depthBiasConstantFactor = in.value<float>();
+    info.depthBiasClamp = in.value<float>();
+    info.depthBiasSlopeFactor = in.value<float>();
+    const auto shaped = in.value<bool>();
+    VkDepthBiasRepresentationInfoEXT shape{VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT};
+    shape.depthBiasRepresentation = in.value<VkDepthBiasRepresentationEXT>();
+    shape.depthBiasExact = in.value<VkBool32>();
+    if (shaped) info.pNext = &shape;
+    real<PFN_vkCmdSetDepthBias2EXT>(K_vkCmdSetDepthBias2EXT)(commands, &info);
 }
 
 template<std::uint32_t Kind, typename Pfn, typename T>
@@ -1250,6 +1289,7 @@ PFN_vkVoidFunction customThunk(std::uint32_t kind) {
     case K_vkCmdBindDescriptorSets: replays[kind] = &replayBindDescriptorSets; return reinterpret_cast<PFN_vkVoidFunction>(&bindDescriptorSets);
     case K_vkCmdPushConstants: replays[kind] = &replayPushConstants; return reinterpret_cast<PFN_vkVoidFunction>(&pushConstants);
     case K_vkCmdBindVertexBuffers: replays[kind] = &replayBindVertexBuffers; return reinterpret_cast<PFN_vkVoidFunction>(&bindVertexBuffers);
+    case K_vkCmdSetDepthBias2EXT: replays[kind] = &replaySetDepthBias2; return reinterpret_cast<PFN_vkVoidFunction>(&setDepthBias2);
     case K_vkCmdSetViewport: replays[kind] = &FirstCountArray<K_vkCmdSetViewport, PFN_vkCmdSetViewport, VkViewport>::replay; return reinterpret_cast<PFN_vkVoidFunction>(&FirstCountArray<K_vkCmdSetViewport, PFN_vkCmdSetViewport, VkViewport>::thunk);
     case K_vkCmdSetScissor: replays[kind] = &FirstCountArray<K_vkCmdSetScissor, PFN_vkCmdSetScissor, VkRect2D>::replay; return reinterpret_cast<PFN_vkVoidFunction>(&FirstCountArray<K_vkCmdSetScissor, PFN_vkCmdSetScissor, VkRect2D>::thunk);
     case K_vkCmdSetColorWriteMaskEXT: replays[kind] = &FirstCountArray<K_vkCmdSetColorWriteMaskEXT, PFN_vkCmdSetColorWriteMaskEXT, VkColorComponentFlags>::replay; return reinterpret_cast<PFN_vkVoidFunction>(&FirstCountArray<K_vkCmdSetColorWriteMaskEXT, PFN_vkCmdSetColorWriteMaskEXT, VkColorComponentFlags>::thunk);
@@ -1457,10 +1497,18 @@ void Drain() {
 
 std::string Line() {
     auto& value = stats();
-    char text[512];
-    std::snprintf(text, sizeof(text), "[recode-encoder] deferred %llu (%.1f MiB), direct on the record thread %llu, from other threads %llu, drains %llu (%llu waits, %.1f ms), replay %.1f ms, begins on shared-pool buffers %llu, destroys queued %llu, submits queued %llu",
+    std::uint32_t most = 0;
+    std::uint64_t times = 0;
+    for (std::uint32_t kind = 0; kind < KindCount; ++kind) {
+        const auto count = stoppedBy[kind].exchange(0, std::memory_order_relaxed);
+        if (count <= times) continue;
+        most = kind;
+        times = count;
+    }
+    char text[640];
+    std::snprintf(text, sizeof(text), "[recode-encoder] deferred %llu (%.1f MiB), direct on the record thread %llu (most %s %llu), from other threads %llu, drains %llu (%llu waits, %.1f ms), replay %.1f ms, begins on shared-pool buffers %llu, destroys queued %llu, submits queued %llu",
         static_cast<unsigned long long>(value.deferred.exchange(0)), static_cast<double>(value.bytes.exchange(0)) / 1048576.0,
-        static_cast<unsigned long long>(value.ownerDirect.exchange(0)), static_cast<unsigned long long>(value.otherThread.exchange(0)),
+        static_cast<unsigned long long>(value.ownerDirect.exchange(0)), times != 0u ? kindNames[most] : "none", static_cast<unsigned long long>(times), static_cast<unsigned long long>(value.otherThread.exchange(0)),
         static_cast<unsigned long long>(value.drains.exchange(0)), static_cast<unsigned long long>(value.drainWaits.exchange(0)),
         static_cast<double>(value.drainNanoseconds.exchange(0)) / 1e6, static_cast<double>(value.replayNanoseconds.exchange(0)) / 1e6, static_cast<unsigned long long>(value.foreignBegins.exchange(0)), static_cast<unsigned long long>(value.destroys.exchange(0)), static_cast<unsigned long long>(value.submitsDeferred.exchange(0)));
     return text;

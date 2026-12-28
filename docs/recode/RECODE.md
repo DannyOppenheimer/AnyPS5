@@ -1456,6 +1456,10 @@ Optimisations have broken these before, so:
   Whoever clears `DontInline` marks (`HelperMerges`, `allowInliningSmallHelpers`) leaves that function alone. Tests: `agc_volume_levels`, `agc_unified_helper_merges`.
 - **I94. A crash report names the shaders being built.** It took four runs to find the shader of I93. `BuildNote` keeps thread and module of every pipeline build of our core in the note of the crash
   report. New code that builds pipelines puts a `BuildNote` around it. Test: `agc_unified_build_notes`.
+- **I95. A Vulkan command the recorder gives in every frame is put into the encoder's queue.** A command the encoder does not carry over makes the record thread wait until the encoder is empty. After
+  the merge boykopovar's `41c0bbdc33` sets the depth bias with `vkCmdSetDepthBias2EXT`: 30 such stops a frame in 007 and Astro Bot, 6 ms of the record thread.
+  Rule: a new command in the draw or dispatch path gets a `CUSTOM` or `VALUE` entry in `CommandEncoder.cpp`, never `LOCKED`. The line `[recode-encoder]` names the command that stopped the record thread most;
+  more than one or two a frame is a fault. Test: `agc_unified_command_encoder`.
 
 **Checking a change against these rules**
 
