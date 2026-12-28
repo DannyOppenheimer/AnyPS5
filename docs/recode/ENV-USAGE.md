@@ -144,6 +144,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_SHORT_DISPATCH` | `on` | `0`, `compare:N` | Compute jobs are recorded from data laid out ahead. |
 | `APS5_RECODE_SHORT_DISPATCH_IMAGES` | `on` | `0` | Compute jobs that write images take the short path too. |
 | `APS5_RECODE_SHORT_DISPATCH_STARTS` | `on` | `0` | The first compute job after other work takes the short path too. |
+| `APS5_RECODE_STORED_PAGES` | `on` | `0` | "Stored over since?" is answered per page of 4 KiB instead of 64 KiB. |
 | `APS5_RECODE_JOB_RECYCLING` | `on` | `0` | The decode lanes use the job of a finished draw again instead of allocating a new one. |
 | `APS5_RECODE_RECORDER_FIRST` | `on` | `0` | The record thread keeps trying for a taken lock instead of sleeping; the others hold back meanwhile (needs a processor core kept free for it). |
 | `APS5_RECODE_FOLLOW_WRITES` | `on` | `0` | Draws that write buffers may follow in a row of repeated draws. |

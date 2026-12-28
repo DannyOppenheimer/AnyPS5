@@ -141,9 +141,11 @@ private:
         std::atomic<std::uint64_t> epochCpu{0};
         std::atomic<std::uint64_t> epochStored{0};
     };
+    using PageNotes = std::array<std::atomic<std::uint32_t>, 16>;
     struct alignas(64) Parts {
         std::array<std::atomic<std::uint64_t>, 8> notes{};
-        std::array<std::atomic<std::uint32_t>, 16> pages{};
+        PageNotes pages{};
+        PageNotes stored{};
     };
     struct Part {
         std::uint64_t epoch = 0;
@@ -188,8 +190,9 @@ private:
     static Part unpacked(std::uint64_t word) { return {word >> 24u, static_cast<std::uint32_t>(word >> 16u & 0xffu), static_cast<std::uint32_t>(word >> 8u & 0xffu), static_cast<std::uint32_t>(word & 0xffu)}; }
     static Part partIn(std::uint64_t bucket, std::uint64_t begin, std::uint64_t end);
     static Wanted wantedIn(std::uint64_t bucket, std::uint64_t begin, std::uint64_t end, std::uintptr_t owner);
-    static void keepPart(Parts& held, const Part& part);
-    static bool pagesUntouched(const Parts& held, const Wanted& wanted, std::uint64_t newest, std::uint64_t stamp);
+    static void keepPart(Parts& held, const Part& part, bool found);
+    static bool pagesUntouched(const PageNotes& pages, const Wanted& wanted, std::uint64_t newest, std::uint64_t stamp);
+    [[nodiscard]] static bool storedIn(const Mark& mark, const Wanted& wanted, std::uint64_t stamp);
     static void noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu, bool found, Parts* parts, const Part& part);
     static void raise(std::atomic<std::uint64_t>& held, std::uint64_t epoch);
     [[nodiscard]] Window& windowAt(std::size_t slot);

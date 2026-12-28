@@ -1042,10 +1042,13 @@ Optimisations have broken these before, so:
   decides as before, and that walk takes up to 0.1 ms: a busy page beside an image used to cost it at nearly every look.
   (d) A note that covers a whole block of 1 MiB is kept at the block alone and always counts as a change. A block that a note covers only
   in part must be marked piece by piece: the block mark used to stand for those too, and a neighbour of the note then looked changed.
+  (e) "Was this stored over since?" (`StoredSince`, asked for the constants a builder copied ahead, I53 b) has page numbers of its own, which writes of
+  the game that are found late do not move. Until 28 Dec it answered for the whole 64 KiB: in Astro Bot every label and clock stamp made the
+  recorder copy the constants of the pages around it again, 6,600 copies a frame.
   Before a change to the marks counts as right, `APS5_RECODE_CHANGE_PARTS=compare` has to report 0 missed and 0 invented changes in a
   game (`[recode-events]`). Astro Bot's first 78 s on 27 Dec: 0 and 0 of 35,254; with the folded marks 103,423 of 136,193 were invented.
-  Where: `ChangeLog` in `Events.cpp`. Switches: `APS5_RECODE_CHANGE_PARTS=0`, `APS5_RECODE_CHANGE_WINDOWS=0` (folds as before). Test:
-  `agc_unified_events` (`testPartsAnswerLikeAllNotes`, 80,000 random notes and questions over three ranges against a search through all
+  Where: `ChangeLog` in `Events.cpp`. Switches: `APS5_RECODE_CHANGE_PARTS=0`, `APS5_RECODE_CHANGE_WINDOWS=0` (folds as before),
+  `APS5_RECODE_STORED_PAGES=0`. Test: `agc_unified_events` (`testStoredPagesAnswerLikeAllNotes`, `testPartsAnswerLikeAllNotes`, 80,000 random notes and questions over three ranges against a search through all
   notes; `testPlacesFarApartAreToldApart`; `testMoreWindowsThanPlaces`).
 
 - **I58. The targets of a pass are noted as written again only after somebody else touched their memory.** No picture fault behind it. Every

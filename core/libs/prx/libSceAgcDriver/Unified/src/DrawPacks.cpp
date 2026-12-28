@@ -773,7 +773,9 @@ Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
 
 bool TakesDispatch(const Resolve::ResolvedDraw& dispatch) {
     if (Chosen() == DrawChain::Mode::Off || DrawChain::ShortDispatches() == DrawChain::Mode::Off || !IsDispatch(dispatch.operation.kind)) return false;
-    return dispatch.complete && dispatch.stages.size() == 1u && dispatch.stages.front().tableMap == nullptr && std::ranges::none_of(dispatch.stages.front().deferredImages, [](const auto& image) { return (image.request.flags & Heap::RequestFlag::Storage) != 0u; });
+    return dispatch.complete && dispatch.stages.size() == 1u && dispatch.stages.front().tableMap == nullptr && std::ranges::none_of(dispatch.stages.front().deferredImages, [](const auto& image) {
+        return (image.request.flags & Heap::RequestFlag::Storage) != 0u && (!DrawChain::ShortStores() || (image.request.flags & Heap::RequestFlag::Atomic64) != 0u);
+    });
 }
 
 Reference AddDispatch(const Resolve::ResolvedDraw& dispatch) {

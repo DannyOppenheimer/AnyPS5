@@ -265,7 +265,7 @@ ChangeLog::Wanted ChangeLog::wantedIn(std::uint64_t bucket, std::uint64_t begin,
     return {static_cast<std::uint32_t>(from / PartBytes), static_cast<std::uint32_t>((to - 1u) / PartBytes), static_cast<std::uint32_t>((from + PartBytes - 1u) / PartBytes), static_cast<std::uint32_t>(to / PartBytes), ownerTag(owner)};
 }
 
-void ChangeLog::keepPart(Parts& held, const Part& part) {
+void ChangeLog::keepPart(Parts& held, const Part& part, bool found) {
     auto* oldest = &held.notes[0];
     auto least = oldest->load(std::memory_order_relaxed);
     for (std::size_t index = 1; index < held.notes.size(); ++index) {
@@ -276,17 +276,20 @@ void ChangeLog::keepPart(Parts& held, const Part& part) {
     }
     oldest->store(packed(part), std::memory_order_relaxed);
     const auto epoch = static_cast<std::uint32_t>(part.epoch);
-    for (auto page = part.first / PartsPerPage; page <= part.last / PartsPerPage; ++page) {
-        auto& last = held.pages[page];
+    const auto advance = [epoch](std::atomic<std::uint32_t>& last) {
         if (static_cast<std::int32_t>(epoch - last.load(std::memory_order_relaxed)) > 0) last.store(epoch, std::memory_order_relaxed);
+    };
+    for (auto page = part.first / PartsPerPage; page <= part.last / PartsPerPage; ++page) {
+        advance(held.pages[page]);
+        if (!found) advance(held.stored[page]);
     }
 }
 
-bool ChangeLog::pagesUntouched(const Parts& held, const Wanted& wanted, std::uint64_t newest, std::uint64_t stamp) {
+bool ChangeLog::pagesUntouched(const PageNotes& pages, const Wanted& wanted, std::uint64_t newest, std::uint64_t stamp) {
     constexpr std::uint64_t Comparable = std::uint64_t{1} << 31u;
     if (newest - stamp >= Comparable) return false;
     for (auto page = wanted.first / PartsPerPage; page <= wanted.last / PartsPerPage; ++page) {
-        if (static_cast<std::int32_t>(held.pages[page].load(std::memory_order_relaxed) - static_cast<std::uint32_t>(stamp)) > 0) return false;
+        if (static_cast<std::int32_t>(pages[page].load(std::memory_order_relaxed) - static_cast<std::uint32_t>(stamp)) > 0) return false;
     }
     return true;
 }
@@ -307,7 +310,7 @@ ChangeLog::Exact ChangeLog::exactIn(const Bucket& bucket, const Parts& held, con
             (overlaps && (wanted.owner == 0u || part.owner != wanted.owner) ? certain : possible) = true;
         }
         const bool isOpen = !certain && (possible || oldest > stamp);
-        const bool untouched = isOpen && pagesUntouched(held, wanted, bucket.epoch.load(std::memory_order_relaxed), stamp);
+        const bool untouched = isOpen && pagesUntouched(held.pages, wanted, bucket.epoch.load(std::memory_order_relaxed), stamp);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (bucket.version.load(std::memory_order_relaxed) != before) continue;
         return certain ? Exact::Changed : isOpen && !untouched ? Exact::Unknown : Exact::Unchanged;
@@ -361,7 +364,7 @@ void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t o
     if (owner == 0) advance(bucket.epochWithoutOwner);
     if (isCpu) advance(bucket.epochCpu);
     if (!found) advance(bucket.epochStored);
-    if (parts != nullptr) keepPart(*parts, part);
+    if (parts != nullptr) keepPart(*parts, part, found);
     if (fast) {
         bucket.version.store(version + 2u, std::memory_order_release);
     } else {
@@ -550,9 +553,28 @@ std::uint64_t ChangeLog::NoteCpuFound(std::uint64_t address, std::uint64_t bytes
     return noteImpl(address, bytes, 0, source, true, true);
 }
 
+bool ChangeLog::storedIn(const Mark& mark, const Wanted& wanted, std::uint64_t stamp) {
+    static const bool looksAtPages = [] {
+        const char* value = std::getenv("APS5_RECODE_STORED_PAGES");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    if (mark.bucket.epochStored.load(std::memory_order_acquire) <= stamp) return false;
+    if (mark.isBlock || mark.window.parts == nullptr || !looksAtPages) return true;
+    constexpr int Tries = 4;
+    const auto& held = mark.window.parts[mark.index % WindowBuckets];
+    for (int attempt = 0; attempt < Tries; ++attempt) {
+        const auto before = mark.bucket.version.load(std::memory_order_acquire);
+        if ((before & 1u) != 0u) continue;
+        const bool untouched = pagesUntouched(held.stored, wanted, mark.bucket.epoch.load(std::memory_order_relaxed), stamp);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (mark.bucket.version.load(std::memory_order_relaxed) == before) return !untouched;
+    }
+    return true;
+}
+
 bool ChangeLog::StoredSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
     if (bytes == 0 || stamp >= Serial()) return false;
-    return isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return mark.bucket.epochStored.load(std::memory_order_acquire) > stamp; });
+    return isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return storedIn(mark, wantedIn(mark.index, address, address + bytes, 0u), stamp); });
 }
 
 bool ChangeLog::ChangedByCpuSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {

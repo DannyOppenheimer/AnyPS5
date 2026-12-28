@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -175,15 +176,58 @@ void testWritesFoundLateAreToldApart() {
     Expect(!log.StoredSince(base, 32 * BucketBytes, start), "a wide one isn't either");
     const auto found = log.Serial();
     static_cast<void>(log.Note(base + 0x1000, 8, 0x1001));
-    Expect(log.StoredSince(base, 0x100, found) && !log.StoredSince(base + BucketBytes, 0x100, start), "a store counts in its bucket only");
+    Expect(log.StoredSince(base + 0x1800, 0x100, found) && !log.StoredSince(base, 0x1000, found) && !log.StoredSince(base + 0x2000, 0x1000, found), "a store counts on its page only");
     const auto stored = log.Serial();
     static_cast<void>(log.NoteCpuFound(base, 0x2000, "found"));
-    Expect(log.StoredSince(base, 0x100, found) && !log.StoredSince(base, 0x100, stored), "a later find doesn't hide or renew a store");
+    Expect(log.StoredSince(base + 0x1000, 0x100, found) && !log.StoredSince(base, 0x2000, stored), "a later find doesn't hide or renew a store");
     static_cast<void>(log.NoteCpu(base + 40 * BucketBytes, 64, "landed"));
     Expect(log.StoredSince(base + 40 * BucketBytes, 64, stored), "a landed copy counts as a store");
     static_cast<void>(log.Note(base + 64 * BucketBytes, 32 * BucketBytes));
     Expect(log.StoredSince(base + 80 * BucketBytes, 0x100, stored), "a wide store is found through its block");
     Expect(!log.StoredSince(base, 0, 0) && !log.StoredSince(base, 0x100, log.Serial()), "no bytes and no time hold no store");
+}
+
+void testStoredPagesAnswerLikeAllNotes() {
+    struct Kept {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t epoch = 0;
+    };
+    constexpr std::uint64_t PageBytes = 4096;
+    constexpr int Rounds = 40000;
+    std::mt19937 random(75u);
+    auto log = std::make_unique<ChangeLog>();
+    std::vector<Kept> stores;
+    std::size_t storedAnswers = 0;
+    std::size_t asked = 0;
+    bool good = true;
+    for (int round = 0; round < Rounds && good; ++round) {
+        if (round % (Rounds / 4) == 0) {
+            log = std::make_unique<ChangeLog>();
+            stores.clear();
+        }
+        const auto begin = (random() % 3u) * (std::uint64_t{20} << 30u) + 0x200000000ull + random() % (8u * BucketBytes);
+        const auto bytes = std::uint64_t{1} + random() % (random() % 4u == 0u ? 3u * BucketBytes : 512u);
+        if (random() % 3u == 0u) {
+            static_cast<void>(log->NoteCpuFound(begin, bytes, "found"));
+        } else {
+            const auto epoch = random() % 2u == 0u ? log->Note(begin, bytes, random() % 3u) : log->NoteCpu(begin, bytes, "stored");
+            stores.push_back({begin, begin + bytes, epoch});
+        }
+        const auto from = (random() % 3u) * (std::uint64_t{20} << 30u) + 0x200000000ull + random() % (8u * BucketBytes);
+        const auto size = std::uint64_t{1} + random() % (2u * PageBytes);
+        const auto newest = log->Serial();
+        const auto stamp = newest - std::min<std::uint64_t>(newest, random() % 40u);
+        const auto first = from / PageBytes;
+        const auto last = (from + size - 1u) / PageBytes;
+        const bool expected = std::ranges::any_of(stores, [&](const Kept& kept) { return kept.epoch > stamp && kept.begin / PageBytes <= last && first <= (kept.end - 1u) / PageBytes; });
+        const bool answer = log->StoredSince(from, size, stamp);
+        good = answer == expected;
+        ++asked;
+        storedAnswers += answer ? 1u : 0u;
+    }
+    Expect(good, "stores are told apart page by page like a search through all of them");
+    Expect(asked == static_cast<std::size_t>(Rounds) && storedAnswers > asked / 100u && storedAnswers < asked / 2u, "the questions about stores hit both answers");
 }
 
 void testPartsAnswerLikeAllNotes() {
@@ -317,6 +361,7 @@ void testAThreadKnowsWhatItNoted() {
 int main() {
     testALookNeverPassesANote();
     testPartsAnswerLikeAllNotes();
+    testStoredPagesAnswerLikeAllNotes();
     testABusyNeighbourNeedsNoList();
     testWritesFoundLateAreToldApart();
     testChangesWithoutAnOwnerAreToldApart();
