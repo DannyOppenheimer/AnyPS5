@@ -277,9 +277,12 @@ private:
             resolvedKey.reset();
         }
         if (IsDispatch(kind)) operation.dispatch = pendingDispatch;
+        const bool drawsOrDispatches = IsDraw(kind) || IsDispatch(kind);
+        if (drawsOrDispatches && !state.takeSnapshots) state.takeVersions();
         if (state.structure != nullptr) {
-            if (IsDraw(kind)) state.structure->Draw(operation, current.packet, state.state);
-            else if (IsDispatch(kind)) state.structure->Dispatch(operation, current.packet, state.state);
+            const auto known = state.takeSnapshots ? StructKeys::VersionsOf(snapshots) : state.versions;
+            if (IsDraw(kind)) state.structure->Draw(operation, current.packet, state.state, known);
+            else if (IsDispatch(kind)) state.structure->Dispatch(operation, current.packet, state.state, known);
             else state.structure->Other(operation);
         }
         ++state.counts.operations;
@@ -341,7 +344,7 @@ private:
         std::uint64_t key = 0;
         try {
             draw = Pm4::ResolveDraw(packet, state.state);
-            key = DriverDetail::RegisterStateKey(state.state);
+            if (state.keysDraws) key = DriverDetail::RegisterStateKey(state.state);
         } catch (const std::exception&) {
             ++state.counts.resolveErrors;
             return false;

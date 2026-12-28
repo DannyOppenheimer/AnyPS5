@@ -28,6 +28,18 @@ std::uint64_t contribution(std::uint32_t offset, std::uint32_t value) {
     return hash ^ (hash >> 31u);
 }
 
+enum class KeptBanks : std::uint8_t { Off, On, Compare };
+
+KeptBanks keepsBanks() {
+    static const KeptBanks mode = [] {
+        const char* value = std::getenv("APS5_RECODE_KEEP_REGISTER_KEYS");
+        if (value == nullptr) return KeptBanks::On;
+        if (std::strcmp(value, "compare") == 0) return KeptBanks::Compare;
+        return std::strcmp(value, "0") == 0 ? KeptBanks::Off : KeptBanks::On;
+    }();
+    return mode;
+}
+
 constexpr std::size_t TargetAddressCount = 74;
 
 constexpr std::array<std::uint32_t, TargetAddressCount> targetAddresses = [] {
@@ -289,9 +301,24 @@ std::uint64_t StructKeys::packetPart(const Operation& operation, std::span<const
     return part;
 }
 
-void StructKeys::contextPart(std::uint64_t id, const QueueState& queue) {
-    if (id != 0u && context.id == id) return;
-    context.id = id;
+void StructKeys::refresh(BankPart& bank, std::uint64_t version, const QueueState& queue, void (StructKeys::*compute)(const QueueState&)) {
+    const auto mode = keepsBanks();
+    if (version == 0u || bank.id != version || mode == KeptBanks::Off) {
+        (this->*compute)(queue);
+        bank.id = version;
+        return;
+    }
+    if (mode != KeptBanks::Compare) return;
+    const auto kept = bank;
+    (this->*compute)(queue);
+    static std::atomic<std::uint64_t> compared{0};
+    static std::atomic<std::uint64_t> differed{0};
+    const auto count = compared.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (!(kept == bank) && differed.fetch_add(1, std::memory_order_relaxed) < 64u) std::fprintf(stderr, "[recode-kept-registers-differ] version %llu: the registers changed without a note\n", static_cast<unsigned long long>(version));
+    if (count % (std::uint64_t{1} << 20u) == 0u) std::fprintf(stderr, "[recode-kept-registers] %llu compared, %llu differed\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(differed.load(std::memory_order_relaxed)));
+}
+
+void StructKeys::contextPart(const QueueState& queue) {
     context.words.clear();
     const auto& registers = queue.context;
     auto part = DriverDetail::DrawKeyFingerprints(queue).context;
@@ -330,9 +357,7 @@ void StructKeys::contextPart(std::uint64_t id, const QueueState& queue) {
     context.layout = mix(mix(layout, nonZero), (depthInPlace ? 1u : 0u) | (stencilInPlace ? 2u : 0u));
 }
 
-void StructKeys::drawShaderPart(std::uint64_t id, const QueueState& queue) {
-    if (id != 0u && drawShader.id == id) return;
-    drawShader.id = id;
+void StructKeys::drawShaderPart(const QueueState& queue) {
     drawShader.words.clear();
     const auto& registers = queue.shader;
     drawShader.part = DriverDetail::DrawKeyFingerprints(queue).shader;
@@ -359,9 +384,7 @@ void StructKeys::drawShaderPart(std::uint64_t id, const QueueState& queue) {
     drawShader.layout = layout;
 }
 
-void StructKeys::dispatchShaderPart(std::uint64_t id, const QueueState& queue) {
-    if (id != 0u && dispatchShader.id == id) return;
-    dispatchShader.id = id;
+void StructKeys::dispatchShaderPart(const QueueState& queue) {
     dispatchShader.words.clear();
     const auto& registers = queue.shader;
     std::uint64_t part = 0x636f6d70757465ull;
@@ -379,9 +402,7 @@ void StructKeys::dispatchShaderPart(std::uint64_t id, const QueueState& queue) {
     dispatchShader.layout = layout;
 }
 
-void StructKeys::userConfigPart(std::uint64_t id, const QueueState& queue) {
-    if (id != 0u && userConfig.id == id) return;
-    userConfig.id = id;
+void StructKeys::userConfigPart(const QueueState& queue) {
     userConfig.words.clear();
     userConfig.part = DriverDetail::DrawKeyFingerprints(queue).userConfig;
     const bool offset = queue.userConfig.contains(0x24au);
@@ -389,7 +410,7 @@ void StructKeys::userConfigPart(std::uint64_t id, const QueueState& queue) {
     if (offset) userConfig.words.push_back({PatchFrom(PatchSource::UserConfig, 0x24au), queue.userConfig.at(0x24au)});
 }
 
-void StructKeys::Draw(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue) {
+void StructKeys::Draw(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue, const BankVersions& versions) {
     begin();
     const auto opcode = packet.empty() ? 0u : (packet[0] >> 8u) & 0xffu;
     parts[static_cast<std::size_t>(KeyPart::Packet)] = packetPart(operation, packet, drawDataWords(opcode));
@@ -400,9 +421,9 @@ void StructKeys::Draw(Operation& operation, std::span<const std::uint32_t> packe
     auto scalars = mix(mix(0x7363616c617273ull, queue.indexType), queue.indexBufferSize.has_value() ? 1u : 0u);
     if (queue.splitRenderExtent) scalars = mix(scalars, (static_cast<std::uint64_t>((*queue.splitRenderExtent)[0]) << 32u) | (*queue.splitRenderExtent)[1]);
     parts[static_cast<std::size_t>(KeyPart::Scalars)] = scalars;
-    contextPart(operation.snapshots.context, queue);
-    drawShaderPart(operation.snapshots.shader, queue);
-    userConfigPart(operation.snapshots.userConfig, queue);
+    refresh(context, versions.context, queue, &StructKeys::contextPart);
+    refresh(drawShader, versions.shader, queue, &StructKeys::drawShaderPart);
+    refresh(userConfig, versions.userConfig, queue, &StructKeys::userConfigPart);
     append(context);
     append(drawShader);
     append(userConfig);
@@ -414,12 +435,12 @@ void StructKeys::Draw(Operation& operation, std::span<const std::uint32_t> packe
     finish(operation, OpClass::Draw);
 }
 
-void StructKeys::Dispatch(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue) {
+void StructKeys::Dispatch(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue, const BankVersions& versions) {
     begin();
     const auto opcode = packet.empty() ? 0u : (packet[0] >> 8u) & 0xffu;
     parts[static_cast<std::size_t>(KeyPart::Packet)] = packetPart(operation, packet, dispatchDataWords(opcode, packet.size()));
     if (opcode == 0x16u && packet.size() == 3u) pushWide(PatchSource::Scalar, static_cast<std::uint32_t>(PatchScalar::DispatchIndirectBaseLow), queue.dispatchIndirectBase);
-    dispatchShaderPart(operation.snapshots.shader, queue);
+    refresh(dispatchShader, versions.shader, queue, &StructKeys::dispatchShaderPart);
     append(dispatchShader);
     parts[static_cast<std::size_t>(KeyPart::Program)] = dispatchShader.program;
     parts[static_cast<std::size_t>(KeyPart::Shader)] = dispatchShader.part;

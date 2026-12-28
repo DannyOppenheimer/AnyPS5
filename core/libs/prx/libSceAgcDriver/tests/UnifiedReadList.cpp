@@ -376,6 +376,100 @@ void testConstantBuffer() {
     ExpectOutcome(RunGuest(*list, userData, state), Outcome::KeyChanged, "constant buffer: records are a key");
 }
 
+void testKnownBufferLength() {
+    auto table = std::make_unique<Page>();
+    auto constants = std::make_unique<Page>();
+    table->words[4] = 0x10000000u;
+    table->words[5] = 0x00100012u;
+    table->words[6] = 0x24u;
+    table->words[7] = 0x31016facu;
+    std::array<std::uint32_t, 6> userData{Low(table.get()), High(table.get()), Low(constants.get()), High(constants.get()) | (4u << 16u), 16u, 0x31016facu};
+    Graph graph(6);
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) graph.Output(Role::KnownBuffer, 0, dword, graph.Read(graph.User(0), graph.User(1), 0x10 + dword * 4));
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) graph.Output(Role::KnownBuffer, 1, dword, graph.User(2u + dword));
+    graph.Output(Role::Flat, 0, 0, graph.BufferRead(graph.User(2), graph.User(3), graph.User(4), graph.User(5), 8u));
+    const std::array<ShaderRecompiler::MemoryRegion, 2> memory{Region(*table), Region(*constants)};
+    const auto list = Learn(graph.graph, userData, memory, "known length");
+    if (list == nullptr) return;
+    RunState state;
+    table->words[6] = 0x8cu;
+    ExpectOutcome(RunGuest(*list, userData, state), Outcome::Hit, "known length: another length is data");
+    ShaderRecompiler::ResourceSnapshot snapshot;
+    snapshot.knownBuffers.resize(2);
+    for (auto& known : snapshot.knownBuffers) known.dwordCount = 4;
+    snapshot.flattenedSrt = {0u};
+    snapshot.userData.assign(userData.begin(), userData.end());
+    Apply(*list, state, snapshot);
+    Expect(state.changed && snapshot.knownBuffers[0].dwords[2] == 0x8cu && snapshot.knownBuffers[1].dwords[2] == 16u, "known length: patched into its descriptor");
+    const auto other = Learn(graph.graph, userData, memory, "known length again");
+    Expect(other != nullptr && other->shape != list->shape && !other->learned.empty(), "known length: another shape of the same graph");
+    table->words[6] = 0u;
+    ExpectOutcome(RunGuest(*list, userData, state), Outcome::KeyChanged, "known length: an empty buffer is another plan");
+    table->words[6] = 0x24u;
+    table->words[7] = 0x31016fadu;
+    ExpectOutcome(RunGuest(*list, userData, state), Outcome::KeyChanged, "known length: the format stays a key");
+    table->words[7] = 0x31016facu;
+    userData[4] = 32u;
+    ExpectOutcome(RunGuest(*list, userData, state), Outcome::KeyChanged, "known length: a length that bounds a read stays a key");
+}
+
+ReadGraph ImageGraph(std::uint8_t resizable) {
+    Graph graph(2);
+    for (std::uint32_t dword = 0; dword < 8u; ++dword) graph.Output(Role::Image, 0, dword, graph.Read(graph.User(0), graph.User(1), dword * 4));
+    graph.graph.resizable = {resizable};
+    return graph.graph;
+}
+
+void testImageSizes() {
+    constexpr std::array<std::uint32_t, 8> Plain{0x00100000u, 0xc3800012u, 0x00ffc0ffu, 0x909b0facu, 0u, 0x000000a0u, 0x00000058u, 0u};
+    constexpr std::array<std::uint32_t, 8> Larger{0x00200000u, 0xc3800034u, 0x01ffc1ffu, 0x90980facu, 0u, 0x020000b0u, 0x000000b1u, 0u};
+    auto table = std::make_unique<Page>();
+    const auto fill = [&](const std::array<std::uint32_t, 8>& words) { std::ranges::copy(words, table->words.begin()); };
+    const std::array<std::uint32_t, 2> userData{Low(table.get()), High(table.get())};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{Region(*table)};
+    const auto run = [&](const ReadList& list, RunState& state) {
+        GuestPageCache cache;
+        return Run(list, userData, GuestReader(&cache), state, true);
+    };
+    fill(Plain);
+    const auto list = Learn(ImageGraph(1u), userData, memory, "image size");
+    const auto fixed = Learn(ImageGraph(0u), userData, memory, "fixed image");
+    if (list == nullptr || fixed == nullptr) return;
+    Expect(list->keyMasks.empty() && list->patches.size() == 6u && fixed->patches.size() == 2u, "image size: six words of a plain image are data, two of a fixed one");
+    RunState state;
+    fill(Larger);
+    ExpectOutcome(run(*list, state), Outcome::Hit, "image size: a larger texture is data");
+    Expect(state.imageMoved, "image size: counts as a moved image");
+    ExpectOutcome(RunGuest(*list, userData, state), Outcome::ImageMoved, "image size: only where images may move");
+    ExpectOutcome(run(*fixed, state), Outcome::KeyChanged, "image size: a fixed image keeps its size as a key");
+    ExpectOutcome(run(*list, state), Outcome::Hit, "image size: again");
+    ShaderRecompiler::ResourceSnapshot snapshot;
+    snapshot.images.resize(1);
+    snapshot.images[0].dwordCount = 8;
+    snapshot.images[0].dwords = Plain;
+    Apply(*list, state, snapshot);
+    Expect(snapshot.images[0].dwords == Larger, "image size: every word patched");
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 7> keys{{{1u, 0x00100000u}, {1u, 0x00000100u}, {3u, 0x00000001u}, {3u, 0x00100000u}, {3u, 0x40000000u}, {4u, 1u}, {7u, 1u}}};
+    for (const auto& [dword, bits] : keys) {
+        auto words = Larger;
+        words[dword] ^= bits;
+        fill(words);
+        ExpectOutcome(run(*list, state), Outcome::KeyChanged, "image size: word " + std::to_string(dword) + " bits " + std::to_string(bits) + " stay a key");
+    }
+    auto cube = Plain;
+    cube[3] = (cube[3] & 0x0fffffffu) | 0xb0000000u;
+    fill(cube);
+    const auto cubes = Learn(ImageGraph(1u), userData, memory, "cube");
+    if (cubes == nullptr) return;
+    Expect(!cubes->keyMasks.empty() && cubes->patches.size() == 2u, "image size: a cube keeps its size as a key");
+    cube[0] = 0x00300000u;
+    fill(cube);
+    ExpectOutcome(run(*cubes, state), Outcome::Hit, "image size: a cube still moves");
+    cube[2] = 0x01ffc1ffu;
+    fill(cube);
+    ExpectOutcome(run(*cubes, state), Outcome::KeyChanged, "image size: a larger cube is another plan");
+}
+
 ShaderRecompiler::SpirvTarget BufferTarget() {
     static constexpr std::array<std::uint32_t, 6> capabilities{spv::CapabilityShader, spv::CapabilityImageGatherExtended, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance};
     static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
@@ -899,6 +993,8 @@ int main() {
     testGpuOwnedRead();
     testRefusals();
     testConstantBuffer();
+    testKnownBufferLength();
+    testImageSizes();
     testEquivalenceWithCapture();
     testGuardedBranch();
     testGuardNotEvaluable();

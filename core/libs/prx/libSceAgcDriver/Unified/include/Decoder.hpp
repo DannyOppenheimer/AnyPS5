@@ -78,6 +78,7 @@ public:
     [[nodiscard]] std::span<const PatchWord> Patch(const Operation& operation) const { return structure != nullptr ? structure->Patch(operation) : std::span<const PatchWord>{}; }
     void SetResolve(bool enabled) { resolve = enabled; }
     void SetSnapshots(bool enabled) { takeSnapshots = enabled; }
+    void SetKeys(bool enabled) { keysDraws = enabled; }
     void SetUses(UseSink sink) { uses = std::move(sink); }
     void ResetQueueState() {
         state = QueueState{};
@@ -93,6 +94,7 @@ public:
     [[nodiscard]] std::uint32_t Queue() const { return queueId; }
     [[nodiscard]] std::uint64_t Sequence() const { return sequence; }
     [[nodiscard]] const QueueState& Live() const { return state; }
+    [[nodiscard]] const BankVersions& Versions() const { return versions; }
     [[nodiscard]] const DriverDetail::Submission* CurrentSubmission() const { return submission; }
     void Hold(std::shared_ptr<const DriverDetail::Submission> current) { held = std::move(current); }
     [[nodiscard]] const std::shared_ptr<const DriverDetail::Submission>& Held() const { return held; }
@@ -102,6 +104,12 @@ public:
 private:
     friend class Decoder;
     friend void DecodeSubmission(const DriverDetail::Submission& submission, DecodeState& state, Sink& sink);
+
+    void takeVersions() {
+        if (std::exchange(contextDirty, false)) ++versions.context;
+        if (std::exchange(userConfigDirty, false)) ++versions.userConfig;
+        if (std::exchange(shaderDirty, false)) ++versions.shader;
+    }
 
     std::uint32_t queueId;
     const DriverDetail::Submission* submission = nullptr;
@@ -117,6 +125,8 @@ private:
     bool scalarsDirty = true;
     bool resolve = false;
     bool takeSnapshots = true;
+    bool keysDraws = true;
+    BankVersions versions;
     std::optional<Pm4::DrawParameters> lastDraw;
     std::uint64_t lastDrawSequence = 0;
     UseSink uses;

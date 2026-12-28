@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/EarlyResolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Rectangles.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
@@ -284,8 +285,11 @@ struct ResolveInput {
     bool patchOwned = false;
     const Pm4::DrawParameters* decodedDraw = nullptr;
     std::optional<Pm4::DrawParameters> ownedDecodedDraw;
+    const Registers* shader = nullptr;
+    BankVersions versions;
 
     [[nodiscard]] const QueueState& Live() const { return *state; }
+    [[nodiscard]] const Registers& Shader() const { return shader != nullptr ? *shader : state->shader; }
     [[nodiscard]] const DriverDetail::Submission* CurrentSubmission() const { return submission; }
     [[nodiscard]] const std::shared_ptr<const DriverDetail::Submission>& Held() const { return held; }
     [[nodiscard]] const std::vector<OperationGuard>& Guards() const { return guards != nullptr ? *guards : ownedGuards; }
@@ -300,6 +304,7 @@ bool plansOperation(const Operation& operation) {
 ResolveInput viewOf(const DecodeState& state, const Operation& operation) {
     ResolveInput input;
     input.state = std::shared_ptr<const QueueState>(std::shared_ptr<const QueueState>{}, &state.Live());
+    input.versions = state.Versions();
     input.held = state.Held();
     input.submission = state.CurrentSubmission();
     input.guards = &state.Guards();
@@ -729,7 +734,7 @@ std::array<LaneWatch, 8>& laneWatches() {
 }
 
 std::int64_t watchNow() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return TickClock::now().time_since_epoch().count();
 }
 
 LaneWatch& laneWatch(std::uint32_t queue) {
@@ -793,26 +798,86 @@ bool parallelResolveEnabled() {
     return on;
 }
 
-void copyBuildState(QueueState& into, const QueueState& live) {
-    static const bool full = std::getenv("APS5_RECODE_FULL_BUILD_STATE") != nullptr;
-    if (full) {
-        into = live;
-        return;
+struct SharedBank {
+    std::uint64_t version = 0;
+    std::shared_ptr<const Registers> registers;
+
+    [[nodiscard]] std::shared_ptr<const Registers> Of(const Registers& live, std::uint64_t now) {
+        if (now == 0u) return std::make_shared<const Registers>(live);
+        if (registers == nullptr || version != now) {
+            registers = std::make_shared<const Registers>(live);
+            version = now;
+        }
+        return registers;
     }
-    into.shader = live.shader;
-    into.context = live.context;
-    into.userConfig = live.userConfig;
-    into.indexBase = live.indexBase;
-    into.drawIndirectBase = live.drawIndirectBase;
-    into.dispatchIndirectBase = live.dispatchIndirectBase;
-    into.indexBufferSize = live.indexBufferSize;
-    into.indexType = live.indexType;
-    into.instanceCount = live.instanceCount;
-    into.predication = live.predication;
-    into.sampleDumpBlocks = live.sampleDumpBlocks;
-    into.splitRenderExtent = live.splitRenderExtent;
-    into.splitPrepare = live.splitPrepare;
-}
+};
+
+struct SharedBanks {
+    SharedBank context;
+    SharedBank userConfig;
+};
+
+class JobState {
+public:
+    void Take(const QueueState& live, const BankVersions& versions, SharedBanks& shared) {
+        static const bool full = std::getenv("APS5_RECODE_FULL_BUILD_STATE") != nullptr;
+        shader.CopyValues(live.shader);
+        if (full) {
+            whole = std::make_unique<QueueState>(live);
+            return;
+        }
+        context = shared.context.Of(live.context, versions.context);
+        userConfig = shared.userConfig.Of(live.userConfig, versions.userConfig);
+        indexBase = live.indexBase;
+        drawIndirectBase = live.drawIndirectBase;
+        dispatchIndirectBase = live.dispatchIndirectBase;
+        indexBufferSize = live.indexBufferSize;
+        indexType = live.indexType;
+        instanceCount = live.instanceCount;
+        predication = live.predication;
+        sampleDumpBlocks = live.sampleDumpBlocks;
+        splitRenderExtent = live.splitRenderExtent;
+        splitPrepare = live.splitPrepare;
+    }
+
+    [[nodiscard]] const Registers& Shader() const { return shader; }
+
+    [[nodiscard]] const QueueState& Whole() {
+        if (whole != nullptr) return *whole;
+        whole = std::make_unique<QueueState>();
+        auto& into = *whole;
+        into.shader = shader;
+        into.context = *context;
+        into.userConfig = *userConfig;
+        into.indexBase = indexBase;
+        into.drawIndirectBase = drawIndirectBase;
+        into.dispatchIndirectBase = dispatchIndirectBase;
+        into.indexBufferSize = indexBufferSize;
+        into.indexType = indexType;
+        into.instanceCount = instanceCount;
+        into.predication = predication;
+        into.sampleDumpBlocks = sampleDumpBlocks;
+        into.splitRenderExtent = splitRenderExtent;
+        into.splitPrepare = splitPrepare;
+        return into;
+    }
+
+private:
+    Registers shader;
+    std::shared_ptr<const Registers> context;
+    std::shared_ptr<const Registers> userConfig;
+    std::unique_ptr<QueueState> whole;
+    std::uint64_t indexBase = 0;
+    std::uint64_t drawIndirectBase = 0;
+    std::uint64_t dispatchIndirectBase = 0;
+    std::optional<std::uint32_t> indexBufferSize;
+    std::uint32_t indexType = 0;
+    std::uint32_t instanceCount = 1;
+    Predication predication;
+    std::uint32_t sampleDumpBlocks = AllSampleDumpBlocks;
+    std::optional<std::array<std::uint32_t, 2>> splitRenderExtent;
+    bool splitPrepare = false;
+};
 
 bool tracesLaneWaits() {
     static const bool on = std::getenv("APS5_RECODE_TRACE_LANE_WAITS") != nullptr;
@@ -1061,7 +1126,7 @@ std::vector<EarlyResolve::Range> readsOf(const ResolvedDraw& resolved) {
 
 struct BuiltDrawJob {
     Operation operation;
-    QueueState queueState;
+    JobState state;
     const DriverDetail::Submission* submission = nullptr;
     Loop::Item item;
     const Graphics::Context* context = nullptr;
@@ -1083,7 +1148,7 @@ struct BuiltDrawJob {
     std::vector<Plans::StageLearn> learned;
     ShaderRecompiler::SpirvTarget wave32;
     ShaderRecompiler::SpirvTarget wave64;
-    ProgramSet programs;
+    std::optional<ProgramSet> programSet;
     std::string reason;
     bool built = false;
     std::uint64_t buildNanoseconds = 0;
@@ -1098,6 +1163,9 @@ struct BuiltDrawJob {
     std::atomic<bool> done{false};
     SrwMutex doneMutex;
     SrwCondVar doneCv;
+
+    [[nodiscard]] ProgramSet& Programs() { return programSet.has_value() ? *programSet : programSet.emplace(); }
+    [[nodiscard]] const ProgramSet& Programs() const { return *programSet; }
 };
 
 }
@@ -1189,13 +1257,13 @@ public:
 
 private:
     static void build(BuiltDrawJob& job) {
-        ProgramInputs inputs{job.queueState, *job.submission->shaders, *job.context, job.target, job.fixedSlots, job.templates, job.verify};
+        ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *job.context, job.target, job.fixedSlots, job.templates, job.verify};
         if (job.dispatch) {
             inputs.computeWave32 = &job.wave32;
             inputs.computeWave64 = &job.wave64;
-            job.built = BuildComputeProgram(inputs, job.operation.dispatch, job.programs, job.reason);
+            job.built = BuildComputeProgram(inputs, job.operation.dispatch, job.Programs(), job.reason);
         } else {
-            job.built = BuildPrograms(inputs, job.operation.draw, job.programs, job.reason);
+            job.built = BuildPrograms(inputs, job.operation.draw, job.Programs(), job.reason);
         }
     }
 
@@ -1205,10 +1273,10 @@ private:
         witness = EarlyResolve::Witness::Unknown();
         build(job);
         for (std::uint32_t round = 0; round < Rounds && job.built; ++round) {
-            auto taken = EarlyResolve::Witness::Take(readsOf(job.programs), EarlyResolve::GuestAccess());
-            job.programs = {};
+            auto taken = EarlyResolve::Witness::Take(readsOf(job.Programs()), EarlyResolve::GuestAccess());
+            job.programSet.reset();
             build(job);
-            if (!job.built || !taken.Covers(readsOf(job.programs))) continue;
+            if (!job.built || !taken.Covers(readsOf(job.Programs()))) continue;
             witness = std::move(taken);
             return;
         }
@@ -1248,7 +1316,7 @@ private:
             if (replayed) job->built = false;
             else if (job->early != nullptr) buildWitnessed(*job);
             else build(*job);
-            if (job->built && prepare) prepare(job->programs);
+            if (job->built && prepare) prepare(job->Programs());
         } catch (const std::exception& error) {
             job->built = false;
             job->reason = error.what();
@@ -1342,6 +1410,7 @@ public:
             }
             heap = std::make_unique<Heap::VulkanHeapDevice>(*context, gpuImages != nullptr ? gpuImages->HeaderBuffer() : 0u, gpuImages != nullptr ? gpuImages->HeaderBytes() : 0u);
             GpuImages::Install(gpuImages.get());
+            ReadLists::AllowImageSizes(!context->shaderImageMinLod);
             Images::LogChangedSurfaces(gpuImages != nullptr);
             Images::LogReadyImages(gpuImages != nullptr);
             table = std::make_unique<Heap::SlotTable>(*heap, heap->SampledSlotCount(), heap->SamplerSlotCount(), heap->StorageSlotCount());
@@ -1461,10 +1530,15 @@ public:
         awaitOwnRecord(queue);
     }
 
+    [[nodiscard]] SharedBanks& banksFor(std::uint32_t queue) {
+        static FastTls<SharedBanks> elsewhere;
+        return queue < LaneQueues ? sharedBanks[queue] : elsewhere.Get();
+    }
+
     std::shared_ptr<BuiltDrawJob> dispatchJob(const Operation& operation, const ResolveInput& state) {
         auto job = std::make_shared<BuiltDrawJob>();
         job->operation = operation;
-        copyBuildState(job->queueState, state.Live());
+        job->state.Take(state.Live(), state.versions, banksFor(operation.queue));
         job->submission = state.CurrentSubmission();
         job->item.submission = state.Held();
         job->context = context.get();
@@ -1481,7 +1555,7 @@ public:
     std::shared_ptr<BuiltDrawJob> drawJob(const Operation& operation, const ResolveInput& state) {
         auto job = std::make_shared<BuiltDrawJob>();
         job->operation = operation;
-        copyBuildState(job->queueState, state.Live());
+        job->state.Take(state.Live(), state.versions, banksFor(operation.queue));
         job->submission = state.CurrentSubmission();
         job->item = loopItem(operation, nullptr, state);
         job->context = context.get();
@@ -1538,7 +1612,7 @@ public:
         auto& self = *static_cast<Resolver*>(resolver);
         const auto patch = std::move(job.patch);
         ResolveInput state;
-        state.state = std::shared_ptr<const QueueState>(std::shared_ptr<const QueueState>{}, &job.queueState);
+        state.shader = &job.state.Shader();
         state.submission = job.submission;
         state.patch = patch;
         auto attempt = self.attemptReplay(job.operation, state, false, false, job.item.parameters ? &*job.item.parameters : nullptr);
@@ -2025,7 +2099,7 @@ private:
     void checkBuiltDraw(BuiltDrawJob& job) {
         ProgramSet serial;
         std::string reason;
-        const ProgramInputs inputs{job.queueState, *job.submission->shaders, *job.context, job.target, job.fixedSlots, job.templates, job.verify};
+        const ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *job.context, job.target, job.fixedSlots, job.templates, job.verify};
         bool built = false;
         try {
             if (job.dispatch) {
@@ -2043,10 +2117,10 @@ private:
         parallelChecks++;
         std::string difference;
         if (built != job.built) difference = built ? "only the serial build succeeded" : "only the pool's build succeeded";
-        else if (built) difference = ProgramSetDifference(job.programs, serial);
+        else if (built) difference = ProgramSetDifference(job.Programs(), serial);
         if (!difference.empty()) {
             parallelMismatches++;
-            const auto program = job.programs.stages.empty() ? (serial.stages.empty() ? 0u : serial.stages.back().codeAddress) : job.programs.stages.back().codeAddress;
+            const auto program = job.Programs().stages.empty() ? (serial.stages.empty() ? 0u : serial.stages.back().codeAddress) : job.Programs().stages.back().codeAddress;
             auto kind = difference;
             if (const auto word = kind.find(" word "); word != std::string::npos) kind = kind.substr(0, word);
             if (const auto reads = kind.find("decode reads "); reads != std::string::npos) kind = kind.substr(0, reads + 12u);
@@ -2060,7 +2134,7 @@ private:
                 std::fprintf(stderr, "[recode-parallel-check] queue 0x%x submission %llu offset %u program %016llx: %s\n", job.operation.queue, static_cast<unsigned long long>(job.operation.submission), job.operation.packetOffset, static_cast<unsigned long long>(Downgrades::ProgramHash(program)), difference.c_str());
             }
         }
-        job.programs = std::move(serial);
+        job.Programs() = std::move(serial);
         job.built = built;
         job.reason = std::move(reason);
         const auto now = std::chrono::steady_clock::now();
@@ -2078,7 +2152,7 @@ private:
             noteRefusal("no device");
             return nullptr;
         }
-        for (std::size_t phase = 0; phase < PhaseCount; ++phase) dispatchTotals.phases[phase] += job.programs.nanoseconds[phase];
+        for (std::size_t phase = 0; phase < PhaseCount; ++phase) dispatchTotals.phases[phase] += job.Programs().nanoseconds[phase];
         dispatchTotals.programNanoseconds += job.buildNanoseconds;
         if (!job.built) {
             refuse(dispatchTotals, job.reason);
@@ -2092,12 +2166,12 @@ private:
             if (facts.indirectAddress != 0u) dispatch.uses.push_back({facts.indirectAddress, 3u * sizeof(std::uint32_t), false});
             else dispatch.complete = false;
         }
-        dispatch.decodeReads = job.programs.decodeReads;
+        dispatch.decodeReads = job.Programs().decodeReads;
         for (const auto& [address, size] : dispatch.decodeReads) {
             if (address != 0u && size != 0u) dispatch.uses.push_back({address, size, false});
         }
         const auto beforeTargets = dispatch.uses.size();
-        auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.programs, job.queueState, beforeTargets, slotsStarted, learned);
+        auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.Programs(), job.state.Whole(), beforeTargets, slotsStarted, learned);
         if (resolved != nullptr && !resolved->stages.empty() && ChecksReads(resolved->stages.front().program.codeAddress)) {
             resolved->readHashes.clear();
             for (std::size_t index = 0; index < resolved->uses.size(); ++index) {
@@ -2115,15 +2189,15 @@ private:
             noteRefusal("no device");
             return nullptr;
         }
-        for (std::size_t phase = 0; phase < PhaseCount; ++phase) totals.phases[phase] += job.programs.nanoseconds[phase];
-        if (job.programs.templateMismatches != 0) {
-            totals.templateMismatches += job.programs.templateMismatches;
-            totals.templateMismatch = job.programs.templateMismatch;
+        for (std::size_t phase = 0; phase < PhaseCount; ++phase) totals.phases[phase] += job.Programs().nanoseconds[phase];
+        if (job.Programs().templateMismatches != 0) {
+            totals.templateMismatches += job.Programs().templateMismatches;
+            totals.templateMismatch = job.Programs().templateMismatch;
         }
         totals.programNanoseconds += job.buildNanoseconds;
         if (!job.built) {
             std::vector<GuestUse> targets;
-            TargetUses(job.queueState, targets);
+            TargetUses(job.state.Whole(), targets);
             noteTargetWrites(targets);
             refuse(totals, job.reason);
             return nullptr;
@@ -2131,7 +2205,7 @@ private:
         const auto slotsStarted = std::chrono::steady_clock::now();
         if (!firstBuilt) {
             firstBuilt = true;
-            std::fprintf(stderr, "[recode-resolve] first program set: %zu stages\n", job.programs.stages.size());
+            std::fprintf(stderr, "[recode-resolve] first program set: %zu stages\n", job.Programs().stages.size());
         }
         ResolvedDraw draw{job.operation, {}, {}, true};
         const auto& facts = job.operation.draw;
@@ -2142,22 +2216,23 @@ private:
             else draw.complete = false;
             if (facts.countAddress != 0u) draw.uses.push_back({facts.countAddress, sizeof(std::uint32_t), false});
         }
-        draw.decodeReads = job.programs.decodeReads;
+        draw.decodeReads = job.Programs().decodeReads;
         for (const auto& [address, size] : draw.decodeReads) {
             if (address != 0u && size != 0u) draw.uses.push_back({address, size, false});
         }
         const auto beforeTargets = draw.uses.size();
-        TargetUses(job.programs.decode.state, draw.uses);
+        TargetUses(job.Programs().decode.state, draw.uses);
         noteTargetWrites(std::span<const GuestUse>(draw.uses).subspan(beforeTargets));
         totals.targetUses += draw.uses.size() - beforeTargets;
         draw.targetBegin = beforeTargets;
         draw.targetEnd = draw.uses.size();
-        draw.state = std::make_shared<const Graphics::State>(job.programs.decode.state);
-        draw.offsets = frontOffsets(job.programs);
-        return resolveStages(totals, std::move(draw), job.programs, job.queueState, beforeTargets, slotsStarted, learned);
+        draw.state = std::make_shared<const Graphics::State>(job.Programs().decode.state);
+        draw.offsets = frontOffsets(job.Programs());
+        return resolveStages(totals, std::move(draw), job.Programs(), job.state.Whole(), beforeTargets, slotsStarted, learned);
     }
 
     std::array<Plans::HeldBatch<BuiltDrawJob>, LaneQueues> heldDraws;
+    std::array<SharedBanks, LaneQueues> sharedBanks;
     std::array<std::uint64_t, LaneQueues> tableAwaited{};
     std::array<std::uint64_t, LaneQueues> tableMissed{};
     std::array<std::optional<std::pair<std::uint64_t, std::uint32_t>>, LaneQueues> orderingWaits{};
@@ -2199,10 +2274,11 @@ private:
                     live.inputs = &shared.inputs;
                     live.operation = &operation;
                     live.patch = patch;
-                    live.shader = &state.Live().shader;
+                    live.shader = &state.Shader();
                     live.registry = state.CurrentSubmission()->shaders.get();
                     live.lookup = &Resolver::lookupProgram;
                     live.bufferUses = &Resolver::bufferUses;
+                    live.imageSpan = &Resolver::decodedSpanCached;
                     live.reader = ReadLists::GuestReader(&cache);
                     live.cache = &cache;
                     live.allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -2358,13 +2434,13 @@ private:
         Plans::LearnPatch(*plan, job.patch);
         std::vector<Plans::StageSource> sources;
         if (job.dispatch) {
-            if (draw.stages.size() != 1u || job.programs.computeSnapshot == nullptr || !job.programs.compute.has_value()) return refuse("dispatch without its program");
-            plan->compute = job.programs.compute;
-            auto applied = *job.programs.compute;
-            ApplyPartialThreads(applied, job.operation.dispatch, job.queueState.shader);
+            if (draw.stages.size() != 1u || job.Programs().computeSnapshot == nullptr || !job.Programs().compute.has_value()) return refuse("dispatch without its program");
+            plan->compute = job.Programs().compute;
+            auto applied = *job.Programs().compute;
+            ApplyPartialThreads(applied, job.operation.dispatch, job.state.Shader());
             plan->partialThreads = applied.partialThreads;
             Plans::StageSource source;
-            source.snapshot = job.programs.computeSnapshot;
+            source.snapshot = job.Programs().computeSnapshot;
             source.address = draw.stages.front().program.codeAddress;
             source.type = 0u;
             source.resourceRegister = 0x213u;
@@ -2372,7 +2448,7 @@ private:
             source.compute = true;
             sources.push_back(std::move(source));
         } else {
-            const auto& decode = job.programs.decode;
+            const auto& decode = job.Programs().decode;
             const auto& stages = decode.state.stages;
             if (stages.mesh || stages.tessellation || stages.tessellationGeometry) return refuse("mesh or tessellation");
             if (decode.programs.size() != draw.stages.size()) return refuse("program count");
@@ -2409,7 +2485,7 @@ private:
             const bool cpuTableMap = false;
             if (!resolved.program.targetMerges.empty()) return refuse("target merges");
             if (resolved.program.capture == nullptr || resolved.program.variant == nullptr || resolved.program.result == nullptr) return refuse("stage without its program");
-            if (resolved.program.stage != (job.dispatch ? ShaderRecompiler::ShaderStage::Compute : job.programs.decode.programs[index].binary.stage) || resolved.program.codeAddress != sources[index].address) return refuse("stage order");
+            if (resolved.program.stage != (job.dispatch ? ShaderRecompiler::ShaderStage::Compute : job.Programs().decode.programs[index].binary.stage) || resolved.program.codeAddress != sources[index].address) return refuse("stage order");
             bool allDirectImagesDeferred = learned.owners.empty() && !resolved.deferredImages.empty();
             std::vector<std::uint16_t> deferredImageIndex;
             std::vector<std::uint16_t> deferredUseIndex;
@@ -2561,7 +2637,7 @@ private:
             entry.queued += job.laneWaitQueued;
             entry.build += job.buildNanoseconds;
             entry.parked += job.parkedNanoseconds;
-            for (std::size_t phase = 0; phase < PhaseCount; ++phase) entry.phases[phase] += job.programs.nanoseconds[phase];
+            for (std::size_t phase = 0; phase < PhaseCount && job.programSet.has_value(); ++phase) entry.phases[phase] += job.programSet->nanoseconds[phase];
             entry.memory.slowReads += job.memoryCosts.slowReads;
             entry.memory.slowNanoseconds += job.memoryCosts.slowNanoseconds;
             entry.memory.prepareNanoseconds += job.memoryCosts.prepareNanoseconds;

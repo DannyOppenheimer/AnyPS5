@@ -2,12 +2,15 @@
 #include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
 #include <optional>
+#include <random>
+#include <span>
 #include <vector>
 
 using namespace AgcDriver;
@@ -450,6 +453,74 @@ void testPatchRingWraps() {
     Expect(std::ranges::all_of(sink.patches, [](const auto& words) { return !words.empty(); }), "every patch was readable when its operation was emitted");
 }
 
+class AgainstFresh : public Sink {
+public:
+    explicit AgainstFresh(DecodeState& state) : state(state) {}
+    void Emit(const Operation& operation) override {
+        const bool draws = IsDraw(operation.kind);
+        if (!draws && !IsDispatch(operation.kind)) return;
+        const auto packet = std::span(state.CurrentSubmission()->commands).subspan(operation.packetOffset);
+        const auto words = packet.first(((packet[0] >> 16u) & 0x3fffu) + 2u);
+        auto again = operation;
+        if (draws) fresh.Draw(again, words, state.Live(), BankVersions{});
+        else fresh.Dispatch(again, words, state.Live(), BankVersions{});
+        if (again.structure.key != operation.structure.key || !std::ranges::equal(state.Patch(operation), fresh.Patch(again))) ++differed;
+        ++compared;
+        kept += operation.snapshots == SnapshotIds{} ? 1u : 0u;
+    }
+    void MakeRoom() override {}
+
+    DecodeState& state;
+    StructKeys fresh;
+    std::uint32_t compared = 0;
+    std::uint32_t differed = 0;
+    std::uint32_t kept = 0;
+};
+
+void testKeptPartsEqualFreshOnes() {
+    constexpr std::uint32_t Submissions = 40;
+    constexpr std::uint32_t Packets = 4000;
+    constexpr std::array<std::uint32_t, 14> Context{0x005u, 0x012u, 0x014u, 0x01au, 0x01cu, 0x08eu, 0x200u, 0x202u, 0x318u, 0x31cu, 0x323u, 0x327u, 0x333u, 0x390u};
+    constexpr std::array<std::uint32_t, 14> Shader{0x008u, 0x009u, 0x00bu, 0x00cu, 0x00fu, 0x088u, 0x08bu, 0x08cu, 0x090u, 0x10bu, 0x20cu, 0x213u, 0x240u, 0x243u};
+    constexpr std::array<std::uint32_t, 3> UserConfig{0x242u, 0x243u, 0x24au};
+    std::mt19937 random(20261228u);
+    const auto pick = [&](const auto& list) { return list[random() % list.size()]; };
+    const auto value = [&](std::uint32_t offset) { return offset == 0x00bu || offset == 0x08bu || offset == 0x10bu || offset == 0x213u ? (random() % 12u) << 1u : random() % 4u; };
+    DecodeState state(0);
+    state.EnableStructure();
+    state.SetSnapshots(false);
+    AgainstFresh sink(state);
+    for (std::uint32_t round = 0; round < Submissions; ++round) {
+        Stream stream;
+        for (std::uint32_t packet = 0; packet < Packets; ++packet) {
+            const auto what = random() % 100u;
+            if (what < 12u) {
+                const auto offset = pick(Context);
+                stream.SetContext(offset, value(offset));
+            } else if (what < 30u) {
+                const auto offset = pick(Shader);
+                stream.SetShader(offset, value(offset));
+            } else if (what < 34u) {
+                const auto offset = pick(UserConfig);
+                stream.SetUserConfig(offset, value(offset));
+            } else if (what == 34u) {
+                stream.Add({type3(0x12, 2), 0u});
+            } else if (what == 35u) {
+                stream.Add({type3(0x10, 2, 0x1au << 2u), random() % 4u});
+            } else if (what == 36u && packet % 8u == 0u) {
+                stream.Add({type3(0x10, 2, 0x09u << 2u), 0u});
+            } else if (what < 80u) {
+                stream.Draw(3u + random() % 5u);
+            } else {
+                stream.Dispatch(1u + random() % 3u, 1u, 1u);
+            }
+        }
+        DecodeSubmission(stream.submission, state, sink);
+    }
+    Expect(sink.compared > Submissions * Packets / 2u && sink.kept == sink.compared, "kept parts: every draw and dispatch compared");
+    Expect(sink.differed == 0u, "kept parts: a key from kept parts equals a fresh one");
+}
+
 void benchmarkDecode() {
     Stream stream;
     for (std::uint32_t index = 0; index < 2000; ++index) {
@@ -500,6 +571,7 @@ int main() {
     testCensusArithmetic();
     testCensusCountsDecodedFrames();
     testPatchRingWraps();
+    testKeptPartsEqualFreshOnes();
     benchmarkDecode();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

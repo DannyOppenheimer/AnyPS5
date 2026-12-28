@@ -124,6 +124,51 @@ bool overCap() {
     return all.plans.load(std::memory_order_relaxed) >= PlanCap || all.bytes.load(std::memory_order_relaxed) >= byteCap;
 }
 
+constexpr std::size_t ImageWords = 8;
+
+bool resized(const std::array<std::uint32_t, ImageWords>& before, const std::array<std::uint32_t, ImageWords>& now) {
+    if (((before[1] ^ now[1]) & ReadLists::ImageKeyBits(1u, false)) != 0u) return true;
+    return !std::equal(before.begin() + 2, before.end(), now.begin() + 2);
+}
+
+bool sameShaderData(std::span<const std::uint32_t> left, std::span<const std::uint32_t> right, const ShaderRecompiler::IrBindingLayout& layout) {
+    constexpr std::size_t MetadataWords = sizeof(ShaderRecompiler::RuntimeAbi::ResourceMetadata) / sizeof(std::uint32_t);
+    constexpr std::size_t DescriptorAt = offsetof(ShaderRecompiler::RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t);
+    if (left.size() != right.size()) return false;
+    const std::size_t first = layout.ImageMetadataDword();
+    const std::size_t end = first + layout.runtimeImageCount * MetadataWords;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (left[index] == right[index]) continue;
+        const auto member = index >= first && index < end ? (index - first) % MetadataWords : 0u;
+        if (member < DescriptorAt || ((left[index] ^ right[index]) & ReadLists::ImageKeyBits(static_cast<std::uint32_t>(member - DescriptorAt), true)) != 0u) return false;
+    }
+    return true;
+}
+
+bool samePushConstants(const StageProgram& left, const StageProgram& right) {
+    const auto& a = left.words.pushConstants;
+    const auto& b = right.words.pushConstants;
+    if (a == b) return true;
+    if (a.size() != b.size() || a.size() % sizeof(std::uint32_t) != 0u || left.variant == nullptr) return false;
+    std::vector<std::uint32_t> leftWords(a.size() / sizeof(std::uint32_t));
+    std::vector<std::uint32_t> rightWords(leftWords.size());
+    std::memcpy(leftWords.data(), a.data(), a.size());
+    std::memcpy(rightWords.data(), b.data(), b.size());
+    return sameShaderData(leftWords, rightWords, left.variant->info.bindings);
+}
+
+bool sameBindingWords(const StageProgram& left, const StageProgram& right) {
+    const auto& a = left.words.bindings;
+    const auto& b = right.words.bindings;
+    if (a == b) return true;
+    if (a.size() != b.size() || left.variant == nullptr || left.shape == nullptr) return false;
+    for (std::size_t index = 0; index < a.size(); ++index) {
+        if (a[index] == b[index]) continue;
+        if (a[index].first != b[index].first || a[index].first != left.shape->shaderData || !sameShaderData(a[index].second, b[index].second, left.variant->info.bindings)) return false;
+    }
+    return true;
+}
+
 bool sameSnapshot(const ShaderRecompiler::ResourceSnapshot& a, const ShaderRecompiler::ResourceSnapshot& b) {
     return a.buffers == b.buffers && a.knownBuffers == b.knownBuffers && a.images == b.images && a.samplers == b.samplers && a.flattenedSrt == b.flattenedSrt && a.userData == b.userData;
 }
@@ -137,8 +182,8 @@ const char* stageDifference(const ResolvedStage& a, const ResolvedStage& b) {
     if (left.variant != right.variant) return "variant";
     if ((left.capture == nullptr) != (right.capture == nullptr)) return "capture presence";
     if (left.capture != nullptr && left.capture != right.capture && !sameSnapshot(left.capture->snapshot, right.capture->snapshot)) return "captured resources";
-    if (left.words.pushConstants != right.words.pushConstants) return "push constants";
-    if (left.words.bindings != right.words.bindings) return "binding words";
+    if (!samePushConstants(left, right)) return "push constants";
+    if (!sameBindingWords(left, right)) return "binding words";
     if (left.words.poisonedSrtReads != right.words.poisonedSrtReads) return "poisoned SRT reads";
     if (left.targetMerges != right.targetMerges) return "target merges";
     if (left.vertexAttributes.size() != right.vertexAttributes.size()) return "vertex attributes";
@@ -819,13 +864,14 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
                 const auto& curImages = program.capture->snapshot.images;
                 const auto& oldImages = learned.capture->snapshot.images;
                 if (curImages.size() != oldImages.size()) return fail(Check::Slots);
+                const auto& resizable = list.shape->graph.resizable;
                 for (std::size_t img = 0; img < curImages.size(); ++img) {
                     if (curImages[img] == oldImages[img]) continue;
                     const bool tracked = std::ranges::any_of(stage.deferredImageIndex, [&](std::uint16_t mapped) { return mapped == img; });
                     if (!tracked) return fail(Check::Slots);
-                    if ((curImages[img].dwords[1] & ~0xffu) != (oldImages[img].dwords[1] & ~0xffu)) return fail(Check::Slots);
-                    for (std::size_t w = 2u; w < 8u; ++w) {
-                        if (curImages[img].dwords[w] != oldImages[img].dwords[w]) return fail(Check::Slots);
+                    const bool resizes = img < resizable.size() && resizable[img] != 0u;
+                    for (std::uint32_t w = 1u; w < ImageWords; ++w) {
+                        if (((curImages[img].dwords[w] ^ oldImages[img].dwords[w]) & ReadLists::ImageKeyBits(w, resizes)) != 0u) return fail(Check::Slots);
                     }
                     const bool curNull = curImages[img].dwords[0] == 0u && (curImages[img].dwords[1] & 0xffu) == 0u;
                     const bool oldNull = oldImages[img].dwords[0] == 0u && (oldImages[img].dwords[1] & 0xffu) == 0u;
@@ -919,6 +965,19 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
                 const auto useIdx = stage.deferredUseIndex[k];
                 if (imgIdx >= curImages.size() || useIdx >= movedImageUses[index].size()) return fail(Check::Slots);
                 const auto& dwords = curImages[imgIdx].dwords;
+                if (const auto& before = stage.program.capture->snapshot.images[imgIdx].dwords; resized(before, dwords)) {
+                    constexpr std::uint32_t UnnormalizedCoordinates = 1u << 15u;
+                    constexpr std::uint32_t LevelBits = 0x000ff000u;
+                    const bool levelsMoved = ((before[3] ^ dwords[3]) & LevelBits) != 0u;
+                    const auto& samplers = program.capture->snapshot.samplers;
+                    if (deferred[k].request.words != before || live.imageSpan == nullptr) return fail(Check::Slots);
+                    if (levelsMoved && std::ranges::any_of(samplers, [](const auto& sampler) { return (sampler.dwords[0] & UnnormalizedCoordinates) != 0u; })) return fail(Check::Slots);
+                    const auto span = live.imageSpan(dwords);
+                    if (!span.has_value() || span->address == 0u || span->bytes == 0u) return fail(Check::Slots);
+                    deferred[k].request.words = dwords;
+                    movedImageUses[index][useIdx].memory = *span;
+                    continue;
+                }
                 if (deferred[k].request.words[0] == dwords[0] && (deferred[k].request.words[1] & 0xffu) == (dwords[1] & 0xffu)) continue;
                 deferred[k].request.words[0] = dwords[0];
                 deferred[k].request.words[1] = (deferred[k].request.words[1] & 0xffffff00u) | (dwords[1] & 0xffu);

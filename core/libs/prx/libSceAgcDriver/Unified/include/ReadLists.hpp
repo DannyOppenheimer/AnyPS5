@@ -18,6 +18,11 @@ enum class Mode : std::uint8_t { Off, On, Verify };
 
 [[nodiscard]] Mode CurrentMode();
 
+[[nodiscard]] bool TakesSizes();
+[[nodiscard]] bool TakesImageSizes();
+void AllowImageSizes(bool allowed);
+[[nodiscard]] std::uint32_t ImageKeyBits(std::uint32_t dword, bool resizable);
+
 void SetAllBranches(bool enabled);
 [[nodiscard]] bool AllBranches();
 
@@ -119,10 +124,11 @@ struct ReadGraph {
     std::vector<std::vector<std::uint32_t>> requiredBlocks;
     std::vector<std::uint32_t> imageSources;
     std::vector<std::uint32_t> tableEvalSources;
+    std::vector<std::uint8_t> resizable;
     bool allBranches = false;
 };
 
-enum class LeafKind : std::uint8_t { Pass, Key, Address, Image };
+enum class LeafKind : std::uint8_t { Pass, Key, Address, Image, Size };
 
 inline constexpr std::uint16_t NoLeaf = 0xffffu;
 inline constexpr std::size_t MaxUserWords = 64;
@@ -214,6 +220,7 @@ struct ReadList {
     std::vector<ListRead> reads;
     std::vector<Patch> patches;
     std::vector<std::uint32_t> learned;
+    std::vector<std::uint32_t> keyMasks;
     std::uint64_t signature = 0;
     std::uint64_t shapeSignature = 0;
     std::shared_ptr<const ShaderRecompiler::CompiledVariant> variant;

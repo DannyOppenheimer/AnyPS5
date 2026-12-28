@@ -104,8 +104,11 @@ public:
     StructKeys(const StructKeys&) = delete;
     StructKeys& operator=(const StructKeys&) = delete;
 
-    void Draw(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue);
-    void Dispatch(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue);
+    void Draw(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue, const BankVersions& versions);
+    void Dispatch(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue, const BankVersions& versions);
+    void Draw(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue) { Draw(operation, packet, queue, VersionsOf(operation.snapshots)); }
+    void Dispatch(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue) { Dispatch(operation, packet, queue, VersionsOf(operation.snapshots)); }
+    [[nodiscard]] static BankVersions VersionsOf(const SnapshotIds& ids) { return {ids.context, ids.userConfig, ids.shader}; }
     void Other(Operation& operation);
 
     [[nodiscard]] std::span<const PatchWord> Patch(const Operation& operation) const;
@@ -133,6 +136,7 @@ private:
         std::uint64_t program = 0;
         std::uint64_t layout = 0;
         std::vector<PatchWord> words;
+        bool operator==(const BankPart&) const = default;
     };
 
     struct OpParts {
@@ -145,10 +149,11 @@ private:
     void pushWide(PatchSource source, std::uint32_t lowIndex, std::uint64_t value);
     void append(const BankPart& bank);
     std::uint64_t packetPart(const Operation& operation, std::span<const std::uint32_t> packet, std::uint32_t dataWords);
-    void contextPart(std::uint64_t id, const QueueState& queue);
-    void drawShaderPart(std::uint64_t id, const QueueState& queue);
-    void dispatchShaderPart(std::uint64_t id, const QueueState& queue);
-    void userConfigPart(std::uint64_t id, const QueueState& queue);
+    void contextPart(const QueueState& queue);
+    void drawShaderPart(const QueueState& queue);
+    void dispatchShaderPart(const QueueState& queue);
+    void userConfigPart(const QueueState& queue);
+    void refresh(BankPart& bank, std::uint64_t version, const QueueState& queue, void (StructKeys::*compute)(const QueueState&));
     void finish(Operation& operation, OpClass kind);
     void closeRun();
     void endFrame(bool flipped);

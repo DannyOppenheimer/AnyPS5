@@ -204,6 +204,7 @@ struct Scene {
     ReadLists::GuestPageCache cache;
     std::shared_ptr<ReadLists::ReadList> list;
     std::shared_ptr<Plans::Plan> plan;
+    Plans::ImageSpanFunction imageSpan = nullptr;
 
     void Point(Page& table, std::uint32_t index, const Page& to) {
         table.words[index] = Low(&to);
@@ -222,6 +223,7 @@ struct Scene {
         live.shader = &shader;
         live.lookup = &LookupProgram;
         live.bufferUses = &BufferUses;
+        live.imageSpan = imageSpan;
         live.reader = ReadLists::GuestReader(&cache);
         live.cache = &cache;
         live.now = {Events::Shared().Serial(), Events::Images().Serial()};
@@ -229,7 +231,16 @@ struct Scene {
     }
 };
 
-std::unique_ptr<Scene> MakeScene() {
+constexpr std::array<std::uint32_t, 8> PlainImage{0x00100000u, 0xc3800012u, 0x00ffc0ffu, 0x909b0facu, 0u, 0x000000a0u, 0x00000058u, 0u};
+constexpr std::array<std::uint32_t, 8> LargerImage{0x00200000u, 0xc3800034u, 0x01ffc1ffu, 0x90980facu, 0u, 0x020000b0u, 0x000000b1u, 0u};
+
+std::optional<Heap::Span> ImageSpan(const std::array<std::uint32_t, 8>& words) {
+    const auto width = (((words[1] >> 30u) & 3u) | ((words[2] & 0xfffu) << 2u)) + 1u;
+    const auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
+    return Heap::Span{((static_cast<std::uint64_t>(words[1] & 0xffu) << 32u) | words[0]) << 8u, std::uint64_t{width} * height * 4u};
+}
+
+std::unique_ptr<Scene> MakeScene(bool resizable = false) {
     auto scene = std::make_unique<Scene>();
     auto& s = *scene;
     s.userData = {Low(&s.first), High(&s.first), 0x1234u, 0x5555u, 0xabcdu, 0, 0, 0};
@@ -240,6 +251,7 @@ std::unique_ptr<Scene> MakeScene() {
     s.third.words[6] = 0x100u;
     s.third.words[7] = 0x31016facu;
     for (std::uint32_t word = 0; word < 8u; ++word) s.third.words[16u + word] = 0x1000u * (word + 1u);
+    if (resizable) std::ranges::copy(PlainImage, s.third.words.begin() + 16);
     s.third.words[32] = 0x7777u;
     s.Load();
     s.patch = {{PatchFrom(PatchSource::Context, 0x318u), 0x1000u}, {PatchFrom(PatchSource::Shader, 0x240u), s.userData[0]}, {PatchFrom(PatchSource::Shader, 0x241u), s.userData[1]}, {PatchFrom(PatchSource::UserConfig, 0x24bu), 0x10u}, {PatchFrom(PatchSource::Context, 0x390u), 0x1u}};
@@ -249,7 +261,9 @@ std::unique_ptr<Scene> MakeScene() {
     s.operation.structure.patchCount = static_cast<std::uint32_t>(s.patch.size());
     const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(s.first), Region(s.second), Region(s.third)};
     const char* refusal = nullptr;
-    const auto shape = ReadLists::Classify(ChaseGraph(), refusal);
+    auto graph = ChaseGraph();
+    if (resizable) graph.resizable = {1u};
+    const auto shape = ReadLists::Classify(std::move(graph), refusal);
     Expect(shape != nullptr, std::string("scene: classify refused: ") + (refusal != nullptr ? refusal : "?"));
     if (shape == nullptr) return nullptr;
     s.list = ReadLists::Compile(shape, s.userData, memory, nullptr, refusal);
@@ -263,6 +277,13 @@ std::unique_ptr<Scene> MakeScene() {
     capture->snapshot.buffers.resize(1);
     capture->snapshot.buffers[0].dwordCount = 4;
     capture->snapshot.flattenedSrt = {0u, 0u};
+    if (resizable) {
+        capture->snapshot.images.resize(1);
+        capture->snapshot.images[0].dwordCount = 8;
+        capture->snapshot.images[0].dwords = PlainImage;
+        capture->snapshot.samplers.resize(1);
+        capture->snapshot.samplers[0].dwordCount = 4;
+    }
     ReadLists::Apply(*s.list, state, capture->snapshot);
     const auto result = BufferResult();
     const auto shapeOfResult = BufferTemplate(result);
@@ -295,6 +316,13 @@ std::unique_ptr<Scene> MakeScene() {
     stage.program.shape = shapeOfResult;
     stage.program.words = s.list->words;
     stage.learn.plannable = true;
+    if (resizable) {
+        stage.deferredImages.push_back({0u, {0u, 0u, PlainImage, 0u}});
+        stage.allDirectImagesDeferred = true;
+        stage.deferredImageIndex = {0u};
+        stage.deferredUseIndex = {0u};
+        stage.learn.imageUses.push_back({*ImageSpan(PlainImage), false});
+    }
     plan->stages.push_back(std::move(stage));
     plan->bytes = Plans::EstimateBytes(*plan);
     s.plan = std::move(plan);
@@ -343,6 +371,60 @@ void testLearnThenHit() {
     const auto found = Plans::Lookup(Key, 10u);
     Expect(found.count == 1u && found.plans[0] == s.plan && !found.poisoned, "learn: a stored plan is found by its key");
     Plans::Clear();
+}
+
+void testResizedImage() {
+    const auto show = [](Scene& s, const std::array<std::uint32_t, 8>& words) {
+        s.moved = s.third;
+        std::ranges::copy(words, s.moved.words.begin() + 16);
+        s.Point(s.second, 2, s.moved);
+        s.cache.Restart();
+    };
+    const auto replay = [](Scene& s, ResolvedDraw& out, Plans::Check& check) {
+        out = {};
+        check = Plans::Check::Count;
+        return Plans::Replay(*s.plan, s.Live(), out, check);
+    };
+    auto scene = MakeScene(true);
+    if (scene == nullptr) return;
+    auto& s = *scene;
+    s.imageSpan = &ImageSpan;
+    ResolvedDraw out;
+    auto check = Plans::Check::Count;
+    const auto plain = *ImageSpan(PlainImage);
+    const auto larger = *ImageSpan(LargerImage);
+    ExpectMiss(replay(s, out, check), Plans::Miss::None, "resized: the learned texture replays");
+    Expect(Uses(out, plain.address, plain.bytes), "resized: the learned texture is used");
+    show(s, LargerImage);
+    ExpectMiss(replay(s, out, check), Plans::Miss::None, "resized: a larger texture replays");
+    Expect(out.stages.size() == 1u && out.stages[0].deferredImages.size() == 1u && out.stages[0].deferredImages[0].request.words == LargerImage, "resized: the request has every new word");
+    Expect(Uses(out, larger.address, larger.bytes) && !Uses(out, plain.address, plain.bytes), "resized: the memory of the new size is used");
+    s.imageSpan = [](const std::array<std::uint32_t, 8>&) { return std::optional<Heap::Span>{}; };
+    ExpectMiss(replay(s, out, check), Plans::Miss::Check, "resized: a texture without a known size is built");
+    s.imageSpan = &ImageSpan;
+    auto swizzled = LargerImage;
+    swizzled[3] ^= 1u;
+    show(s, swizzled);
+    ExpectMiss(replay(s, out, check), Plans::Miss::KeyChanged, "resized: another channel order is another plan");
+    auto& stage = s.plan->stages[0];
+    stage.deferredImages[0].request.words[3] = (PlainImage[3] & ~0xfffu) | 0x3acu;
+    show(s, LargerImage);
+    ExpectMiss(replay(s, out, check), Plans::Miss::Check, "resized: a converted request is built");
+    auto moved = PlainImage;
+    moved[0] = 0x00300000u;
+    show(s, moved);
+    ExpectMiss(replay(s, out, check), Plans::Miss::None, "resized: a converted request still moves");
+    stage.deferredImages[0].request.words = PlainImage;
+    auto capture = std::make_shared<ShaderRecompiler::ResourceCapture>(*stage.program.capture);
+    capture->snapshot.samplers[0].dwords[0] = 1u << 15u;
+    stage.program.capture = capture;
+    s.list->capture = capture;
+    show(s, LargerImage);
+    ExpectMiss(replay(s, out, check), Plans::Miss::Check, "resized: levels read with unnormalized coordinates are built");
+    auto sameLevels = LargerImage;
+    sameLevels[3] = PlainImage[3];
+    show(s, sameLevels);
+    ExpectMiss(replay(s, out, check), Plans::Miss::None, "resized: a new size with the same levels replays");
 }
 
 void testFillerBufferSpan() {
@@ -1488,6 +1570,7 @@ void benchmark() {
 int main() {
     testFillerBufferSpan();
     testLearnThenHit();
+    testResizedImage();
     testKeyChanges();
     testGpuWritten();
     testSharedInputs();

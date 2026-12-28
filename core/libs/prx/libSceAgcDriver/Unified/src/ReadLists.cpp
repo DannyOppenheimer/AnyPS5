@@ -43,6 +43,7 @@ struct LeafUse {
     bool key = false;
     bool image = false;
     bool address = false;
+    bool size = false;
     std::uint32_t mask = 0;
 };
 
@@ -149,14 +150,13 @@ private:
             case Role::KnownPointer:
                 if (output.dword == 0u) addressUse(leaf, LoKeyMask);
                 else if (output.dword == 1u) addressUse(leaf, HiKeyMask);
+                else if (output.dword == 2u && output.role == Role::KnownBuffer) use.size = true;
                 else use.key = true;
                 break;
             case Role::Image:
-                if (output.dword == 0u) {
+                if (const auto bits = ImageKeyBits(output.dword, resizes(output.index)); bits != ~std::uint32_t{0}) {
                     use.image = true;
-                } else if (output.dword == 1u) {
-                    use.image = true;
-                    use.mask |= 0xffffff00u;
+                    use.mask |= bits;
                 } else {
                     use.key = true;
                 }
@@ -166,8 +166,10 @@ private:
             case Role::TableSource: use.key = true; break;
             case Role::Flat: break;
         }
-        if (output.role != Role::Sampler && output.role != Role::Guard && output.role != Role::TableSource && (output.role != Role::Image || output.dword <= 1u)) patches.push_back({output.role, output.index, output.dword, leaf, position});
+        if (output.role != Role::Sampler && output.role != Role::Guard && output.role != Role::TableSource && (output.role != Role::Image || ImageKeyBits(output.dword, resizes(output.index)) != ~std::uint32_t{0})) patches.push_back({output.role, output.index, output.dword, leaf, position});
     }
+
+    [[nodiscard]] bool resizes(std::uint32_t image) const { return image < graph.resizable.size() && graph.resizable[image] != 0u; }
 
     void generic(std::uint32_t index, std::uint32_t depth) {
         if (refusal != nullptr) return;
@@ -291,12 +293,19 @@ std::uint64_t mixHash(std::uint64_t hash, std::uint64_t value) {
     return hash;
 }
 
-std::uint64_t computeSignature(const Shape& shape, const std::vector<std::uint32_t>& learned, bool includeImageAddresses, std::uint64_t tableHash = 0u) {
+const std::vector<std::uint32_t>& keyMasksOf(const ReadList& list) {
+    return list.keyMasks.empty() ? list.shape->keyMasks : list.keyMasks;
+}
+
+std::uint64_t computeSignature(const ReadList& list, bool includeImageAddresses, std::uint64_t tableHash = 0u) {
+    const auto& shape = *list.shape;
+    const auto& learned = list.learned;
+    const auto& masks = keyMasksOf(list);
     std::uint64_t signature = mixHash(0xcbf29ce484222325ull, reinterpret_cast<std::uintptr_t>(&shape));
     for (std::size_t leaf = 0; leaf < learned.size(); ++leaf) {
         const auto kind = shape.kinds[leaf];
         if (kind == LeafKind::Pass) continue;
-        const auto mask = shape.keyMasks[leaf];
+        const auto mask = masks[leaf];
         signature = mixHash(signature, (static_cast<std::uint64_t>(leaf) << 40u) | (static_cast<std::uint64_t>(kind) << 33u) | ((learned[leaf] & ~mask) == 0u ? (std::uint64_t{1} << 32u) : 0u) | (learned[leaf] & mask));
         if (includeImageAddresses && kind == LeafKind::Image) signature = mixHash(signature, learned[leaf]);
     }
@@ -944,7 +953,77 @@ Mode CurrentMode() {
 namespace {
 
 std::atomic<bool> allBranches{false};
+std::atomic<bool> imageSizesAllowed{true};
 
+void keepImageKeys(ReadList& list, const ShaderRecompiler::ResourceSnapshot* snapshot) {
+    constexpr std::uint32_t PlainImage = 9u;
+    constexpr std::uint8_t IsPlain = 1u;
+    constexpr std::uint8_t Differs = 2u;
+    const auto& resizable = list.shape->graph.resizable;
+    if (resizable.empty()) return;
+    std::vector<std::uint8_t> found(resizable.size(), 0u);
+    const auto takesSize = [&](const Patch& patch) { return patch.role == Role::Image && patch.index < resizable.size() && resizable[patch.index] != 0u; };
+    for (const auto& patch : list.patches) {
+        if (!takesSize(patch)) continue;
+        const auto value = list.learned[patch.leaf];
+        if (patch.dword == 3u && (value >> 28u) == PlainImage) found[patch.index] |= IsPlain;
+        if (patch.dword >= 2u && snapshot != nullptr && !outputMatches(*snapshot, patch, value)) found[patch.index] |= Differs;
+    }
+    const auto keeps = [&](const Patch& patch) { return takesSize(patch) && found[patch.index] != IsPlain; };
+    if (std::ranges::none_of(list.patches, keeps)) return;
+    list.keyMasks = list.shape->keyMasks;
+    for (const auto& patch : list.patches) {
+        if (keeps(patch)) list.keyMasks[patch.leaf] |= ImageKeyBits(patch.dword, false);
+    }
+    std::erase_if(list.patches, [&](const Patch& patch) { return patch.dword >= 2u && keeps(patch); });
+}
+
+bool resizesFreely(const ShaderRecompiler::ShaderInfo& info, std::uint32_t index) {
+    constexpr auto SingleLevel = ShaderRecompiler::EmulatedCompare::RequiresSingleLevel | ShaderRecompiler::EmulatedCompare::ConvertedSampleRequiresSingleLevel;
+    const auto& image = info.images[index];
+    if (image.table != ShaderRecompiler::NoTable || image.resourceClass != ShaderRecompiler::ImageResourceClass::Sampled || image.dimension != ShaderRecompiler::RdnaImageDimension::Dim2D) return false;
+    if (image.written || image.atomic || image.atomic64 || image.depthCompare || image.volumeGather || image.r128 || image.targetMerge || (image.emulatedCompare & SingleLevel) != 0u) return false;
+    return std::ranges::none_of(info.sampledPairs, [&](const auto& pair) { return pair.image == index && (pair.sampler >= info.samplers.size() || (info.samplers[pair.sampler].uses & ShaderRecompiler::SamplerUseGatherLod) != 0u); });
+}
+
+}
+
+bool TakesSizes() {
+    static const bool takes = [] {
+        const char* value = std::getenv("APS5_RECODE_PLAN_TAKES_SIZES");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return takes;
+}
+
+bool TakesImageSizes() {
+    static const bool takes = [] {
+        const char* value = std::getenv("APS5_RECODE_PLAN_TAKES_IMAGE_SIZES");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return takes && imageSizesAllowed.load(std::memory_order_relaxed);
+}
+
+void AllowImageSizes(bool allowed) {
+    imageSizesAllowed.store(allowed, std::memory_order_relaxed);
+}
+
+std::uint32_t ImageKeyBits(std::uint32_t dword, bool resizable) {
+    constexpr std::uint32_t AddressHighByte = 0xffu;
+    constexpr std::uint32_t WidthLow = 0xc0000000u;
+    constexpr std::uint32_t WidthHighAndHeight = 0x0fffcfffu;
+    constexpr std::uint32_t ShownLevels = 0x000ff000u;
+    constexpr std::uint32_t LastLevelAndUsageCounter = 0x020000f0u;
+    constexpr std::uint32_t UsageCounterBank = 0xffu;
+    switch (dword) {
+        case 0u: return 0u;
+        case 1u: return resizable ? ~(AddressHighByte | WidthLow) : ~AddressHighByte;
+        case 2u: return resizable ? ~WidthHighAndHeight : ~std::uint32_t{0};
+        case 3u: return resizable ? ~ShownLevels : ~std::uint32_t{0};
+        case 5u: return resizable ? ~LastLevelAndUsageCounter : ~std::uint32_t{0};
+        case 6u: return resizable ? ~UsageCounterBank : ~std::uint32_t{0};
+        default: return ~std::uint32_t{0};
+    }
 }
 
 void SetAllBranches(bool enabled) {
@@ -974,7 +1053,7 @@ std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal) {
     for (std::size_t leaf = 0; leaf < leaves; ++leaf) {
         const auto& use = classifier.uses[leaf];
         if (!use.used) continue;
-        if (use.key) {
+        if (use.key || (use.size && (use.image || use.address))) {
             shape->kinds[leaf] = LeafKind::Key;
             shape->keyMasks[leaf] = ~std::uint32_t{0};
         } else if (use.image) {
@@ -983,6 +1062,9 @@ std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal) {
         } else if (use.address) {
             shape->kinds[leaf] = LeafKind::Address;
             shape->keyMasks[leaf] = use.mask;
+        } else if (use.size) {
+            shape->kinds[leaf] = LeafKind::Size;
+            shape->keyMasks[leaf] = TakesSizes() ? 0u : ~std::uint32_t{0};
         }
         if (leaf < shape->graph.userWords && shape->kinds[leaf] != LeafKind::Pass) shape->userChecks.push_back(static_cast<std::uint16_t>(leaf));
     }
@@ -1077,6 +1159,7 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
     for (const auto& patch : shape->patches) {
         if (patch.output < graph.outputs.size() && outputActive(graph.outputs[patch.output])) list->patches.push_back(patch);
     }
+    keepImageKeys(*list, snapshot);
     if (snapshot != nullptr) {
         if (snapshot->userData.size() < graph.userWords) {
             refusal = "captured user data shorter than the stage's count";
@@ -1188,8 +1271,8 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
         }
     }
     const auto tableHash = list->tableValidation != nullptr ? list->tableValidation->tableHash : 0u;
-    list->signature = computeSignature(*shape, list->learned, true, tableHash);
-    list->shapeSignature = computeSignature(*shape, list->learned, false, tableHash);
+    list->signature = computeSignature(*list, true, tableHash);
+    list->shapeSignature = computeSignature(*list, false, tableHash);
     return list;
 }
 
@@ -1200,7 +1283,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
     auto& values = state.values;
     const auto* learned = list.learned.data();
     const auto* kinds = shape.kinds.data();
-    const auto* masks = shape.keyMasks.data();
+    const auto* masks = keyMasksOf(list).data();
     bool changed = false;
     state.extraReads.clear();
     state.guardChanged = false;
@@ -1343,8 +1426,8 @@ std::shared_ptr<ReadList> CloneWithState(const ReadList& list, const RunState& s
     copy->words = words;
     if (copy->shape != nullptr) {
         const auto tableHash = copy->tableValidation != nullptr ? copy->tableValidation->tableHash : 0u;
-        copy->signature = computeSignature(*copy->shape, copy->learned, true, tableHash);
-        copy->shapeSignature = computeSignature(*copy->shape, copy->learned, false, tableHash);
+        copy->signature = computeSignature(*copy, true, tableHash);
+        copy->shapeSignature = computeSignature(*copy, false, tableHash);
     }
     return copy;
 }
@@ -1469,6 +1552,11 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
     }
     for (std::uint32_t sampler = 0; sampler < info.samplers.size(); ++sampler) {
         if (info.samplers[sampler].table == ShaderRecompiler::NoTable) directSamplers.push_back(sampler);
+    }
+    if (TakesImageSizes()) {
+        graph.resizable.assign(info.images.size(), 0u);
+        for (const auto image : directImages) graph.resizable[image] = resizesFreely(info, image) ? 1u : 0u;
+        if (std::ranges::none_of(graph.resizable, [](std::uint8_t resizes) { return resizes != 0u; })) graph.resizable.clear();
     }
     const auto buffers = info.buffers.size();
     const auto images = directImages.size();

@@ -211,6 +211,8 @@ void Clear();
 using ProgramLookup = std::shared_ptr<const DriverDetail::ShaderSnapshot> (*)(const void* registry, std::uint64_t address, std::uint8_t type);
 using BufferUseFunction = void (*)(const std::shared_ptr<const ShaderRecompiler::CompiledVariant>& variant, const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& plan, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo);
 
+using ImageSpanFunction = std::optional<Heap::Span> (*)(const std::array<std::uint32_t, 8>& words);
+
 struct StageInputs {
     std::uint64_t address = 0;
     std::uint8_t type = 0;
@@ -247,6 +249,7 @@ struct Live {
     const void* registry = nullptr;
     ProgramLookup lookup = nullptr;
     BufferUseFunction bufferUses = nullptr;
+    ImageSpanFunction imageSpan = nullptr;
     ReadLists::Reader reader;
     ReadLists::GuestPageCache* cache = nullptr;
     DrawInputs* inputs = nullptr;

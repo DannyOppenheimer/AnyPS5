@@ -29,6 +29,12 @@ struct SnapshotIds {
     bool operator==(const SnapshotIds&) const = default;
 };
 
+struct BankVersions {
+    std::uint64_t context = 0;
+    std::uint64_t userConfig = 0;
+    std::uint64_t shader = 0;
+};
+
 struct WaitEdge {
     std::uint32_t queue = 0;
     std::uint64_t sequence = 0;

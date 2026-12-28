@@ -158,6 +158,13 @@ public:
         --entries;
         return 1;
     }
+    void CopyValues(const Registers& other) {
+        values = other.values;
+        present = other.present;
+        entries = other.entries;
+        mask.reset();
+        fingerprint = 0;
+    }
     bool operator==(const Registers& other) const {
         auto a = begin();
         auto b = other.begin();

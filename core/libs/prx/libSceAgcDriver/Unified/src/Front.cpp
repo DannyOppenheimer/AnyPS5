@@ -117,6 +117,7 @@ Front::Lane& Front::laneFor(std::uint32_t queue) {
         lane = std::make_unique<Lane>(queue);
         lane->state.SetResolve(resolve);
         lane->state.SetSnapshots(snapshots);
+        lane->state.SetKeys(snapshots);
         lane->state.SetUses(uses);
         Lane& created = *lane;
         created.thread = std::thread([this, &created, queue] {
