@@ -113,6 +113,8 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool FindsPipelines();
 [[nodiscard]] Mode ShortDispatches();
 [[nodiscard]] std::uint32_t CompareDispatchEvery();
+[[nodiscard]] bool ShortStores();
+[[nodiscard]] bool ShortStarts();
 [[nodiscard]] bool NotesTargetsOnce();
 [[nodiscard]] bool Tessellates();
 [[nodiscard]] bool PlainStages(const Graphics::State& state);

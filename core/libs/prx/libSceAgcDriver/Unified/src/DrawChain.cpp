@@ -342,6 +342,16 @@ std::uint32_t CompareDispatchEvery() {
     return every;
 }
 
+bool ShortStores() {
+    static const bool stores = ShortDispatches() != Mode::Off && DirectOf(std::getenv("APS5_RECODE_SHORT_DISPATCH_IMAGES"));
+    return stores;
+}
+
+bool ShortStarts() {
+    static const bool starts = ShortDispatches() != Mode::Off && DirectOf(std::getenv("APS5_RECODE_SHORT_DISPATCH_STARTS"));
+    return starts;
+}
+
 bool FindsPipelines() {
     static const bool finds = DirectOf(std::getenv("APS5_RECODE_CHAIN_FIND_PIPELINE"));
     return finds;

@@ -1307,21 +1307,24 @@ Optimisations have broken these before, so:
 - **I74. A compute job may skip the checks of the job before it only inside one barrier group.** No picture fault behind it; it holds the
   conditions of the short path for compute jobs (`APS5_RECODE_SHORT_DISPATCH`, `recordShortDispatch`). 007 records about
   24,000 compute jobs a second and Astro Bot 9,000, and the usual path took 13 to 17 microseconds for each.
-  Rule: (a) The builder lays the job out in a pack like a draw (I53). It must be complete, have one stage, name all it reads and writes, write no
-  image and use no image table, no GDS and no workgroup memory buffer. A job whose first of its kind failed one of these stays on the usual path.
-  (b) A row of jobs has to be open (I28). The first job after anything else takes the usual path, which ends passes, uploads and takes over
-  images; so does a job when images wait to leave a target's layout, tiling work waits or stores of tables are queued.
+  Rule: (a) The builder lays the job out in a pack like a draw (I53). It must be complete, have one stage, name all it reads and writes, and
+  use no image table, no GDS and no workgroup memory buffer. A job whose first of its kind failed one of these stays on the usual path.
+  (b) The first job after a pass or other work does what the usual path does before it (`APS5_RECODE_SHORT_DISPATCH_STARTS`): images of the pass go
+  to their sampling layout, waiting uploads are recorded, the full barrier comes first (`startDispatches`, one function for both paths), and
+  nothing asked for before counts any more. While tiling work waits or stores of tables are queued, jobs take the usual path.
   (c) What was asked for reads holds for one submission, batch, queue and barrier group (`openComputeRanges`), because jobs of one group are
   unordered in the game as well. A new group forgets it all, also the copies of constants, and first makes known what the jobs before it wrote.
   Every operation that is neither a draw nor a compute job raises `BreakDispatchChain`.
   (d) Written ranges are asked for each time: no unsaved image or depth plane, no replaced image and no waiting upload may lie over them. After
   the job they are noted as on the usual path (`noteComputeWrites`, `mirrorKnownWrite`), before the next group looks at anything.
-  (e) Sampled images follow I25 (l): record current, no clear waiting, sampling layout, no newer write.
+  (e) Sampled images follow I25 (l): record current, no clear waiting, sampling layout, no newer write. A job may write images
+  (`APS5_RECODE_SHORT_DISPATCH_IMAGES`) if each is a storage record found by its memo and just as current (`directStorage`; such images never leave
+  their layout) and no other image memory is written. The records are noted as written right after the job, as on the usual path.
   (f) Pipeline, descriptor set and layout are kept per shader variant, the set for one batch only.
   (g) Any doubt sends the job to the usual path before a command is written.
   Check: `APS5_RECODE_SHORT_DISPATCH=compare:N` builds every N-th job both ways and records it on the usual path; `DIFFERED` in
-  `[recode-short-dispatch]` stays 0. Tests: `agc_driver_unified_dispatch_storm*` (rows of jobs that depend on each other, every result compared
-  with the processor's, needs a GPU), `agc_unified_draw_packs`.
+  `[recode-short-dispatch]` stays 0. Tests: `agc_driver_unified_dispatch_storm*` (rows of jobs that depend on each other, a third of them
+  through an image, every result compared with the processor's, needs a GPU), `agc_unified_draw_packs`.
 
 - **I75. A thread that sleeps shows it until it has work.** Symptom (007, 28 Dec, in the check run of a build that was not released): the picture
   stood still 73 seconds into the game, no device loss; the recorder waited for the encoder for ever. Cause: whoever publishes work clears the

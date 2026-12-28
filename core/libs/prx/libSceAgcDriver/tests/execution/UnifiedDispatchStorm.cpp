@@ -45,10 +45,14 @@ constexpr std::size_t ChainStride = (Steps + 1u) * BufferStride;
 constexpr std::size_t ConstantsStride = 0x40;
 constexpr std::size_t ConstantsOffset = Chains * ChainStride;
 constexpr std::size_t ArgumentsOffset = ConstantsOffset + Chains * Steps * ConstantsStride;
-constexpr std::size_t SetStride = (ArgumentsOffset + 0x1000u + 0xffffu) & ~std::size_t{0xffff};
+constexpr std::size_t ImageStride = 0x10000;
+constexpr std::size_t ImagesOffset = (ArgumentsOffset + 0x1000u + 0xffffu) & ~std::size_t{0xffff};
+constexpr std::size_t SetStride = ImagesOffset + (Chains + 2u) / 3u * ImageStride;
 constexpr std::size_t BlockBytes = Submissions * SetStride;
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, Programs> Codes{};
+enum class Kind : std::uint32_t { Buffers, Stores, Loads, Count };
+
+alignas(256) std::array<std::array<std::uint32_t, 64>, Programs * static_cast<std::uint32_t>(Kind::Count)> Codes{};
 alignas(64) std::atomic<std::uint32_t> Finished{0};
 
 struct Header {
@@ -56,7 +60,7 @@ struct Header {
     ShaderUserData userData{};
     std::array<ShaderRegister, 4> registers{};
 };
-std::array<Header, Programs> Headers{};
+std::array<Header, Codes.size()> Headers{};
 
 std::uint32_t Low(std::uint64_t address) { return static_cast<std::uint32_t>(address); }
 std::uint32_t High(std::uint64_t address) { return static_cast<std::uint32_t>(address >> 32u); }
@@ -69,23 +73,31 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
 [[nodiscard]] std::uint32_t mixOf(std::uint32_t program) { return 0x01000193u * (program + 1u); }
 [[nodiscard]] bool readsPointer(std::uint32_t program) { return program % 2u == 0u; }
 [[nodiscard]] std::uint32_t programOf(std::uint32_t chain, std::uint32_t step, std::uint32_t submission) { return (chain * 5u + step * 11u + submission) % Programs; }
-[[nodiscard]] bool readsWritten(std::uint32_t chain, std::uint32_t step, std::uint32_t submission) { return step != 0u && (chain + step + submission) % 4u == 0u; }
+[[nodiscard]] Kind kindOf(std::uint32_t chain, std::uint32_t step) { return chain % 3u != 1u || step % 4u == 0u || step % 4u == 3u ? Kind::Buffers : step % 4u == 1u ? Kind::Stores : Kind::Loads; }
+[[nodiscard]] std::uint32_t codeOf(std::uint32_t program, Kind kind) { return program + Programs * static_cast<std::uint32_t>(kind); }
+[[nodiscard]] bool readsWritten(std::uint32_t chain, std::uint32_t step, std::uint32_t submission) { return step != 0u && (chain + step + submission) % 4u == 0u && (step == 1u || kindOf((chain + 1u) % Chains, step - 2u) != Kind::Stores); }
 [[nodiscard]] bool isIndirect(std::uint32_t chain, std::uint32_t step) { return (chain + step) % 5u == 0u; }
 [[nodiscard]] bool breaksStep(std::uint32_t step) { return step % 4u != 3u; }
 
 void MakePrograms() {
-    for (std::uint32_t program = 0; program < Programs; ++program) {
-        std::vector<std::uint32_t> code{0x34020082u};
-        if (readsPointer(program)) code.insert(code.end(), {0xf4040504u, 0xfa000000u});
-        else code.insert(code.end(), {0xf4240504u, 0xfa000000u});
-        code.insert(code.end(), {0xe0301000u, 0x80000201u, 0xbf8c0000u, 0x4a040414u, 0x3a0404ffu, mixOf(program), 0x4a040415u, 0xe0701000u, 0x80010201u, 0xbf810000u});
-        std::ranges::copy(code, Codes[program].begin());
-        auto& header = Headers[program];
+    for (std::uint32_t index = 0; index < Codes.size(); ++index) {
+        const auto program = index % Programs;
+        const auto kind = static_cast<Kind>(index / Programs);
+        const auto constants = kind == Kind::Buffers ? 4u : 6u;
+        std::vector<std::uint32_t> code{0x34020082u, (readsPointer(program) ? 0xf4040500u : 0xf4240500u) | constants, 0xfa000000u};
+        if (kind != Kind::Buffers) code.insert(code.end(), {0x7e080300u, 0x7e0a0280u});
+        if (kind == Kind::Loads) code.insert(code.end(), {0xf0001108u, 0x00000204u});
+        else code.insert(code.end(), {0xe0301000u, 0x80000201u});
+        code.insert(code.end(), {0xbf8c0000u, 0x4a040414u, 0x3a0404ffu, mixOf(program), 0x4a040415u});
+        if (kind == Kind::Stores) code.insert(code.end(), {0xf0201108u, 0x00010204u, 0xbf810000u});
+        else code.insert(code.end(), {0xe0701000u, kind == Kind::Loads ? 0x80020201u : 0x80010201u, 0xbf810000u});
+        std::ranges::copy(code, Codes[index].begin());
+        auto& header = Headers[index];
         header.shader.file_header = 0x34333231u;
         header.shader.version = 0x18u;
         header.shader.header_size = sizeof(Header);
         header.shader.shader_size = static_cast<std::uint32_t>(code.size() * sizeof(std::uint32_t));
-        header.shader.code = Codes[program].data();
+        header.shader.code = Codes[index].data();
         header.shader.type = 0;
         header.shader.user_data = &header.userData;
         AgcDriverRegisterShader_nid_postfix(&header.shader);
@@ -116,6 +128,7 @@ private:
 [[nodiscard]] std::size_t setOf(std::uint32_t submission) { return submission % Sets * SetStride; }
 [[nodiscard]] std::size_t resultOf(std::uint32_t submission) { return (Sets + submission % (Submissions - Sets)) * SetStride; }
 [[nodiscard]] std::size_t bufferAt(std::uint32_t chain, std::uint32_t step) { return chain * ChainStride + step * BufferStride; }
+[[nodiscard]] std::size_t imageAt(std::uint32_t chain) { return ImagesOffset + chain / 3u * ImageStride; }
 [[nodiscard]] std::size_t constantsAt(std::uint32_t chain, std::uint32_t step) { return ConstantsOffset + (chain * Steps + step) * ConstantsStride; }
 
 struct Values {
@@ -151,19 +164,33 @@ void Fill(const GuestBlock& block, std::uint32_t submission, const Values& value
 
 [[nodiscard]] std::array<std::uint32_t, 4> descriptorOf(std::uint64_t address, std::uint32_t bytes) { return {Low(address), High(address) & 0xffffu, bytes, 0x31016facu}; }
 
+[[nodiscard]] std::array<std::uint32_t, 8> imageOf(std::uint64_t address) {
+    constexpr std::uint32_t Format32Uint = 20;
+    constexpr std::uint32_t RenderTargetTileMode = 0x1b;
+    constexpr std::uint32_t Type2D = 9;
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Uint << 20u) | (((Words - 1u) & 3u) << 30u), (Words - 1u) >> 2u, 0xfacu | (RenderTargetTileMode << 20u) | (Type2D << 28u), 0u, 0u, 0u, 0u};
+}
+
 void AppendDispatch(std::vector<std::uint32_t>& commands, const GuestBlock& block, std::uint32_t submission, std::uint32_t chain, std::uint32_t step) {
     const auto set = setOf(submission);
     const auto program = programOf(chain, step, submission);
-    const auto code = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Codes[program].data()));
+    const auto kind = kindOf(chain, step);
+    const auto code = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Codes[codeOf(program, kind)].data()));
     const auto constants = block.Address(set + (readsWritten(chain, step, submission) ? bufferAt((chain + 1u) % Chains, step - 1u) : constantsAt(chain, step)));
     std::array<std::uint32_t, 16> user{};
-    std::ranges::copy(descriptorOf(block.Address(set + bufferAt(chain, step)), Words * 4u), user.begin());
-    std::ranges::copy(descriptorOf(step + 1u == Steps ? block.Address(resultOf(submission) + bufferAt(chain, 0)) : block.Address(set + bufferAt(chain, step + 1u)), Words * 4u), user.begin() + 4);
+    const auto image = imageOf(block.Address(set + imageAt(chain)));
+    const auto input = descriptorOf(block.Address(set + bufferAt(chain, step)), Words * 4u);
+    const auto output = descriptorOf(step + 1u == Steps ? block.Address(resultOf(submission) + bufferAt(chain, 0)) : block.Address(set + bufferAt(chain, step + 1u)), Words * 4u);
+    if (kind == Kind::Loads) std::ranges::copy(image, user.begin());
+    else std::ranges::copy(input, user.begin());
+    if (kind == Kind::Stores) std::ranges::copy(image, user.begin() + 4);
+    else std::ranges::copy(output, user.begin() + (kind == Kind::Loads ? 8 : 4));
+    const auto place = kind == Kind::Buffers ? 8u : 12u;
     if (readsPointer(program)) {
-        user[8] = Low(constants);
-        user[9] = High(constants);
+        user[place] = Low(constants);
+        user[place + 1u] = High(constants);
     } else {
-        std::ranges::copy(descriptorOf(constants, 16u), user.begin() + 8);
+        std::ranges::copy(descriptorOf(constants, 16u), user.begin() + place);
     }
     Append(commands, 0x76, {0x20c, static_cast<std::uint32_t>(code >> 8u)});
     Append(commands, 0x76, {0x20d, static_cast<std::uint32_t>(code >> 40u) & 0xffu});

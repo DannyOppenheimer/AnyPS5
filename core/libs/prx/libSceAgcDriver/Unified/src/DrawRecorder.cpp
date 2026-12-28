@@ -11440,6 +11440,22 @@ private:
         return false;
     }
 
+    static void startDispatches(const Context& context, VkCommandBuffer commands, VkAccessFlags covered, bool indirect) {
+        const VkAccessFlags needed = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | (indirect ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u);
+        if (Graphics::Recorder::MergeBarriers() && (covered & needed) == needed) return;
+        const VkPipelineStageFlags sources = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT | (context.meshShader ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT : 0u);
+        Graphics::RecordMemoryBarrier(context, commands, sources, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, needed);
+    }
+
+    void recordUploads(Graphics::Recorder& recorder) {
+        std::vector<std::shared_ptr<void>> kept;
+        VkAccessFlags covered = 0u;
+        const auto commands = recorder.Commands(&covered);
+        if (RouteMemory::RecordPendingUploads(commands, kept) != 0u) totals.residencyLands++;
+        else if (covered != 0u) recorder.MarkCovered(covered);
+        for (auto& object : kept) recorder.Keep(std::move(object));
+    }
+
     static void separateDispatch(const Context& context, VkCommandBuffer commands, VkAccessFlags covered, bool indirect) {
         const VkAccessFlags needed = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | (indirect ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u);
         if ((covered & needed) == needed) return;
@@ -11724,12 +11740,7 @@ private:
             }();
             if (needUpload) {
                 const auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
-                std::vector<std::shared_ptr<void>> kept;
-                VkAccessFlags priorCovered = 0u;
-                const auto uploadCommands = recorder->Commands(&priorCovered);
-                if (RouteMemory::RecordPendingUploads(uploadCommands, kept) != 0u) totals.residencyLands++;
-                else if (priorCovered != 0u) recorder->MarkCovered(priorCovered);
-                for (auto& object : kept) recorder->Keep(std::move(object));
+                recordUploads(*recorder);
                 if (splitTimers) totals.hotSplit[3] += elapsed(hMark);
             }
         }
@@ -11809,12 +11820,7 @@ private:
             separateDispatch(context, commands, covered, indirect);
         } else {
             if (runs) totals.dispatchesAfterOther++;
-            const bool indirectStage = indirect || runs;
-            const VkAccessFlags needed = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | (indirectStage ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u);
-            if (!Graphics::Recorder::MergeBarriers() || (covered & needed) != needed) {
-                const VkPipelineStageFlags computeSrcStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT | (context.meshShader ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT : 0u);
-                Graphics::RecordMemoryBarrier(context, commands, computeSrcStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirectStage ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, needed);
-            }
+            startDispatches(context, commands, covered, indirect || runs);
         }
         argumentChecks.Enter(serial, joined);
         if (epochRuns && runs && !joined) checkArgumentsAhead(context, *recorder, commands, serial, completed, {indirect ? dispatch.operation.dispatch.indirectAddress : 0u, indirect && !argumentCpuChecked ? argumentDevice : 0u, dispatchMaxTotal, 0u, 0u, false});
@@ -13272,6 +13278,8 @@ private:
     struct ComputeCounts {
         std::uint64_t recorded = 0;
         std::uint64_t joined = 0;
+        std::uint64_t started = 0;
+        std::uint64_t stored = 0;
         std::uint64_t opened = 0;
         std::uint64_t scopes = 0;
         std::uint64_t compared = 0;
@@ -13299,6 +13307,8 @@ private:
     std::uint32_t computeCompareTurn = 0;
     std::uint32_t computeDifferences = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> computeWrites;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> computeImageWrites;
+    std::vector<std::shared_ptr<Images::Surface>> computeStored;
 
     static bool chainAllowed() {
         static const bool allowed = DrawChain::Chosen() != DrawChain::Mode::Off && dynamicWordsEnabled() && recordsTargets() && memoizesTargets() && mirrorMode() && mergesPasses() && RouteMemory::ServesOwned() && indirectPassContinueEnabled() &&
@@ -13740,22 +13750,17 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool directColor(Graphics::Recorder& recorder, Images::SurfaceTable& table, SampledMemo& memo, std::span<const std::uint32_t, 8> words) {
-        const auto record = memo.record.lock();
+    [[nodiscard]] bool recordReady(const std::shared_ptr<Images::Surface>& record, SampledMemo& memo, std::span<const std::uint32_t, 8> words) const {
         if (record == nullptr || !record->seeded || record->retired || record->device == nullptr || memo.surfaceGeneration != record->generation) return false;
-        const auto depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
-        if (memo.depths != depths) {
-            if (Images::Depths().Overlaps(record->key.address, record->key.bytes)) return false;
-            memo.depths = depths;
-        }
         if (metadataPlaceOpen(*record, words) || (metadataClears != nullptr && metadataClears->AnyPending() && metadataClears->Pending(record->key.address, record->key.bytes))) return false;
         if (memo.cachedDevice != record->device.get()) {
             memo.cachedDevice = record->device.get();
             memo.vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         }
-        const auto* vulkan = memo.vulkan;
-        if (vulkan == nullptr || vulkan->PendingClear()) return false;
-        if (Images::ColorOptimalLayoutEnabled() && vulkan->OptimalLayout() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
+        return memo.vulkan != nullptr && !memo.vulkan->PendingClear();
+    }
+
+    [[nodiscard]] bool recordCurrent(Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, SampledMemo& memo) {
         const auto latest = Events::Shared().Serial();
         const auto shared = Events::Shared().SettledSerial();
         if (record->gpuNewer || record->mirrorStale) {
@@ -13772,12 +13777,55 @@ private:
             table.Touch(*record);
             memo.touchedFrame = frame;
         }
+        return true;
+    }
+
+    [[nodiscard]] bool directColor(Graphics::Recorder& recorder, Images::SurfaceTable& table, SampledMemo& memo, std::span<const std::uint32_t, 8> words) {
+        const auto record = memo.record.lock();
+        if (!recordReady(record, memo, words)) return false;
+        const auto depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        if (memo.depths != depths) {
+            if (Images::Depths().Overlaps(record->key.address, record->key.bytes)) return false;
+            memo.depths = depths;
+        }
+        if (Images::ColorOptimalLayoutEnabled() && memo.vulkan->OptimalLayout() && memo.vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
+        if (!recordCurrent(table, record, memo)) return false;
         if (const auto serial = recorder.OpenBatchSerial(); memo.keptSerial != serial) {
             recorder.Keep(record->device);
             if (auto owner = record->SlotOwner(); owner != nullptr) recorder.Keep(std::move(owner));
             memo.keptSerial = serial;
         }
         totals.recordSampled++;
+        return true;
+    }
+
+    [[nodiscard]] SampledMemo* storageMemoFor(const Heap::DeferredImage& deferred) {
+        const SampledMemoKey key{deferred.request.kind, deferred.request.words, deferred.request.flags};
+        const auto slot = static_cast<std::size_t>((SampledMemoHash{}(key) * 11400714819323198485ull) >> 53u) & (storageFastPtrs.size() - 1u);
+        if (storageFastPtrs[slot] != nullptr && storageFastKeys[slot] == key) return storageFastPtrs[slot];
+        const auto found = storageMemos.find(key);
+        if (found == storageMemos.end()) return nullptr;
+        storageFastKeys[slot] = key;
+        storageFastPtrs[slot] = &found->second;
+        return &found->second;
+    }
+
+    [[nodiscard]] bool directStorage(Graphics::Recorder& recorder, Images::SurfaceTable& table, const Heap::DeferredImage& deferred, std::uint32_t& slot) {
+        if (!ownsStorage() || (deferred.request.flags & Heap::RequestFlag::Atomic64) != 0u) return false;
+        auto* const memo = storageMemoFor(deferred);
+        if (memo == nullptr || memo->slot == Heap::NoSlot || memo->heap != Resolve::HeapDevice()) return false;
+        auto record = memo->record.lock();
+        if (!recordReady(record, *memo, deferred.request.words) || !record->device->SupportsStorage() || !recordCurrent(table, record, *memo)) return false;
+        if (const auto serial = recorder.OpenBatchSerial(); serial == 0u || memo->keptSerial != serial) {
+            recorder.Keep(record->device);
+            if (auto owner = record->StorageSlotOwner(); owner != nullptr) recorder.Keep(std::move(owner));
+            memo->keptSerial = serial;
+        }
+        slot = memo->slot;
+        totals.storageMemoHits++;
+        if ((deferred.request.flags & Heap::RequestFlag::Written) == 0u) return true;
+        if (Images::MetadataAccessOf(deferred.request.words) == Images::MetadataAccess::Raw) record->rawWritten = true;
+        writtenRecords.push_back(std::move(record));
         return true;
     }
 
@@ -13794,7 +13842,11 @@ private:
             if (table == nullptr || !stage.program.result->directHeap || stage.slots.size() != stage.program.result->directSlotCount) return Miss::ImageNotReady;
             slots.assign(stage.slots.begin(), stage.slots.end());
             for (const auto& deferred : stage.deferredImages) {
-                if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) return Miss::Written;
+                if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
+                    if (!hand.computes || !DrawChain::ShortStores()) return Miss::Written;
+                    if (deferred.index >= slots.size() || !directStorage(recorder, *table, deferred, slots[deferred.index])) return Miss::ImageNotReady;
+                    continue;
+                }
                 auto* memo = sampledMemoFor(deferred);
                 if (memo == nullptr || deferred.index >= slots.size() || memo->slot == Heap::NoSlot || memo->heap != heap) return Miss::ImageNotReady;
                 if (!(memo->gathered ? directArray(recorder, *memo) : memo->depthAddress != 0u ? directDepth(recorder, *memo) : directColor(recorder, *table, *memo, deferred.request.words))) return Miss::ImageNotReady;
@@ -15550,6 +15602,8 @@ private:
     [[nodiscard]] DrawChain::Miss computeImages(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& dispatch) {
         using DrawChain::Miss;
         hand.chainImages.clear();
+        computeImageWrites.clear();
+        writtenRecords.clear();
         auto& slots = hand.chain->slots.front();
         slots.clear();
         if (dispatch.stages.front().deferredImages.empty()) return Miss::None;
@@ -15559,10 +15613,14 @@ private:
         for (std::size_t index = dispatch.imageBegin; index < dispatch.uses.size(); ++index) {
             const auto& use = dispatch.uses[index];
             if (use.size == 0u) continue;
-            if (use.write) return Miss::Written;
             hand.chainImages.emplace_back(use.address, use.address + use.size);
+            if (use.write) computeImageWrites.emplace_back(use.address, use.address + use.size);
         }
         if (const auto miss = directImages(hand, recorder, dispatch); miss != Miss::None) return miss;
+        const auto isHeld = [&](const auto& range) {
+            return std::ranges::any_of(writtenRecords, [&](const auto& record) { return record->key.address <= range.first && range.second <= record->key.address + record->key.bytes; });
+        };
+        if (!std::ranges::all_of(computeImageWrites, isHeld)) return Miss::Written;
         slots.assign(hand.directSlots.front().begin(), hand.directSlots.front().end());
         return Miss::None;
     }
@@ -15580,10 +15638,10 @@ private:
         auto& recorder = *context.recorder;
         auto& hand = compute;
         const auto* table = Resolve::Surfaces();
-        if (!recorder.RunOpen() || device != context.device || ring == nullptr || ringAddress == 0u || table == nullptr) return Miss::NotOpen;
+        const bool starts = !recorder.RunOpen();
+        if ((starts && !DrawChain::ShortStarts()) || device != context.device || ring == nullptr || ringAddress == 0u || table == nullptr) return Miss::NotOpen;
         if (!pendingTableStores.empty()) return Miss::Queued;
         if (table->HasWork() || table->HasEvicted() || Resolve::StorageHeapPressure()) return Miss::Work;
-        if (!depthsInAttachmentLayout.empty() || !colorsInAttachmentLayout.empty()) return Miss::ImageNotReady;
         if (StreamMemory::Classifying() && MemoryCore::Get().Pages().AnyStreamOrCandidate()) return Miss::Input;
         if (dispatch.operation.barrierEpoch == 0u || !dispatch.complete) return Miss::Stages;
         const bool indirect = dispatch.operation.dispatch.indirect;
@@ -15595,6 +15653,14 @@ private:
         if (setup == nullptr) return Miss::Stages;
         auto& chain = setup->chain;
         if (chain.heap != Resolve::HeapDevice()) return Miss::Surfaces;
+        if (starts) {
+            transitionDepthsForSampling(recorder);
+            transitionColorsForSampling(context, recorder);
+            if (RouteMemory::UploadsPendingNow()) recordUploads(recorder);
+            recorder.OpenBatch();
+            hand.chainScope = {};
+        }
+        if (!depthsInAttachmentLayout.empty() || !colorsInAttachmentLayout.empty()) return Miss::ImageNotReady;
         const auto serial = recorder.OpenBatchSerial();
         const auto completed = recorder.CompletedThrough();
         const auto& residency = ResidencyService::Get();
@@ -15653,6 +15719,7 @@ private:
         for (const auto& [begin, end] : computeWrites) runAccessScratch.push_back({begin, end, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
         for (auto at = packed->writtenBegin; at < packed->writtenEnd; ++at) runAccessScratch.push_back({source.pack->written[at].address, source.pack->written[at].address + source.pack->written[at].bytes, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
         for (const auto& [begin, end] : hand.chainImages) runAccessScratch.push_back({begin, end, Graphics::Recorder::RunAccessImage});
+        for (const auto& record : writtenRecords) runAccessScratch.push_back({record->key.address, record->key.address + record->key.bytes, Graphics::Recorder::RunAccessImage | Graphics::Recorder::RunAccessWritten});
         if (indirect) runAccessScratch.push_back({dispatch.operation.dispatch.indirectAddress, dispatch.operation.dispatch.indirectAddress + 3u * sizeof(std::uint32_t), Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessIndirect});
         mergeRunAccesses(runAccessScratch);
         const auto queueKey = static_cast<std::uint32_t>(dispatch.operation.queue) + 1u;
@@ -15665,6 +15732,10 @@ private:
         if (joined) {
             totals.dispatchesOverlapped++;
             ++computeCounts.joined;
+        } else if (starts) {
+            totals.dispatchesAfterOther++;
+            ++computeCounts.started;
+            startDispatches(context, commands, covered, true);
         } else {
             totals.dispatchesInConflict++;
             if (epochWasOpen) totals.dispatchesClashing++;
@@ -15704,7 +15775,8 @@ private:
         recorder.DeferDispatchBarrier(queueKey, {}, runAccessScratch, {}, epoch);
         chain.current ^= 1u;
         keepCompute(recorder, *setup, dispatch, serial);
-        noteComputeWrites(dispatch);
+        if (writtenRecords.empty()) noteComputeWrites(dispatch);
+        else noteComputeStores(context, recorder, dispatch);
         return Miss::None;
     }
 
@@ -15723,6 +15795,27 @@ private:
         else Events::NoteRanges(computeWrites, 0, "dispatch writes");
         if (!marksDispatchWrites()) return;
         for (const auto& [begin, end] : computeWrites) MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
+    }
+
+    void noteComputeStores(const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& dispatch) {
+        ++computeCounts.stored;
+        flushRunNotes(RecordPlans::Flush::Records);
+        recordingProgram = dispatch.stages.front().program.codeAddress;
+        noteStorageWrites(context, recorder, {}, Downgrades::ProgramHash(recordingProgram));
+        computeStored.swap(writtenRecords);
+        writtenRecords.clear();
+        if (!computeWrites.empty()) noteMetadataWrites(dispatch);
+        std::erase_if(computeWrites, [&](const auto& range) {
+            return std::ranges::any_of(computeStored, [&](const auto& record) { return record->key.address <= range.first && range.second <= record->key.address + record->key.bytes; });
+        });
+        if (!computeWrites.empty()) {
+            Events::NoteRanges(computeWrites, 0, "dispatch writes");
+            restampOwnRecords(computeStored, computeWrites);
+            for (const auto& [begin, end] : computeWrites) {
+                if (marksDispatchWrites()) MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
+            }
+        }
+        computeStored.clear();
     }
 
     void expectCompute(const Resolve::ResolvedDraw& dispatch, VkPipeline pipeline, const Chain& chain, const ChainDraw& next, VkBuffer arguments, VkDeviceSize argumentOffset) {
@@ -15800,7 +15893,7 @@ private:
         const auto of = [&](std::uint64_t ComputeCounts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
         const auto recorded = of(&ComputeCounts::recorded);
         char text[400];
-        std::snprintf(text, sizeof(text), "[recode-short-dispatch] %llu dispatches on the short path (%.2f us each), %llu beside the one before, %llu barrier steps, %llu programs prepared; compared %llu, DIFFERED %llu; tries that failed took %.1f ms", recorded, recorded == 0u ? 0.0 : static_cast<double>(of(&ComputeCounts::nanoseconds)) / 1e3 / static_cast<double>(recorded), of(&ComputeCounts::joined), of(&ComputeCounts::scopes), of(&ComputeCounts::opened), of(&ComputeCounts::compared), of(&ComputeCounts::differed), static_cast<double>(of(&ComputeCounts::missedNanoseconds)) / 1e6);
+        std::snprintf(text, sizeof(text), "[recode-short-dispatch] %llu dispatches on the short path (%.2f us each), %llu beside the one before, %llu at the start of a row, %llu storing images, %llu barrier steps, %llu programs prepared; compared %llu, DIFFERED %llu; tries that failed took %.1f ms", recorded, recorded == 0u ? 0.0 : static_cast<double>(of(&ComputeCounts::nanoseconds)) / 1e3 / static_cast<double>(recorded), of(&ComputeCounts::joined), of(&ComputeCounts::started), of(&ComputeCounts::stored), of(&ComputeCounts::scopes), of(&ComputeCounts::opened), of(&ComputeCounts::compared), of(&ComputeCounts::differed), static_cast<double>(of(&ComputeCounts::missedNanoseconds)) / 1e6);
         std::string line = text;
         bool any = false;
         for (std::size_t index = 1; index < now.misses.size(); ++index) {
