@@ -841,7 +841,7 @@ std::size_t pendingLimit() {
     static const std::size_t limit = [] {
         const char* value = std::getenv("APS5_RECODE_PENDING_LIMIT");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
-        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{96};
+        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{384};
     }();
     return limit;
 }
@@ -2631,14 +2631,7 @@ private:
             if (job.dispatch) Record::PrebuildDispatch(*bound, *device, *draw);
             else static_cast<void>(Record::RecordDrawPipelinePending(*bound, *draw, false));
         }
-        if (!job.dispatch && draw != nullptr && job.item.parameters) {
-            job.item.offsetRefusal = ApplyDrawOffsets(*draw, *job.item.parameters);
-            if (job.item.offsetRefusal == nullptr && DrawPacks::PacksBuiltDraws()) {
-                auto packed = DrawPacks::Add(*draw, *job.item.parameters);
-                job.item.pack = std::move(packed.pack);
-                job.item.packDraw = packed.index;
-            }
-        }
+        if (!job.dispatch && draw != nullptr && job.item.parameters) job.item.offsetRefusal = ApplyDrawOffsets(*draw, *job.item.parameters);
         job.item.resolved = std::move(draw);
         Loop::QueueFor(queue).Push(std::move(job.item));
         notePushed(job.operation);
@@ -2663,7 +2656,6 @@ private:
                 notePushed(job->operation);
             }
         }
-        DrawPacks::Close();
         setResolvingQueue(previous);
     }
 
@@ -2729,7 +2721,6 @@ private:
                     const InFlightRelease release{this, queue};
                     commitJob(queue, *job);
                 }
-                DrawPacks::Close();
             }
             if (waitFor == nullptr || onlyReady) return;
             const auto wallStarted = std::chrono::steady_clock::now();

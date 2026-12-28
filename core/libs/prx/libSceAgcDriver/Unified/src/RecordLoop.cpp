@@ -48,6 +48,8 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <deque>
+#include <list>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -222,6 +224,7 @@ LabelLatency& labelLatency() {
 }
 
 void noteLabelLanded(std::uint64_t address, std::span<const std::byte> bytes, TickClock::time_point stored) {
+    FrameTimeline::Trace(FrameTimeline::Event::LabelStored, address);
     if (stored == TickClock::time_point{}) return;
     const auto now = TickClock::now();
     const auto microseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - stored).count());
@@ -729,23 +732,36 @@ public:
         wake.notify_one();
     }
 
+    void RetirePassed(std::list<std::deque<Item>>& passed) {
+        if (passed.empty()) return;
+        {
+            std::lock_guard lock(mutex);
+            pendingPassed.splice(pendingPassed.end(), passed);
+        }
+        wake.notify_one();
+    }
+
 private:
     void run() {
         AgcDriver::DriverDetail::NameDriverThread("rc item reaper");
         std::vector<Item> local;
+        std::list<std::deque<Item>> localPassed;
         for (;;) {
             {
                 std::unique_lock lock(mutex);
-                wake.wait(lock, [&] { return !pending.empty(); });
+                wake.wait(lock, [&] { return !pending.empty() || !pendingPassed.empty(); });
                 local.swap(pending);
+                localPassed.swap(pendingPassed);
             }
             local.clear();
+            localPassed.clear();
         }
     }
 
     std::mutex mutex;
     std::condition_variable wake;
     std::vector<Item> pending;
+    std::list<std::deque<Item>> pendingPassed;
 };
 
 ItemReaper& itemReaper() {
@@ -845,7 +861,7 @@ public:
         if (queue == 0u && RecordTape::CensusActive()) std::fprintf(stderr, "%s\n", RecordTape::CensusLine().c_str());
     }
 
-    void Step(Item&& item) {
+    void Step(Item&& item, bool inPlace = false) {
         if (renderingStopped) return;
         requireResidency(item.operation.submission);
         const MemoryCore::RecordingSubmission recordingSubmission(item.operation.submission);
@@ -913,9 +929,10 @@ public:
             Record::RefuseUnrecorded("loop operation", 0, std::string("record loop threw: ") + error.what());
             totals().refused.fetch_add(1, std::memory_order_relaxed);
         }
-        finish(item);
+        const auto* last = std::exchange(reached, nullptr);
+        finish(last != nullptr ? *last : item);
         CommandEncoder::Flush();
-        retireItem(std::move(item));
+        if (!inPlace) retireItem(std::move(item));
     }
 
     [[nodiscard]] bool Parked() const {
@@ -1058,6 +1075,7 @@ public:
     }
 
     void EndBurst() {
+        itemReaper().RetirePassed(QueueFor(queue).Passed());
         if (burstNeedsFence) {
             burstNeedsFence = false;
             auto& progress = *busy;
@@ -1274,6 +1292,10 @@ private:
 
     void handle(const Item& item) {
         trace(item, "take");
+        if (item.operation.submission != tracedSubmission) {
+            tracedSubmission = item.operation.submission;
+            FrameTimeline::Trace(FrameTimeline::Event::RecordBegins, tracedSubmission, queue);
+        }
         if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker) Record::BreakDrawChain();
         if (Record::RunNotesPending()) {
             const auto kind = item.operation.kind;
@@ -1282,6 +1304,7 @@ private:
         }
         if (item.operation.predicated && item.guards.empty()) totals().predicated.fetch_add(1, std::memory_order_relaxed);
         if (item.operation.kind == OpKind::SubmissionEnd) {
+            FrameTimeline::Trace(FrameTimeline::Event::RecordEnds, item.operation.submission, queue);
             if (const auto* hook = completionHook.load(std::memory_order_acquire); hook != nullptr && hook->hook != nullptr) hook->hook(hook->owner, item.operation.submission, nullptr);
             return;
         }
@@ -1428,6 +1451,7 @@ private:
         openLabelBatch.reset();
         stage("releasing a flip");
         FrameTimeline::Note(FrameTimeline::Point::RecordFlip);
+        FrameTimeline::Trace(FrameTimeline::Event::FlipRecorded, item.operation.submission);
         if (RecordTape::CensusActive()) RecordTape::NoteFrame();
         Record::NoteRecordFrame();
         totals().flips.fetch_add(1, std::memory_order_relaxed);
@@ -1497,15 +1521,33 @@ private:
     bool drawChained(VulkanDevice& device, const Item& item) {
         const auto& context = device.graphicsContextRef();
         if (!Record::DrawChainOpen() || context.recorder == nullptr || item.offsetRefusal || RecordTape::CensusActive() || (!context.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*item.parameters))) return false;
+        auto& waiting = QueueFor(queue);
+        std::array<const Item*, Record::MostRunDraws> items{&item};
+        const auto count = 1u + (Record::RecordsRuns() && item.pack != nullptr && item.guards.empty() ? waiting.Following(item, std::span(items).subspan(1u)) : std::size_t{0});
+        std::array<Record::RunDraw, Record::MostRunDraws> run;
+        for (std::size_t index = 0; index < count; ++index) run[index] = {&items[index]->resolved, &*items[index]->parameters};
+        const auto prefetches = [&waiting](std::size_t index) {
+            if (!Touches::Enabled()) return;
+            Touches::Upcoming upcoming;
+            waiting.LookAhead(upcoming, index);
+            Touches::Prefetch(upcoming);
+        };
         std::lock_guard lock(RecordMutex());
+        std::size_t recorded = 0;
         {
             EncoderBatchGuard encoderBatch(!parkable);
             stage("recording a chained draw");
-            if (!Record::RecordChained(context, item.resolved, *item.parameters, item.pack.get(), item.packDraw)) return false;
-            totals().draws.fetch_add(1, std::memory_order_relaxed);
+            recorded = Record::RecordChainedRun(context, std::span(run).first(count), item.pack.get(), item.packDraw, prefetches);
+            if (recorded == 0u) return false;
+            totals().draws.fetch_add(recorded, std::memory_order_relaxed);
             drawnSinceSeal = true;
         }
         context.recorder->BoundKeptBytes();
+        if (recorded > 1u) {
+            reached = items[recorded - 1u];
+            opsSinceKeep += static_cast<std::uint32_t>(recorded - 1u);
+            waiting.Skip(recorded - 1u);
+        }
         return true;
     }
 
@@ -2262,6 +2304,8 @@ private:
     std::uint32_t opsSinceKeep = 0;
     std::uint64_t lastSubmission = 0;
     const char* stageName = "idle";
+    std::uint64_t tracedSubmission = ~std::uint64_t{0};
+    const Item* reached = nullptr;
     TickClock::time_point stageSince = TickClock::now();
     std::array<std::pair<const char*, std::uint64_t>, 64> stageTimes{};
     std::array<Decided, 8> decided{};
@@ -2532,8 +2576,8 @@ void runSharedThread() {
                     if (gpuSections().waiting.load(std::memory_order_relaxed) || submitRequest().load(std::memory_order_relaxed) != 0u || ((token.owns_lock() || burstLock.owns_lock()) && RecordMutex().Waiters() != 0u)) break;
                 }
                 Touches::Upcoming upcoming;
-                auto item = queue.TryPop(Touches::Enabled() ? &upcoming : nullptr);
-                if (!item) break;
+                auto* const item = queue.Next(Touches::Enabled() ? &upcoming : nullptr);
+                if (item == nullptr) break;
                 if (Touches::Enabled()) Touches::Prefetch(upcoming);
                 const bool guarded = !item->guards.empty();
                 const bool graphicsOp = IsDraw(item->operation.kind) || IsDispatch(item->operation.kind);
@@ -2554,7 +2598,7 @@ void runSharedThread() {
                     token.lock();
                     tokenSince = TickClock::now();
                 }
-                chosen->Step(std::move(*item));
+                chosen->Step(std::move(*item), true);
                 ++stepped;
                 ran = true;
                 if (chosen->Parked()) {
@@ -2656,7 +2700,9 @@ void runSharedThread() {
         if (settler != nullptr) settler->SettleSharedIdle();
         shared.idles.fetch_add(1, std::memory_order_relaxed);
         if (blocks) {
+            const auto waitStarted = FrameTimeline::Tracing() ? FrameTimeline::SteadyNow() : std::int64_t{0};
             WaitForWake(wakeSeen, blockingSleep(held, anyParked, anyAwaitsOwn, anyGuest, now, lastParkedSubmit));
+            if (waitStarted != 0) FrameTimeline::Trace(FrameTimeline::Event::RecorderWaited, static_cast<std::uint64_t>(FrameTimeline::SteadyNow() - waitStarted), anyParked ? 1u : 0u);
             continue;
         }
         WaitForWake(wakeSeen, anyParked ? std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval) : IdleSleep);

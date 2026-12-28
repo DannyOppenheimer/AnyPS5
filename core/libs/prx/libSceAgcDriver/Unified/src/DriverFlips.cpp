@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
@@ -53,6 +54,7 @@ void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, 
                     static const bool syncAhead = std::getenv("APS5_RECODE_READBACK_AHEAD_SYNC") != nullptr;
                     if (syncAhead) Unified::ReadbackAhead::BeforeRelease(std::span(&fence, 1));
                     Unified::Releases::Queue([this, flip, frame, handle, fence] {
+                        Unified::FrameTimeline::Trace(Unified::FrameTimeline::Event::FlipReady, handle);
                         flip->GpuReady(frame);
                         endFlipReady(handle);
                         Unified::ReadbackAhead::Released(fence);

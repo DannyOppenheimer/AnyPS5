@@ -71,6 +71,7 @@
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #endif
@@ -5940,6 +5941,9 @@ void Recorder::Submit() {
     submitHold = VK_NULL_HANDLE;
     if (hold != VK_NULL_HANDLE) heldSerial = batch->serial;
     batch->submittedAt = std::chrono::steady_clock::now();
+#if ANYPS5_UNIFIED
+    Unified::FrameTimeline::Trace(Unified::FrameTimeline::Event::BatchSubmitted, batch->serial);
+#endif
     publishOldestInFlight();
     inFlightKeptBytes += batch->keptBytes;
     if (activeRecorder == this) {
@@ -6547,6 +6551,9 @@ Recorder::ReadyBatch Recorder::takeFinished(bool wait, int source) {
 
 void Recorder::finish(ReadyBatch ready, bool releaseNow, bool publishActions) {
     auto& batch = ready.batch;
+#if ANYPS5_UNIFIED
+    Unified::FrameTimeline::Trace(Unified::FrameTimeline::Event::BatchDone, batch->serial);
+#endif
     struct Finishing {
         Recorder& recorder;
         const Batch* batch;

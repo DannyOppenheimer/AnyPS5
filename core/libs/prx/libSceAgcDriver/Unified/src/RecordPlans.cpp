@@ -458,10 +458,17 @@ Store& Shared() {
 
 Runs::Runs(bool byContent) : byContent(byContent) {}
 
-Runs::Place Runs::Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key) {
-    auto& state = queues[queue];
-    Place place;
-    if (!state.open || run != state.run) {
+Runs::Queue& Runs::queueFor(std::uint32_t queue) {
+    if (lastQueue == nullptr || lastNumber != queue) {
+        lastQueue = &queues[queue];
+        lastNumber = queue;
+    }
+    return *lastQueue;
+}
+
+bool Runs::advance(Queue& state, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key) {
+    const bool starts = !state.open || run != state.run;
+    if (starts) {
         const bool newFrame = state.run != ~std::uint64_t{0} && run != state.run && ordinal <= state.ordinal;
         if (state.open) close(state);
         if (newFrame) {
@@ -481,10 +488,28 @@ Runs::Place Runs::Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ord
         state.work = 0;
         state.replayed = 0;
         state.first = Miss::None;
-        place.starts = true;
     }
     state.prefix = mix(mix(state.prefix, position), key);
     if (state.currentPrefixes.Size() < PrefixCap) state.currentPrefixes.Insert(state.prefix);
+    return starts;
+}
+
+void Runs::Follow(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key) {
+    if (!byContent) {
+        static_cast<void>(Note(queue, run, ordinal, position, key));
+        Outcome(queue, Miss::None);
+        return;
+    }
+    auto& state = queueFor(queue);
+    static_cast<void>(advance(state, run, ordinal, position, key));
+    ++state.work;
+    ++state.replayed;
+}
+
+Runs::Place Runs::Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key) {
+    auto& state = queueFor(queue);
+    Place place;
+    place.starts = advance(state, run, ordinal, position, key);
     if (!byContent) {
         if (ordinal < 16384u && position < 4096u) {
             if (state.current.size() <= ordinal) state.current.resize(static_cast<std::size_t>(ordinal) + 1u);

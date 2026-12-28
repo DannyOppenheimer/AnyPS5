@@ -1685,6 +1685,24 @@ void testContentChangeAtK() {
     Expect(store.Find({reinterpret_cast<std::uintptr_t>(l2.get()), 0u, p2.prefix, 2u}, 2u) == nullptr, "change at k: position 2 misses its plan");
 }
 
+void testFollowedOperationsCount() {
+    Runs runs(true);
+    constexpr std::uint32_t Operations = 12;
+    const auto frame = [&](std::uint64_t run, std::uint32_t changed) {
+        std::vector<bool> matches;
+        for (std::uint32_t position = 0; position < Operations; ++position) {
+            const std::uint64_t key = position == changed ? 999u : 100u + position;
+            if (position % 4u == 3u) matches.push_back(runs.Note(0u, run, 0u, position, key).matches);
+            else runs.Follow(0u, run, 0u, position, key);
+        }
+        return matches;
+    };
+    Expect(frame(1u, Operations) == std::vector<bool>{false, false, false}, "a first frame matches nothing");
+    Expect(frame(2u, Operations) == std::vector<bool>{true, true, true}, "operations between followed ones match those of the frame before");
+    Expect(frame(3u, 5u) == std::vector<bool>{true, false, false}, "a followed operation that changed breaks its run for the operations after it");
+    Expect(frame(4u, 5u) == std::vector<bool>{true, true, true}, "and is the known one in the next frame");
+}
+
 void testContentAlternatingRuns() {
     Runs runs(true);
     Store store;
@@ -1832,6 +1850,7 @@ int main() {
     testEmitOff();
     testContentShiftReplays();
     testContentChangeAtK();
+    testFollowedOperationsCount();
     testContentAlternatingRuns();
     testContentSharedPlans();
     testOrdinalOffSwitch();

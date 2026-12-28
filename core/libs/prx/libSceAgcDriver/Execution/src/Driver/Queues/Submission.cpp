@@ -22,6 +22,7 @@
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
@@ -720,6 +721,10 @@ bool Driver::holdFlipBehindWorker(const Submission& submission, bool cpuFlip) {
         return !flips;
     });
     if (!flips) return false;
+#if ANYPS5_UNIFIED
+    if (!cpuFlip && Unified::Loop::QueuesFlipsFirst()) return true;
+    const Unified::FrameTimeline::TitleHold hold(Unified::FrameTimeline::Event::FlipHeld);
+#endif
     flipHolders.fetch_add(1, std::memory_order_acq_rel);
     changed.wait(lock, [&] { return failure != nullptr || stopping.load(std::memory_order_acquire) || shutdownToken.stop_requested() || flipsAhead.load(std::memory_order_acquire) == 0 || queue0AwaitsTitle.load(std::memory_order_acquire); });
     flipHolders.fetch_sub(1, std::memory_order_acq_rel);
@@ -738,6 +743,9 @@ bool Driver::flipWorkDone(const std::shared_ptr<FlipWork>& work) {
 
 void Driver::holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier) {
     if (earlier == nullptr) return;
+#if ANYPS5_UNIFIED
+    const Unified::FrameTimeline::TitleHold hold(Unified::FrameTimeline::Event::WorkHeld);
+#endif
     std::unique_lock lock(mutex);
     flipHolders.fetch_add(1, std::memory_order_acq_rel);
     changed.wait(lock, [&] { return failure != nullptr || stopping.load(std::memory_order_acquire) || shutdownToken.stop_requested() || flipWorkDone(earlier) || queue0AwaitsTitle.load(std::memory_order_acquire); });

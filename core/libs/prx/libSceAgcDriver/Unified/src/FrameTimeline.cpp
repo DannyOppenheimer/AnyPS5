@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <vector>
 
 namespace AgcDriver::Unified::FrameTimeline {
 
@@ -36,6 +37,8 @@ struct State {
     std::atomic<std::int64_t> submitCostMax{0};
     std::atomic<std::int64_t> consumeCost{0};
     std::atomic<std::int64_t> consumeCostMax{0};
+    std::atomic<std::int64_t> flipHold{0};
+    std::atomic<std::int64_t> workHold{0};
     std::mutex reportMutex;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
@@ -82,7 +85,7 @@ void report(State& s) {
         std::lock_guard gapLock(s.gapMutex);
         if (s.gapFrames != 0u) {
             const auto perFrame = static_cast<double>(s.gapFrames);
-            std::fprintf(stderr, "[recode-frame-gaps] %llu frames: %.1f submissions a frame, largest gap between submissions %.2f ms a frame, gaps over 1 ms %.1f a frame totalling %.2f ms; our Submit on the game's thread %.2f ms a frame (longest %.2f ms), of it the memory consume %.2f ms (longest %.2f ms)\n", static_cast<unsigned long long>(s.gapFrames), static_cast<double>(s.submits) / perFrame, s.largestSum / perFrame / 1e6, static_cast<double>(s.longGaps) / perFrame, s.longGapSum / perFrame / 1e6, static_cast<double>(s.submitCost.exchange(0)) / perFrame / 1e6, static_cast<double>(s.submitCostMax.exchange(0)) / 1e6, static_cast<double>(s.consumeCost.exchange(0)) / perFrame / 1e6, static_cast<double>(s.consumeCostMax.exchange(0)) / 1e6);
+            std::fprintf(stderr, "[recode-frame-gaps] %llu frames: %.1f submissions a frame, largest gap between submissions %.2f ms a frame, gaps over 1 ms %.1f a frame totalling %.2f ms; our Submit on the game's thread %.2f ms a frame (longest %.2f ms), of it the memory consume %.2f ms (longest %.2f ms); held behind earlier flips %.2f ms a frame, behind their work on the GPU %.2f\n", static_cast<unsigned long long>(s.gapFrames), static_cast<double>(s.submits) / perFrame, s.largestSum / perFrame / 1e6, static_cast<double>(s.longGaps) / perFrame, s.longGapSum / perFrame / 1e6, static_cast<double>(s.submitCost.exchange(0)) / perFrame / 1e6, static_cast<double>(s.submitCostMax.exchange(0)) / 1e6, static_cast<double>(s.consumeCost.exchange(0)) / perFrame / 1e6, static_cast<double>(s.consumeCostMax.exchange(0)) / 1e6, static_cast<double>(s.flipHold.exchange(0)) / perFrame / 1e6, static_cast<double>(s.workHold.exchange(0)) / perFrame / 1e6);
         }
         if (s.bigGaps != 0u) {
             const auto count = static_cast<double>(s.bigGaps);
@@ -142,6 +145,75 @@ std::array<SubmittedStamp, 4096>& submittedStamps() {
 
 }
 
+namespace {
+
+struct TraceWindow {
+    std::int64_t begin = 0;
+    std::int64_t end = 0;
+};
+
+struct TracedEvent {
+    std::int64_t at = 0;
+    std::uint64_t first = 0;
+    std::uint64_t second = 0;
+    Event event = Event::Submitted;
+};
+
+struct TraceRing {
+    std::vector<TracedEvent> events = std::vector<TracedEvent>(std::size_t{1} << 17u);
+    std::atomic<std::size_t> next{0};
+    std::atomic<bool> printed{false};
+};
+
+const TraceWindow& traceWindow() {
+    static const TraceWindow window = [] {
+        const char* value = std::getenv("APS5_RECODE_LOOP_TRACE");
+        if (value == nullptr) return TraceWindow{};
+        char* rest = nullptr;
+        const auto from = std::strtod(value, &rest);
+        const auto seconds = *rest == ':' ? std::strtod(rest + 1, nullptr) : 1.0;
+        const auto start = now();
+        return TraceWindow{start + static_cast<std::int64_t>(from * 1e9), start + static_cast<std::int64_t>((from + seconds) * 1e9)};
+    }();
+    return window;
+}
+
+TraceRing& traceRing() {
+    static auto& ring = *new TraceRing();
+    return ring;
+}
+
+void printTrace(const TraceRing& ring, const TraceWindow& window) {
+    static constexpr std::array<const char*, 15> names{"submitted", "flip-held", "work-held", "lane-takes", "lane-begins", "lane-ends", "record-begins", "record-ends", "recorder-waited", "flip-recorded", "flip-ready", "batch-submitted", "batch-done", "label-stored", "consumed"};
+    const auto count = std::min(ring.next.load(std::memory_order_acquire), ring.events.size());
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& traced = ring.events[index];
+        std::fprintf(stderr, "[recode-loop-event] %.3f %s 0x%llx 0x%llx\n", static_cast<double>(traced.at - window.begin) / 1e6, names[static_cast<std::size_t>(traced.event)], static_cast<unsigned long long>(traced.first), static_cast<unsigned long long>(traced.second));
+    }
+}
+
+}
+
+bool Tracing() {
+    const auto& window = traceWindow();
+    if (window.end == 0) return false;
+    const auto t = now();
+    return t >= window.begin && t < window.end;
+}
+
+void Trace(Event event, std::uint64_t first, std::uint64_t second) {
+    const auto& window = traceWindow();
+    if (window.end == 0) return;
+    const auto t = now();
+    if (t < window.begin) return;
+    auto& ring = traceRing();
+    if (t >= window.end) {
+        if (!ring.printed.exchange(true, std::memory_order_acq_rel)) printTrace(ring, window);
+        return;
+    }
+    if (const auto at = ring.next.fetch_add(1, std::memory_order_acq_rel); at < ring.events.size()) ring.events[at] = {t, first, second, event};
+}
+
 void NoteSubmitted(std::uint64_t serial) {
     auto& stamp = submittedStamps()[serial % submittedStamps().size()];
     stamp.at.store(now(), std::memory_order_relaxed);
@@ -166,6 +238,14 @@ void NoteConsume(std::int64_t started) {
     auto seen = s.consumeCostMax.load(std::memory_order_relaxed);
     while (spent > seen && !s.consumeCostMax.compare_exchange_weak(seen, spent, std::memory_order_relaxed)) {
     }
+}
+
+TitleHold::TitleHold(Event event) : event(event), started(now()) {}
+
+TitleHold::~TitleHold() {
+    const auto held = now() - started;
+    if (Active()) (event == Event::WorkHeld ? state().workHold : state().flipHold).fetch_add(held, std::memory_order_relaxed);
+    Trace(event, static_cast<std::uint64_t>(held));
 }
 
 SubmitCost::SubmitCost() {

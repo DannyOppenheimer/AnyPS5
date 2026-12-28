@@ -2,11 +2,13 @@
 #include "prx/libSceAgcDriver/Unified/include/DepthExpand.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -437,6 +439,90 @@ void testAheadBesideAProducerAndAConsumer() {
     Expect(seen + taken.size() + feed.Late() == Items - Items / 97u, "every resolved operation is taken or passed over once");
 }
 
+void testDrawsOfABlockFollow() {
+    using AgcDriver::Unified::OpKind;
+    const auto owner = std::make_shared<int>(0);
+    const std::shared_ptr<const DrawPacks::Pack> pack(owner, reinterpret_cast<const DrawPacks::Pack*>(owner.get()));
+    const std::shared_ptr<const Resolve::ResolvedDraw> draw(owner, reinterpret_cast<const Resolve::ResolvedDraw*>(owner.get()));
+    Loop::RecordQueue queue;
+    const auto push = [&](OpKind kind, std::uint32_t index, bool packed, std::uint64_t submission) {
+        Loop::Item item;
+        item.operation.kind = kind;
+        item.operation.submission = submission;
+        item.operation.packetOffset = index;
+        item.resolved = draw;
+        item.parameters.emplace();
+        if (packed) item.pack = pack;
+        item.packDraw = index;
+        queue.Push(std::move(item));
+    };
+    for (std::uint32_t index = 0; index < 5u; ++index) push(OpKind::Draw, index, true, 1u);
+    push(OpKind::Marker, 0u, false, 1u);
+    push(OpKind::Draw, 5u, true, 1u);
+    push(OpKind::Draw, 6u, false, 1u);
+    push(OpKind::SubmissionEnd, 7u, false, 2u);
+    std::array<const Loop::Item*, 15> out{};
+    const auto* first = queue.Next();
+    Expect(first != nullptr && first->packDraw == 0u && queue.Following(*first, out) == 4u && out[0]->packDraw == 1u && out[3]->packDraw == 4u, "the draws of a block follow its first one up to another operation");
+    Expect(queue.Following(*first, std::span(out).first(2u)) == 2u, "no more follow than were asked for");
+    queue.Skip(3u);
+    Expect(queue.Popped() == 4u && queue.Size() == 5u && first->packDraw == 0u && out[1]->packDraw == 2u, "skipped operations count as taken and stay where they are");
+    const auto* fifth = queue.Next();
+    Expect(fifth != nullptr && fifth->packDraw == 4u && queue.Following(*fifth, out) == 0u, "another operation ends a block");
+    Expect(queue.Next()->operation.kind == OpKind::Marker, "operations come out in order behind a block");
+    const auto* late = queue.Next();
+    Expect(late != nullptr && late->packDraw == 5u && queue.Following(*late, out) == 0u, "a draw without the block does not follow");
+    static_cast<void>(queue.Next());
+    Expect(queue.FrontSubmission() == 2u && queue.Next()->operation.kind == OpKind::SubmissionEnd, "the front is the operation behind the skipped ones");
+    Expect(!queue.FrontSubmission().has_value() && queue.Next() == nullptr && queue.Size() == 0u, "nothing is left");
+    Expect(queue.Passed().size() == 1u && queue.Passed().front().size() == 9u && first->packDraw == 0u, "passed operations wait to be given away together");
+    queue.Passed().clear();
+    Expect(owner.use_count() == 3, "given away operations let go of what they held");
+}
+
+void testBlocksAreTakenWhileOthersPush() {
+    using AgcDriver::Unified::OpKind;
+    constexpr std::uint32_t Each = 40000u;
+    const auto owner = std::make_shared<int>(0);
+    const std::shared_ptr<const DrawPacks::Pack> pack(owner, reinterpret_cast<const DrawPacks::Pack*>(owner.get()));
+    const std::shared_ptr<const Resolve::ResolvedDraw> draw(owner, reinterpret_cast<const Resolve::ResolvedDraw*>(owner.get()));
+    Loop::RecordQueue queue;
+    std::thread pusher([&] {
+        for (std::uint32_t index = 0; index < Each; ++index) {
+            Loop::Item item;
+            item.operation.kind = index % 13u == 12u ? OpKind::Marker : OpKind::Draw;
+            item.operation.submission = 1u + index / 500u;
+            item.operation.packetOffset = index;
+            item.resolved = draw;
+            item.parameters.emplace();
+            if (index % 13u != 12u) item.pack = pack;
+            item.packDraw = index;
+            queue.Push(std::move(item));
+        }
+    });
+    std::uint32_t expected = 0;
+    bool ordered = true;
+    std::array<const Loop::Item*, 15> out{};
+    while (expected < Each && ordered) {
+        const auto* item = queue.Next();
+        if (item == nullptr) {
+            queue.Passed().clear();
+            std::this_thread::yield();
+            continue;
+        }
+        ordered = item->operation.packetOffset == expected++;
+        if (item->operation.kind != OpKind::Draw) continue;
+        const auto count = queue.Following(*item, out);
+        for (std::size_t index = 0; index < count; ++index) ordered = ordered && out[index]->operation.packetOffset == expected + index;
+        const auto taken = count == 0u ? 0u : 1u + expected % static_cast<std::uint32_t>(count);
+        queue.Skip(taken);
+        expected += taken;
+    }
+    pusher.join();
+    Expect(ordered && expected == Each, "blocks and single operations come out once and in order while others push");
+    Expect(queue.Popped() == Each && queue.Size() == 0u && !queue.FrontSubmission().has_value(), "nothing is left or counted twice");
+}
+
 }
 
 int main() {
@@ -448,6 +534,8 @@ int main() {
     testABurstIsTakenWhileOthersPush();
     testCloseEndsAWait();
     testCollectLeadingDraws();
+    testDrawsOfABlockFollow();
+    testBlocksAreTakenWhileOthersPush();
     testExpectedSubmissionsEndInOrder();
     testEarlierWorkIsHeldForABoundedTime();
     testAheadTakesWorkUpToARenderingWait();

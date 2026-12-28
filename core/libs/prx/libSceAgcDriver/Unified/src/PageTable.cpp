@@ -1966,6 +1966,19 @@ bool PageTable::GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const 
     return true;
 }
 
+bool PageTable::OpenForGpu(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0u || HasWatchedIn(address, bytes)) return false;
+    const auto end = address + bytes;
+    const auto firstWhole = (address + PageBytes - 1u) & ~(PageBytes - 1u);
+    const auto lastWhole = end & ~(PageBytes - 1u);
+    const auto isFollowed = [&](std::uint64_t at) {
+        const auto state = StateOf(at);
+        return state == PageState::CpuClean || state == PageState::CpuDirty || state == PageState::GpuOwned;
+    };
+    if (firstWhole >= lastWhole) return isFollowed(address) && isFollowed(end - 1u);
+    return (address == firstWhole || isFollowed(address)) && (lastWhole == end || isFollowed(lastWhole)) && GpuOwnedQuiet(firstWhole, lastWhole - firstWhole);
+}
+
 bool PageTable::RegionDirty(std::uint64_t address) const {
     std::lock_guard lock(mutex);
     const_cast<PageTable*>(this)->drainFaults();

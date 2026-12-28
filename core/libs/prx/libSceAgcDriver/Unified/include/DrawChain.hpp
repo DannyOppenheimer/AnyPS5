@@ -100,6 +100,8 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool OpensTables();
 [[nodiscard]] bool OpensWrites();
 [[nodiscard]] bool ReadsUnderRecords();
+[[nodiscard]] bool ReadsBesideRecords();
+[[nodiscard]] bool RecordsRuns();
 [[nodiscard]] bool KeepsOverNotes();
 [[nodiscard]] bool FindsPipelines();
 [[nodiscard]] bool NotesTargetsOnce();
@@ -110,6 +112,7 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] std::uint32_t MeshInputStep(const ShaderRecompiler::MeshConfiguration& mesh);
 [[nodiscard]] bool MeshFits(const Graphics::State& state, const Pm4::DrawParameters& parameters);
 [[nodiscard]] bool CopiesArguments();
+[[nodiscard]] bool CopiesInputs();
 [[nodiscard]] bool KeepsSetups();
 [[nodiscard]] bool AsksPages();
 void CollectReadPages(Resolve::ResolvedDraw& draw);
@@ -234,6 +237,7 @@ struct Counts {
     std::uint64_t directTables = 0;
     std::uint64_t unnamed = 0;
     std::uint64_t switched = 0;
+    std::uint64_t followed = 0;
     std::uint64_t keptOver = 0;
     std::uint64_t cleared = 0;
     std::uint64_t checkedDraws = 0;

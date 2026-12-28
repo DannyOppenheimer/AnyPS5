@@ -2282,6 +2282,9 @@ MemoryCoreCounts MemoryCore::Counts() const {
     counts.smallReadBytes = smallReadBytes.load(std::memory_order_relaxed);
     counts.pieceWrites = pieceWrites.load(std::memory_order_relaxed);
     counts.quietOwnedTakes = quietOwnedTakes.load(std::memory_order_relaxed);
+    counts.openTakes = openTakeCount.load(std::memory_order_relaxed);
+    counts.openTakesCompared = openTakesCompared.load(std::memory_order_relaxed);
+    counts.openTakesDiffered = openTakesDiffered.load(std::memory_order_relaxed);
     counts.quietConsumes = quietConsumes.load(std::memory_order_relaxed);
     counts.ownedUnviewedBytes = ownedUnviewedBytes.load(std::memory_order_relaxed);
     counts.diffChainedBytes = diffChainedBytes.load(std::memory_order_relaxed);

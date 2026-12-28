@@ -110,15 +110,20 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_TABLE_TAILS` | `on` | `0`, `compare` | The slots of a bound image table are patched into a copy of the last ones instead of written again. |
 | `APS5_RECODE_DEVICE_GDS` | `on` | `0` | The GDS counters shaders add to live in video memory, not in host memory. |
 | `APS5_RECODE_CHAIN_COPY_ARGUMENTS` | `on` | `0` | Indirect draws on the short draw path copy arguments the processor can read. |
+| `APS5_RECODE_CHAIN_COPY_INPUTS` | `on` | `0` | Small vertex and index data the processor just changed is copied on the short draw path. |
 | `APS5_RECODE_CHAIN_KEEP_SETUPS` | `on` | `0` | Draws the short path has no form for leave the setups of the pass open. |
 | `APS5_RECODE_CHAIN_MESH` | `on` | `0` | Direct mesh shader draws take the short draw path. |
 | `APS5_RECODE_CHAIN_WRITES` | `on` | `0` | A new setup that writes buffers may open on the short draw path if the pass already wrote the same ranges. |
 | `APS5_RECODE_CHAIN_RECORD_READS` | `on` | `0` | Draws that read memory under an image record with nothing unsaved keep the short draw path. |
+| `APS5_RECODE_CHAIN_BESIDE_RECORDS` | `on` | `0` | Draws that only share a page with an unsaved image keep the short draw path. |
 | `APS5_RECODE_CHAIN_KEEP_NOTED` | `on` | `0` | Newly written memory closes only the setups whose images lie in it. |
 | `APS5_RECODE_CHAIN_FIND_PIPELINE` | `on` | `0` | The recorder finds a pipeline itself when the helper thread was too late. |
 | `APS5_RECODE_TARGET_NOTES_ONCE` | `on` | `0` | Render targets are noted as written once a pass unless their memory was touched. |
 | `APS5_RECODE_DRAW_PACK_INDIRECT` | `on` | `0` | Indirect draws join draw packs. |
-| `APS5_RECODE_DRAW_PACK_BUILT` | `on` | `0` | Draws without a stored plan join draw packs. |
+| `APS5_RECODE_DRAW_RUNS` | `on` | `0` | Draws of one pack that follow each other are recorded in one go. |
+| `APS5_RECODE_QUEUE_CHUNKS` | `on` | `0` | The recorder takes all waiting operations at once instead of locking the queue for each. |
+| `APS5_RECODE_QUEUE_FLIPS_FIRST` | `on` | `0` | A submission with a flip is queued before the title is held behind the flip before it. |
+| `APS5_RECODE_LOOP_TRACE` | unset | `<second>:<seconds>` | Prints every step between title, lanes, recorder and GPU for that time. |
 | `APS5_RECODE_CHAIN_READ_PAGES` | `on` | `0` | The short draw path asks once per page a draw reads, from a list the builders made. |
 | `APS5_RECODE_DRAW_PACK` | `on` | `0`, `compare:N` | Builders prepare up to 16 draws as one pack; the short draw path asks about them at once. |
 | `APS5_RECODE_NO_COPIES_IN_MIRROR` | `off` | `1` | Makes the memory copies of the command stream on the processor, after waiting for the GPU. |
@@ -162,7 +167,9 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_IDLE_SUBMIT_US` | `1500` | Microseconds `settleIdle()` defers submitting an open batch when no urgent EOP interrupt is pending (`0`/unset keeps `1500`). |
 | `APS5_RECODE_POOL_WORKERS` | `4` | Builder pool worker thread count (`1–16`). |
 | `APS5_RECODE_POOL_REPLAYS` | `16` | Draws handed to a builder thread at once to replay their lane plans; `0` replays on the decode thread. |
-| `APS5_RECODE_PENDING_LIMIT` | `96` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
+| `APS5_RECODE_PENDING_LIMIT` | `384` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
+| `APS5_RECODE_LANE_ROOM_WAIT` | `on` | `0` | A lane that is too far ahead waits for room, not for the lock of the commit thread. |
+| `APS5_RECODE_OPEN_TAKE_LOCKED` | `0` | `1`, `compare` | GPU writes that take over no page are noted without the memory core's lock. |
 | `APS5_RECODE_PARKED_RECORDS` / `PARKED_MIB` | `256` / `384` | Caps unused parked retired device images by record count and total MiB (lowered from `512` / `1024`). |
 | `APS5_RECODE_VIDEO_MB` | `12800` | Most video memory the game process should use; idle images, buffers and parked images are released to stay below it. A card smaller than about 12 GB uses its size less 1 GiB. `0` = only when the card is 92 % full. |
 | `APS5_RECODE_DETILE_SCRATCH_MB` | `64` | Temporary memory per command batch for unpacking images; reused behind a barrier when full. `0` = one buffer per image. |

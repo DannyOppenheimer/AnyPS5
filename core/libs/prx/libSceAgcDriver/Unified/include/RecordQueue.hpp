@@ -13,9 +13,11 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace AgcDriver::DriverDetail {
@@ -93,6 +95,11 @@ public:
     void Push(Item item);
     [[nodiscard]] std::optional<Item> Pop(std::chrono::milliseconds wait);
     [[nodiscard]] std::optional<Item> TryPop(Touches::Upcoming* upcoming = nullptr);
+    [[nodiscard]] Item* Next(Touches::Upcoming* upcoming = nullptr);
+    [[nodiscard]] std::size_t Following(const Item& first, std::span<const Item*> out) const;
+    void Skip(std::size_t count);
+    void LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const;
+    [[nodiscard]] std::list<std::deque<Item>>& Passed() { return passed; }
     void ForEachLeading(const std::function<bool(const Item&)>& visitor) const;
     bool TryForEachLeading(const std::function<bool(const Item&)>& visitor) const;
     std::size_t CollectLeadingDraws(std::size_t skip, std::size_t limit, std::vector<std::shared_ptr<const Resolve::ResolvedDraw>>& out) const;
@@ -107,7 +114,8 @@ public:
     [[nodiscard]] QueueCounts Counts() const;
 
 private:
-    [[nodiscard]] Item takeFront();
+    [[nodiscard]] Item& takeNext();
+    void noteTaken(std::size_t count);
     template <typename Visit>
     std::size_t collectLeading(std::size_t skip, std::size_t limit, Visit&& visit) const;
     void takeWaitingLocked();
@@ -119,6 +127,8 @@ private:
     SrwCondVar ready;
     std::deque<Item> items;
     std::deque<Item> taken;
+    std::size_t cursor = 0;
+    std::list<std::deque<Item>> passed;
     std::deque<std::uint64_t> expected;
     QueueCounts counts;
     std::atomic<std::uint64_t> popped{0};
@@ -132,6 +142,7 @@ private:
 };
 
 [[nodiscard]] bool OwnsLoop();
+[[nodiscard]] bool QueuesFlipsFirst();
 [[nodiscard]] RecordQueue& QueueFor(std::uint32_t queue);
 [[nodiscard]] std::uint64_t WakeSerial();
 void Wake();

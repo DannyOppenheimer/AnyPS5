@@ -616,8 +616,62 @@ void testCpuFlipBehindReadyingFlip() {
     AgcDriverUnregisterVideoOutput_nid_postfix(8, other);
 }
 
+void testFlipsQueuedFirst() {
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(7, output);
+    {
+        std::lock_guard lock(output->state->mutex);
+        output->state->gate = true;
+        output->state->waiting = false;
+    }
+    struct GateRelease {
+        std::shared_ptr<State> state;
+        ~GateRelease() {
+            {
+                std::lock_guard lock(state->mutex);
+                state->gate = false;
+            }
+            state->changed.notify_all();
+        }
+    } gateRelease{output->state};
+    std::array<std::uint32_t, 10> gated{0xc0021018, 7, 0, 0, 0xc004105c, 7, 0xfffffffeu, 1, 0, 0};
+    Packet gatedFrame{gated.data(), static_cast<std::uint32_t>(gated.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&gatedFrame) == 0, "gated flip submission failed");
+    {
+        std::unique_lock lock(output->state->mutex);
+        check(output->state->changed.wait_for(lock, std::chrono::seconds(5), [&] { return output->state->waiting; }), "worker did not reach the rendering wait");
+    }
+    const int reserved = output->state->alive.load();
+    auto next = std::async(std::launch::async, [] { submitFlip(); });
+    const bool held = next.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
+    const bool queued = output->state->alive.load() == reserved + 1;
+    const bool ordered = output->state->ready == 0;
+    {
+        std::lock_guard lock(output->state->mutex);
+        output->state->gate = false;
+    }
+    output->state->changed.notify_all();
+    check(held, "a flip returned before the worker reached the previous one");
+    check(queued, "a held flip was not queued while the worker had not reached the previous one");
+    check(ordered, "a flip passed a closed rendering wait");
+    check(next.wait_for(std::chrono::seconds(5)) == std::future_status::ready, "a flip stayed held after the previous one completed");
+    next.get();
+    AgcDriverWaitIdle_nid_postfix();
+    check(output->state->ready == 2, "a flip that was queued first was lost");
+    for (int index = 0; index < 20; ++index) submitFlip();
+    AgcDriverWaitIdle_nid_postfix();
+    check(output->state->ready == 22, "flips in a row were lost");
+    AgcDriverUnregisterVideoOutput_nid_postfix(7, output);
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "flips-queued-first") {
+            testFlipsQueuedFirst();
+            LibcRunShutdown_nid_postfix();
+            std::puts("AGC flips queued first test passed");
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "present-mode") {
             testPresentMode();
             std::puts("present mode selection tests passed");

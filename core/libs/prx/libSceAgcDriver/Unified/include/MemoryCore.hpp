@@ -97,6 +97,9 @@ struct MemoryCoreCounts {
     std::uint64_t imageWriteFaults = 0;
     std::uint64_t pieceWrites = 0;
     std::uint64_t quietOwnedTakes = 0;
+    std::uint64_t openTakes = 0;
+    std::uint64_t openTakesCompared = 0;
+    std::uint64_t openTakesDiffered = 0;
     std::uint64_t quietConsumes = 0;
     std::uint64_t ownedUnviewedBytes = 0;
     std::uint64_t diffChainedBytes = 0;
@@ -463,6 +466,7 @@ private:
     bool resolveOwnedFault(std::uint64_t address, bool write, bool trackSubpage = true);
     bool resolvePage(std::uint64_t page, bool write, std::span<const std::uint16_t> faultOffsets = {});
     void takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty);
+    void compareOpenTake(std::uint64_t address, std::uint64_t size, const GpuTake& take, bool wasRegistered);
     void dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier);
     void leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current);
     void landDiffThrough(std::byte* view, std::uint64_t generation, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current, bool pipelined = false);
@@ -688,6 +692,9 @@ private:
     std::atomic<std::uint64_t> smallReadBytes{0};
     std::atomic<std::uint64_t> pieceWrites{0};
     std::atomic<std::uint64_t> quietOwnedTakes{0};
+    std::atomic<std::uint64_t> openTakeCount{0};
+    std::atomic<std::uint64_t> openTakesCompared{0};
+    std::atomic<std::uint64_t> openTakesDiffered{0};
     std::atomic<std::uint64_t> quietConsumes{0};
     std::atomic<std::uint64_t> ownedUnviewedBytes{0};
     std::atomic<std::uint64_t> diffChainedBytes{0};

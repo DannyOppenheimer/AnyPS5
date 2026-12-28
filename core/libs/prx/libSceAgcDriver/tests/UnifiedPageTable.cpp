@@ -3,7 +3,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <map>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -672,6 +674,59 @@ void testNoFaultsInChecksOnlyTheTargetRange() {
     Expect(table.NoFaultsIn(Base, 4 * PageBytes), "all pages are fault-free again after consume");
 }
 
+void testOpenGpuWritesChangeNothing() {
+    constexpr std::uint64_t Pages = 24;
+    std::mt19937 random(60u);
+    std::size_t open = 0;
+    std::size_t closed = 0;
+    bool same = true;
+    for (int round = 0; round < 400 && same; ++round) {
+        PageTable table;
+        std::vector<ProtectionChange> changes;
+        static_cast<void>(table.Register(Base + PageBytes, (Pages - 2u) * PageBytes));
+        static_cast<void>(table.ConsumeDirty(changes));
+        for (int step = 0; step < 12; ++step) {
+            const auto page = Base + (1u + random() % (Pages - 2u)) * PageBytes;
+            const auto count = (1u + random() % 4u) * PageBytes;
+            changes.clear();
+            switch (random() % 4u) {
+                case 0: static_cast<void>(table.HandleWrite(page, changes)); break;
+                case 1: static_cast<void>(table.TakeForGpu(page, std::min(count, Base + (Pages - 1u) * PageBytes - page), true)); break;
+                case 2: table.MarkWatched(page, PageBytes, 10u); break;
+                default:
+                    if (table.BeginWriteFault(page)) table.EndWriteFault(page);
+                    break;
+            }
+        }
+        for (int look = 0; look < 60 && same; ++look) {
+            const auto begin = Base + random() % (Pages * PageBytes);
+            const auto bytes = 1u + random() % (random() % 2u == 0u ? 0x300u : 5u * PageBytes);
+            if (!table.OpenForGpu(begin, bytes)) {
+                ++closed;
+                continue;
+            }
+            ++open;
+            const auto firstWhole = (begin + PageBytes - 1u) & ~(PageBytes - 1u);
+            const auto lastWhole = (begin + bytes) & ~(PageBytes - 1u);
+            const bool isWhole = firstWhole < lastWhole;
+            const auto take = table.TakeForGpu(begin, bytes, true);
+            std::uint64_t opened = 0;
+            for (const auto& range : take.open) opened += range.size;
+            same = take.changes.empty() && take.dirty.empty() && opened == bytes - (isWhole ? lastWhole - firstWhole : 0u) &&
+                (isWhole ? take.owned == std::vector<DirtyRange>{{firstWhole, lastWhole - firstWhole}} : take.owned.empty()) && table.Register(begin, bytes).empty();
+        }
+    }
+    PageTable opening;
+    armed(opening, 4);
+    static_cast<void>(opening.TakeForGpu(Base, 2u * PageBytes));
+    Expect(opening.OpenForGpu(Base + 2u * PageBytes + 64u, 64u) && opening.OpenForGpu(Base, 2u * PageBytes) && !opening.OpenForGpu(Base, 3u * PageBytes), "a whole page of the CPU is not open for the GPU");
+    Expect(opening.BeginWriteFault(Base + 2u * PageBytes) && opening.OpenForGpu(Base + 2u * PageBytes + 64u, 64u) && !opening.OpenForGpu(Base + 2u * PageBytes, PageBytes), "a page that is being opened takes a write into a part of it");
+    opening.EndWriteFault(Base + 2u * PageBytes);
+    Expect(!opening.OpenForGpu(Base + 64u * PageBytes, 64u), "a page the table does not follow is not open");
+    Expect(same, "a GPU write that is called open takes no page, uploads nothing and changes no protection");
+    Expect(open > 1000u && closed > 1000u, "the looks cover open and other writes");
+}
+
 void testWriteWatchTracking() {
     PageTable table;
     Expect(!table.QuietIn(Base, PageBytes), "untracked region is never reported quiet");
@@ -984,6 +1039,7 @@ void testSlicesHashEveryBusyPage() {
 }
 
 int main() {
+    testOpenGpuWritesChangeNothing();
     testSlicesTakeEveryPageOnce();
     testWholeConsumeTakesOverAWalk();
     testSlicesHashEveryBusyPage();

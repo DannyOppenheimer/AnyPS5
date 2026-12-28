@@ -548,6 +548,16 @@ Optimisations have broken these before, so:
   (aa) The self-check has to run in the scene it is meant for. `compare:N` works every N-th draw out both ways and draws the others on the
   short path. Until 27 Dec all draws of a checked run took the normal path; Astro Bot's replay fell behind on the map, and its checks never
   saw the flight. `scripts/checkread.py` (outside the repository) says whether a run reached its scene.
+  One comparison reads constants back from graphics memory and takes about 0.9 ms, so N has to be large (499).
+  (bb) Vertex and index ranges of up to 64 KiB whose pages the processor changed are copied for the draw, on the short path as on the
+  normal one, and once for a whole pack (`copiesChangedInput`, `APS5_RECODE_CHAIN_COPY_INPUTS`). They are asked for in order only, since
+  the mirror does not serve them. Pages the GPU owns, wrote or still writes are never copied. Stray sent 390 draws a frame down the
+  normal path for this.
+  (cc) A draw may sample the depth image it tests against if it does not write it and the image is in its read-only layout
+  (`directUses`, `directDepthFits`): only targets that the pass writes count as feedback. A depth plane whose memory is newer holds
+  nothing that a read could miss (`UnsavedIn`, I55).
+  (dd) The path asks about memory page by page. When a page lies partly under an unsaved image, the draw's own reads decide, as on the
+  normal path (`readsBesideUnsaved`). Such a page is never marked as asked, or the next draw could read the image's bytes unseen.
   Test: `agc_unified_residency_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
@@ -938,8 +948,10 @@ Optimisations have broken these before, so:
   The recorder still compares each range with those of the setup (I25 i) and fills in the buffer's address (`notePackWrites`). Constants
   copied early stay right: the range is registered before the setup opens, so its pages count as written by the GPU when the pack is asked.
   (j) Indirect draws join if their arguments lie in memory (`APS5_RECODE_DRAW_PACK_INDIRECT`). The arguments are asked for with the pack and
-  copied by the recorder per draw, as without a pack. Draws without a stored plan are packed when they are committed
-  (`APS5_RECODE_DRAW_PACK_BUILT`), so the recorder keeps what it asked for the last four packs, not one.
+  copied by the recorder per draw, as without a pack. Draws without a stored plan join no pack: packing them at the commit step made
+  Astro Bot, 007 and Age of Mythology 0.2 to 0.6 ms a frame slower (27 Dec, switched inside one run).
+  (k) A vertex range without a limit is cut short while it lies in stream memory. Such a draw joins no pack: the memory may stop being a
+  stream before the draw is recorded, and then the range is longer than the pack's. The self-check found it in Stray (1 of 1,256 draws).
   (h) The ranges belong to one memory map. After any change of it (`GuestAllocationsGeneration`) the pack is not used: a vertex
   range without a limit ends where its allocation ends, and that end may have moved.
   Switch: `APS5_RECODE_DRAW_PACK=0`. Check: `APS5_RECODE_DRAW_PACK=compare:16` builds every 16th packed draw both ways, draws the
@@ -1036,6 +1048,50 @@ Optimisations have broken these before, so:
   belong to that thread too. All others see `items`, `left` and the submission at the front.
   (b) `hasFront` becomes false only under the lock and only when both lists are empty, or a push could be missed.
   Test: `agc_unified_record_queue` (`testABurstIsTakenWhileOthersPush`).
+
+- **I60. A GPU write into pages that the CPU has open changes nothing about them.** No picture fault behind it. A shader's write to a small
+  block (indirect arguments, counters, small results) mostly lies in pages that the CPU writes too. Such pages stay the CPU's, so the note
+  has nothing to change. It still took the memory core's lock, and waited there for the fault handler and the change walks.
+  Rule: (a) Without the lock only if no page of the range is watched (`HasWatchedIn`), each page covered in part is known and
+  `CpuClean`, `CpuDirty` or `GpuOwned`, and all pages covered whole belong to the GPU already (`GpuOwnedQuiet`). Then the answer is the
+  one that `TakeForGpu` and `Register` would give: nothing taken, nothing uploaded, no protection changed.
+  (b) A page covered whole that the CPU still owns always goes the usual way. It has to be protected before the GPU writes it. The build of
+  12 Dec that called such pages taken (`GpuOwnedOrUnchangedOpenQuiet`) never landed their writes, and 007 stood still at 110 s.
+  (c) The order against uploads and landings comes from the write log (`GpuWritten`), never from this lock: a consume announces itself
+  before it reads the log (I18), and a landing takes its pieces out of the log before or while it writes them. Keep it so.
+  Where: `PageTable::OpenForGpu`, `MemoryCore::takeViewed`. Switch: `APS5_RECODE_OPEN_TAKE_LOCKED=1` (always lock), `compare` (locks, and
+  reports every write the locked way treats differently). Test: `agc_unified_page_table` (`testOpenGpuWritesChangeNothing`, 24,000 random
+  looks against `TakeForGpu`).
+
+- **I61. A title never gets a longer lead over the recorder than one frame.** The driver holds the title's thread at every submission with a
+  flip until the flip before it was reached and its work is done on the GPU. Two games depend on it (27 Dec, tried with a longer lead):
+  Astro Bot keeps three sets of per-frame memory and resets a label for the frame after next. With two flips of lead it did so before the
+  recorder had passed the wait for the old value, and queue 0 stood still for good. Age of Mythology keeps two sets; with one flip of lead
+  it lost the device in the first such frame.
+  Rule: (a) The submission is queued before the title is held (`QueuesFlipsFirst`), never the other way round: otherwise the lanes have
+  nothing to do while the title waits, and lane, recorder and title run one after another.
+  (b) The hold ends when the last flip's work is finished (`holdFlipBehindWork`), or when queue 0 waits for memory only the title writes.
+  Do not shorten it. A flip from the CPU (`cpuFlip`) still waits before it is accepted.
+  (c) Whoever wants more frames in flight first has to make every read of the title's memory and every wait independent of what the title
+  writes later.
+  Where: `holdFlipBehindWorker`, `holdFlipBehindWork` in `Submission.cpp`. Switch: `APS5_RECODE_QUEUE_FLIPS_FIRST=0`. Test:
+  `agc_driver_flips_queued_first`. Tool: `APS5_RECODE_LOOP_TRACE`, `scripts/looptrace.py`; `[recode-frame-gaps]` says how long the title
+  is held.
+
+- **I62. A block of draws is recorded in one go, but every draw of it is still asked about.** No picture fault behind it. Draws of one pack that
+  lie behind each other in the queue are recorded without going back to the loop between them (`Record::RecordChainedRun`,
+  `APS5_RECODE_DRAW_RUNS`). The first one takes the short path as before (I25). What is the same for the ones behind it (the targets count
+  as drawn and written, extents, counters) happens once, at the end of the block (`endRun`).
+  Rule: (a) A draw follows only with the setup of the draw before it, and only if it writes no buffer, is neither indirect, predicated nor
+  guarded, and turns on no depth or stencil write that the pass has not noted yet (`Follow::allowed`). Everything else ends the block and
+  takes the usual way.
+  (b) Nothing else may be recorded or asked between the draws of a block: "what was drawn so far" is right again only after `endRun`.
+  (c) A draw that fails inside the block counts as dropped only if its commands had begun. If not, it goes the usual way.
+  (d) The queue hands operations out where they lie (`Next`, `Following`, `Skip`). They stay valid until the recorder's burst ends, then the
+  reaper frees them. Passed ones wait in `Passed()`, a list: a vector would copy them when it grows. Only the thread that pops may hold
+  such a pointer.
+  Tests: `agc_unified_record_queue` (`testDrawsOfABlockFollow`, `testBlocksAreTakenWhileOthersPush`), `agc_driver_unified_draw_runs` (every
+  pixel of 3,072 draws, needs a GPU).
 
 **Checking a change against these rules**
 
@@ -1431,6 +1487,8 @@ host queues.
 
 - Recorder: two threads or two halves; several threads for single draws; a memory stage in front; `rc ahead` beside the recorder on one core;
   a shorter lead for `rc ahead`; copying constants once a frame (only 4 % of them repeat);
+  collecting changed memory on a helper thread before the lane needs it (27 Dec, switched inside one run: Astro Bot -0.48 ms, error
+  0.19; 007 +0.33, error 0.14; the others nothing);
   whole-block replay; a short path for repeated dispatches; draw shapes; more plan coverage alone; skipping its own
   memory check; extending `rc ahead`; a longer decode queue; recording runs of equal draws as one job (built and switched
   inside one run in Astro Bot, 3,080 draws a frame took it: frame -0.10 ms, error 0.14; a draw that repeats the setup before it is
@@ -1443,8 +1501,8 @@ host queues.
 - Profile-guided builds (user, 27 Dec: "It's too system dependant and we're still heavily in development to maintain. This would also be
   build by many people on different systems so it's not a real gain."). They gave 8 to 10 % in 007. A gain has to be in the source, so that every
   build has it.
-- Unsafe: skipping the core lock for GPU writes smaller than a page; skipping the hash of pages the CPU can still write
-  in the same period (stale reads in 007, device losses in Astro Bot).
+- Unsafe: taking whole pages over for the GPU without the core's lock (a write that takes over nothing may skip it, I60); skipping the hash of
+  pages the CPU can still write in the same period (stale reads in 007, device losses in Astro Bot).
 
 Ideas judged by comparing two runs may be tested again with the in-run switch: several draw chains per pass, the lock
 batch, the lock wait in `NoteGpuWrite`.

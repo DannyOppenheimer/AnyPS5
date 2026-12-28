@@ -551,6 +551,7 @@ public:
 
     explicit Runs(bool byContent = PlansByContentEnabled());
     Place Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key);
+    void Follow(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key);
     void Outcome(std::uint32_t queue, Miss miss);
     void Close();
 
@@ -624,9 +625,13 @@ private:
     };
 
     void close(Queue& queue);
+    [[nodiscard]] Queue& queueFor(std::uint32_t queue);
+    [[nodiscard]] bool advance(Queue& state, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key);
 
     bool byContent = true;
     std::unordered_map<std::uint32_t, Queue> queues;
+    Queue* lastQueue = nullptr;
+    std::uint32_t lastNumber = 0;
 };
 
 [[nodiscard]] Runs& SharedRuns();

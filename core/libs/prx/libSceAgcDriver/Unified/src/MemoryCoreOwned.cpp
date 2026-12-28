@@ -243,6 +243,17 @@ bool testValid(const std::array<std::uint64_t, PageBytes / 64u>& valid, std::siz
 
 thread_local volatile bool opensOwnedReads = false;
 
+enum class OpenTakes { Locked, Open, Compare };
+
+OpenTakes openTakes() {
+    static const OpenTakes mode = [] {
+        const char* value = std::getenv("APS5_RECODE_OPEN_TAKE_LOCKED");
+        if (value == nullptr || std::string_view(value) == "0") return OpenTakes::Open;
+        return std::string_view(value) == "compare" ? OpenTakes::Compare : OpenTakes::Locked;
+    }();
+    return mode;
+}
+
 }
 
 MemoryCore::OpensOwnedReads::OpensOwnedReads() : previous(opensOwnedReads) {
@@ -423,7 +434,9 @@ void MemoryCore::dropEarlierWrites(GpuWriteMark& mark, const std::vector<Written
 void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_OWNED_TAKE_LOCKED") != nullptr;
     if (ReadbackAhead::Enabled()) std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!alwaysLocked && pages.GpuOwnedQuiet(address, size)) {
+    const bool isOwned = !alwaysLocked && pages.GpuOwnedQuiet(address, size);
+    const bool isOpen = !alwaysLocked && !isOwned && openTakes() != OpenTakes::Locked && pages.OpenForGpu(address, size);
+    if (isOwned || (isOpen && openTakes() == OpenTakes::Open)) {
         const auto end = address + size;
         const auto firstWhole = (address + PageBytes - 1) & ~(PageBytes - 1);
         const auto lastWhole = end & ~(PageBytes - 1);
@@ -437,7 +450,7 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
             openBytes.fetch_add((firstWhole - address) + (end - lastWhole), std::memory_order_relaxed);
             ownedPages.fetch_add((lastWhole - firstWhole) / PageBytes, std::memory_order_relaxed);
         }
-        quietOwnedTakes.fetch_add(1, std::memory_order_relaxed);
+        (isOwned ? quietOwnedTakes : openTakeCount).fetch_add(1, std::memory_order_relaxed);
         return;
     }
     MemoryCoreHold lock(mutex);
@@ -449,7 +462,9 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
     auto take = pages.TakeForGpu(address, size, takeDirty);
     if (!take.changes.empty()) readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(take.changes);
-    protector.Apply(pages.Register(address, size));
+    const auto registered = pages.Register(address, size);
+    protector.Apply(registered);
+    if (isOpen) compareOpenTake(address, size, take, registered.empty());
     std::vector<DirtyRange> watchedRanges;
     if (!watchedRuns.empty()) {
         std::vector<ProtectionChange> fallbackRearm;
@@ -514,6 +529,21 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
     mark.open.insert(mark.open.end(), take.open.begin(), take.open.end());
     mark.upload.insert(mark.upload.end(), take.dirty.begin(), take.dirty.end());
     if (takeDirty && !watchedRanges.empty()) mark.upload.insert(mark.upload.end(), watchedRanges.begin(), watchedRanges.end());
+}
+
+void MemoryCore::compareOpenTake(std::uint64_t address, std::uint64_t size, const GpuTake& take, bool wasRegistered) {
+    const auto firstWhole = (address + PageBytes - 1u) & ~(PageBytes - 1u);
+    const auto lastWhole = (address + size) & ~(PageBytes - 1u);
+    const auto wholeBytes = firstWhole < lastWhole ? lastWhole - firstWhole : 0u;
+    std::uint64_t opened = 0;
+    std::uint64_t owned = 0;
+    for (const auto& range : take.open) opened += range.size;
+    for (const auto& range : take.owned) owned += range.size;
+    openTakesCompared.fetch_add(1, std::memory_order_relaxed);
+    if (wasRegistered && take.changes.empty() && take.dirty.empty() && owned == wholeBytes && opened == size - wholeBytes) return;
+    if (openTakesDiffered.fetch_add(1, std::memory_order_relaxed) < 16u) {
+        std::fprintf(stderr, "[recode-open-take-differs] 0x%llx+0x%llx: the locked note took %llu of %llu whole bytes, left %llu open, found %zu dirty ranges, changed %zu protections%s\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(size), static_cast<unsigned long long>(owned), static_cast<unsigned long long>(wholeBytes), static_cast<unsigned long long>(opened), take.dirty.size(), take.changes.size(), wasRegistered ? "" : ", registered new pages");
+    }
 }
 
 void MemoryCore::leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current) {

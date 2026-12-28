@@ -64,6 +64,12 @@ ConsumeTickets& consumeTickets() {
     return tickets;
 }
 
+void consumeSubmitted() {
+    const auto started = FrameTimeline::Tracing() ? FrameTimeline::SteadyNow() : std::int64_t{0};
+    RouteMemory::ConsumeInSlices();
+    if (started != 0) FrameTimeline::Trace(FrameTimeline::Event::Consumed, static_cast<std::uint64_t>(FrameTimeline::SteadyNow() - started));
+}
+
 bool recordsDeviceWork(const DriverDetail::Submission& submission) {
     static const bool always = std::getenv("APS5_RECODE_CONSUME_EVERY_SUBMISSION") != nullptr;
     if (always || !submission.flips.empty()) return true;
@@ -154,6 +160,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
     if (submission.suspend || submission.commands.empty()) return;
     FrameTimeline::NoteSubmission(!submission.flips.empty());
     FrameTimeline::NoteSubmitted(submission.serial);
+    FrameTimeline::Trace(FrameTimeline::Event::Submitted, submission.serial, submission.queue | (submission.flips.empty() ? 0u : 0x10000u));
     if (RouteMemory::Active()) MemoryCore::Get().NoteSubmissionEpoch(submission.serial);
     if (RouteMemory::Active() && !recordsDeviceWork(submission)) {
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
@@ -166,7 +173,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         if (decoding && onLane) {
             static const bool hooked = [] {
                 Lanes().SetPrepare([](std::uint64_t ticket, bool frameEnd) {
-                    if (!consumeTickets().Cover(ticket, [] { RouteMemory::ConsumeInSlices(); })) RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
+                    if (!consumeTickets().Cover(ticket, [] { consumeSubmitted(); })) RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
                     MemoryCore::Get().BumpStateEpoch();
                     if (frameEnd) RouteMemory::AdvanceFrame();
                     StreamMemory::NoteSubmission();

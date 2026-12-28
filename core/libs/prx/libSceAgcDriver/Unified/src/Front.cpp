@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
@@ -202,6 +203,7 @@ void Front::run(Lane& lane) {
             }
         }
         const auto start = std::chrono::steady_clock::now();
+        FrameTimeline::Trace(FrameTimeline::Event::LaneTakes, next->submission->serial, next->submission->queue);
         static const bool reportsLag = std::getenv("APS5_RECODE_LANE_LAG") != nullptr;
         if (reportsLag) {
             const auto lag = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(start - next->pushedAt).count());
@@ -229,6 +231,7 @@ void Front::run(Lane& lane) {
         lane.state.Hold(next->submission);
         const auto decodeStart = lane.timesDecode ? std::chrono::steady_clock::now() : start;
         const auto decodedBefore = lane.state.Counts().operations;
+        FrameTimeline::Trace(FrameTimeline::Event::LaneBegins, next->submission->serial, next->submission->queue);
         DecodeSubmission(*next->submission, lane.state, sink);
         Operation end{};
         end.kind = OpKind::SubmissionEnd;
@@ -238,6 +241,7 @@ void Front::run(Lane& lane) {
         lane.state.Stamp(end);
         sink.Emit(end);
         lane.state.Hold(nullptr);
+        FrameTimeline::Trace(FrameTimeline::Event::LaneEnds, next->submission->serial, lane.state.Counts().operations - decodedBefore);
         const auto finished = std::chrono::steady_clock::now();
         if (lane.timesDecode) {
             const auto decoding = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - decodeStart).count());

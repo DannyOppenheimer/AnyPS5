@@ -347,11 +347,6 @@ bool PacksIndirect() {
     return packs;
 }
 
-bool PacksBuiltDraws() {
-    static const bool packs = DrawChain::DirectOf(std::getenv("APS5_RECODE_DRAW_PACK_BUILT"));
-    return packs;
-}
-
 namespace {
 
 bool packsArguments(const Pm4::DrawParameters& parameters) {
@@ -445,7 +440,8 @@ Refusal Writer::inputsOf(const Resolve::ResolvedDraw& draw, const Pm4::DrawParam
             if (Graphics::NullVertexDescriptor(attribute) || Graphics::VertexFetchOutOfRange(attribute) || Graphics::VertexFetchUsesZeroBuffer(attribute) || attribute.fetchIndex > 1u) return Refusal::Inputs;
             const auto address = DrawInputs::VertexAddress(attribute);
             const auto end = address + Graphics::VertexBufferExtent(attribute);
-            if (!add(address, DrawInputs::StreamClamped(address, end, DrawInputs::UnclampedEnd(attribute, address, end)))) return Refusal::Inputs;
+            const auto extended = DrawInputs::UnclampedEnd(attribute, address, end);
+            if (DrawInputs::StreamClamped(address, end, extended) != extended || !add(address, extended)) return Refusal::Inputs;
         }
     } catch (const std::exception&) {
         return Refusal::Inputs;

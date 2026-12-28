@@ -3656,6 +3656,18 @@ public:
         return true;
     }
 
+    [[nodiscard]] std::uint64_t FollowedDraws() {
+        std::lock_guard lock(mutex);
+        return chainCounts.followed;
+    }
+
+    std::size_t RecordChainedRun(const Context& context, std::span<const RunDraw> run, const DrawPacks::Pack* pack, std::uint32_t first, const std::function<void(std::size_t)>& prefetches) {
+        if (!RecordChained(context, *run.front().draw, *run.front().parameters, {pack, first})) return 0u;
+        if (run.size() < 2u || pack == nullptr || !followsRuns()) return 1u;
+        std::lock_guard lock(mutex);
+        return 1u + followRun(context, *pack, first + 1u, run.subspan(1u), prefetches);
+    }
+
     bool Record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason, const std::shared_ptr<const Resolve::ResolvedDraw>* offer = nullptr) {
         ensureMemoryReliefHook();
         const auto waitStarted = TickClock::now();
@@ -4579,11 +4591,11 @@ public:
     }
 
 private:
-    void noteExtent(const Resolve::ResolvedDraw& draw) {
+    void noteExtent(const Resolve::ResolvedDraw& draw, std::uint64_t times = 1u) {
         if (draw.state == nullptr) return;
         const auto width = static_cast<std::uint32_t>(std::lround(std::fabs(draw.state->viewport.width)));
         const auto height = static_cast<std::uint32_t>(std::lround(std::fabs(draw.state->viewport.height)));
-        ++extents[{width, height}];
+        extents[{width, height}] += times;
     }
 
     std::string extentLine() {
@@ -13423,7 +13435,7 @@ private:
                 (!depthWritten && !stencilWritten && state.depth->htileAddress != 0u && range.first == state.depth->htileAddress));
             if (!readOnlyDepth && std::ranges::find(passTargets, range) == passTargets.end()) return Miss::Targets;
         }
-        if (RecordPlans::PassFeedback(true, chainImages, passTargets) || RecordPlans::PassFeedback(true, chainImages, directTargets)) return Miss::Feedback;
+        if (RecordPlans::PassFeedback(true, chainImages, passTargets)) return Miss::Feedback;
         return state.depth.has_value() && !directDepthFits(draw) ? Miss::Feedback : Miss::None;
     }
 
@@ -13524,9 +13536,13 @@ private:
         if (!memoizesSampled() || !targetTraceList().empty() || Downgrades::Watching() || sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u) return shape;
         if (gpuImagesProgram(draw) != nullptr) return Miss::Images;
         if (!DrawChain::OpensTables() && std::ranges::any_of(draw.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::TableMap; })) return Miss::Tables;
+        bool readsUnnamed = false;
+        bool readsImagesUnnamed = false;
         for (const auto& stage : draw.stages) {
             if (stage.tableMap != nullptr && !DrawChain::OpensTables()) return Miss::Tables;
             const auto access = shaderUnattributedBdaAccess(stage);
+            readsUnnamed |= access.reads;
+            readsImagesUnnamed |= access.bindlessRead;
             if (access.stores || ((access.reads || access.bindlessRead) && !DrawChain::UnnamedReads()) || (!DrawChain::OpensWrites() && shaderStoresThroughAddresses(stage.program.result.get())) || watchesReadsOf(stage.program.codeAddress)) return Miss::Written;
         }
         std::string reason;
@@ -13573,7 +13589,8 @@ private:
         held.noted = false;
         held.fenced = draw.state->depth.has_value();
         held.anyReads = pageTable != VK_NULL_HANDLE;
-        noteUnnamedReads(held, draw.stages);
+        held.unnamedReads = readsUnnamed;
+        held.unnamedImages = readsImagesUnnamed;
         held.split = draw.layout.split;
         held.opener = offer;
         held.pipeline = pipeline;
@@ -13674,13 +13691,15 @@ private:
     }
 
     void noteUnnamedReads(Chain& held, std::span<const Resolve::ResolvedStage> stages) {
-        held.unnamedReads = false;
-        held.unnamedImages = false;
+        bool reads = false;
+        bool images = false;
         for (const auto& stage : stages) {
             const auto access = shaderUnattributedBdaAccess(stage);
-            held.unnamedReads |= access.reads;
-            held.unnamedImages |= access.bindlessRead;
+            reads |= access.reads;
+            images |= access.bindlessRead;
         }
+        held.unnamedReads = reads;
+        held.unnamedImages = images;
     }
 
     DrawChain::Miss verifyUnnamed(Graphics::Recorder& recorder) {
@@ -13822,21 +13841,77 @@ private:
         return Miss::None;
     }
 
-    DrawChain::Miss askChainInputs(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+    [[nodiscard]] bool copiesChangedInput(const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) const {
+        if (!DrawChain::CopiesInputs() || !copiesInputs() || bytes > DrawInputs::InputCopyLimitBytes) return false;
+        DrawChain::Served served;
+        if (chainRanges.Find(address, bytes, served) || chainClean(address, bytes)) return false;
+        const auto& pages = MemoryCore::Get().Pages();
+        return pages.NoGpuOwnedIn(address, bytes) && !pages.GpuWrittenIn(address, bytes) && !gpuPending(address, bytes) && !recorder.PendingWriteOverlaps(address, static_cast<std::size_t>(bytes));
+    }
+
+    [[nodiscard]] std::optional<DrawChain::Served> copyChangedInput(std::uint64_t address, std::uint64_t bytes, std::uint64_t completed) {
+        auto device = chainReusesCopies ? chainCopies.Find(address, bytes) : 0u;
+        if (device == 0u) {
+            const auto offset = ringWrite(std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), chain->serial, completed);
+            if (!offset.has_value()) return std::nullopt;
+            device = ringAddress + *offset;
+            if (chainReusesCopies) chainCopies.Add(address, bytes, device);
+            totals.inputsCopied++;
+        }
+        return DrawChain::Served{device, handleBits(ring->Handle()), device - ringAddress};
+    }
+
+    void askInput(const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) {
+        using DrawChain::Level;
+        const bool copies = copiesChangedInput(recorder, address, bytes);
+        if (copies) chainInputCopies.emplace_back(static_cast<std::uint32_t>(chainAsks.size()), 0u);
+        static_cast<void>(askChain(address, bytes, copies ? Level::Ordered : Level::Served, !copies));
+    }
+
+    DrawChain::Miss copyChangedInputs(std::uint64_t completed) {
+        using DrawChain::Miss;
+        for (auto& [at, copied] : chainInputCopies) {
+            if (copied != 0u) continue;
+            auto first = chainAsks[at].address;
+            auto last = first + chainAsks[at].bytes;
+            for (bool grew = true; grew;) {
+                grew = false;
+                for (const auto& other : chainInputCopies) {
+                    const auto& ask = chainAsks[other.first];
+                    if (ask.address >= last || ask.address + ask.bytes <= first || (ask.address >= first && ask.address + ask.bytes <= last)) continue;
+                    first = std::min(first, ask.address);
+                    last = std::max(last, ask.address + ask.bytes);
+                    grew = true;
+                }
+            }
+            const auto copy = copyChangedInput(first, last - first, completed);
+            if (!copy.has_value()) return Miss::RingFull;
+            for (auto& other : chainInputCopies) {
+                auto& ask = chainAsks[other.first];
+                if (ask.address < first || ask.address + ask.bytes > last) continue;
+                ask.at = {copy->device + (ask.address - first), copy->handle, copy->offset + (ask.address - first)};
+                other.second = 1u;
+            }
+        }
+        return Miss::None;
+    }
+
+    DrawChain::Miss askChainInputs(const Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
         using DrawChain::Level;
         using DrawChain::Miss;
+        chainInputCopies.clear();
         for (const auto& attribute : draw.stages.front().program.vertexAttributes) {
             if (Graphics::NullVertexDescriptor(attribute) || Graphics::VertexFetchOutOfRange(attribute) || Graphics::VertexFetchUsesZeroBuffer(attribute) || attribute.fetchIndex > 1u) return Miss::Input;
             const auto address = DrawInputs::VertexAddress(attribute);
             const auto extent = Graphics::VertexBufferExtent(attribute);
             if (address == 0u || extent == 0u) return Miss::Input;
-            static_cast<void>(askChain(address, DrawInputs::StreamClamped(address, address + extent, DrawInputs::UnclampedEnd(attribute, address, address + extent)) - address, Level::Served, true));
+            askInput(recorder, address, DrawInputs::StreamClamped(address, address + extent, DrawInputs::UnclampedEnd(attribute, address, address + extent)) - address);
         }
         if (parameters.indexed) {
             const auto bytes = static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize;
             if ((parameters.indexSize != 2u && parameters.indexSize != 4u) || parameters.indexAddress == 0u || bytes == 0u) return Miss::Index;
-            const bool binds = !draw.state->stages.mesh.has_value();
-            static_cast<void>(askChain(parameters.indexAddress, bytes, binds ? Level::Served : Level::Ordered, binds));
+            if (draw.state->stages.mesh.has_value()) static_cast<void>(askChain(parameters.indexAddress, bytes, Level::Ordered));
+            else askInput(recorder, parameters.indexAddress, bytes);
         }
         if (const auto miss = findArguments(draw, parameters); miss != Miss::None) return miss;
         if (parameters.indirect.has_value()) static_cast<void>(askChain(parameters.indirect->arguments, parameters.indirect->RangeBytes(), Level::Ordered));
@@ -13956,7 +14031,19 @@ private:
     [[nodiscard]] static bool readsUnsaved(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
         const auto& table = *Resolve::Surfaces();
         if (table.OccupiedIn(spans) && table.HasStaleOverlapping(spans)) return true;
-        return Images::DepthRecordsOn() && std::ranges::any_of(Images::Depths().OverlappingIn(spans), [](const auto& record) { return record->Drawn() || record->PendingClear(); });
+        return Images::DepthRecordsOn() && std::ranges::any_of(Images::Depths().OverlappingIn(spans), [](const auto& record) {
+            return record->PendingClear() || (record->Initialized() && record->Drawn() && record->UnsavedIn(record->Aspects()) != 0u);
+        });
+    }
+
+    [[nodiscard]] bool readsBesideUnsaved() {
+        if (chainReader == nullptr || !DrawChain::ReadsBesideRecords()) return false;
+        chainExact.clear();
+        for (std::size_t index = 0; index < std::min(chainReader->imageBegin, chainReader->uses.size()); ++index) {
+            const auto& use = chainReader->uses[index];
+            if (use.size != 0u && !use.write && (index < chainReader->targetBegin || index >= chainReader->targetEnd)) chainExact.emplace_back(use.address, use.size);
+        }
+        return !readsUnsaved(chainExact);
     }
 
     DrawChain::Miss verifyChain(const Context& context, Graphics::Recorder& recorder) {
@@ -13971,9 +14058,12 @@ private:
         }
         if (RecordPlans::PassFeedback(true, chainPairs, passTargets)) return Miss::Feedback;
         if (pendingGhostsOverlap(spans)) return Miss::Ghosts;
+        bool isBeside = false;
         if (ownsImages()) {
             refreshTapeDepth();
-            if (!RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, spans, {}) && (!DrawChain::ReadsUnderRecords() || readsUnsaved(spans))) return Miss::Records;
+            const bool isUnsaved = !RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, spans, {}) && (!DrawChain::ReadsUnderRecords() || readsUnsaved(spans));
+            isBeside = isUnsaved && DrawChain::ReadsUnderRecords() && readsBesideUnsaved();
+            if (isUnsaved && !isBeside) return Miss::Records;
         }
         for (auto& wanted : chainWanted) {
             if (chainStreams && MemoryCore::Get().Pages().StreamOrCandidateIn(wanted.first, wanted.bytes)) return Miss::Input;
@@ -13992,7 +14082,8 @@ private:
         };
         if ((recorder.HasQueuedKeyStores() && recorder.AnyQueuedKeyStore(touches)) || (recorder.HasQueuedStores() && recorder.AnyQueuedStore(touches))) return Miss::Stores;
         for (const auto& wanted : chainWanted) {
-            chainRanges.Add(wanted.first, wanted.bytes, wanted.level, wanted.at);
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{wanted.first, wanted.bytes}}};
+            if (!isBeside || !readsUnsaved(span)) chainRanges.Add(wanted.first, wanted.bytes, wanted.level, wanted.at);
             if (wanted.input) recorder.NotePendingRead(wanted.first, static_cast<std::size_t>(wanted.bytes), Graphics::Recorder::ReadKind::DrawInput);
         }
         chain->verified = true;
@@ -14117,6 +14208,7 @@ private:
             const auto& at = chainAsks[ask].at;
             return DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(at.handle)), static_cast<VkDeviceSize>(at.offset)};
         };
+        if (const auto miss = copyChangedInputs(completed); miss != Miss::None) return miss;
         next.vertexCount = static_cast<std::uint32_t>(draw.stages.front().program.vertexAttributes.size());
         for (std::uint32_t index = 0; index < next.vertexCount; ++index) {
             const auto input = inputOf(index);
@@ -14229,13 +14321,19 @@ private:
         }
         use.pages = std::max(use.pages, to.pagesEnd);
         packSpans.clear();
+        packCopies.clear();
         packConstants.clear();
         for (auto at = pack.draws[index].inputsBegin; at < to.inputsBegin + to.vertexCount + (to.indexed ? 1u : 0u); ++at) {
             const auto span = pack.inputs[at].span;
             if (!takePackBit(use.askedSpans, span)) continue;
+            if (copiesChangedInput(recorder, pack.spans[span].address, pack.spans[span].bytes)) {
+                packCopies.push_back(span);
+                continue;
+            }
             static_cast<void>(askChain(pack.spans[span].address, pack.spans[span].bytes, Level::Served, true));
             packSpans.push_back(span);
         }
+        for (const auto span : packCopies) static_cast<void>(askChain(pack.spans[span].address, pack.spans[span].bytes, Level::Ordered));
         DrawPacks::Pack::ReadBits reads{};
         for (auto draw = index; draw <= last; ++draw) {
             for (std::size_t word = 0; word < reads.size(); ++word) reads[word] |= pack.readBits[draw][word];
@@ -14274,6 +14372,13 @@ private:
         }
         const auto served = [&](ChainAsk& ask) { return whole || ask.held || chainRanges.Find(ask.address, ask.bytes, ask.at); };
         for (std::size_t at = 0; at < packSpans.size(); ++at) use.served[packSpans[at]] = served(chainAsks[at]) ? chainAsks[at].at : DrawChain::Served{};
+        for (const auto span : packCopies) {
+            const auto& input = pack.spans[span];
+            const bool ordered = whole || chainRanges.Holds(input.address, input.bytes, Level::Ordered);
+            const auto copy = ordered ? copyChangedInput(input.address, input.bytes, recorder.CompletedThrough()) : std::nullopt;
+            use.served[span] = copy.value_or(DrawChain::Served{});
+            use.failed = use.failed || !copy.has_value();
+        }
         for (const auto constant : packConstants) {
             auto& place = use.places[constant];
             if (place.ask == ChainNoAsk) {
@@ -14468,13 +14573,23 @@ private:
         return {};
     }
 
-    std::string packDifference(const Resolve::ResolvedDraw& draw, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, const ChainDraw& mine, const ChainDraw& usual) {
+    std::string packDifference(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, const ChainDraw& mine, const ChainDraw& usual) {
+        const auto held = ring->Bytes();
+        const auto sameInput = [&](const DrawInput& left, const DrawInput& right, std::uint64_t bytes) {
+            if (left.buffer == right.buffer && left.offset == right.offset) return true;
+            if (left.buffer != ring->Handle() && right.buffer != ring->Handle()) return false;
+            ++chainCounts.compareCopies;
+            return left.buffer != right.buffer || std::memcmp(held.data() + left.offset, held.data() + right.offset, static_cast<std::size_t>(bytes)) == 0;
+        };
         if (mine.vertexCount != usual.vertexCount) return "vertex buffer count";
         for (std::uint32_t index = 0; index < mine.vertexCount; ++index) {
-            if (mine.vertexBuffers[index] != usual.vertexBuffers[index] || mine.vertexOffsets[index] != usual.vertexOffsets[index]) return "vertex buffer " + std::to_string(index);
+            const auto& attribute = draw.stages.front().program.vertexAttributes[index];
+            const auto address = DrawInputs::VertexAddress(attribute);
+            const auto end = address + Graphics::VertexBufferExtent(attribute);
+            const auto bytes = DrawInputs::StreamClamped(address, end, DrawInputs::UnclampedEnd(attribute, address, end)) - address;
+            if (!sameInput({mine.vertexBuffers[index], mine.vertexOffsets[index]}, {usual.vertexBuffers[index], usual.vertexOffsets[index]}, bytes)) return "vertex buffer " + std::to_string(index);
         }
-        if (mine.indexType != usual.indexType || mine.index.buffer != usual.index.buffer || mine.index.offset != usual.index.offset) return "index buffer";
-        const auto held = ring->Bytes();
+        if (mine.indexType != usual.indexType || !sameInput(mine.index, usual.index, static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize)) return "index buffer";
         std::array<std::vector<std::byte>, 2> copies;
         const auto copyOf = [&](std::size_t which, std::uint32_t at, std::size_t bytes) {
             const auto from = held.subspan(at, bytes);
@@ -14505,9 +14620,9 @@ private:
         return {};
     }
 
-    void comparePacked(const Resolve::ResolvedDraw& draw, const PackedDraw& source, std::string difference) {
+    void comparePacked(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, std::string difference) {
         const auto& entry = source.pack->draws[source.index];
-        if (difference.empty()) difference = packDifference(draw, *source.pack, entry, packNext, chain->Next());
+        if (difference.empty()) difference = packDifference(draw, parameters, *source.pack, entry, packNext, chain->Next());
         ++packCounts.compared;
         if (difference.empty()) return;
         ++packCounts.differed;
@@ -14567,7 +14682,7 @@ private:
         chain->bound = true;
     }
 
-    void finishChained(const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+    void keepOwners(Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw) const {
         const auto& opener = *chain->opener;
         for (std::size_t index = 0; index < draw.stages.size(); ++index) {
             const auto& owners = draw.stages[index].owners;
@@ -14576,6 +14691,192 @@ private:
                 if (owner >= held.size() || held[owner] != owners[owner]) recorder.Keep(std::const_pointer_cast<void>(owners[owner]));
             }
         }
+    }
+
+    void settleTargetMemo() {
+        auto& memo = recordTargetMemo;
+        const auto* table = Resolve::Surfaces();
+        memo.valid = table != nullptr && (table->Retirements() == memo.surfaceRetirements || std::ranges::none_of(memo.targetRecords, [](const auto& record) { return record == nullptr || record->retired; }));
+        if (!memo.valid) return;
+        memo.surfaceRetirements = table->Retirements();
+        memo.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+    }
+
+    static void followPlan(const Resolve::ResolvedDraw& draw) {
+        const auto& facts = draw.operation.structure;
+        RecordPlans::SharedRuns().Follow(draw.operation.queue, facts.run, facts.ordinal, facts.position, facts.Present() ? facts.key : reinterpret_cast<std::uintptr_t>(draw.lanePlan.get()));
+    }
+
+    struct Follow {
+        VkCommandBuffer commands = VK_NULL_HANDLE;
+        const Graphics::State* state = nullptr;
+        std::uint64_t notes = 0;
+        std::uint64_t recorder = 0;
+        std::uint64_t generation = 0;
+        std::uint64_t serial = 0;
+        std::uint32_t step = 0;
+        std::uint32_t repeats = 0;
+        std::uint32_t allowed = 0;
+        std::uint32_t written = 0;
+        bool fenced = false;
+        bool emitted = false;
+        std::array<const Resolve::ResolvedDraw*, 4> writers{};
+        const Resolve::ResolvedDraw* last = nullptr;
+    };
+
+    static bool followsRuns() {
+        static const bool plain = !Downgrades::Active() && sourcesOfProgram() == 0u && std::ranges::none_of(std::array{"APS5_RECODE_TRACE_READS", "APS5_RECODE_TRACE_WRITERS"}, [](const char* name) { return std::getenv(name) != nullptr; });
+        return plain && DrawChain::RecordsRuns();
+    }
+
+    [[nodiscard]] static std::uint32_t depthWritesOf(const Graphics::State& state) {
+        if (!state.depth.has_value()) return 0u;
+        return (state.depthWrite ? 1u : 0u) | (state.stencilTest && writesStencil(state) ? 2u : 0u);
+    }
+
+    [[nodiscard]] bool comparesNext() {
+        if (DrawChain::Chosen() == DrawChain::Mode::Compare && chainCompareTurn % DrawChain::CompareEvery() == 0u) return true;
+        if (DrawPacks::Chosen() == DrawChain::Mode::Compare && packCompareTurn % DrawPacks::CompareEvery() == 0u) return true;
+        ++chainCompareTurn;
+        ++packCompareTurn;
+        return false;
+    }
+
+    [[nodiscard]] bool continueFollowed(Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, Follow& follow) {
+        if (follow.commands != VK_NULL_HANDLE && chainOwed.empty() && chain->fenced == follow.fenced && !recorder.PassHoldsWrites() && !recorder.CountingSamples()) return true;
+        chainPairs.insert(chainPairs.end(), chainOwed.begin(), chainOwed.end());
+        Graphics::PassAccess access{chainPairs, chainWrites, {}, {}};
+        access.anyReads = chain->anyReads;
+        access.step = passStepOf(draw);
+        follow.commands = recorder.ContinueDrawPass(chain->passKey, chain->fenced, access);
+        if (follow.commands == VK_NULL_HANDLE) {
+            if (!chainOwed.empty()) {
+                chainScope = {};
+                packUse->alone = true;
+                ++packCounts.alone;
+            }
+            return false;
+        }
+        chainOwed.clear();
+        follow.fenced = chain->fenced;
+        return true;
+    }
+
+    [[nodiscard]] bool followDraw(const Context& context, Graphics::Recorder& recorder, const PackedDraw& source, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, Follow& follow) {
+        using DrawChain::Miss;
+        const auto& entry = source.pack->draws[source.index];
+        if (entry.writesBegin != entry.writesEnd || entry.writtenBegin != entry.writtenEnd || (entry.step != follow.step && recorder.PassHoldsWrites())) return false;
+        if (draw.state == nullptr || draw.aheadPipeline.Get() == nullptr || comparesNext()) return false;
+        const bool otherState = draw.state.get() != follow.state;
+        if (otherState) {
+            if (draw.state->stages.mesh.has_value() || draw.state->stages.tessellation.has_value()) return false;
+            const auto written = depthWritesOf(*draw.state);
+            if ((written & ~follow.allowed) != 0u) return false;
+            follow.written = written;
+        }
+        auto shape = Miss::None;
+        if (chainCurrent(context, draw, shape) != Miss::None || shape != Miss::None || !chain->prepared) return false;
+        if (StreamMemory::Classifying() && MemoryCore::Get().Pages().AnyStreamOrCandidate()) return false;
+        chainStreams = false;
+        openChainRanges(draw, recorder);
+        const auto* const packed = packedDraw(context, recorder, source);
+        if (packed == nullptr || verifyUnnamed(recorder) != Miss::None) return false;
+        auto& next = chain->Next();
+        next.arguments = VK_NULL_HANDLE;
+        next.argumentOffset = 0;
+        next.argumentCopy = 0;
+        next.mesh.reset();
+        if (buildPacked(context, *source.pack, *packed, parameters, next, recorder.CompletedThrough()) != Miss::None) return false;
+        const bool noted = Events::ThreadNotes() != follow.notes;
+        const bool harmless = noted && notesAreHarmless(draw, follow.notes);
+        if (!continueFollowed(recorder, draw, follow)) return false;
+        follow.emitted = true;
+        emitChain(context, recorder, follow.commands, draw, parameters);
+        keepOwners(recorder, draw);
+        followPlan(draw);
+        if (otherState) {
+            if (follow.repeats != 0u) noteExtent(*follow.last, follow.repeats);
+            follow.repeats = 0u;
+            follow.state = draw.state.get();
+        }
+        ++follow.repeats;
+        follow.last = &draw;
+        follow.writers[follow.written] = &draw;
+        if (noted) {
+            if (harmless) closeNotedSetups();
+            else dropChains();
+            follow.notes = Events::ThreadNotes();
+        }
+        return true;
+    }
+
+    void endRun(const Context& context, Graphics::Recorder& recorder, const Follow& follow, const Pm4::DrawParameters& parameters, std::size_t count) {
+        const auto depthRecord = recordTargetMemo.depthRecord;
+        if (depthRecord != nullptr) {
+            depthRecord->MarkDrawn();
+            totals.depthRecordDraws += count;
+        }
+        recordingProgram = follow.last->stages.back().program.codeAddress;
+        for (const auto* writer : follow.writers) {
+            if (writer == nullptr) continue;
+            const bool sameNotedPass = lastNotedPassRecorder == follow.recorder && lastNotedPassGen == follow.generation && lastNotedPassSerial == follow.serial;
+            noteDrawWritten(context, recorder, *writer->state, writer->stages, depthRecord, recordTargetMemo.targetRecords, sameNotedPass, follow.serial);
+        }
+        settleTargetMemo();
+        noteExtent(*follow.last, follow.repeats);
+        RecordPlans::Note(RecordPlans::Count::Operations, count);
+        lastHangDrawWork = static_cast<std::uint64_t>(parameters.indexCount) * std::max(parameters.instanceCount, 1u);
+        totals.passesContinued += count;
+        totals.recorded += count;
+        chainCounts.chained += count;
+        chainCounts.followed += count;
+    }
+
+    std::size_t followRun(const Context& context, const DrawPacks::Pack& pack, std::uint32_t first, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches) {
+        if (!chain->open || chain->expecting || context.recorder == nullptr || !recordTargetMemo.valid) return 0u;
+        auto& recorder = *context.recorder;
+        const auto started = TickClock::now();
+        Follow follow;
+        follow.notes = Events::ThreadNotes();
+        follow.recorder = chain->recorder;
+        follow.generation = chain->generation;
+        follow.serial = chain->serial;
+        follow.step = pack.draws[first - 1u].step;
+        const auto* depth = recordTargetMemo.depthRecord.get();
+        if (depth != nullptr && lastNotedDepthRecord == depth) follow.allowed = ((lastNotedDepthAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u ? 1u : 0u) | ((lastNotedDepthAspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u ? 2u : 0u);
+        std::size_t done = 0;
+        std::string reason;
+        try {
+            for (; done < run.size(); ++done) {
+                prefetches(done + 1u);
+                follow.emitted = false;
+                if (!followDraw(context, recorder, {&pack, first + static_cast<std::uint32_t>(done)}, **run[done].draw, *run[done].parameters, follow)) break;
+            }
+        } catch (const std::exception& error) {
+            reason = std::string("draw of a run failed: ") + error.what();
+        }
+        if (Events::ThreadNotes() != follow.notes && done < run.size()) {
+            if (reason.empty() && notesAreHarmless(**run[done].draw, follow.notes)) closeNotedSetups();
+            else dropChains();
+        }
+        if (follow.last != nullptr) endRun(context, recorder, follow, *run[done == 0u ? 0u : done - 1u].parameters, done);
+        const auto spent = elapsed(started);
+        totals.nanoseconds += spent;
+        chainCounts.nanoseconds += spent;
+        StageCosts::Note(StageCosts::Stage::Record, spent, done);
+        if (reason.empty()) return done;
+        dropChains();
+        if (!follow.emitted) return done;
+        const auto& draw = **run[done].draw;
+        ++chainCounts.misses[static_cast<std::size_t>(DrawChain::Miss::Failed)];
+        noteStages(draw, Downgrades::Kind::Dropped, reason);
+        refuse(reason);
+        Downgrades::RefuseExistingPath(draw.stages.back().program.codeAddress, "draw", "dropped while recording: " + reason);
+        return done + 1u;
+    }
+
+    void finishChained(const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+        keepOwners(recorder, draw);
         auto& memo = recordTargetMemo;
         const auto depthRecord = memo.depthRecord;
         if (depthRecord != nullptr) {
@@ -14585,21 +14886,13 @@ private:
         recordingProgram = draw.stages.back().program.codeAddress;
         const bool sameNotedPass = lastNotedPassRecorder == chain->recorder && lastNotedPassGen == chain->generation && lastNotedPassSerial == chain->serial;
         noteDrawWritten(context, recorder, *draw.state, draw.stages, depthRecord, memo.targetRecords, sameNotedPass, chain->serial);
-        const auto* table = Resolve::Surfaces();
-        memo.valid = table != nullptr && (table->Retirements() == memo.surfaceRetirements || std::ranges::none_of(memo.targetRecords, [](const auto& record) { return record == nullptr || record->retired; }));
-        if (memo.valid) {
-            memo.surfaceRetirements = table->Retirements();
-            memo.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
-        }
+        settleTargetMemo();
         if (parameters.indirect.has_value()) {
             prepatchedArguments.erase({draw.operation.queue, draw.operation.submission, draw.operation.packetOffset});
             totals.indirect++;
             if (chain->Last().argumentCopy == 0u) totals.mirrorArguments++;
         }
-        const auto& facts = draw.operation.structure;
-        auto& runs = RecordPlans::SharedRuns();
-        static_cast<void>(runs.Note(draw.operation.queue, facts.run, facts.ordinal, facts.position, facts.Present() ? facts.key : reinterpret_cast<std::uintptr_t>(draw.lanePlan.get())));
-        runs.Outcome(draw.operation.queue, RecordPlans::Miss::None);
+        followPlan(draw);
         RecordPlans::Note(RecordPlans::Count::Operations);
         lastHangDrawWork = parameters.indirect ? 0u : static_cast<std::uint64_t>(parameters.indexCount) * std::max(parameters.instanceCount, 1u);
         totals.passesContinued++;
@@ -14627,9 +14920,12 @@ private:
 
     DrawChain::Miss askUsual(const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
         using DrawChain::Miss;
-        if (const auto miss = askChainInputs(draw, parameters); miss != Miss::None) return miss;
+        if (const auto miss = askChainInputs(recorder, draw, parameters); miss != Miss::None) return miss;
         if (const auto miss = askChainKnown(draw); miss != Miss::None) return miss;
-        return verifyChain(context, recorder);
+        chainReader = &draw;
+        const auto miss = verifyChain(context, recorder);
+        chainReader = nullptr;
+        return miss;
     }
 
     DrawChain::Miss recordOnChain(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool direct, bool& emitted) {
@@ -14649,7 +14945,7 @@ private:
         const bool usual = packed == nullptr || (DrawPacks::Chosen() == DrawChain::Mode::Compare && packCompareTurn++ % DrawPacks::CompareEvery() == 0u);
         const bool compares = usual && packed != nullptr && buildPacked(context, *source.pack, *packed, parameters, packNext, recorder.CompletedThrough()) == Miss::None;
         std::string difference;
-        if (compares && askChainInputs(draw, parameters) == Miss::None && askChainKnown(draw) == Miss::None) difference = packUncovered(*source.pack, source.index);
+        if (compares && askChainInputs(recorder, draw, parameters) == Miss::None && askChainKnown(draw) == Miss::None) difference = packUncovered(*source.pack, source.index);
         if (compares) openChainRanges(draw, recorder);
         if (const auto miss = usual ? askUsual(context, recorder, draw, parameters) : notePackWrites(*source.pack, *packed) ? Miss::None : Miss::Written; miss != Miss::None) return miss;
         if (const auto miss = direct ? verifyDirect(recorder) : Miss::None; miss != Miss::None) return miss;
@@ -14659,7 +14955,7 @@ private:
             if (const auto miss = findArguments(draw, parameters); miss != Miss::None) return miss;
             if (const auto miss = placeArguments(context, draw, parameters, recorder.CompletedThrough()); miss != Miss::None) return miss;
         }
-        if (compares) comparePacked(draw, source, std::move(difference));
+        if (compares) comparePacked(draw, parameters, source, std::move(difference));
         if (!placeTessellationLevels(*draw.state, draw.stages, chain->Next().block) || !placeChainMesh(context, draw, parameters)) return Miss::Layout;
         const bool noted = Events::ThreadNotes() != notes;
         const bool harmless = noted && notesAreHarmless(draw, notes);
@@ -14750,7 +15046,7 @@ private:
         if (normal.pushStages != chain->pushStages) return "push stages";
         const auto input = [&](VkBuffer buffer, VkDeviceSize offset, const DrawInput& mine) {
             if (buffer == mine.buffer && offset == mine.offset) return true;
-            if (buffer != ring->Handle()) return false;
+            if (buffer != ring->Handle() && mine.buffer != ring->Handle()) return false;
             ++chainCounts.compareCopies;
             return true;
         };
@@ -19777,6 +20073,10 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> directTargets;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> directWrites;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> notedRanges;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> chainInputCopies;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> chainExact;
+    const Resolve::ResolvedDraw* chainReader = nullptr;
+    std::vector<std::uint32_t> packCopies;
     RegisteredWrites registeredWrites;
     std::vector<std::vector<std::uint32_t>> directSlots;
     DrawChain::CopiedRanges chainCopies;
@@ -21207,6 +21507,18 @@ bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters
 
 bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters, const DrawPacks::Pack* pack, std::uint32_t packDraw) {
     return shared().RecordChained(context, draw, parameters, {pack, packDraw});
+}
+
+bool RecordsRuns() {
+    return DrawChain::RecordsRuns();
+}
+
+std::uint64_t FollowedDraws() {
+    return shared().FollowedDraws();
+}
+
+std::size_t RecordChainedRun(const Context& context, std::span<const RunDraw> run, const DrawPacks::Pack* pack, std::uint32_t packDraw, const std::function<void(std::size_t)>& prefetches) {
+    return shared().RecordChainedRun(context, run, pack, packDraw, prefetches);
 }
 
 bool DrawChainOpen() {
