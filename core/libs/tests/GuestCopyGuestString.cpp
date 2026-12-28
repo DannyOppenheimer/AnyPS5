@@ -43,7 +43,32 @@ static char* ReadablePageBeforeGuard() {
     return pages + pageSize;
 }
 
+#ifdef _WIN32
+alignas(4096) static char ImagePages[2 * 4096] = {'x'};
+
+static void ReadsTheProgramImage() {
+    char* const guard = ImagePages + 4096;
+    std::string copy = "unchanged";
+    std::memcpy(guard - 4, "abc", 4);
+    std::memcpy(guard, "beyond", 7);
+    Require(CopyGuestString_nid_no_patch(guard - 4, 16, copy) == 0 && copy == "abc");
+    std::memcpy(guard - 4, "abcd", 4);
+    Require(CopyGuestString_nid_no_patch(guard - 4, 16, copy) == 0 && copy == "abcdbeyond");
+    DWORD oldProtection = 0;
+    Require(VirtualProtect(guard, 4096, PAGE_NOACCESS, &oldProtection) != 0);
+    copy = "unchanged";
+    Require(CopyGuestString_nid_no_patch(guard - 4, 16, copy) == 14 && copy == "unchanged");
+    Require(CopyGuestString_nid_no_patch(guard, 16, copy) == 14 && copy == "unchanged");
+    std::memcpy(guard - 4, "abc", 4);
+    Require(CopyGuestString_nid_no_patch(guard - 4, 16, copy) == 0 && copy == "abc");
+    Require(VirtualProtect(guard, 4096, oldProtection, &oldProtection) != 0);
+}
+#endif
+
 int main() {
+#ifdef _WIN32
+    ReadsTheProgramImage();
+#endif
     std::string copy = "unchanged";
     Require(CopyGuestString_nid_no_patch(nullptr, 16, copy) == 14 && copy == "unchanged");
     Require(CopyGuestString_nid_no_patch(reinterpret_cast<const char*>(0x10), 16, copy) == 14 && copy == "unchanged");

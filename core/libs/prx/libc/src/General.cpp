@@ -123,6 +123,16 @@ bool OnHostStack(std::uintptr_t start, std::size_t bytes) {
     if (start < low || start >= high || bytes > high - start) return false;
     return !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(start), bytes) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(start, bytes);
 }
+
+bool InProgramImage(std::uintptr_t start, std::size_t bytes) {
+    static const auto image = [] {
+        const auto begin = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(begin);
+        const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(begin + static_cast<std::uintptr_t>(dos->e_lfanew));
+        return std::pair{begin, begin + headers->OptionalHeader.SizeOfImage};
+    }();
+    return start >= image.first && start < image.second && bytes <= image.second - start;
+}
 #endif
 
 bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bool prepare = true) {
@@ -130,7 +140,7 @@ bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bo
     if (prepare) GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
 #ifdef _WIN32
     if (GuestArena::GuestArenaCopyOwned_nid_no_patch(reinterpret_cast<std::uintptr_t>(source), destination, bytes)) return true;
-    if (OnHostStack(reinterpret_cast<std::uintptr_t>(source), bytes) && GuestArena::GuestArenaCopyGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(source), destination, bytes)) return true;
+    if ((OnHostStack(reinterpret_cast<std::uintptr_t>(source), bytes) || InProgramImage(reinterpret_cast<std::uintptr_t>(source), bytes)) && GuestArena::GuestArenaCopyGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(source), destination, bytes)) return true;
     SIZE_T copied = 0;
     return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &copied) != 0 && copied == bytes;
 #elif defined(__linux__)

@@ -1460,6 +1460,9 @@ Optimisations have broken these before, so:
   the merge boykopovar's `41c0bbdc33` sets the depth bias with `vkCmdSetDepthBias2EXT`: 30 such stops a frame in 007 and Astro Bot, 6 ms of the record thread.
   Rule: a new command in the draw or dispatch path gets a `CUSTOM` or `VALUE` entry in `CommandEncoder.cpp`, never `LOCKED`. The line `[recode-encoder]` names the command that stopped the record thread most;
   more than one or two a frame is a fault. Test: `agc_unified_command_encoder`.
+- **I96. Text the game passes in every frame is read without a Windows call.** `1d13d36253` made the marker calls of `libSceAgc` read their text with a check, up to 2 KB through `ReadProcessMemory`,
+  0.9 ms a frame of 007's render thread. The texts lie in the game's own program image, where the guarded copy is as safe.
+  Rule: `CopyGuestBytes` uses the guarded copy for the program image (`InProgramImage`) as for the stack and the arena. Test: `guest_copy_guest_string`.
 
 **Checking a change against these rules**
 
