@@ -1367,6 +1367,14 @@ Optimisations have broken these before, so:
   nothing else decides it. A new quick look-up is exact, or it counts its false hits.
   Tried and dropped: taking a mark back once the GPU has left a page alone for 64 frames. The GPU came back to 2,270 of 2,308 pages.
   Report: the last line of `[recode-frame]`. Test: `agc_unified_page_table` (`testSharedMarksAreExact`).
+- **I78. Nothing that runs every frame asks Windows for the run of pages around an address.** Symptom (Age of Mythology, 28 Dec, reported by the user): every frame in which
+  the mouse moved took 161 ms instead of 17. Cause: `VirtualQuery` walks to the end of the pages that share the address's attributes. This game's heap is one such run of
+  several GiB, which takes about 75 ms. `GuestReadable` and `GuestWritable` were cured of it on 29 November, the two functions that copy to the game were not, and
+  `sceMouseReadAbsolutePosition` copies twice.
+  Rule: a check of up to eight pages reads their protection with `QueryWorkingSetEx` (about 1 us) and asks `VirtualQuery` only when a page is not resident or not
+  writable (`ResidentPagesAllow` in libc's `General.cpp`: `GuestReadable`, `GuestWritable`, `GuestCopyOut`, `GuestCopyOutRows`). A new access check starts there too.
+  Tests: `guest_copy_out_rows`, `mouse_absolute`. The time shows only in the game.
+
 - **I79. A texture table that fills the descriptor heap must not leave the next one without places.** Symptom (Age of Mythology, 28 Dec, reported by the user): back in the
   menu after a full match, large parts of the background are black and the game runs at 5 fps (`refs/aom/menu-after-match-20261228.png`). Cause: each of the 28 kinds of
   sampled image had 32,768 slots. The game keeps about 32,700 different views of plain 2D textures in its table all the time. The menu's textures came on top

@@ -1230,6 +1230,10 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     if (!guard.Open()) return false;
 #ifdef _WIN32
     if (GuestArena::GuestArenaStoreOwned_nid_no_patch(start, source, bytes)) return true;
+    if (ResidentPagesAllow(start, bytes, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY).value_or(false)) {
+        std::memcpy(destination, source, bytes);
+        return true;
+    }
     auto* target = static_cast<std::uint8_t*>(destination);
     const auto* from = static_cast<const std::uint8_t*>(source);
     for (auto address = start; address < start + bytes;) {
@@ -1286,6 +1290,10 @@ extern "C" bool GuestCopyOutRows_nid_no_patch(void* destination, std::size_t des
     if (!guard.Open()) return false;
 #endif
 #ifdef _WIN32
+    if (ResidentPagesAllow(start, (rows - 1) * destinationPitch + rowBytes, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY).value_or(false)) {
+        for (std::size_t row = 0; row < rows; ++row) std::memcpy(target + row * destinationPitch, from + row * sourcePitch, rowBytes);
+        return true;
+    }
     std::uintptr_t writableStart = 0;
     std::uintptr_t writableEnd = 0;
     for (std::size_t row = 0; row < rows; ++row) {
