@@ -6,6 +6,7 @@
 #include "PipelineSpecialization.hpp"
 #include <algorithm>
 #include <bit>
+#include <stdexcept>
 #include <utility>
 #include <iterator>
 #include <initializer_list>
@@ -14,6 +15,45 @@
 namespace ShaderRecompiler {
 
 namespace {
+
+void EmitBdaMarkWritten(SpirvEmitterState& state, std::uint32_t permissions, std::uint32_t written, std::uint32_t begin, std::uint32_t address, std::uint32_t end) {
+    if (state.faultBufferVariable == 0) throw std::runtime_error("BDA writes need the fault buffer for the written-page record");
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto boolean = TypeBool(state);
+    const auto constant = [&](std::uint32_t value) { return ConstantU32(state, value); };
+    const auto binary = [&](std::uint32_t op, std::uint32_t type, std::uint32_t left, std::uint32_t right) { return Binary(state, op, type, left, right); };
+    const auto scope = constant(spv::ScopeDevice);
+    const auto relaxed = constant(spv::MemorySemanticsMaskNone);
+    const auto offset = Unary(state, spv::OpUConvert, u64, binary(spv::OpShiftRightLogical, u32, permissions, constant(BdaAbi::WrittenOffsetShift)));
+    const auto pageShift = BdaConstant(state, BdaAbi::WrittenPageShift);
+    const auto page = [&](std::uint32_t at) { return binary(spv::OpShiftRightLogical, u64, at, pageShift); };
+    const auto firstPage = page(address);
+    const auto lastPage = page(binary(spv::OpISub, u64, end, BdaConstant(state, 1u)));
+    const auto origin = page(begin);
+    const auto bit = [&](std::uint32_t at) { return binary(spv::OpIAdd, u64, offset, binary(spv::OpISub, u64, at, origin)); };
+    const auto first = bit(firstPage);
+    const auto last = bit(lastPage);
+    const auto narrow = [&](std::uint32_t value) { return Unary(state, spv::OpUConvert, u32, value); };
+    const auto maskOf = [&](std::uint32_t bit) { return binary(spv::OpShiftLeftLogical, u32, constant(1u), binary(spv::OpBitwiseAnd, u32, bit, constant(31u))); };
+    const auto setBits = [&](std::uint32_t firstWord, std::uint32_t first, std::uint32_t lastWord, std::uint32_t last) {
+        const auto shared = binary(spv::OpIEqual, boolean, firstWord, lastWord);
+        const auto firstMask = binary(spv::OpBitwiseOr, u32, maskOf(first), Select(state, u32, shared, maskOf(last), constant(0u)));
+        state.module.AddFunction(spv::OpAtomicOr, u32, state.module.AllocateId(), BdaWord(state, state.faultBufferVariable, firstWord), scope, relaxed, firstMask);
+        EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, shared), [&] {
+            state.module.AddFunction(spv::OpAtomicOr, u32, state.module.AllocateId(), BdaWord(state, state.faultBufferVariable, lastWord), scope, relaxed, maskOf(last));
+        });
+    };
+    const auto blockWord = [&](std::uint32_t index) { return binary(spv::OpIAdd, u32, written, narrow(binary(spv::OpShiftRightLogical, u64, index, BdaConstant(state, 5u)))); };
+    const auto firstMapPage = narrow(firstPage);
+    const auto lastMapPage = narrow(lastPage);
+    const auto mapWord = [&](std::uint32_t page) {
+        return binary(spv::OpIAdd, u32, constant(BdaAbi::WrittenPageMapWord), binary(spv::OpBitwiseAnd, u32, binary(spv::OpShiftRightLogical, u32, page, constant(5u)), constant(BdaAbi::WrittenPageMapWords - 1u)));
+    };
+    state.module.AddFunction(spv::OpAtomicStore, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::WrittenDirtyWord)), scope, relaxed, constant(1u));
+    setBits(blockWord(first), narrow(first), blockWord(last), narrow(last));
+    setBits(mapWord(firstMapPage), firstMapPage, mapWord(lastMapPage), lastMapPage);
+}
 
 std::uint32_t LoadFaultWord(SpirvEmitterState& state, std::uint32_t index) {
     const auto value = state.module.AllocateId();
@@ -139,8 +179,59 @@ std::uint32_t DefineBdaStorePagePointer(SpirvEmitterState& state) {
     return function;
 }
 
+constexpr std::uint32_t BdaTableInvalid = 0xffffffffu;
+
+std::uint32_t DefineBdaTableCountFunction(SpirvEmitterState& state) {
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto pointer = TypePointer(state, spv::StorageClassPrivate, u32);
+    if (state.bdaTableStateVariable == 0) state.bdaTableStateVariable = state.module.DefineInitializedGlobalVariable(pointer, spv::StorageClassPrivate, ConstantU32(state, 0u));
+    if (state.bdaTableCountVariable == 0) state.bdaTableCountVariable = state.module.DefineInitializedGlobalVariable(pointer, spv::StorageClassPrivate, ConstantU32(state, 0u));
+    const auto function = state.module.AllocateId();
+    state.module.AddName(function, "bda_table_count");
+    state.module.AddFunction(spv::OpFunction, u32, function, spv::FunctionControlDontInlineMask, state.module.Type(spv::OpTypeFunction, u32));
+    EmitLabel(state, state.module.AllocateId());
+    const auto load = [&](std::uint32_t variable) {
+        const auto value = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, u32, value, variable);
+        return value;
+    };
+    const auto store = [&](std::uint32_t variable, std::uint32_t value) { state.module.AddFunction(spv::OpStore, variable, value); };
+    const auto cached = load(state.bdaTableStateVariable);
+    const auto result = EmitValueIfElse(state, Binary(state, spv::OpINotEqual, boolean, cached, ConstantU32(state, 0u)), u32, [&] {
+        return Select(state, u32, Binary(state, spv::OpIEqual, boolean, cached, ConstantU32(state, 1u)), load(state.bdaTableCountVariable), ConstantU32(state, BdaTableInvalid));
+    }, [&] {
+        const auto length = state.module.AllocateId();
+        state.module.AddFunction(spv::OpArrayLength, u32, length, state.bdaPagetableVariable, 0u);
+        const auto enough = Binary(state, spv::OpUGreaterThanEqual, boolean, length, ConstantU32(state, 4u));
+        const auto loadHeader = [&](std::uint32_t index) {
+            return EmitValueOrDefaultIfCondition(state, enough, u32, ConstantU32(state, 0u), [&] { return BdaLoadWord(state, ConstantU32(state, index)); });
+        };
+        const auto version = loadHeader(0u);
+        const auto count = loadHeader(1u);
+        const auto rangeSize = loadHeader(2u);
+        const auto reserved = loadHeader(3u);
+        const auto available = Binary(state, spv::OpISub, u32, length, ConstantU32(state, 4u));
+        auto valid = Binary(state, spv::OpLogicalAnd, boolean, enough, Binary(state, spv::OpIEqual, boolean, version, ConstantU32(state, BdaAbi::Version)));
+        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpIEqual, boolean, rangeSize, ConstantU32(state, sizeof(BdaAbi::Range))));
+        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpIEqual, boolean, reserved, ConstantU32(state, 0u)));
+        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, available, ConstantU32(state, 7u)), ConstantU32(state, 0u)));
+        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpIEqual, boolean, count, Binary(state, spv::OpShiftRightLogical, u32, available, ConstantU32(state, 3u))));
+        store(state.bdaTableStateVariable, Select(state, u32, valid, ConstantU32(state, 1u), ConstantU32(state, 2u)));
+        store(state.bdaTableCountVariable, count);
+        return Select(state, u32, valid, count, ConstantU32(state, BdaTableInvalid));
+    });
+    state.module.AddFunction(spv::OpReturnValue, result);
+    state.module.AddFunction(spv::OpFunctionEnd);
+    return function;
+}
+
 // (u64 address, u32 bytes, u32 instruction) -> u64 device address of the range holding all the bytes,
 std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool recordFaults, std::uint32_t permission = BdaAbi::Read, bool rangeResult = false) {
+    if (state.bdaPagetableVariable == 0) throw std::runtime_error("BDA lookup needs a page table");
+    const bool mirror = state.bdaAbiVersion == BdaAbi::MirrorVersion;
+    const bool tracksNotes = mirror && (permission & BdaAbi::Write) != 0u && !state.skipBdaWriteTracking && state.bdaNoteWriteFunction != 0u;
+    if (!mirror && state.bdaTableCountFunction == 0) state.bdaTableCountFunction = DefineBdaTableCountFunction(state);
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
     const auto boolean = TypeBool(state);
@@ -151,7 +242,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     const auto rangeType = rangeResult ? state.module.Type(spv::OpTypeVector, u64, 3u) : 0u;
     const auto resultType = rangeResult ? rangeType : u64;
     const auto zero = rangeResult ? state.module.Constant(spv::OpConstantComposite, rangeType, BdaConstant(state, 0u), BdaConstant(state, 0u), BdaConstant(state, 0u)) : BdaConstant(state, 0u);
-    const bool fastMirror = state.bdaAbiVersion == BdaAbi::MirrorVersion && state.fastMath;
+    const bool fastMirror = mirror && state.fastMath && !tracksNotes;
     const auto functionControl = rangeResult ? spv::FunctionControlMaskNone : spv::FunctionControlDontInlineMask;
     state.module.AddFunction(spv::OpFunction, resultType, function, functionControl, state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32));
     const auto address = state.module.AllocateId();
@@ -231,6 +322,13 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
             {binary(spv::OpULessThanEqual, boolean, end, address), BdaAbi::FaultReason::Overflow},
             {binary(spv::OpUGreaterThan, boolean, end, limit), BdaAbi::FaultReason::Unmapped},
         });
+        if (tracksNotes) {
+            const auto note = [&](std::uint32_t at) { state.module.AddFunction(spv::OpFunctionCall, state.module.Type(spv::OpTypeVoid), state.module.AllocateId(), state.bdaNoteWriteFunction, at); };
+            const auto last = binary(spv::OpISub, u64, end, BdaConstant(state, 1u));
+            const auto pageShift = BdaConstant(state, BdaAbi::WrittenPageShift);
+            note(address);
+            EmitIfCondition(state, binary(spv::OpINotEqual, boolean, binary(spv::OpShiftRightLogical, u64, address, pageShift), binary(spv::OpShiftRightLogical, u64, last, pageShift)), [&] { note(last); });
+        }
         if (rangeResult) {
             const auto range = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, BdaConstant(state, 0u), limit, base);
@@ -239,95 +337,99 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
             leave(binary(spv::OpIAdd, u64, base, address));
         }
     };
-    if (state.bdaAbiVersion == BdaAbi::MirrorVersion) {
+    if (mirror) {
         emitMirrorLookup();
+        EmitLabel(state, outerContinue);
+        state.module.AddFunction(spv::OpBranch, outer);
+        EmitLabel(state, outerMerge);
+        state.module.AddFunction(exits);
+        state.module.AddFunction(spv::OpReturnValue, exits[2]);
+        state.module.AddFunction(spv::OpFunctionEnd);
+        return function;
+    }
+    const auto count = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionCall, u32, count, state.bdaTableCountFunction);
+    const auto end = binary(spv::OpIAdd, u64, address, Unary(state, spv::OpUConvert, u64, bytes));
+    fail(binary(spv::OpIEqual, boolean, count, constant(BdaTableInvalid)), BdaAbi::FaultReason::InvalidTable);
+    failFirst({
+        {binary(spv::OpIEqual, boolean, bytes, constant(0)), BdaAbi::FaultReason::Overflow},
+        {binary(spv::OpULessThanEqual, boolean, end, address), BdaAbi::FaultReason::Overflow},
+    });
+    const auto header = state.module.AllocateId();
+    const auto body = state.module.AllocateId();
+    const auto continuation = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    const auto entryLabel = state.currentLabel;
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, header);
+    const auto lower = state.module.AllocateId();
+    const auto upper = state.module.AllocateId();
+    const auto newLow = state.module.AllocateId();
+    const auto newHigh = state.module.AllocateId();
+    state.module.AddFunction(spv::OpPhi, u32, lower, constant(0), entryLabel, newLow, continuation);
+    state.module.AddFunction(spv::OpPhi, u32, upper, count, entryLabel, newHigh, continuation);
+    const auto search = binary(spv::OpULessThan, boolean, lower, upper);
+    state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlMaskNone);
+    state.module.AddFunction(spv::OpBranchConditional, search, body, merge);
+    EmitLabel(state, body);
+    const auto midpoint = binary(spv::OpIAdd, u32, lower, binary(spv::OpShiftRightLogical, u32, binary(spv::OpISub, u32, upper, lower), constant(1)));
+    const auto entry = binary(spv::OpIAdd, u32, constant(4), binary(spv::OpIMul, u32, midpoint, constant(8)));
+    const auto before = binary(spv::OpULessThan, boolean, address, BdaLoadAddress(state, entry));
+    state.module.AddFunction(spv::OpSelect, u32, newLow, before, lower, binary(spv::OpIAdd, u32, midpoint, constant(1)));
+    state.module.AddFunction(spv::OpSelect, u32, newHigh, before, midpoint, upper);
+    state.module.AddFunction(spv::OpBranch, continuation);
+    EmitLabel(state, continuation);
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, merge);
+    const auto index = lower;
+    fail(binary(spv::OpIEqual, boolean, index, constant(0)), BdaAbi::FaultReason::Unmapped);
+    const auto selected = binary(spv::OpIAdd, u32, constant(4), binary(spv::OpIMul, u32, binary(spv::OpISub, u32, index, constant(1)), constant(8)));
+    const auto at = [&](std::uint32_t offset) { return binary(spv::OpIAdd, u32, selected, constant(offset)); };
+    const auto begin = BdaLoadAddress(state, selected);
+    const auto finish = BdaLoadAddress(state, at(2));
+    const auto base = BdaLoadAddress(state, at(4));
+    const auto permissions = BdaLoadWord(state, at(6));
+    const auto offset = binary(spv::OpISub, u64, address, begin);
+    const auto result = binary(spv::OpIAdd, u64, base, offset);
+    const auto deviceEnd = binary(spv::OpIAdd, u64, result, Unary(state, spv::OpUConvert, u64, bytes));
+    const bool tracksWrites = (permission & BdaAbi::Write) != 0;
+    const auto written = BdaLoadWord(state, at(7));
+    failFirst({
+        {tracksWrites ? ConstantBool(state, false) : binary(spv::OpIEqual, boolean, written, constant(BdaAbi::WrittenInvalid)), BdaAbi::FaultReason::InvalidTable},
+        {binary(spv::OpUGreaterThanEqual, boolean, begin, finish), BdaAbi::FaultReason::InvalidTable},
+        {binary(spv::OpUGreaterThan, boolean, end, finish), BdaAbi::FaultReason::Unmapped},
+        {binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, permissions, constant(permission)), constant(permission)), BdaAbi::FaultReason::Permission},
+        {tracksWrites ? binary(spv::OpIEqual, boolean, written, constant(0)) : ConstantBool(state, false), BdaAbi::FaultReason::InvalidTable},
+        {binary(spv::OpIEqual, boolean, base, BdaConstant(state, 0)), BdaAbi::FaultReason::InvalidTable},
+        {binary(spv::OpULessThan, boolean, result, base), BdaAbi::FaultReason::Overflow},
+        {binary(spv::OpULessThanEqual, boolean, deviceEnd, result), BdaAbi::FaultReason::Overflow},
+    });
+    const bool storePages = state.bdaStorePageFunction != 0;
+    const auto flagged = [&](std::uint32_t flags) { return binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, permissions, constant(flags)), constant(0u)); };
+    if (rangeResult && storePages) fail(flagged(BdaAbi::Spill), BdaAbi::FaultReason::StorePages);
+    if (rangeResult) {
+        const auto last = binary(spv::OpUGreaterThanEqual, boolean, index, count);
+        const auto next = BdaLoadAddress(state, binary(spv::OpIAdd, u32, constant(4), binary(spv::OpIMul, u32, Select(state, u32, last, binary(spv::OpISub, u32, index, constant(1)), index), constant(8))));
+        const auto bound = Select(state, u64, binary(spv::OpLogicalOr, boolean, last, binary(spv::OpULessThan, boolean, finish, next)), finish, next);
+        const auto range = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, begin, bound, base);
+        leave(range);
+    } else if (storePages) {
+        const bool writes = (permission & BdaAbi::Write) != 0u;
+        const auto paged = flagged(writes ? BdaAbi::Spill | BdaAbi::Masked : BdaAbi::Spill);
+        const auto enabled = state.bdaStorePageSpecialization != 0 ? binary(spv::OpINotEqual, boolean, state.bdaStorePageSpecialization, constant(0u)) : ConstantBool(state, true);
+        const auto pointer = EmitValueOrDefaultIfCondition(state, binary(spv::OpLogicalAnd, boolean, paged, enabled), u64, result, [&] {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpFunctionCall, u64, value, state.bdaStorePageFunction, address, bytes, result, permissions, ConstantBool(state, writes));
+            return value;
+        });
+        const auto unpaged = binary(spv::OpLogicalAnd, boolean, paged, Unary(state, spv::OpLogicalNot, boolean, enabled));
+        fail(binary(spv::OpLogicalOr, boolean, binary(spv::OpIEqual, boolean, pointer, BdaConstant(state, 0u)), unpaged), BdaAbi::FaultReason::StorePages);
+        if (tracksWrites) EmitBdaMarkWritten(state, permissions, written, begin, address, end);
+        leave(pointer);
     } else {
-        const auto length = state.module.AllocateId();
-        state.module.AddFunction(spv::OpArrayLength, u32, length, state.bdaPagetableVariable, 0u);
-        fail(binary(spv::OpULessThan, boolean, length, constant(4)), BdaAbi::FaultReason::InvalidTable);
-        const auto count = BdaLoadWord(state, constant(1));
-        const auto available = binary(spv::OpISub, u32, length, constant(4));
-        const auto end = binary(spv::OpIAdd, u64, address, Unary(state, spv::OpUConvert, u64, bytes));
-        failFirst({
-            {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, constant(0)), constant(BdaAbi::Version)), BdaAbi::FaultReason::InvalidTable},
-            {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, constant(2)), constant(sizeof(BdaAbi::Range))), BdaAbi::FaultReason::InvalidTable},
-            {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, constant(3)), constant(0)), BdaAbi::FaultReason::InvalidTable},
-            {binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, available, constant(7)), constant(0)), BdaAbi::FaultReason::InvalidTable},
-            {binary(spv::OpINotEqual, boolean, count, binary(spv::OpShiftRightLogical, u32, available, constant(3))), BdaAbi::FaultReason::InvalidTable},
-            {binary(spv::OpIEqual, boolean, bytes, constant(0)), BdaAbi::FaultReason::Overflow},
-            {binary(spv::OpULessThanEqual, boolean, end, address), BdaAbi::FaultReason::Overflow},
-        });
-        const auto header = state.module.AllocateId();
-        const auto body = state.module.AllocateId();
-        const auto continuation = state.module.AllocateId();
-        const auto merge = state.module.AllocateId();
-        const auto entryLabel = state.currentLabel;
-        state.module.AddFunction(spv::OpBranch, header);
-        EmitLabel(state, header);
-        const auto lower = state.module.AllocateId();
-        const auto upper = state.module.AllocateId();
-        const auto newLow = state.module.AllocateId();
-        const auto newHigh = state.module.AllocateId();
-        state.module.AddFunction(spv::OpPhi, u32, lower, constant(0), entryLabel, newLow, continuation);
-        state.module.AddFunction(spv::OpPhi, u32, upper, count, entryLabel, newHigh, continuation);
-        const auto search = binary(spv::OpULessThan, boolean, lower, upper);
-        state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlMaskNone);
-        state.module.AddFunction(spv::OpBranchConditional, search, body, merge);
-        EmitLabel(state, body);
-        const auto midpoint = binary(spv::OpIAdd, u32, lower, binary(spv::OpShiftRightLogical, u32, binary(spv::OpISub, u32, upper, lower), constant(1)));
-        const auto entry = binary(spv::OpIAdd, u32, constant(4), binary(spv::OpIMul, u32, midpoint, constant(8)));
-        const auto before = binary(spv::OpULessThan, boolean, address, BdaLoadAddress(state, entry));
-        state.module.AddFunction(spv::OpSelect, u32, newLow, before, lower, binary(spv::OpIAdd, u32, midpoint, constant(1)));
-        state.module.AddFunction(spv::OpSelect, u32, newHigh, before, midpoint, upper);
-        state.module.AddFunction(spv::OpBranch, continuation);
-        EmitLabel(state, continuation);
-        state.module.AddFunction(spv::OpBranch, header);
-        EmitLabel(state, merge);
-        const auto index = lower;
-        fail(binary(spv::OpIEqual, boolean, index, constant(0)), BdaAbi::FaultReason::Unmapped);
-        const auto selected = binary(spv::OpIAdd, u32, constant(4), binary(spv::OpIMul, u32, binary(spv::OpISub, u32, index, constant(1)), constant(8)));
-        const auto at = [&](std::uint32_t offset) { return binary(spv::OpIAdd, u32, selected, constant(offset)); };
-        const auto begin = BdaLoadAddress(state, selected);
-        const auto finish = BdaLoadAddress(state, at(2));
-        const auto base = BdaLoadAddress(state, at(4));
-        const auto permissions = BdaLoadWord(state, at(6));
-        const auto offset = binary(spv::OpISub, u64, address, begin);
-        const auto result = binary(spv::OpIAdd, u64, base, offset);
-        const auto deviceEnd = binary(spv::OpIAdd, u64, result, Unary(state, spv::OpUConvert, u64, bytes));
-        failFirst({
-            {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, at(7)), constant(0)), BdaAbi::FaultReason::InvalidTable},
-            {binary(spv::OpUGreaterThanEqual, boolean, begin, finish), BdaAbi::FaultReason::InvalidTable},
-            {binary(spv::OpUGreaterThan, boolean, end, finish), BdaAbi::FaultReason::Unmapped},
-            {binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, permissions, constant(permission)), constant(permission)), BdaAbi::FaultReason::Permission},
-            {binary(spv::OpIEqual, boolean, base, BdaConstant(state, 0)), BdaAbi::FaultReason::InvalidTable},
-            {binary(spv::OpULessThan, boolean, result, base), BdaAbi::FaultReason::Overflow},
-            {binary(spv::OpULessThanEqual, boolean, deviceEnd, result), BdaAbi::FaultReason::Overflow},
-        });
-        const bool storePages = state.bdaStorePageFunction != 0;
-        const auto flagged = [&](std::uint32_t flags) { return binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, permissions, constant(flags)), constant(0u)); };
-        if (rangeResult && storePages) fail(flagged(BdaAbi::Spill), BdaAbi::FaultReason::StorePages);
-        if (rangeResult) {
-            const auto last = binary(spv::OpUGreaterThanEqual, boolean, index, count);
-            const auto next = BdaLoadAddress(state, binary(spv::OpIAdd, u32, constant(4), binary(spv::OpIMul, u32, Select(state, u32, last, binary(spv::OpISub, u32, index, constant(1)), index), constant(8))));
-            const auto bound = Select(state, u64, binary(spv::OpLogicalOr, boolean, last, binary(spv::OpULessThan, boolean, finish, next)), finish, next);
-            const auto range = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, begin, bound, base);
-            leave(range);
-        } else if (storePages) {
-            const bool writes = (permission & BdaAbi::Write) != 0u;
-            const auto paged = flagged(writes ? BdaAbi::Spill | BdaAbi::Masked : BdaAbi::Spill);
-            const auto enabled = state.bdaStorePageSpecialization != 0 ? binary(spv::OpINotEqual, boolean, state.bdaStorePageSpecialization, constant(0u)) : ConstantBool(state, true);
-            const auto pointer = EmitValueOrDefaultIfCondition(state, binary(spv::OpLogicalAnd, boolean, paged, enabled), u64, result, [&] {
-                const auto value = state.module.AllocateId();
-                state.module.AddFunction(spv::OpFunctionCall, u64, value, state.bdaStorePageFunction, address, bytes, result, permissions, ConstantBool(state, writes));
-                return value;
-            });
-            const auto unpaged = binary(spv::OpLogicalAnd, boolean, paged, Unary(state, spv::OpLogicalNot, boolean, enabled));
-            fail(binary(spv::OpLogicalOr, boolean, binary(spv::OpIEqual, boolean, pointer, BdaConstant(state, 0u)), unpaged), BdaAbi::FaultReason::StorePages);
-            leave(pointer);
-        } else {
-            leave(result);
-        }
+        if (tracksWrites) EmitBdaMarkWritten(state, permissions, written, begin, address, end);
+        leave(result);
     }
     EmitLabel(state, outerContinue);
     state.module.AddFunction(spv::OpBranch, outer);
@@ -360,10 +462,10 @@ static std::uint32_t DefineBdaNoteWrite(SpirvEmitterState& state) {
     state.module.AddFunction(spv::OpStore, done, ConstantBool(state, false));
     state.module.AddFunction(spv::OpStore, counter, constant(0u));
     const auto u64 = TypeScalarU64(state);
-    const auto key = binary(spv::OpIAdd, u32, Unary(state, spv::OpUConvert, u32, binary(spv::OpShiftRightLogical, u64, address, BdaConstant(state, BdaAbi::WrittenChunkShift))), constant(1));
-    const auto page = binary(spv::OpBitwiseAnd, u32, Unary(state, spv::OpUConvert, u32, binary(spv::OpShiftRightLogical, u64, address, BdaConstant(state, BdaAbi::WrittenPageShift))), constant(BdaAbi::WrittenChunkPages - 1u));
+    const auto key = binary(spv::OpIAdd, u32, Unary(state, spv::OpUConvert, u32, binary(spv::OpShiftRightLogical, u64, address, BdaConstant(state, BdaAbi::NotedChunkShift))), constant(1));
+    const auto page = binary(spv::OpBitwiseAnd, u32, Unary(state, spv::OpUConvert, u32, binary(spv::OpShiftRightLogical, u64, address, BdaConstant(state, BdaAbi::WrittenPageShift))), constant(BdaAbi::NotedChunkPages - 1u));
     const auto bit = binary(spv::OpShiftLeftLogical, u32, constant(1u), page);
-    const auto hash = binary(spv::OpShiftRightLogical, u32, binary(spv::OpIMul, u32, key, constant(0x9e3779b1u)), constant(32u - static_cast<std::uint32_t>(std::countr_zero(BdaAbi::WrittenPageSlots))));
+    const auto hash = binary(spv::OpShiftRightLogical, u32, binary(spv::OpIMul, u32, key, constant(0x9e3779b1u)), constant(32u - static_cast<std::uint32_t>(std::countr_zero(BdaAbi::NotedPageSlots))));
     const auto scope = constant(spv::ScopeDevice);
     const auto relaxed = constant(spv::MemorySemanticsMaskNone);
     const auto header = state.module.AllocateId();
@@ -376,12 +478,12 @@ static std::uint32_t DefineBdaNoteWrite(SpirvEmitterState& state) {
     state.module.AddFunction(spv::OpLoad, u32, probe, counter);
     const auto found = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, boolean, found, done);
-    const auto searching = binary(spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, found), binary(spv::OpULessThan, boolean, probe, constant(BdaAbi::WrittenPageProbes)));
+    const auto searching = binary(spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, found), binary(spv::OpULessThan, boolean, probe, constant(BdaAbi::NotedPageProbes)));
     state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, searching, body, merge);
     EmitLabel(state, body);
-    const auto slot = binary(spv::OpBitwiseAnd, u32, binary(spv::OpIAdd, u32, hash, probe), constant(BdaAbi::WrittenPageSlots - 1u));
-    const auto keyWord = binary(spv::OpIAdd, u32, constant(BdaAbi::WrittenSlotsWord), binary(spv::OpShiftLeftLogical, u32, slot, constant(1u)));
+    const auto slot = binary(spv::OpBitwiseAnd, u32, binary(spv::OpIAdd, u32, hash, probe), constant(BdaAbi::NotedPageSlots - 1u));
+    const auto keyWord = binary(spv::OpIAdd, u32, constant(BdaAbi::NotedSlotsWord), binary(spv::OpShiftLeftLogical, u32, slot, constant(1u)));
     const auto current = state.module.AllocateId();
     state.module.AddFunction(spv::OpAtomicLoad, u32, current, BdaWord(state, state.faultBufferVariable, keyWord), scope, relaxed);
     const auto same = binary(spv::OpIEqual, boolean, current, key);
@@ -393,8 +495,8 @@ static std::uint32_t DefineBdaNoteWrite(SpirvEmitterState& state) {
         state.module.AddFunction(spv::OpStore, done, binary(spv::OpLogicalOr, boolean, claimed, binary(spv::OpIEqual, boolean, previous, key)));
         EmitIfCondition(state, claimed, [&] {
             const auto index = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAtomicIAdd, u32, index, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::WrittenCountWord)), scope, relaxed, constant(1u));
-            state.module.AddFunction(spv::OpAtomicStore, BdaWord(state, state.faultBufferVariable, binary(spv::OpIAdd, u32, constant(BdaAbi::WrittenListWord), index)), scope, relaxed, slot);
+            state.module.AddFunction(spv::OpAtomicIAdd, u32, index, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::NotedCountWord)), scope, relaxed, constant(1u));
+            state.module.AddFunction(spv::OpAtomicStore, BdaWord(state, state.faultBufferVariable, binary(spv::OpIAdd, u32, constant(BdaAbi::NotedListWord), index)), scope, relaxed, slot);
         });
     });
     const auto holds = state.module.AllocateId();
@@ -415,7 +517,7 @@ static std::uint32_t DefineBdaNoteWrite(SpirvEmitterState& state) {
     const auto noted = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, boolean, noted, done);
     EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, noted), [&] {
-        state.module.AddFunction(spv::OpAtomicStore, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::WrittenOverflowWord)), scope, relaxed, constant(1u));
+        state.module.AddFunction(spv::OpAtomicStore, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::NotedOverflowWord)), scope, relaxed, constant(1u));
     });
     state.module.AddFunction(spv::OpReturn);
     state.module.AddFunction(spv::OpFunctionEnd);
@@ -428,7 +530,11 @@ void DefineBdaAnchorFunction(SpirvEmitterState& state) {
 
 void DefineGetBdaPointer(SpirvEmitterState& state) {
     if (state.faultBufferVariable != 0) DefineBdaFaultFunction(state);
-    if (state.faultBufferVariable != 0 && std::ranges::any_of(state.program.Info().images, [](const ImageResource& image) { return image.table != NoTable && image.written; })) state.bdaNoteWriteFunction = DefineBdaNoteWrite(state);
+    if (state.bdaAbiVersion == BdaAbi::MirrorVersion && state.faultBufferVariable != 0) {
+        const auto& info = state.program.Info();
+        const bool storesTableImages = std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable && image.written; });
+        if (storesTableImages || (info.usesDma && info.bdaWrites && !state.skipBdaWriteTracking)) state.bdaNoteWriteFunction = DefineBdaNoteWrite(state);
+    }
     if (!state.program.Info().usesDma) return;
     if (state.program.Info().bdaWrites && state.faultBufferVariable != 0) {
         state.bdaStorePageFunction = DefineBdaStorePagePointer(state);
@@ -444,7 +550,6 @@ void DefineGetBdaPointer(SpirvEmitterState& state) {
         state.bdaWritePointerFunction = DefineBdaLookup(state, "get_bda_write_pointer", true, BdaAbi::Write);
         if (!BdaByteReadsForced()) state.bdaWriteProbeFunction = DefineBdaLookup(state, "probe_bda_write_pointer", false, BdaAbi::Write);
         state.bdaAtomicPointerFunction = DefineBdaLookup(state, "get_bda_atomic_pointer", true, BdaAbi::Read | BdaAbi::Write);
-        if (!state.skipBdaWriteTracking && state.bdaNoteWriteFunction == 0) state.bdaNoteWriteFunction = DefineBdaNoteWrite(state);
         DefineBdaByteWriteFunctions(state);
     }
 }

@@ -4,7 +4,10 @@
 #include "RuntimeAbi.hpp"
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -38,6 +41,17 @@ struct IrDescriptorBinding {
     bool operator==(const IrDescriptorBinding& other) const = default;
 };
 
+inline constexpr std::uint32_t LiftedOffsetCapacity = 16;
+
+struct LiftedOffsetError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+[[noreturn]] inline void RethrowWithText(const std::exception& error, const std::string& text) {
+    if (dynamic_cast<const LiftedOffsetError*>(&error) != nullptr) throw LiftedOffsetError(text);
+    throw std::runtime_error(text);
+}
+
 struct IrBindingLayout {
     std::uint32_t pushDataStartDword = PushData::NoStart;
     std::uint32_t stencilReferenceDword = PushData::NoStart;
@@ -48,6 +62,8 @@ struct IrBindingLayout {
     std::uint32_t runtimeStateDwords = 0;
     std::uint32_t directSlotCount = 0;
     std::uint32_t knownBufferCount = 0;
+    std::uint32_t sampledImageStateCount = 0;
+    std::uint32_t liftedOffsetCount = 0;
     std::vector<std::uint32_t> userDataRegisters;
     std::vector<IrDescriptorBinding> descriptors;
 
@@ -60,8 +76,14 @@ struct IrBindingLayout {
     [[nodiscard]] std::uint32_t RuntimeStateDword() const {
         return ImageMetadataDword() + runtimeImageCount * (sizeof(RuntimeAbi::ResourceMetadata) / sizeof(std::uint32_t));
     }
-    [[nodiscard]] std::uint32_t DirectSlotDword() const {
+    [[nodiscard]] std::uint32_t SampledImageStateDword() const {
         return RuntimeStateDword() + runtimeStateDwords;
+    }
+    [[nodiscard]] std::uint32_t LiftedOffsetDword() const {
+        return SampledImageStateDword() + sampledImageStateCount;
+    }
+    [[nodiscard]] std::uint32_t DirectSlotDword() const {
+        return LiftedOffsetDword() + liftedOffsetCount;
     }
     [[nodiscard]] std::uint32_t KnownBufferDword() const {
         return DirectSlotDword() + directSlotCount;

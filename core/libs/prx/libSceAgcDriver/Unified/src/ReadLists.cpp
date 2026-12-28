@@ -835,17 +835,16 @@ private:
                 reason = "a buffer size the list cannot evaluate";
                 return Learned::Failed;
             }
-            const auto byteOffset = node.immediate + static_cast<std::uint32_t>(offsetValue);
-            const auto aligned = byteOffset & ~std::uint64_t{3};
+            const auto byteOffset = (node.immediate & ~std::uint64_t{3}) + (static_cast<std::uint32_t>(offsetValue) & ~3u);
             const auto stride = (static_cast<std::uint32_t>(hi) >> 16u) & 0x3fffu;
             const auto size = stride == 0u ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(records)) : static_cast<std::uint64_t>(stride) * static_cast<std::uint32_t>(records);
             entry.offset = static_cast<std::int64_t>(byteOffset);
-            if (aligned > size || size - aligned < sizeof(std::uint32_t)) {
+            if (byteOffset > size || size - byteOffset < sizeof(std::uint32_t)) {
                 entry.mode = ReadMode::BufferOutside;
                 performs = false;
             } else {
                 entry.mode = ReadMode::BufferWord;
-                address = ((base & ~std::uint64_t{3}) + byteOffset) & ~std::uint64_t{3};
+                address = (base & ~std::uint64_t{3}) + byteOffset;
             }
         } else {
             entry.mode = ReadMode::Word;

@@ -1,5 +1,4 @@
 if(ANYPS5_GPU_BACKEND STREQUAL "unified")
-    add_compile_definitions(ANYPS5_UNIFIED=1)
     file(GLOB agcUnifiedSources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/Unified/src/*.cpp)
     list(APPEND agcDriverSources ${agcUnifiedSources})
     set(agcUnifiedShaderDir ${CMAKE_CURRENT_BINARY_DIR}/generated/prx/libSceAgcDriver/Unified/shaders)

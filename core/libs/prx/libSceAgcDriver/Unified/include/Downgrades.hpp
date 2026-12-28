@@ -128,6 +128,7 @@ void WatchTouch(const char* what, std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] std::string WatchHistory(std::uint64_t address, std::uint64_t bytes);
 void WatchWords(const char* what, std::uint64_t address, std::span<const std::byte> bytes);
 void WatchPoll();
+[[nodiscard]] bool DumpsModule(std::uint64_t codeAddress);
 void DumpModule(std::uint64_t codeAddress, std::uint64_t module, std::span<const std::uint32_t> words);
 void Report();
 

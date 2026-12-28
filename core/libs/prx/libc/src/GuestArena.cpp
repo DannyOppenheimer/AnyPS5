@@ -46,7 +46,6 @@
 namespace GuestArena {
 namespace {
 
-std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuHostWriteHook{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteGate{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteFastHook{nullptr};
@@ -1000,6 +999,14 @@ bool ownStack(std::uintptr_t address, std::size_t bytes) {
     return frame >= low && frame < high && address >= frame && address < high && bytes <= high - address;
 }
 
+thread_local bool resolveGuardedReadTraps = false;
+
+struct ResolveGuardedReadTrapsGuard {
+    bool previous = resolveGuardedReadTraps;
+    ResolveGuardedReadTrapsGuard() { resolveGuardedReadTraps = true; }
+    ~ResolveGuardedReadTrapsGuard() { resolveGuardedReadTraps = previous; }
+};
+
 struct StackWrites {
     std::array<std::pair<std::uintptr_t, std::uintptr_t>, 8> open{};
     std::size_t count = 0;
@@ -1032,7 +1039,7 @@ bool beginFastHostWrite(void* pointer, std::size_t bytes) {
     if (ownStack(address, bytes)) {
         auto& stack = stackWrites;
         if (stack.count < stack.open.size()) {
-            if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr) hook(address, bytes);
+            Hooks::PrepareHostWrite(pointer, bytes);
             stack.open[stack.count++] = {address, address + bytes};
             return finish(HostWriteCount::Stack, true);
         }
@@ -1049,12 +1056,17 @@ bool beginFastHostWrite(void* pointer, std::size_t bytes) {
             if (prepare != nullptr) prepare(address, bytes);
         }
     }
-    if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr) hook(address, bytes);
+    Hooks::PrepareHostWrite(pointer, bytes);
     GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
     auto& mappings = WindowsMappings::Get();
     if (mappings.TryBeginPlainHostWrite(address, bytes)) return finish(fast ? HostWriteCount::Plain : HostWriteCount::Slow, true);
     countHostWrite(HostWriteCount::SlowMappings);
-    if (mappings.BeginHostWrite(address, bytes)) return finish(HostWriteCount::Slow, true);
+    try {
+        if (mappings.BeginHostWrite(address, bytes)) return finish(HostWriteCount::Slow, true);
+    } catch (...) {
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        throw;
+    }
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
     return finish(HostWriteCount::Slow, false);
 }
@@ -1093,7 +1105,14 @@ bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, 
 
 bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
     if (bytes == 0) return true;
-    return destination != nullptr && bytes <= std::numeric_limits<std::uintptr_t>::max() - source && (HasAvx2() ? GuardedCopyAvx2 : GuardedCopy)(source, destination, bytes) == 0;
+    static const std::uintptr_t maxAddress = [] {
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return reinterpret_cast<std::uintptr_t>(info.lpMaximumApplicationAddress);
+    }();
+    if (source == 0 || destination == nullptr || source > maxAddress || bytes - 1 > maxAddress - source) return false;
+    const ResolveGuardedReadTrapsGuard trapGuard;
+    return (HasAvx2() ? GuardedCopyAvx2 : GuardedCopy)(source, destination, bytes) == 0;
 }
 
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal) {
@@ -1123,6 +1142,12 @@ bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* s
     return (OwnedByGuest(destination, bytes) || (fastHostWrites() && ownStack(destination, bytes))) && GuardedStore(destination, source, bytes) == 0;
 }
 
+bool GuestArenaStoreGuarded_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (destination == 0 || source == nullptr || bytes > std::numeric_limits<std::uintptr_t>::max() - destination) return false;
+    return GuardedStore(destination, source, bytes) == 0;
+}
+
 bool GuestArenaRecoverWrite_nid_no_patch(EXCEPTION_POINTERS* exception) {
     const auto* record = exception->ExceptionRecord;
     const auto code = record->ExceptionCode;
@@ -1149,6 +1174,10 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
     if (!avx2 && !digest && at != GuardedCopyWideLoad && at != GuardedCopyByteLoad && at != GuardedCompareWideLoad && at != GuardedCompareByteLoad) return false;
     const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
     if (address < context->Rcx || address >= context->R9) return false;
+    if (code == EXCEPTION_ACCESS_VIOLATION &&
+        (GuestArenaHandleRead_nid_postfix(address) || (resolveGuardedReadTraps && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address, false)))) {
+        return true;
+    }
     context->Rip = reinterpret_cast<DWORD64>(avx2 ? GuardedReadFailedAvx2 : GuardedReadFailed);
     return true;
 }
@@ -1190,6 +1219,24 @@ std::atomic<bool (*)(std::uintptr_t, bool)>& gpuFaultHandler() {
 
 std::atomic<void (*)(std::uintptr_t)> gpuFaultSiteHook{nullptr};
 
+bool redZoneCovered(const char* image) {
+    constexpr std::size_t framedMarkOffset = 0x28;
+    constexpr char framedMark[8] = {'A', 'P', 'S', '5', 'R', 'Z', '0', '1'};
+    constexpr char recordName[IMAGE_SIZEOF_SHORT_NAME] = {'.', 'r', 'z', 'f', 'r', 'a', 'm', 'e'};
+    if (image == nullptr) return false;
+    if (std::memcmp(image + framedMarkOffset, framedMark, sizeof(framedMark)) == 0) return true;
+    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
+    const auto* section = IMAGE_FIRST_SECTION(headers);
+    for (WORD index = 0; index < headers->FileHeader.NumberOfSections; ++index, ++section) {
+        if (std::memcmp(section->Name, recordName, sizeof(recordName)) != 0) continue;
+        std::array<std::uint32_t, 3> record{};
+        if (section->Misc.VirtualSize < sizeof(record)) return false;
+        std::memcpy(record.data(), image + section->VirtualAddress, sizeof(record));
+        return record[1] == 0u && record[2] == 0u;
+    }
+    return false;
+}
+
 }
 
 void GuestArenaSetGpuFaultSiteHook_nid_no_patch(void (*hook)(std::uintptr_t site)) {
@@ -1199,10 +1246,7 @@ void GuestArenaSetGpuFaultSiteHook_nid_no_patch(void (*hook)(std::uintptr_t site
 bool GuestArenaWriteFaultsAllowed_nid_no_patch() {
     if (std::getenv("APS5_NO_PROTECT_TRACKING") != nullptr) return false;
     if (std::getenv("APS5_PROTECT_TRACKING") != nullptr) return true;
-    constexpr std::size_t framedMarkOffset = 0x28;
-    constexpr char framedMark[8] = {'A', 'P', 'S', '5', 'R', 'Z', '0', '1'};
-    const auto* image = reinterpret_cast<const char*>(GetModuleHandleW(nullptr));
-    return image != nullptr && std::memcmp(image + framedMarkOffset, framedMark, sizeof(framedMark)) == 0;
+    return redZoneCovered(reinterpret_cast<const char*>(GetModuleHandleW(nullptr)));
 }
 
 bool GuestArenaSetGpuFaultHandler_nid_no_patch(bool (*handler)(std::uintptr_t address, bool write)) {
@@ -1233,6 +1277,16 @@ bool GuestArenaCoreWatchReset_nid_no_patch(std::uintptr_t address, std::size_t b
 
 bool GuestArenaCoreWatchPoll_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
     return WindowsMappings::Get().CoreWatchPoll(address, bytes, pages, count, clear);
+}
+
+bool GuestArenaQuerySettled_nid_no_patch(std::uintptr_t address, MEMORY_BASIC_INFORMATION* memory) {
+    if (!Arena::Get().Contains(reinterpret_cast<const void*>(address), 1)) return false;
+    *memory = WindowsMappings::Get().QuerySettled(address);
+    return true;
+}
+
+bool GuestArenaReadSettled_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
+    return Arena::Get().Contains(reinterpret_cast<const void*>(source), bytes) && WindowsMappings::Get().ReadSettled(source, destination, bytes);
 }
 
 void GuestArenaPinWritable_nid_postfix(const void* pointer, std::size_t bytes) {
@@ -1361,6 +1415,12 @@ private:
 
 void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_t protection, std::size_t granule) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("commit", pointer, bytes);
+    if (bytes != 0 && Arena::Get().OverlapsHostRegion(reinterpret_cast<std::uintptr_t>(pointer), bytes)) {
+        char message[160];
+        std::snprintf(message, sizeof(message), "guest arena commit 0x%llx+0x%zx overlaps a host region",
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pointer)), bytes);
+        throw std::runtime_error(message);
+    }
     const TrapFence fence(pointer, bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     const auto created = WindowsMappings::Get().Commit(pointer, bytes, protection, granule, Arena::Get().WriteWatched());
@@ -1442,11 +1502,22 @@ bool GuestArenaResidentSpan_nid_postfix(std::uintptr_t address, std::size_t byte
     return WindowsMappings::Get().ResidentSpan(address, bytes, start, end);
 }
 
+void GuestArenaSetArmResident_nid_no_patch(bool on) {
+    WindowsMappings::Get().SetArmResident(on);
+}
+
+bool armCompared() {
+    static const bool arm = std::getenv("APS5_ARM_COMPARED") != nullptr;
+    return arm;
+}
+
 void GuestArenaCompareWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    if (armCompared()) return;
     WindowsMappings::Get().CompareWhenShared(address, bytes);
 }
 
 void GuestArenaCompareResidentWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    if (armCompared()) return;
     WindowsMappings::Get().CompareWhenShared(address, bytes, true);
 }
 
@@ -1596,7 +1667,15 @@ bool GuestArenaWriteWatched_nid_postfix() {
 }
 
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t, std::size_t)) {
-    hostWriteHook.store(hook, std::memory_order_release);
+    Hooks::hostWriteHook.store(hook, std::memory_order_release);
+}
+
+void GuestArenaSetArmGate_nid_no_patch(bool (*gate)()) {
+#ifdef _WIN32
+    WindowsMappings::SetArmGate(gate);
+#else
+    static_cast<void>(gate);
+#endif
 }
 
 void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes)) {
@@ -1824,7 +1903,7 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
                     at = access->end;
                 }
             }
-            if (const auto hook = hostWriteHook.load(std::memory_order_acquire)) hook(address, bytes);
+            Hooks::PrepareHostWrite(pointer, bytes);
             GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
         } catch (...) {
             owner.Unpin(address, bytes);
@@ -1835,7 +1914,7 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #endif
     if (const auto gate = gpuHostWriteGate.load(std::memory_order_acquire); gate != nullptr && bytes != 0 && !gate(reinterpret_cast<std::uintptr_t>(pointer), bytes)) return false;
     if (const auto hook = gpuHostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
-    if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    Hooks::PrepareHostWrite(pointer, bytes);
 #ifdef __APPLE__
     const auto first = reinterpret_cast<std::uintptr_t>(pointer);
     if (bytes != 0 && bytes <= UINTPTR_MAX - first) {
@@ -1849,7 +1928,12 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #endif
     GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
 #ifdef _WIN32
-    if (WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes)) return true;
+    try {
+        if (WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes)) return true;
+    } catch (...) {
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        throw;
+    }
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
     return false;
 #else
@@ -1859,7 +1943,7 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 
 bool GuestArenaTryBeginHostWrite_nid_no_patch(void* pointer, std::size_t bytes) {
 #if defined(__APPLE__)
-    if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    Hooks::PrepareHostWrite(pointer, bytes);
     return GuestWriteWatch::GuestWriteWatchTryBeginHostWrite_nid_postfix(pointer, bytes);
 #else
     return GuestArenaBeginHostWrite_nid_postfix(pointer, bytes);
@@ -1908,6 +1992,20 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #endif
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
 }
+
+#ifdef _WIN32
+bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
+    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+
+void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
+    WindowsMappings::Get().EndPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+
+bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t bytes) {
+    return WindowsMappings::Get().HostStoresOverlap(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+#endif
 
 #ifndef _WIN32
 namespace {

@@ -98,11 +98,11 @@ std::uint32_t EmitLoads(SpirvValueEmitContext& context, const IrValue& instructi
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
     const auto type = count == 1u ? u32 : TypeU32Vector(state, count);
-    const auto argument = context.Arg(instruction, 1u);
-    const auto address = memory.offset == 0u ? argument : EmitAddU32(state, argument, ConstantU32(state, memory.offset));
-    const auto byte = EmitAndConstant(state, address, ~3u);
+    const auto argument = EmitAndConstant(state, context.Arg(instruction, 1u), ~3u);
+    const auto immediate = memory.offset & ~3u;
+    const auto byte = immediate == 0u ? argument : EmitAddU32(state, argument, ConstantU32(state, immediate));
     auto size = Unary(state, spv::OpUConvert, u32, anchor->size);
-    if (memory.offset != 0u) size = Select(state, u32, Binary(state, spv::OpUGreaterThanEqual, boolean, address, argument), size, ConstantU32(state, 0u));
+    if (immediate != 0u) size = Select(state, u32, Binary(state, spv::OpUGreaterThanEqual, boolean, byte, argument), size, ConstantU32(state, 0u));
     const auto bytes = ConstantU32(state, count * 4u);
     const auto whole = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpUGreaterThanEqual, boolean, size, bytes), Binary(state, spv::OpULessThanEqual, boolean, byte, Binary(state, spv::OpISub, u32, size, bytes)));
     const auto loaded = loadAt(state, addressOf(state, anchor->device, Select(state, u32, whole, byte, ConstantU32(state, 0u))), count);

@@ -11,8 +11,6 @@
 
 namespace Codegen {
 
-class IAmd64OnlyInstructionMatcher;
-
 struct RedZoneFunction {
     std::uint64_t Begin = 0;
     std::uint64_t End = 0;
@@ -22,6 +20,7 @@ struct RedZoneFrameReport {
     std::size_t Functions = 0;
     std::size_t RedZoneFunctions = 0;
     std::size_t Framed = 0;
+    std::size_t FramedByCall = 0;
     std::size_t FramedWithoutFramePointer = 0;
     std::size_t Exits = 0;
     std::size_t WidenedPrologues = 0;
@@ -30,20 +29,22 @@ struct RedZoneFrameReport {
     std::size_t MovedOperands = 0;
     std::size_t OperandStubs = 0;
     std::size_t StubbedOperands = 0;
-    std::size_t ReturnThunks = 0;
     std::size_t Relocated = 0;
-    std::size_t RelocatedCases = 0;
-    std::size_t RelocatedOpenJumps = 0;
-    std::size_t RelocatedWithIntelSites = 0;
-    std::vector<std::size_t> CarriedSites;
+    std::size_t RelocatedOperands = 0;
+    std::size_t OutOfRange = 0;
+    std::size_t Guarded = 0;
+    std::size_t GuardStubs = 0;
+    std::size_t GuardedStores = 0;
+    std::size_t ResolvedJumpTables = 0;
+    std::size_t IslandStubs = 0;
+    std::size_t MovedBlocks = 0;
+    std::vector<Domain::VirtualAddress> LoweredSites;
     std::map<std::string, std::size_t> Skipped;
-    std::size_t FramedWithCalls = 0;
-    std::size_t LeaveExits = 0;
-    std::size_t UncoveredRanges = 0;
-    std::size_t UncoveredBytes = 0;
-    std::size_t UncoveredPltRanges = 0;
-    std::size_t UncoveredBelowRsp = 0;
-    std::vector<std::uint64_t> UncoveredBelowRspAddresses;
+    std::map<std::string, std::size_t> NotRelocated;
+};
+
+struct RedZoneStoreGuards {
+    std::vector<Domain::ProgramHeader> TableSegments;
 };
 
 struct RedZoneDisplacement {
@@ -51,7 +52,8 @@ struct RedZoneDisplacement {
     std::vector<std::uint8_t> Bytes;
 };
 
-std::vector<RedZoneFunction> SplitUncoveredCode(const std::vector<std::uint8_t>& fileBytes, const std::vector<Domain::ProgramHeader>& codeSegments, const std::vector<RedZoneFunction>& functions);
+bool StubKeepsRedZone(const TrampolineSite& site);
+void LowerRspAroundStub(TrampolineSite& site);
 
 std::vector<TrampolineSite> FrameRedZoneFunctions(
     const std::vector<std::uint8_t>& fileBytes,
@@ -60,20 +62,10 @@ std::vector<TrampolineSite> FrameRedZoneFunctions(
     const std::vector<TrampolineSite>& existing,
     RedZoneFrameReport& report,
     std::vector<RedZoneDisplacement>& displacements,
-    const std::vector<Domain::ProgramHeader>& loadSegments = {},
-    const std::map<std::uint64_t, std::uint64_t>& relativeAddends = {},
-    const IAmd64OnlyInstructionMatcher* lowering = nullptr,
-    const std::vector<Domain::CodeRange>& data = {}
-);
-
-std::vector<TrampolineSite> FrameRedZoneFunctions(
-    const std::vector<std::uint8_t>& fileBytes,
-    const std::vector<Domain::ProgramHeader>& codeSegments,
-    const std::vector<RedZoneFunction>& functions,
-    const std::vector<TrampolineSite>& existing,
-    RedZoneFrameReport& report,
-    std::vector<RedZoneDisplacement>& displacements,
-    const std::vector<Domain::CodeRange>& data
+    const std::vector<Domain::CodeRange>& data = {},
+    bool relocateRefused = false,
+    const std::vector<Domain::ProgramHeader>& tableSegments = {},
+    const RedZoneStoreGuards* storeGuards = nullptr
 );
 
 }

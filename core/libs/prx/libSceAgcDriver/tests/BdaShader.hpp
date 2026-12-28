@@ -36,6 +36,7 @@ void RunBdaStoreExecutionTests(const AgcDriver::Graphics::Context& context);
 void RunBdaFaultSlotExecutionTests(const AgcDriver::Graphics::Context& context);
 void RunBdaExecutionTests(const AgcDriver::Graphics::Context& context);
 void RunBdaMirrorExecutionTests(const AgcDriver::Graphics::Context& context);
+void RunWrittenRangeDecodeTests();
 void RunBdaContractTests();
 
 #endif

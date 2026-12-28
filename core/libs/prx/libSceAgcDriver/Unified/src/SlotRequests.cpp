@@ -28,6 +28,18 @@ bool comparesDepth(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompi
     return false;
 }
 
+bool provenFor(const std::vector<bool>& facts, std::uint32_t resource) {
+    return resource < facts.size() && facts[resource];
+}
+
+void scaleAnisotropicSampler(std::array<std::uint32_t, 8>& words) {
+    const auto edgeOrBorder = [](std::uint32_t clamp) { return clamp >= 6u ? 6u : 2u; };
+    words[0] &= ~(1u << 15u);
+    words[0] = (words[0] & ~0x3fu) | edgeOrBorder(words[0] & 7u) | (edgeOrBorder((words[0] >> 3u) & 7u) << 3u);
+    words[1] &= ~0xffffffu;
+    words[2] = (words[2] & ~(3u << 22u)) | (((words[2] >> 20u) & 3u) << 22u);
+}
+
 }
 
 std::uint32_t PointFilterWord(std::uint32_t filter) {
@@ -46,7 +58,7 @@ bool BuildSlotRequests(const ShaderRecompiler::CompiledShaderInfo& compiled, con
     std::optional<ShaderRecompiler::SamplerCoordinateFacts> coordinates;
     if (std::ranges::any_of(snapshot.samplers, [](const ShaderRecompiler::DescriptorValue& sampler) { return (sampler.dwords[0] & (1u << 15u)) != 0u; })) {
         try {
-            coordinates = ShaderRecompiler::ProveSamplerCoordinates(info, snapshot);
+            coordinates = ShaderRecompiler::ProveSamplerCoordinates(info, compiled.stage, snapshot);
         } catch (const std::exception& error) {
             reason = std::string("sampler coordinates: ") + error.what();
             return false;
@@ -77,14 +89,19 @@ bool BuildSlotRequests(const ShaderRecompiler::CompiledShaderInfo& compiled, con
                 std::copy_n(snapshot.samplers[resource].dwords.begin(), 4u, request.words.begin());
                 request.flags = RequestFlag::Sampler;
                 if ((request.words[0] & (1u << 15u)) != 0u && coordinates) {
-                    if (resource < coordinates->coordinatesIgnored.size() && coordinates->coordinatesIgnored[resource]) request.words[0] &= ~(1u << 15u);
-                    else if (resource < coordinates->unnormalized.size() && coordinates->unnormalized[resource]) request.flags |= RequestFlag::Unnormalized;
+                    if (provenFor(coordinates->coordinatesIgnored, resource)) request.words[0] &= ~(1u << 15u);
+                    else if (provenFor(coordinates->anisotropyScaled, resource)) scaleAnisotropicSampler(request.words);
+                    else {
+                        if (provenFor(coordinates->unnormalized, resource)) request.flags |= RequestFlag::Unnormalized;
+                        if (provenFor(coordinates->scaled, resource)) request.flags |= RequestFlag::Scaled;
+                    }
                 }
                 if (comparesDepth(info, snapshot, resource)) request.flags |= RequestFlag::Compare;
                 if ((element & 1u) != 0u) {
                     request.words[2] = PointFilterWord(request.words[2]);
                     request.flags |= RequestFlag::Point;
                 }
+                if (resource < info.samplers.size() && (info.samplers[resource].uses & ShaderRecompiler::SamplerUseGather) != 0u) request.words[0] = ShaderRecompiler::BorderKeepingSamplerWord(request.words[0]);
                 requests.push_back(request);
                 continue;
             }
@@ -110,7 +127,7 @@ bool BuildSlotRequests(const ShaderRecompiler::CompiledShaderInfo& compiled, con
                     return false;
                 }
             }
-            if (mode >= modes.size() || ShaderRecompiler::DescriptorBindingForImage(modes[mode]) != binding.kind || modes[mode].constantSwizzle) {
+            if (mode >= modes.size() || ShaderRecompiler::DescriptorBindingForImage(modes[mode]) != binding.kind || modes[mode].constantSwizzle || ShaderRecompiler::ResourceMaterializer::DescriptorOnlyQuery(modes[mode])) {
                 ++statistics.inactiveImages;
                 request.flags = RequestFlag::Inactive;
                 requests.push_back(request);
@@ -131,10 +148,10 @@ bool BuildSlotRequests(const ShaderRecompiler::CompiledShaderInfo& compiled, con
                 requests.push_back(request);
                 continue;
             }
-            if (modes[mode].conversionFormat != ShaderRecompiler::IrBufferFormat::Invalid || modes[mode].depthBits) request.words[3] = (request.words[3] & ~0xfffu) | ShaderRecompiler::ShaderImageIdentitySwizzle;
-            if (coordinates && resource < coordinates->unnormalizedImages.size() && coordinates->unnormalizedImages[resource] && resource < coordinates->imagesAtBaseLevel.size() && coordinates->imagesAtBaseLevel[resource]) {
+            if (modes[mode].conversionFormat != ShaderRecompiler::IrBufferFormat::Invalid || modes[mode].depthBits || info.images[resource].packed || info.images[resource].byElements != 0u) request.words[3] = (request.words[3] & ~0xfffu) | ShaderRecompiler::ShaderImageIdentitySwizzle;
+            if (coordinates && provenFor(coordinates->unnormalizedImages, resource) && provenFor(coordinates->imagesAtBaseLevel, resource)) {
                 const auto baseLevel = (request.words[3] >> 12u) & 0xfu;
-                request.words[3] = (request.words[3] & ~(0xfu << 16u)) | (baseLevel << 16u);
+                if (baseLevel != 0u || !provenFor(coordinates->imagesScaled, resource)) request.words[3] = (request.words[3] & ~(0xfu << 16u)) | (baseLevel << 16u);
             }
             requests.push_back(request);
         }

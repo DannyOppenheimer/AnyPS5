@@ -1,10 +1,14 @@
 #include <elfpatcher/windows/WindowsTrampolineBuilder.hpp>
 #include <elfpatcher/windows/WindowsStubEmitter.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
+#include <codegen/x86/SharedStubData.hpp>
 #include <codegen/x86/StubBodyBuilder.hpp>
+#include <cstdio>
+#include <cstdlib>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <map>
 #include <span>
 
@@ -49,17 +53,16 @@ void WindowsTrampolineBuilder::Build(const std::vector<Codegen::TrampolineSite>&
     std::map<std::uint32_t, std::uint64_t> ranges;
     std::vector<SitePatch> patches;
     patches.reserve(sites.size());
-    std::vector<std::uint32_t> stubRvas(sites.size(), 0);
-    for (std::size_t index = 0; index < sites.size(); ++index) {
-        const auto& site = sites[index];
+    std::optional<std::uint64_t> sharedDataRva;
+    if (Codegen::UsesSharedStubData(sites)) {
+        sharedDataRva = sectionRva;
+        const auto shared = Codegen::SharedStubData();
+        bytes.insert(bytes.end(), shared.begin(), shared.end());
+    }
+    for (const auto& site : sites) {
         const auto siteRva = image.GetRva(site.Address, site.Length);
-        const bool join = site.JoinBack != 0;
-        if (join) {
-            if (site.Length < kJmpRel32.Size || site.OriginalBytes.size() != site.Length || !site.Body.empty() || site.JoinBack > index || sites[index - site.JoinBack].JoinBack != 0 || site.JoinOffset >= sites[index - site.JoinBack].Body.size())
-                throw Domain::RelinkerException("Invalid trampoline join site", siteRva);
-        } else if (site.Length < kJmpRel32.Size || site.OriginalBytes.size() != site.Length || site.Body.size() < kJmpRel32.Size || site.ReturnBranchOffset > site.Body.size() - kJmpRel32.Size || site.Body[site.ReturnBranchOffset] != kJmpRel32.Bytes[0]) {
+        if (site.Length < kJmpRel32.Size || site.OriginalBytes.size() != site.Length || site.Body.size() < kJmpRel32.Size || site.ReturnBranchOffset > site.Body.size() - kJmpRel32.Size || site.Body[site.ReturnBranchOffset] != kJmpRel32.Bytes[0])
             throw Domain::RelinkerException("Invalid AMD-only trampoline site", siteRva);
-        }
         const auto siteEndRva = static_cast<std::uint64_t>(siteRva) + site.Length;
         const auto next = ranges.lower_bound(siteRva);
         if ((next != ranges.end() && next->first < siteEndRva) || (next != ranges.begin() && std::prev(next)->second > siteRva))
@@ -69,18 +72,13 @@ void WindowsTrampolineBuilder::Build(const std::vector<Codegen::TrampolineSite>&
         const auto offset = static_cast<std::ptrdiff_t>(siteRva - section.Rva);
         if (!std::equal(site.OriginalBytes.begin(), site.OriginalBytes.end(), section.Data.begin() + offset))
             throw Domain::RelinkerException("AMD-only site bytes changed before patching", siteRva);
-        if (join) {
-            WindowsStubEmitter jump(siteRva);
-            jump.Rip({0xe9}, CheckedRva(static_cast<std::uint64_t>(stubRvas[index - site.JoinBack]) + site.JoinOffset));
-            patches.push_back({&section, offset, site.Length, jump.TakeBytes()});
-            continue;
-        }
         bytes.resize(Io::AlignUp(bytes.size(), kStubAlignment), kTrapFill);
         const auto stubRva = CheckedRva(sectionRva + bytes.size());
-        stubRvas[index] = stubRva;
         const auto bodyOffset = bytes.size();
         bytes.insert(bytes.end(), site.Body.begin(), site.Body.end());
-        Codegen::ApplyStubRelocations(std::span<std::uint8_t>(bytes.data() + bodyOffset, site.ReturnBranchOffset), site.Relocations, siteRva, stubRva, site.Offset);
+        Codegen::ApplyStubRelocations(std::span<std::uint8_t>(bytes.data() + bodyOffset, site.ReturnBranchOffset), site.Relocations, siteRva, stubRva, site.Offset, sharedDataRva);
+        static const bool stubMap = std::getenv("APS5_RELINK_STUB_MAP") != nullptr;
+        if (stubMap) std::fprintf(stderr, "stub rva 0x%x-0x%llx for site rva 0x%x+0x%zx (%zu relocations, return branch at +0x%zx)\n", stubRva, static_cast<unsigned long long>(stubRva + site.Body.size()), siteRva, site.Length, site.Relocations.size(), site.ReturnBranchOffset);
         const auto returnRva = CheckedRva(siteEndRva);
         const auto displacement = static_cast<std::int64_t>(returnRva) - (static_cast<std::int64_t>(stubRva) + static_cast<std::int64_t>(site.ReturnBranchOffset + kJmpRel32.Size));
         if (displacement < std::numeric_limits<std::int32_t>::min() || displacement > std::numeric_limits<std::int32_t>::max())

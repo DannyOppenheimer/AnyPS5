@@ -25,6 +25,10 @@ std::optional<AllocationSpan> registeredSpan(std::uint64_t address) {
     return AllocationSpan{found->address, found->address + found->bytes};
 }
 
+bool allocationChanges(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current) {
+    return GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(since, spans, current);
+}
+
 }
 
 std::uint64_t WrittenCopyLimit() {
@@ -42,7 +46,7 @@ std::uint64_t UnclampedEnd(const ShaderRecompiler::VertexAttribute& attribute, s
     if (!extends || !Mirror::WritesEnabled() || Graphics::NullVertexDescriptor(attribute)) return end;
     const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
     if (stride == 0u || Graphics::VertexBufferOutOfBoundsSelect(attribute) > 1u) return end;
-    static FastTls<AllocationRanges<registeredSpan, GuestAllocations::GuestAllocationsChangesSince_nid_no_patch>> rangesTls;
+    static FastTls<AllocationRanges<registeredSpan, allocationChanges>> rangesTls;
     const auto found = rangesTls.Get().Find(address, GuestAllocations::GuestAllocationsGeneration_nid_postfix());
     if (!found) return end;
     return std::max(end, std::min<std::uint64_t>(found->end, address + Cap));

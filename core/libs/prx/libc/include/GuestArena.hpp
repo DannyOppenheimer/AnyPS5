@@ -8,6 +8,7 @@
 
 #ifdef _WIN32
 struct _EXCEPTION_POINTERS;
+struct _MEMORY_BASIC_INFORMATION;
 #endif
 
 namespace GuestArena {
@@ -94,6 +95,8 @@ void GuestArenaSetGpuFaultSiteHook_nid_no_patch(void (*hook)(std::uintptr_t site
 bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held);
 bool GuestArenaCoreWatchReset_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaCoreWatchPoll_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear);
+bool GuestArenaQuerySettled_nid_no_patch(std::uintptr_t address, _MEMORY_BASIC_INFORMATION* memory);
+bool GuestArenaReadSettled_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal);
@@ -102,6 +105,7 @@ bool GuestArenaDigestGuarded_nid_no_patch(std::uintptr_t source, std::uint64_t* 
 bool GuestArenaPageHashGuarded_nid_no_patch(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes);
 bool GuestArenaRecoverRead_nid_no_patch(_EXCEPTION_POINTERS* exception);
 bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes);
+bool GuestArenaStoreGuarded_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes);
 bool GuestArenaRecoverWrite_nid_no_patch(_EXCEPTION_POINTERS* exception);
 void GuestArenaPinWritable_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestArenaUnpinWritable_nid_postfix(const void* pointer, std::size_t bytes);
@@ -123,6 +127,7 @@ void* GuestArenaMapAliasForImport_nid_no_patch(std::uintptr_t address, std::size
 void GuestArenaUnmapAlias_nid_postfix(void* alias);
 bool GuestArenaResidentSpan_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end);
 void GuestArenaCompareWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+void GuestArenaSetArmResident_nid_no_patch(bool on);
 void GuestArenaCompareResidentWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaCollectWritesSkippingRefused_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count);
 void GuestArenaComparedPages_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count);
@@ -133,6 +138,9 @@ std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch();
 void GuestArenaForgetSection_nid_postfix(void* section);
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
+bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes);
+void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes);
+bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t bytes);
 std::uint64_t GuestArenaReplacements_nid_no_patch();
 bool GuestArenaReplacedSince_nid_no_patch(std::uint64_t replacements);
 bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
@@ -177,6 +185,7 @@ bool GuestArenaFastHostWrites_nid_no_patch();
 void GuestArenaHostWriteCounts_nid_no_patch(std::uint64_t* values, std::size_t count);
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetHostReadHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
+void GuestArenaSetArmGate_nid_no_patch(bool (*gate)());
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);
 std::uint64_t GuestArenaBeginWrite_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool hostWrite, bool* ranged) noexcept;
 void GuestArenaEndWrite_nid_no_patch(std::uint64_t token) noexcept;
@@ -253,6 +262,22 @@ public:
 
 private:
     void* pointer;
+    std::size_t bytes;
+    bool open;
+};
+
+class PointerImportWindow {
+public:
+    PointerImportWindow(const void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes), open(GuestArenaBeginPointerImport_nid_no_patch(pointer, bytes)) {}
+    ~PointerImportWindow() {
+        if (open) GuestArenaEndPointerImport_nid_no_patch(pointer, bytes);
+    }
+    PointerImportWindow(const PointerImportWindow&) = delete;
+    PointerImportWindow& operator=(const PointerImportWindow&) = delete;
+    bool Open() const { return open; }
+
+private:
+    const void* pointer;
     std::size_t bytes;
     bool open;
 };

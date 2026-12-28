@@ -23,6 +23,7 @@ class PreparedShaderInvocation;
 struct SrtWriteStamp;
 struct SrtGuestWords;
 struct SrtRefreshedWords;
+struct SrtImageViewIdentity;
 }
 
 namespace AgcDriver {
@@ -56,6 +57,7 @@ public:
 #endif
     }
     static bool TimesThreadCosts();
+    static bool NormalizeImageView(void*, std::uint32_t maxArrayLayers, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity& identity);
     // The driver's answer for a range: nothing recorded writes it; recorded work writes it and the
     // read must go through the flush hook; recorded work writes it but leaves it unchanged, so the
     // bytes are read raw; VerifyRaw reads raw and through the hook, counting a difference;

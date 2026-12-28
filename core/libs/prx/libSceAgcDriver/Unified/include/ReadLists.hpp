@@ -92,7 +92,7 @@ struct GraphNode {
     std::int32_t baseWord = -1;
     std::uint32_t baseOffset = 0;
     std::uint32_t baseMask = ~std::uint32_t{0};
-    std::array<std::uint32_t, 5> arguments{};
+    std::array<std::uint32_t, 6> arguments{};
     std::uint64_t immediate = 0;
 };
 

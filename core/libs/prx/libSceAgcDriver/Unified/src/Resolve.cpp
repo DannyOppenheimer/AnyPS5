@@ -3308,7 +3308,7 @@ private:
                         Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, static_cast<std::uint32_t>(index), msg);
                         stageSamplerDowngrades.emplace_back(static_cast<std::uint32_t>(index), msg);
                     }
-                    if (((request.words[0] >> 15u) & 1u) != 0u && (request.flags & Heap::RequestFlag::Unnormalized) == 0u) {
+                    if (((request.words[0] >> 15u) & 1u) != 0u && (request.flags & (Heap::RequestFlag::Unnormalized | Heap::RequestFlag::Scaled)) == 0u) {
                         const char* msg = "sampler uses unnormalized coordinates; bound as normalized";
                         Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, static_cast<std::uint32_t>(index), msg);
                         stageSamplerDowngrades.emplace_back(static_cast<std::uint32_t>(index), msg);
@@ -4030,7 +4030,7 @@ private:
             Graphics::BorderColor color{};
             const bool captured = (request.flags & Heap::RequestFlag::TableColor) != 0u;
             if (captured) std::ranges::copy(std::span(request.words).last(4), color.begin());
-            const auto found = context->samplerCache->Get(*context, std::span<const std::uint32_t>(request.words).first(4), (request.flags & Heap::RequestFlag::Compare) != 0u, (request.flags & Heap::RequestFlag::Unnormalized) != 0u, true, false, std::nullopt, captured ? &color : nullptr);
+            const auto found = context->samplerCache->Get(*context, std::span<const std::uint32_t>(request.words).first(4), (request.flags & Heap::RequestFlag::Compare) != 0u, (request.flags & Heap::RequestFlag::Unnormalized) != 0u, true, false, std::nullopt, captured ? &color : nullptr, (request.flags & Heap::RequestFlag::Scaled) != 0u);
             if (found == nullptr) return std::nullopt;
             return Heap::ResolvedSampler{reinterpret_cast<std::uint64_t>(found->Handle()), found};
         } catch (const std::exception& error) {

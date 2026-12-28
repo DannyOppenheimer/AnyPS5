@@ -508,8 +508,7 @@ void noteFaultToken(const Context& context, Graphics::Recorder& recorder, VkComm
         constexpr std::uint32_t queue = 0;
         auto& ring = FaultTokenRing::Instance();
         const auto token = ring.Claim();
-        auto* entry = ring.Mutable(token);
-        if (entry == nullptr) return;
+        FaultTokenEntry entry;
         std::uint64_t hashes[2] = {};
         std::uint64_t address = 0;
         std::uint64_t variant = 0;
@@ -523,17 +522,15 @@ void noteFaultToken(const Context& context, Graphics::Recorder& recorder, VkComm
                 address = one.program.codeAddress;
             }
         }
-        entry->submitSerial = recorder.OpenSerial();
-        entry->programAddress = address;
-        entry->variantId = variant;
-        entry->stage = static_cast<std::uint32_t>(stage);
-        entry->argBuffer = 0;
-        entry->argOffset = 0;
-        entry->argStride = 0;
-        entry->argCount = 0;
-        FaultSites::WriteLabel(entry->desc, kind, static_cast<std::uint32_t>(hashes[0]), static_cast<std::uint32_t>(hashes[1]), count, instances);
+        entry.submitSerial = recorder.OpenSerial();
+        entry.programAddress = address;
+        entry.variantId = variant;
+        entry.stage = static_cast<std::uint32_t>(stage);
+        entry.queue = queue;
+        entry.recorderId = recorder.Id();
+        FaultSites::WriteLabel(entry.desc, kind, static_cast<std::uint32_t>(hashes[0]), static_cast<std::uint32_t>(hashes[1]), count, instances);
         recorder.NoteFaultToken(token);
-        std::atomic_ref<FaultToken>(entry->token).store(token, std::memory_order_release);
+        if (!ring.Publish(token, entry)) return;
         if (!recorder.RenderPassOpen()) Graphics::WriteCheckpointMarker(context, commands, token, queue);
         Graphics::WriteNvCheckpointToken(context, commands, token, queue);
     } catch (...) {
@@ -5420,9 +5417,9 @@ private:
         namespace Abi = ShaderRecompiler::BdaAbi;
         auto* words = reinterpret_cast<std::uint32_t*>(bytes.data());
         totals.faultReads++;
-        if (words[Abi::WrittenOverflowWord] != 0u) totals.writtenOverflows++;
+        if (words[Abi::NotedOverflowWord] != 0u) totals.writtenOverflows++;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
-        if (Abi::ForEachWrittenRange(words, [&](std::uint64_t begin, std::size_t size) { written.emplace_back(begin, size); })) {
+        if (Abi::ForEachNotedRange(words, [&](std::uint64_t begin, std::size_t size) { written.emplace_back(begin, size); })) {
             totals.writtenRanges += written.size();
             for (const auto& [begin, size] : written) {
                 if (begin < ShaderRecompiler::ImageTableAbi::StoreNoteBase) {
@@ -8470,7 +8467,8 @@ private:
         Graphics::Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &layoutInfo, nullptr, &made->layout), "vkCreatePipelineLayout recode dispatch");
         const Graphics::PipelineSpecialization specialization(result, context.atomicLockTable);
         const auto mergedWords = job.merged ? HelperMerges::Merged(result.spirv.Words()) : std::vector<std::uint32_t>{};
-        const auto words = job.merged ? std::span<const std::uint32_t>(mergedWords) : result.spirv.Words();
+        const auto leased = job.merged ? ShaderRecompiler::SharedSpirv::Lease{} : result.spirv.Words();
+        const auto words = job.merged ? std::span<const std::uint32_t>(mergedWords) : std::span<const std::uint32_t>(leased);
         const auto module = Graphics::CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule recode dispatch");
         VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         info.flags = job.flags;
@@ -8804,7 +8802,7 @@ private:
             const auto built = elapsed(started);
             StoryPipelineCompiled_nid_no_patch(static_cast<double>(built) / 1e6);
             if (made != nullptr && Downgrades::Active() && job->result != nullptr) std::fprintf(stderr, "[recode-build] %016llx module %016llx %s %.0f ms (cache lock %.0f ms)\n", static_cast<unsigned long long>(Downgrades::ProgramHash(job->codeAddress)), static_cast<unsigned long long>(job->result->spirv.ContentHash().low), (made->feedback & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) == 0u ? "no-feedback" : (made->feedback & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0u ? "cache-hit" : "cache-miss", static_cast<double>(built) / 1e6, static_cast<double>(made->lockNanoseconds) / 1e6);
-            if (job->result != nullptr) Downgrades::DumpModule(job->codeAddress, job->result->spirv.ContentHash().low, std::span<const std::uint32_t>(job->result->spirv.data(), job->result->spirv.size()));
+            if (job->result != nullptr && Downgrades::DumpsModule(job->codeAddress)) Downgrades::DumpModule(job->codeAddress, job->result->spirv.ContentHash().low, job->result->spirv.Words());
             if (made != nullptr && !job->listed && job->result != nullptr) listPipeline(*job);
             Downgrades::NoteBuild(job->codeAddress, built, job->result != nullptr ? job->result->spirv.size() * sizeof(std::uint32_t) : 0u, job->result != nullptr ? job->result->spirv.ContentHash().low : 0u, job->key.size() > 2u ? Downgrades::HashCode(std::as_bytes(std::span(job->key).subspan(2))) : 0u);
             {
@@ -11873,7 +11871,7 @@ private:
         const std::uint32_t dispatchQueueKey = epochRuns ? static_cast<std::uint32_t>(dispatch.operation.queue) + 1u : DispatchRunKey;
         const bool epochWasOpen = epochRuns && runs && recorder->RunOpenIn(dispatchQueueKey, barrierEpoch);
         VkAccessFlags covered = 0u;
-        const auto commands = runs ? recorder->OverlapCommands(dispatchQueueKey, {}, runAccessScratch, &covered, joined, Graphics::PassBreak::Dispatch, imageReader, barrierEpoch) : recorder->Commands(&covered);
+        const auto commands = runs ? recorder->OverlapCommands(dispatchQueueKey, {}, runAccessScratch, &covered, joined, Graphics::PassBreak::Dispatch, nullptr, imageReader, barrierEpoch) : recorder->Commands(&covered);
         if (joined) {
             totals.dispatchesOverlapped++;
         } else if (runWasOpen) {
@@ -15796,7 +15794,7 @@ private:
         bool joined = false;
         VkAccessFlags covered = 0u;
         emitted = true;
-        const auto commands = recorder.OverlapCommands(queueKey, {}, runAccessScratch, &covered, joined, Graphics::PassBreak::Dispatch, {}, epoch);
+        const auto commands = recorder.OverlapCommands(queueKey, {}, runAccessScratch, &covered, joined, Graphics::PassBreak::Dispatch, nullptr, {}, epoch);
         if (joined) {
             totals.dispatchesOverlapped++;
             ++computeCounts.joined;

@@ -36,7 +36,7 @@ struct DriverTestAccess {
         std::lock_guard lock(driver.mutex);
         driver.rethrowFailure();
         driver.checkStopping();
-        driver.reserveOutputs(submission);
+        driver.reserveOutputs(submission, nullptr);
         return submission;
     }
 

@@ -878,12 +878,16 @@ ProgramScope::~ProgramScope() {
     currentProgramTls.Get() = previous;
 }
 
-void DumpModule(std::uint64_t codeAddress, std::uint64_t module, std::span<const std::uint32_t> words) {
+bool DumpsModule(std::uint64_t codeAddress) {
     static const char* list = std::getenv("APS5_RECODE_DUMP_MODULES");
+    static const bool enabled = list != nullptr && *list != '\0' && std::getenv("APS5_RECODE_DUMP_DIR") != nullptr;
+    return enabled && ListedHash(list, ProgramHash(codeAddress));
+}
+
+void DumpModule(std::uint64_t codeAddress, std::uint64_t module, std::span<const std::uint32_t> words) {
     static const char* directory = std::getenv("APS5_RECODE_DUMP_DIR");
-    if (list == nullptr || directory == nullptr || *list == '\0') return;
+    if (!DumpsModule(codeAddress)) return;
     const auto hash = ProgramHash(codeAddress);
-    if (!ListedHash(list, hash)) return;
     char path[1024];
     std::snprintf(path, sizeof(path), "%s/%016llx-%016llx.spv", directory, static_cast<unsigned long long>(hash), static_cast<unsigned long long>(module));
     auto* file = std::fopen(path, "wb");

@@ -69,7 +69,9 @@ alignas(256) constexpr std::array<std::uint32_t, 16> VertexCode{
 alignas(256) constexpr std::array<std::uint32_t, 4> WhitePixelCode{0x7e0e02f2u, 0xf800180fu, 0x07070707u, 0xbf810000u};
 alignas(256) std::array<float, Width * Height> CopyTarget{};
 alignas(256) std::array<float, Width * Height> ReferenceTarget{};
-constexpr std::size_t DepthFloats = 16384;
+constexpr std::uint32_t LaterSlice = 2;
+constexpr std::uint32_t DepthSwizzle = 24;
+constexpr std::size_t DepthFloats = 16384 * (LaterSlice + 1u);
 constexpr std::size_t DepthAlignment = 65536;
 std::array<float, DepthFloats + DepthAlignment / sizeof(float)> DepthStorage{};
 const std::span<float, DepthFloats> DepthMemory{reinterpret_cast<float*>((reinterpret_cast<std::uintptr_t>(DepthStorage.data()) + DepthAlignment - 1) & ~(DepthAlignment - 1)), DepthFloats};
@@ -113,6 +115,7 @@ struct DrawOptions {
     std::uint32_t depthSwizzle = 0;
     const std::uint32_t* seedPixel = nullptr;
     float depthScale = 1.0f;
+    std::uint32_t slice = 0;
 };
 
 void AppendDraw(std::vector<std::uint32_t>& commands, const DrawOptions& options, const float* plane = DepthMemory.data()) {
@@ -145,9 +148,9 @@ void AppendDraw(std::vector<std::uint32_t>& commands, const DrawOptions& options
         {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
         {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
         {0x318, static_cast<std::uint32_t>(color >> 8u)}, {0x390, static_cast<std::uint32_t>(color >> 40u)}, {0x292, 2},
-        {0x000, options.renderControl}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
+        {0x000, options.renderControl}, {0x002, options.slice | (options.slice << 13u)}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
         {0x008, 0}, {0x009, std::bit_cast<std::uint32_t>(1.0f)}, {0x00a, 0}, {0x00b, 0},
-        {0x010, 3u | (options.depthSwizzle << 4u)}, {0x011, 0},
+        {0x010, 3u | ((options.slice != 0u ? DepthSwizzle : options.depthSwizzle) << 4u)}, {0x011, 0},
         {0x012, static_cast<std::uint32_t>(depth >> 8u)}, {0x014, static_cast<std::uint32_t>(depth >> 8u)},
         {0x01a, static_cast<std::uint32_t>(depth >> 40u)}, {0x01c, static_cast<std::uint32_t>(depth >> 40u)},
     };
@@ -255,15 +258,15 @@ void CheckCoverage(std::span<const float> copy, std::span<const float> reference
     Require(covered != 0 && covered != copy.size(), "the triangle covered " + std::to_string(covered) + " of " + std::to_string(copy.size()) + " texels, expected an edge through the target");
 }
 
-void CopyCoversTheDraw() {
+void CopyCoversTheDraw(std::uint32_t slice) {
     CopyTarget.fill(Untouched);
     ReferenceTarget.fill(Untouched);
     std::ranges::fill(DepthMemory, MemoryDepth);
     Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
     Registered(PixelHeader, WhitePixelCode.data(), sizeof(WhitePixelCode), 1);
     std::vector<std::uint32_t> commands;
-    AppendDraw(commands, {.color = CopyTarget.data(), .targetMask = 0, .depthControl = 0x76});
-    AppendDraw(commands, {.color = CopyTarget.data(), .renderControl = 0x84});
+    AppendDraw(commands, {.color = CopyTarget.data(), .targetMask = 0, .depthControl = 0x76, .slice = slice});
+    AppendDraw(commands, {.color = CopyTarget.data(), .renderControl = 0x84, .slice = slice});
     AppendDraw(commands, {.color = ReferenceTarget.data()});
     Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "the depth write, DB depth copy and reference draws were not submitted");
@@ -495,7 +498,8 @@ int main(int argc, char** argv) {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
         }
-        CopyCoversTheDraw();
+        CopyCoversTheDraw(0u);
+        CopyCoversTheDraw(LaterSlice);
         AgcDriverShutdown_nid_postfix();
         std::puts("the DB depth copy wrote the drawn depth exactly where its draw rasterized");
         return 0;
