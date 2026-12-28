@@ -1599,7 +1599,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     if (dumpRequestsFolder != nullptr && *dumpRequestsFolder != '\0') {
         static const char* const listed = std::getenv("APS5_RECODE_DUMP_REQUEST_PROGRAMS");
         const auto hash = Downgrades::ProgramHash(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
-        if (listed != nullptr && Downgrades::ListedHash(listed, hash)) {
+        if (listed != nullptr && (std::strcmp(listed, "all") == 0 || Downgrades::ListedHash(listed, hash))) {
             static std::mutex mutex;
             static std::set<std::uint64_t> written;
             std::lock_guard lock(mutex);

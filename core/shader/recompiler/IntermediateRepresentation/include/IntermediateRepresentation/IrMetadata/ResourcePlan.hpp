@@ -8,6 +8,7 @@
 #include "IntermediateRepresentation/IrMetadata/ResourceInfo.hpp"
 #include "IntermediateRepresentation/IrMetadata/ShaderInfo.hpp"
 #include "IntermediateRepresentation/IrMetadata/ShaderStage.hpp"
+#include "PipelineSpecialization.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -172,6 +173,7 @@ struct ResourceSnapshot {
     std::vector<DescriptorValue> images;
     std::vector<DescriptorValue> samplers;
     std::vector<DescriptorValue> knownBuffers;
+    std::vector<std::array<std::uint32_t, PipelineSpecialization::KnownFormatWords>> knownFormats;
     std::vector<std::uint32_t> flattenedSrt;
     std::vector<std::uint32_t> userData;
     UniformFill uniformFill;

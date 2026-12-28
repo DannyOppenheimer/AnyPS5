@@ -2,6 +2,8 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "SpirvBackend/SpirvKnownFormat.hpp"
+#include "SpirvBackend/SpirvScalarLoads.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvInputOutput.hpp"
 #include "PipelineSpecialization.hpp"
@@ -1348,8 +1350,9 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
     const auto& memory = context.Memory(instruction);
     const auto type = components == 1u ? TypeU32(state) : TypeU32Composite(state, components);
     const auto zero = components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
-    return EmitValueOrDefaultIfCondition(state, context.Arg(instruction, instruction.ArgumentCount() - 1u), type, zero, [&] {
-        const auto resource = descriptor(context, instruction, context.Arg(instruction, instruction.ArgumentCount() - 1u));
+    const auto enable = context.Arg(instruction, instruction.ArgumentCount() - 1u);
+    const auto general = [&] { return EmitValueOrDefaultIfCondition(state, enable, type, zero, [&] {
+        const auto resource = descriptor(context, instruction, enable);
         if (memory.formatted) return EmitValueOrDefaultIfCondition(state, resource.valid, type, zero, [&] { return formattedDispatch(context, instruction, resource, components, false, 0u); });
         const bool spanRead = memory.gpuDescriptor && memory.dataBits == 32u && components > 1u && !BdaByteReadsForced();
         const bool endsOnly = spanRead && state.vectorLoads && KnownBdaBuffer(state, memory);
@@ -1400,7 +1403,8 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
             const auto high = Binary(state, spv::OpShiftRightLogical, TypeScalarU64(state), value, BdaConstant(state, 32u));
             return composite(state, 2u, {Unary(state, spv::OpUConvert, TypeU32(state), value), Unary(state, spv::OpUConvert, TypeU32(state), high), 0u, 0u});
         }, readComponents);
-    });
+    }); };
+    return KnownFormat::Loads(state, instruction, memory, components) ? KnownFormat::EmitLoad(context, instruction, components, enable, general) : general();
 }
 
 void EmitRuntimeBufferStore(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t components) {
@@ -1439,6 +1443,7 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
     auto& state = context.state;
     if (std::ranges::find(state.supportedCapabilities, spv::CapabilityInt64) == state.supportedCapabilities.end()) context.Fail(instruction, "scalar buffer bounds require shaderInt64");
     state.module.EmitCapability(spv::CapabilityInt64);
+    if (ScalarLoads::Short(state, instruction, context.Memory(instruction))) return ScalarLoads::EmitLoads(context, instruction, 1u);
     const auto resource = descriptor(context, instruction, 0u);
     const auto u64 = TypeScalarU64(state);
     const auto size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
@@ -1475,6 +1480,10 @@ std::uint32_t EmitRuntimeScalarBufferLoads(SpirvValueEmitContext& context, const
     const auto& instruction = *loads[0];
     const auto& memory = context.Memory(instruction);
     state.module.EmitCapability(spv::CapabilityInt64);
+    if (ScalarLoads::Short(state, instruction, memory)) {
+        const auto end = std::ranges::find_if(loads.rbegin(), loads.rend(), [](const IrValue* load) { return load != nullptr; });
+        return ScalarLoads::EmitLoads(context, instruction, static_cast<std::uint32_t>(loads.rend() - end));
+    }
     const auto resource = descriptor(context, instruction, 0u);
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);

@@ -1158,6 +1158,36 @@ Optimisations have broken these before, so:
   Counter: `[recode-upload-scatter]`. Switches: `APS5_RECODE_UPLOAD_SCATTER=0`, `APS5_RECODE_SHARED_RUN_WORDS=0`. Tests: `agc_unified_residency`
   (`testScatterDescribesEveryByte`, `testNewestPieceWins`), `agc_unified_gpu_written` (`testSharedPagesSendWholeWords`),
   `agc_driver_unified_upload_scatter` (every byte on the card and the time both ways, needs a GPU).
+- **I67. A buffer load knows its descriptor before the shader runs.** No picture fault behind it. The shader worked out stride, bounds mode,
+  format and selectors of a buffer descriptor (V#) for every load while it ran, and read a formatted element one component after the other in a
+  loop. The vertex program of Stray's heaviest draws did 96 reads one after the other that way, and a skinning job took 114 us whatever its
+  size. Now these fields are constants of the pipeline, and a load is one bounds check and one read.
+  Rule: (a) `KnownFormat::WordsOf` takes from the V# only what every replay already treats as fixed: stride and swizzle bit, all of word 3, the
+  two lowest address bits, and whether an address word is zero (`LoKeyMask`, `HiKeyMask` and the key of word 3 in `ReadLists.cpp`). Address and
+  size stay data. A shortcut that keeps a shader although one of these bits changed makes it read with the wrong layout.
+  (b) `snapshotHash` and `preparedBindingPlan` hold the constants (`ResourceSnapshot::knownFormats`), so nothing is shared between two layouts.
+  (c) The short load returns exactly what the general one returns. What it cannot know beforehand (a misaligned moving offset, an element that
+  reaches past the stride or the end of the buffer) it reports, and one shared helper reads it dword by dword (`load_known_rest`, never
+  inlined). The general load stays only for a V# without constants. An element size that is no multiple of four (byte buffers have 1) keeps the
+  short load: the shader checks the place it computed, not the element size.
+  (d) A V# that is swizzled, adds the lane index, has another type or a reserved selector keeps the general load, and so do buffers the shader
+  writes, coherent reads, 16-bit loads (d16), PS4 shaders and fragment modules that are prebuilt without constants.
+  (e) A buffer the draw does not read has no V#. It takes the constants last seen for the program (`KnownFormat::Seen`); otherwise every
+  combination of switched-off branches would be a variant of its own. An empty V# is the constant zero where its format is used.
+  (f) The address of a read lies inside the buffer or is its start, masked to whole words, so a load that fails its checks reads nothing foreign.
+  (g) `DropUncalledFunctions` removes helpers that nothing calls once the constants are folded. The bindings of the module are taken before
+  that: the recorder decides by them how it serves buffers.
+  (h) A constant buffer read at a moving offset (`ScalarLoads`) is one compare with the size the recorder serves, which is never more than the
+  size in the V#, and one read of up to four words. Words past the end are zero one by one, as on the console (`load_scalar_partial`).
+  (i) Helpers that only read memory the shader never writes are listed in `stableLoads` with their function id. Without that the check for
+  waves spread over two subgroups takes their results for different in every lane, and the shader falls back to two lanes for each invocation,
+  which doubles its code.
+  (j) A mixed-precision multiply-add gets the console's sign of an invalid result only in exact mode, as every other multiply-add already did.
+  Length of a shader is also compile time: three pixel shaders of 007 took the driver 40 to 55 s each, during which the game stood still. The
+  shorter reads halve that. `[recode-build] draw` in the log names every pipeline that takes longer than a second.
+  Switches: `APS5_RECODE_NO_KNOWN_FORMATS=1`, `APS5_RECODE_NO_SHORT_SCALAR_LOADS=1`, `APS5_KEEP_UNCALLED_FUNCTIONS=1`. Tests:
+  `agc_driver_known_buffer_format` (all 77 formats, plain, typed and constant buffer loads, moving and misaligned offsets, uneven element sizes,
+  needs a GPU), `spanned_uniformity`, `agc_spirv_module` (`testUncalledFunctionsAreDropped`).
 
 **Checking a change against these rules**
 

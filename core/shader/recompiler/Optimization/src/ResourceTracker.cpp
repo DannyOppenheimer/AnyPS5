@@ -3,6 +3,7 @@
 #include "Optimization/SrtWalker.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "SpirvBackend/SpirvKnownFormat.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
@@ -2955,6 +2956,7 @@ private:
             memory.knownBuffer = AddKnownBuffer(InternSource(descriptor), 0u, access != BufferAccess::Read);
             if (access != BufferAccess::Read) NoteKnownWriteExtent(memory.knownBuffer, inst, memory);
             else NoteFixedRead(memory.knownBuffer, StaticReadEnd(inst, memory));
+            if (access == BufferAccess::Read && memory.knownBuffer < m_info.knownBuffers.size()) KnownFormat::Note(memory, m_info.knownBuffers[memory.knownBuffer]);
         }
         if (valid && access != BufferAccess::Read) m_writtenSources.insert(InternSource(descriptor));
         m_info.usesDma = true;

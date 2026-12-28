@@ -825,6 +825,12 @@ bool TranslationContext::floatTernary(const RdnaInstruction& inst, IrOpcode opco
         const IrType type = IrOpcodeArgumentType(opcode, index);
         args[index] = type == IrType::F32 && mix ? &readMixF32(operand).Value() : readOperand(operand, type);
     }
+    const auto defaultNanResult = [&](const std::array<IrValue*, 3>& sources, IrValue* value) {
+        IrValue& bits = ir.BitCastU32(*value);
+        IrValue& nan = ir.UGreaterThan(ir.BitwiseAnd(bits, ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u));
+        IrValue& invalid = invalidOperationF32({sources[0], sources[1], sources[2]}, invalidProductF32(sources[0], sources[1]));
+        return &ir.BitCastF32(ir.Select(ir.LogicalAnd(nan, invalid), ir.Constant(0xffc00000u), bits));
+    };
     const bool flushSeparateMad = opcode == IrOpcode::FPMad32 && (f32DenormalFlush & 2u) != 0u;
     IrValue* result = nullptr;
     if (flushSeparateMad) {
@@ -838,10 +844,7 @@ bool TranslationContext::floatTernary(const RdnaInstruction& inst, IrOpcode opco
     if (opcode == IrOpcode::FPFma32 && !f32Sources && nanFast) {
         noteNan(ir.Emit(IrOpcode::FPIsNan32, IrType::U1, {result}), *result, NanCheckWord);
     } else if (opcode == IrOpcode::FPFma32 && !f32Sources && !ExactF32Arithmetic()) {
-        IrValue& bits = ir.BitCastU32(*result);
-        IrValue& nan = ir.UGreaterThan(ir.BitwiseAnd(bits, ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u));
-        IrValue& invalid = invalidOperationF32({args[0], args[1], args[2]}, invalidProductF32(args[0], args[1]));
-        result = &ir.BitCastF32(ir.Select(ir.LogicalAnd(nan, invalid), ir.Constant(0xffc00000u), bits));
+        if (!fastMath) result = defaultNanResult(args, result);
     } else if (opcode == IrOpcode::FPMad32 && accumulator && (accumulatorOperand(inst).absolute || accumulatorOperand(inst).negate)) {
         result = nanResultF32({args[0], args[1], args[2]}, result, &invalidProductF32(args[0], args[1], true));
     } else if (opcode == IrOpcode::FPFma32 || flushSeparateMad) {

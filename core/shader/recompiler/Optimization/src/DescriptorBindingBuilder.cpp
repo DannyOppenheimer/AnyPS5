@@ -3,6 +3,7 @@
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "SpirvBackend/SpirvKnownFormat.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <atomic>
@@ -575,6 +576,11 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
                 if (selector == 2u || selector == 3u) fail("buffer specialization has a reserved component selector");
             }
         }
+    }
+    for (std::uint32_t index = 0; index < info.knownBuffers.size(); ++index) {
+        if (!KnownFormat::Used(info.knownBuffers[index])) continue;
+        const auto words = !registrationModules && index < snapshot.knownFormats.size() ? snapshot.knownFormats[index] : KnownFormat::Constants{};
+        for (std::uint32_t word = 0; word < words.size(); ++word) plan.specialization.push_back({PipelineSpecialization::KnownFormatBase + index * KnownFormat::Words + word, words[word]});
     }
     for (std::uint32_t index = 0; index < info.images.size() && !registrationModules; ++index) {
         if (info.images[index].table != NoTable) continue;

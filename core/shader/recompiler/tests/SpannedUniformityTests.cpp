@@ -554,5 +554,9 @@ int main() {
     expect("a barrier under a uniform value computed by a helper the check does not inline", outlining(true, false, Region::Add, After::GuardOnResult), true);
     expect("a barrier after a per-lane switch helper the check does not inline", outlining(true, true, Region::Switch, After::Barrier), false);
     expect("a barrier under a fenced workgroup word read after a helper the check does not inline", outlining(true, false, Region::Add, After::GuardOnWorkgroupLoad), true);
+    const std::uint32_t listedHelper[] = {Outlined};
+    expect("a barrier under a uniform value computed by a listed stable helper", outlining(true, false, Region::Add, After::GuardOnResult), false, {}, true, {}, listedHelper);
+    expect("a barrier under a per-lane value computed by a listed stable helper", outlining(true, true, Region::Add, After::GuardOnResult), true, {}, true, {}, listedHelper);
+    expect("a barrier under a fenced workgroup word read after a listed stable helper", outlining(true, false, Region::Add, After::GuardOnWorkgroupLoad), false, {}, true, {}, listedHelper);
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

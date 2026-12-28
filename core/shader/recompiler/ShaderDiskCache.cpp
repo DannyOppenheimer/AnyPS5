@@ -885,6 +885,8 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(known.writeBegin);
         out.Value(known.writeEnd);
         out.Value(known.fixedBytes);
+        out.Value(known.formatted);
+        out.Value(known.placed);
     });
     writer.List(info.images, [](Writer& out, const ImageResource& image) {
         out.Value(image.source);
@@ -1012,13 +1014,15 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.dynamicAccess);
         in.Value(buffer.staticReadExtent);
     });
-    reader.List(info.knownBuffers, 9, [](Reader& in, KnownBuffer& known) {
+    reader.List(info.knownBuffers, 23, [](Reader& in, KnownBuffer& known) {
         in.Value(known.source);
         in.Value(known.pointerBytes);
         in.Value(known.written);
         in.Value(known.writeBegin);
         in.Value(known.writeEnd);
         in.Value(known.fixedBytes);
+        in.Value(known.formatted);
+        in.Value(known.placed);
     });
     reader.List(info.images, 236, [](Reader& in, ImageResource& image) {
         in.Value(image.source);
@@ -1748,6 +1752,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_TABLE_RESOLUTION_REUSE",
     "APS5_NO_TABLE_SNAPSHOT_REUSE",
     "APS5_RECODE_MEMORY",
+    "APS5_RECODE_NO_KNOWN_FORMATS",
     "APS5_RECODE_ROUTE",
     "APS5_RESOURCE_PLAN_MB",
     "APS5_RESULT_MEMO_MB",

@@ -2892,12 +2892,23 @@ DrawPipelineBuilds& drawPipelineBuilds() {
     return *builds;
 }
 
+void reportLongDrawBuild(const DrawPipelineJob& job, std::uint64_t nanoseconds) {
+    std::string modules;
+    for (const auto& result : job.results) {
+        char text[48];
+        std::snprintf(text, sizeof(text), " %016llx (%zu bytes)", static_cast<unsigned long long>(result->spirv.ContentHash().low), result->spirv.Words().size_bytes());
+        modules += text;
+    }
+    std::fprintf(stderr, "[recode-build] draw %016llx modules%s %.0f ms\n", static_cast<unsigned long long>(job.hash), modules.c_str(), static_cast<double>(nanoseconds) / 1e6);
+}
+
 void runDrawPipelineBuilds() {
     AgcDriver::DriverDetail::NameDriverThread("rc draw builds");
     CpuCacheProfile::PinPipelineBuilder("rc draw builds");
     auto& builds = drawPipelineBuilds();
     constexpr std::uint64_t DrawSaveThresholdNanoseconds = 500'000'000u;
     constexpr std::uint64_t ColdDrawBuildFloorNanoseconds = 5'000'000u;
+    constexpr std::uint64_t LongDrawBuildNanoseconds = 1'000'000'000u;
     for (;;) {
         std::unique_ptr<DrawPipelineJob> job;
         {
@@ -2915,6 +2926,7 @@ void runDrawPipelineBuilds() {
         }
         const auto built = elapsed(started);
         StoryPipelineCompiled_nid_no_patch(static_cast<double>(built) / 1e6);
+        if (built >= LongDrawBuildNanoseconds) reportLongDrawBuild(*job, built);
         VulkanDevice* saveOwner = nullptr;
         {
             std::unique_lock lock(builds.mutex);
@@ -2996,7 +3008,7 @@ bool queueDrawPipelineBuild(const Graphics::Context& context, VulkanDevice* owne
     }
     if (!builds.started) {
         builds.started = true;
-        const auto workers = std::clamp(std::thread::hardware_concurrency() / 4u, 2u, 4u);
+        const auto workers = std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 8u);
         for (unsigned worker = 0; worker < workers; ++worker) std::thread(runDrawPipelineBuilds).detach();
     }
     builds.wake.notify_one();

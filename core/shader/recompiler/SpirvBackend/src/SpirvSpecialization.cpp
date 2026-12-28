@@ -12,6 +12,7 @@
 #include <set>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace ShaderRecompiler {
@@ -586,6 +587,9 @@ private:
                 } else if (const auto right = value(instruction[4]); right && *right != 0u) {
                     instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[3]});
                     changed = true;
+                } else if (left || right) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[left ? 3u : 4u]});
+                    changed = true;
                 }
             }
             if (op == spv::OpLogicalOr && instruction.size() == 5u) {
@@ -594,6 +598,9 @@ private:
                     changed = true;
                 } else if (const auto right = value(instruction[4]); right && *right == 0u) {
                     instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[3]});
+                    changed = true;
+                } else if (left || right) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[left ? 3u : 4u]});
                     changed = true;
                 }
             }
@@ -1083,6 +1090,73 @@ private:
 
 std::vector<std::uint32_t> SpecializeSpirv(std::span<const std::uint32_t> words) {
     return Specialization(words).Run();
+}
+
+std::vector<std::uint32_t> DropUncalledFunctions(std::span<const std::uint32_t> words) {
+    if (words.size() < 5u || words[0] != spv::MagicNumber) throw std::runtime_error("invalid specialized SPIR-V header");
+    struct Function {
+        std::uint32_t id;
+        std::vector<std::uint32_t> calls;
+        bool called = false;
+    };
+    std::vector<Function> functions;
+    std::unordered_map<std::uint32_t, std::size_t> places;
+    std::vector<std::uint32_t> pending;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (op == spv::OpGroupDecorate || op == spv::OpGroupMemberDecorate) return {words.begin(), words.end()};
+        if (op == spv::OpEntryPoint && count >= 3u) pending.push_back(words[cursor + 2u]);
+        if (op == spv::OpFunction && count == 5u) {
+            places.emplace(words[cursor + 2u], functions.size());
+            functions.push_back({words[cursor + 2u], {}});
+        }
+        if (op == spv::OpFunctionCall && count >= 4u && !functions.empty()) functions.back().calls.push_back(words[cursor + 3u]);
+        cursor += count;
+    }
+    while (!pending.empty()) {
+        const auto found = places.find(pending.back());
+        pending.pop_back();
+        if (found == places.end() || functions[found->second].called) continue;
+        auto& function = functions[found->second];
+        function.called = true;
+        pending.insert(pending.end(), function.calls.begin(), function.calls.end());
+    }
+    if (std::ranges::all_of(functions, &Function::called)) return {words.begin(), words.end()};
+    std::vector<bool> dropped(words[3], false);
+    std::vector<std::uint32_t> kept(words.begin(), words.begin() + 5);
+    kept.reserve(words.size());
+    std::vector<std::uint32_t> bodies;
+    bool dropping = false;
+    bool inside = false;
+    std::size_t preamble = words.size();
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (op == spv::OpFunction) {
+            if (!inside) preamble = std::min(preamble, cursor);
+            inside = true;
+            dropping = !functions[places.at(words[cursor + 2u])].called;
+        }
+        if (inside && !dropping) bodies.insert(bodies.end(), words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
+        if (dropping) {
+            bool hasResult = false;
+            bool hasType = false;
+            spv::HasResultAndType(op, &hasResult, &hasType);
+            if (hasResult) dropped.at(words[cursor + (hasType ? 2u : 1u)]) = true;
+        }
+        if (op == spv::OpFunctionEnd) dropping = false;
+        cursor += count;
+    }
+    for (std::size_t cursor = 5; cursor < preamble;) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        const bool describes = op == spv::OpName || op == spv::OpDecorate || op == spv::OpDecorateId || op == spv::OpDecorateString;
+        if (!describes || !dropped.at(words[cursor + 1u])) kept.insert(kept.end(), words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
+        cursor += count;
+    }
+    kept.insert(kept.end(), bodies.begin(), bodies.end());
+    return kept;
 }
 
 std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t> words) {

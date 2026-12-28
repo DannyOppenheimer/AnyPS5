@@ -212,6 +212,8 @@ struct SpirvEmitterState {
     std::vector<std::uint32_t> memoryByteOffsets;
     std::map<std::array<std::uint32_t, 6>, std::uint32_t> formattedBufferFunctions;
     std::map<std::array<std::uint32_t, 6>, std::uint32_t> formattedGpuBufferFunctions;
+    std::map<std::array<std::uint32_t, 4>, std::uint32_t> knownFormatFunctions;
+    std::uint32_t scalarPartialLoadFunction = 0;
     struct FaultCheckEntry {
         const IrBlock* block = nullptr;
         std::uint32_t guard = 0;

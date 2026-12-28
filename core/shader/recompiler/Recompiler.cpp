@@ -17,6 +17,7 @@
 #include "CompiledVariant.hpp"
 #include "VertexInputSpecialization.hpp"
 #include "FragmentOutputSpecialization.hpp"
+#include "SpirvBackend/SpirvKnownFormat.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderDiskCache.hpp"
@@ -541,6 +542,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::vector<EmissionFailure> emissionFailures;
     std::unique_ptr<ResultMemoTable> memo;
     std::unique_ptr<ResultMemoTable> maskedMemo;
+    KnownFormat::Seen knownFormats;
 };
 
 namespace {
@@ -1225,7 +1227,8 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         }
         cursor += count;
     }
-    materialized = NormalizeSpirvConstants(compact);
+    static const bool keepsUncalled = std::getenv("APS5_KEEP_UNCALLED_FUNCTIONS") != nullptr;
+    materialized = NormalizeSpirvConstants(keepsUncalled ? compact : DropUncalledFunctions(compact));
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
 #endif
@@ -1440,6 +1443,17 @@ SpecializedSpirv registrationModule(std::uint64_t variantId, std::span<const std
     return {entry->module, std::move(built)};
 }
 
+template <typename TVisitor>
+void visitKnownFormats(const CompiledVariant& variant, const ResourceSnapshot& snapshot, const TVisitor& visit) {
+    if (variant.artifact.registrationModule) return;
+    const auto& known = variant.info.info.knownBuffers;
+    for (std::size_t index = 0; index < known.size(); ++index) {
+        if (!KnownFormat::Used(known[index])) continue;
+        const auto words = index < snapshot.knownFormats.size() ? snapshot.knownFormats[index] : KnownFormat::Constants{};
+        for (const auto word : words) visit(word);
+    }
+}
+
 std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& variant, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exports, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats) {
     struct BindingPlanKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, BindingPlanKeyStorage>();
@@ -1453,6 +1467,7 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
         key.push_back(fields.word3);
         key.push_back(fields.present ? 4u | fields.misalignment | fields.tail << 3u : 0u);
     }
+    visitKnownFormats(variant, snapshot, [&](std::uint32_t word) { key.push_back(word); });
     for (std::size_t index = 0; index < variant.info.info.images.size(); ++index) {
         const auto& descriptor = snapshot.images.at(index);
         key.push_back(descriptor.dwordCount);
@@ -1508,7 +1523,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {FoldOffsetBase, "fold-offset", false}, {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {MinLodBase, "min-lod", false},
         {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBase, "gather-lod", false}, {GatherLodBiasBase, "gather-lod-bias", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
         {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false},
-        {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false}};
+        {KnownFormatBase, "known-format", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false}};
     static constexpr const char* bufferWords[] = {"word1", "word3", "tail", "misalignment"};
     static constexpr const char* imageWords[] = {"mode", "x", "y", "z", "w"};
     auto range = std::ranges::begin(ranges);
@@ -2113,12 +2128,15 @@ RecompileResult recompileOnce(const RecompileRequest& request) {
         auto program = PrepareResourceProgram(request);
         const auto plan = materializer.ExtractPlan(program);
         materializer.Materialize(plan, runtime, snapshot);
+        KnownFormat::Seen{}.Settle(plan.info.knownBuffers, snapshot);
         const auto variant = CountedCompile([&] { return compileVariant(request, std::move(program)); });
         return materializeResult(variant, request, snapshot);
     }
     const auto source = getSource(request);
     try {
-        materializer.Materialize(*acquirePlan(request, source, true), runtime, snapshot);
+        const auto plan = acquirePlan(request, source, true);
+        materializer.Materialize(*plan, runtime, snapshot);
+        source->knownFormats.Settle(plan->info.knownBuffers, snapshot);
     } catch (...) {
         std::lock_guard lock(source->mutex);
         source->program.reset();
@@ -2489,7 +2507,7 @@ void reportResultMemo() {
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
 // flattened SRT, the user data, the uniform fill) and, for the vertex family, the V# table the
 // attributes are resolved from.
-std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked, bool imageAddresses = true, bool includeTables = true) {
+std::uint64_t snapshotHash(const RecompileRequest& request, const CompiledVariant& variant, const ResourceSnapshot& snapshot, bool masked, bool imageAddresses = true, bool includeTables = true) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
         hash ^= value;
@@ -2522,6 +2540,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
     } else {
         mixDescriptors(snapshot.buffers);
     }
+    visitKnownFormats(variant, snapshot, mix);
     if (imageAddresses) {
         mixDescriptors(snapshot.images);
     } else {
@@ -2647,7 +2666,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
 std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& source, const std::shared_ptr<const CompiledVariant>& variant, const RecompileRequest& request, const ResourceSnapshot& snapshot, bool cacheHit, bool* memoHit, bool memoOnly = false, bool* contended = nullptr) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto variantId = variant->artifact.variantId;
-    const auto hash = snapshotHash(request, snapshot, false);
+    const auto hash = snapshotHash(request, *variant, snapshot, false);
     const auto index = (variantId * 0x9e3779b97f4a7c15ull) ^ hash;
     auto& counters = resultMemoCounters();
     const auto acquire = [&](std::unique_lock<std::mutex>& lock) {
@@ -2675,7 +2694,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         }
     }
     const bool masking = MaskedResultMemo();
-    const auto maskedHash = masking ? snapshotHash(request, snapshot, true) : 0u;
+    const auto maskedHash = masking ? snapshotHash(request, *variant, snapshot, true) : 0u;
     const auto maskedIndex = (variantId * 0x9e3779b97f4a7c15ull) ^ maskedHash;
     std::shared_ptr<const RecompileResult> donor;
     std::shared_ptr<const MemoPatch> donorPatch;
@@ -2875,6 +2894,12 @@ void ReleaseUndrawnResourcePlan(const SourceHandle& handle) {
 
 namespace {
 
+void settleKnownFormats(ResourceCapture& capture) {
+    const auto& known = capture.plan->info.knownBuffers;
+    if (capture.source != nullptr) capture.source->knownFormats.Settle(known, capture.snapshot);
+    else KnownFormat::Seen{}.Settle(known, capture.snapshot);
+}
+
 // The capture's materialization; with pure flat slots in the plan the walk's read addresses are
 // traced into the capture (ResourceCapture::readTrace).
 void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, const RecompileRequest& request) {
@@ -2885,10 +2910,12 @@ void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, con
     traced.bindlessImages = BindlessLowering(request);
     if (std::none_of(plan.pureFlatSlots.begin(), plan.pureFlatSlots.end(), [](std::uint8_t pure) { return pure != 0u; })) {
         ResourceMaterializer{}.Materialize(plan, traced, capture.snapshot);
+        settleKnownFormats(capture);
         return;
     }
     traced.readTrace = &capture.readTrace;
     ResourceMaterializer{}.Materialize(plan, traced, capture.snapshot);
+    settleKnownFormats(capture);
     auto& other = capture.readTrace.otherReads;
     if (other.size() > 1) {
         std::sort(other.begin(), other.end());
@@ -2915,6 +2942,7 @@ bool RepatchUserWords(const ResourceCapture& from, std::span<const std::uint32_t
         value.dwords[slot.dword] = userData[slot.word];
     }
     std::copy_n(userData.begin(), snapshot.userData.size(), snapshot.userData.begin());
+    settleKnownFormats(out);
     return true;
 }
 
@@ -3051,7 +3079,7 @@ PreparedShaderInvocation PreparedShaderInvocation::Rebound(const RecompileReques
 
 std::uint64_t PreparedShaderInvocation::SnapshotKey(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
-    std::uint64_t key = snapshotHash(request, capture.snapshot, false);
+    std::uint64_t key = snapshotHash(request, *handle->artifact, capture.snapshot, false);
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;
@@ -3070,7 +3098,7 @@ bool templatesKeepImageAddresses() {
 
 std::uint64_t PreparedShaderInvocation::TemplateSnapshotKey(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
-    std::uint64_t key = snapshotHash(request, capture.snapshot, false, templatesKeepImageAddresses(), !request.target.directResources);
+    std::uint64_t key = snapshotHash(request, *handle->artifact, capture.snapshot, false, templatesKeepImageAddresses(), !request.target.directResources);
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;
@@ -3080,7 +3108,7 @@ std::uint64_t PreparedShaderInvocation::TemplateSnapshotKey(const ResourceCaptur
 
 std::uint64_t PreparedShaderInvocation::TemplateKey(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
-    std::uint64_t key = snapshotHash(request, capture.snapshot, true, templatesKeepImageAddresses(), !request.target.directResources);
+    std::uint64_t key = snapshotHash(request, *handle->artifact, capture.snapshot, true, templatesKeepImageAddresses(), !request.target.directResources);
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;

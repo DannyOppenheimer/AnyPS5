@@ -367,7 +367,7 @@ private:
 
     bool Fenced(bool fenced, const Instruction& instruction) const {
         if (Fence(instruction)) return true;
-        if (Opcode(instruction) == spv::OpFunctionCall) return false;
+        if (Opcode(instruction) == spv::OpFunctionCall) return fenced && instruction.size() > 3u && stable.contains(instruction[3]);
         const auto pointer = WrittenPointer(instruction);
         if (pointer == 0u) return fenced;
         const auto storageClass = ClassOf(pointer);
@@ -701,7 +701,7 @@ private:
                     for (std::size_t operand = 3u; operand < instruction.size(); operand += 2u) inherit(instruction[operand]);
                     break;
                 case spv::OpFunctionCall:
-                    if (instruction.size() > 3u && varyingFunctions.contains(instruction[3])) {
+                    if (instruction.size() > 3u && varyingFunctions.contains(instruction[3]) && !stable.contains(instruction[3])) {
                         varying = true;
                         root = "a call to function %" + std::to_string(instruction[3]) + ", which computes a per-invocation value";
                     }

@@ -20,6 +20,8 @@ struct KnownBuffer {
     std::uint32_t writeBegin = 0;
     std::uint32_t writeEnd = 0;
     std::uint32_t fixedBytes = 0;
+    bool formatted = false;
+    bool placed = false;
 
     [[nodiscard]] bool Pointer() const { return pointerBytes != 0u; }
     [[nodiscard]] bool WriteBounded() const { return writeEnd > writeBegin; }

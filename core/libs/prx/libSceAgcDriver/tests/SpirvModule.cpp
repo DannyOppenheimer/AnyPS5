@@ -295,6 +295,38 @@ void testStructExtractsAreNotShuffled() {
     }
 }
 
+void testUncalledFunctionsAreDropped() {
+    const auto op = [](std::uint32_t count, spv::Op code) { return (count << 16u) | static_cast<std::uint32_t>(code); };
+    const auto module = [&](std::uint32_t called) {
+        return std::vector<std::uint32_t>{
+            spv::MagicNumber, 0x00010300u, 0u, 24u, 0u,
+            op(2, spv::OpCapability), spv::CapabilityShader,
+            op(3, spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450,
+            op(5, spv::OpEntryPoint), spv::ExecutionModelGLCompute, 10u, 0x6e69616du, 0u,
+            op(3, spv::OpName), 11u, 0x61u,
+            op(3, spv::OpName), 12u, 0x62u,
+            op(3, spv::OpName), 13u, 0x63u,
+            op(3, spv::OpDecorate), 17u, spv::DecorationRelaxedPrecision,
+            op(2, spv::OpTypeVoid), 1u,
+            op(3, spv::OpTypeFunction), 2u, 1u,
+            op(4, spv::OpTypeInt), 3u, 32u, 0u,
+            op(4, spv::OpConstant), 3u, 4u, 7u,
+            op(5, spv::OpFunction), 1u, 13u, 0u, 2u, op(2, spv::OpLabel), 18u, op(1, spv::OpReturn), op(1, spv::OpFunctionEnd),
+            op(5, spv::OpFunction), 1u, 12u, 0u, 2u, op(2, spv::OpLabel), 16u, op(5, spv::OpIAdd), 3u, 17u, 4u, 4u, op(4, spv::OpFunctionCall), 1u, 19u, 13u, op(1, spv::OpReturn), op(1, spv::OpFunctionEnd),
+            op(5, spv::OpFunction), 1u, 11u, 0u, 2u, op(2, spv::OpLabel), 15u, op(1, spv::OpReturn), op(1, spv::OpFunctionEnd),
+            op(5, spv::OpFunction), 1u, 10u, 0u, 2u, op(2, spv::OpLabel), 14u, op(4, spv::OpFunctionCall), 1u, 20u, called, op(1, spv::OpReturn), op(1, spv::OpFunctionEnd),
+        };
+    };
+    const auto kept = ShaderRecompiler::DropUncalledFunctions(module(11u));
+    const auto counts = opcodeCounts(kept);
+    check(counts.at(spv::OpFunction) == 2u && counts.at(spv::OpFunctionEnd) == 2u, "a function nobody calls stayed, or a called one went");
+    check(counts.at(spv::OpName) == 1u && !counts.contains(spv::OpDecorate) && !counts.contains(spv::OpIAdd), "a dropped function left its names or decorations behind");
+    check(counts.at(spv::OpFunctionCall) == 1u && counts.at(spv::OpConstant) == 1u, "dropping functions touched the rest of the module");
+    check(ShaderRecompiler::DropUncalledFunctions(kept) == kept, "dropping uncalled functions is not stable");
+    const auto chained = opcodeCounts(ShaderRecompiler::DropUncalledFunctions(module(12u)));
+    check(chained.at(spv::OpFunction) == 3u && chained.at(spv::OpDecorate) == 1u, "a function called by a called function went");
+}
+
 std::vector<std::uint32_t> foldedSwitchModule(std::uint32_t deadSum, std::array<std::uint32_t, 3> localSize) {
     const auto op = [](std::uint32_t count, spv::Op code) { return (count << 16u) | static_cast<std::uint32_t>(code); };
     return {
@@ -1359,6 +1391,7 @@ int main() {
     testFoldingLeavesNoDeadBlocksOrConstants();
     testIdsBeyondTheBoundAreRejected();
     testStructExtractsAreNotShuffled();
+    testUncalledFunctionsAreDropped();
     testPrivateCompositeTableLoadFolding();
     testSelectTreeOverSpecializedFormatFolds();
     testSpecializedIdentitiesFold();
