@@ -33,6 +33,10 @@ inline constexpr std::uint64_t IndexedSurfaceBytes = std::uint64_t{4} << 20u;
 inline constexpr std::uint64_t ParkedUnderPressureBytes = std::uint64_t{256} << 20u;
 inline constexpr std::chrono::seconds IdleImageTime{30};
 inline constexpr std::chrono::milliseconds RecentImageTime{500};
+inline constexpr std::chrono::milliseconds BurialDelay{2000};
+inline constexpr std::chrono::milliseconds RegistrationDelay{500};
+inline constexpr std::chrono::milliseconds MemoryReuseGap{100};
+inline constexpr std::size_t RegistrationsKept = 32768;
 inline constexpr std::chrono::milliseconds UseMarkInterval{100};
 
 struct SurfaceKey {
@@ -104,6 +108,25 @@ public:
     }
 };
 
+struct BuriedImages {
+    std::uint64_t records = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t heldBytes = 0;
+    std::uint64_t idleBytes = 0;
+    std::uint64_t changedBytes = 0;
+};
+
+struct Registration {
+    std::uint64_t after = 0;
+    std::uint64_t by = 0;
+    std::uint64_t stamp = 0;
+    bool fresh = false;
+    bool settled = false;
+    std::chrono::steady_clock::time_point at{};
+
+    [[nodiscard]] bool Known() const { return by != 0u; }
+};
+
 struct Surface {
     SurfaceKey key;
     std::shared_ptr<DeviceSurface> device;
@@ -111,6 +134,10 @@ struct Surface {
     std::uint64_t stamp = 0;
     std::uint64_t imageStamp = 0;
     std::uint64_t used = 0;
+    std::uint64_t born = 0;
+    Registration registered;
+    bool buried = false;
+    std::chrono::steady_clock::time_point buriedAt{};
     std::uint64_t lastWriter = 0;
     bool retired = false;
     bool gpuNewer = false;
@@ -299,6 +326,8 @@ struct TableCounts {
 void WatchRecord(const char* event, const Surface& surface, const std::string& detail);
 void PrintLifeOver(std::uint64_t address, std::uint64_t bytes, std::size_t limit);
 
+[[nodiscard]] bool Buries(const SurfaceKey& newer, const SurfaceKey& older);
+
 class SurfaceTable {
 public:
     SurfaceTable(SurfaceDevice& device, const Events::ChangeLog& shared, const Events::ChangeLog& gpuWrites, std::uint64_t budgetBytes = 0);
@@ -347,6 +376,12 @@ public:
     [[nodiscard]] std::uint64_t IdleBytes(std::uint64_t since) const;
     [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> Spans(bool written) const;
     [[nodiscard]] std::string Kinds() const;
+    [[nodiscard]] std::array<BuriedImages, 2> Buried() const;
+    void NoteRegistered(const std::shared_ptr<Surface>& surface, std::uint64_t after, std::uint64_t by, std::chrono::steady_clock::time_point now);
+    void NoteSeen(const std::shared_ptr<Surface>& surface, std::uint64_t by, std::chrono::steady_clock::time_point now);
+    std::size_t ExamineRegistrations(std::size_t limit, std::chrono::steady_clock::time_point now);
+    [[nodiscard]] std::vector<std::shared_ptr<Surface>> TakeBuried(std::uint64_t bytes, std::chrono::steady_clock::time_point now);
+    void GiveUp(const std::shared_ptr<Surface>& surface);
     struct MirrorSpans {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> quiet;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> busy;
@@ -406,6 +441,10 @@ private:
     void parkLocked(const SurfaceKey& key, std::shared_ptr<DeviceSurface> device);
     void evict();
     void evictEntryLocked(const SurfaceKey& key, const std::shared_ptr<Surface>& surface);
+    [[nodiscard]] bool outdatesLocked(const Surface& newer, const Surface& older) const;
+    void buryLocked(const std::shared_ptr<Surface>& surface, std::chrono::steady_clock::time_point now);
+    void keepRegistrationLocked(const Surface& surface);
+    void restoreRegistrationLocked(const std::shared_ptr<Surface>& surface);
     std::uint64_t reclaimLocked(std::uint64_t bytes, bool untilCompleted = false, std::uint64_t usedBefore = std::numeric_limits<std::uint64_t>::max());
     void markUse(std::chrono::steady_clock::time_point now);
     [[nodiscard]] std::uint64_t useMarkBefore(std::chrono::steady_clock::time_point time) const;
@@ -444,6 +483,13 @@ private:
     std::vector<std::shared_ptr<Surface>> work;
     std::atomic<bool> hasWork{false};
     std::vector<std::shared_ptr<Surface>> evictedHold;
+    std::unordered_map<SurfaceKey, Registration, KeyHash> registrations;
+    std::deque<std::pair<std::chrono::steady_clock::time_point, std::weak_ptr<Surface>>> unexamined;
+    std::deque<std::weak_ptr<Surface>> buried;
+    std::uint64_t registered = 0;
+    std::uint64_t outdated = 0;
+    std::uint64_t givenUp = 0;
+    std::uint64_t givenUpBytes = 0;
     std::atomic<bool> hasEvicted{false};
     std::deque<std::pair<std::chrono::steady_clock::time_point, std::uint64_t>> useMarks;
     std::vector<std::shared_ptr<Surface>> newer;

@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/HelperMerges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SpillCheck.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Unified/include/KnownReads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
@@ -9454,6 +9455,7 @@ private:
             }
             tableImagesSweepAt = std::max<std::size_t>(TableImagesExpiredSweepMin, tableImages.size() + 64u);
         }
+        giveUpBuried();
         const auto* surfaces = Resolve::Surfaces();
         const auto retirements = surfaces != nullptr ? surfaces->Retirements() : std::uint64_t{0};
         TableReaper::RetiredBatch retiredBatch;
@@ -9879,7 +9881,7 @@ private:
                 }
                 if (const auto overwritten = record == nullptr ? entry.Overwritten(position) : 0u; overwritten != 0u) {
                     const auto& mem = prev.index.Memory(position);
-                    if (mem.bytes != 0u && Events::Shared().ChangedByCpuSince(mem.address, mem.bytes, overwritten)) {
+                    if (mem.bytes != 0u && memoryRevives(mem.address, mem.bytes, overwritten)) {
                         entry.SetOverwritten(position, 0u);
                         markStale(position);
                         totals.tableOverwrittenRevived++;
@@ -9933,6 +9935,27 @@ private:
         }
         auto& rebind = rebindScratch;
         rebind.clear();
+        auto& claiming = claimingScratch;
+        claiming.clear();
+        const auto priorId = prev.baseId;
+        const bool takesClaims = rebased && base->lineage != 0u && priorId != 0u && base->id > priorId && buriesImages();
+        const auto wordsHash = [](const Heap::SlotRequest& request) {
+            std::uint64_t hash = 0xcbf29ce484222325ull;
+            for (std::size_t index = 0; index < request.words.size(); index += 2u) {
+                hash = (hash ^ (static_cast<std::uint64_t>(request.words[index]) | (static_cast<std::uint64_t>(request.words[index + 1u]) << 32u))) * 0x9e3779b97f4a7c15ull;
+                hash ^= hash >> 29u;
+            }
+            return hash;
+        };
+        const auto keepNewWords = [&](const auto& before) {
+            std::ranges::sort(claiming);
+            if (claiming.size() > std::max<std::size_t>(64u, base->deferred.size() / 16u)) claiming.clear();
+            auto& moved = movedRequestsScratch;
+            moved.clear();
+            for (const auto position : claiming) moved.push_back(wordsHash(before[position].request));
+            std::ranges::sort(moved);
+            std::erase_if(claiming, [&](std::size_t position) { return std::ranges::binary_search(moved, wordsHash(base->deferred[position].request)); });
+        };
         bool inPlaceRebase = false;
         auto& previousPositions = previousPositionsScratch;
         previousPositions.clear();
@@ -9987,6 +10010,10 @@ private:
                 }
             }
             auto& dropped = droppedElementsScratch;
+            if (takesClaims) {
+                claiming.assign(changedElementsScratch.begin(), changedElementsScratch.end());
+                keepNewWords(entry.elements);
+            }
             dropped.assign(changedElementsScratch.begin(), changedElementsScratch.end());
             std::ranges::copy_if(stalePositions, std::back_inserter(dropped), [&](std::size_t position) { return position < common; });
             std::ranges::sort(dropped);
@@ -10107,8 +10134,10 @@ private:
                     continue;
                 }
                 if (rebased) totals.tableImageRebasedChanged++;
+                if (takesClaims && position < prev.elements.size() && !sameRequest(prev.elements[position].request, element.request)) claiming.push_back(position);
                 rebind.push_back(position);
             }
+            if (takesClaims) keepNewWords(prev.elements);
             entry.elements = base->deferred;
             entry.anyOverwritten = false;
             entry.tail.reset();
@@ -10256,8 +10285,10 @@ private:
             const auto hitsBefore = totals.sampledMemoHits;
             std::uint64_t keptAddress = 0;
             std::uint64_t keptSerial = 0;
+            const bool isNew = !claiming.empty() && std::ranges::binary_search(claiming, position);
             auto overwritten = entry.Overwritten(position);
-            bool kept = overwritten != 0u && keepsOverwritten(deferred.request, hoist.table, overwritten, keptAddress);
+            bool kept = overwritten != 0u && !(isNew && (overwritten & BuriedMark) != 0u) && keepsOverwritten(deferred.request, hoist.table, overwritten, keptAddress);
+            if (!kept && isNew) overwritten = 0u;
             entry.SetOverwritten(position, overwritten);
             const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, slot, &entry.owners.At(position), &entry.records.At(position), &hoist, nullptr, feedbackDepthAddress, feedbackStencilAddress);
             bool slotOk = memoHit;
@@ -10269,7 +10300,7 @@ private:
                     decodedKey = Images::KeyOf(deferred.request.words, keyWhy);
                     if (decodedKey.has_value()) {
                         decodedPtr = &*decodedKey;
-                        if (overwrittenShapeKept(deferred.request, hoist.table, keptAddress, keptSerial, decodedPtr)) {
+                        if (overwrittenShapeKept(deferred.request, hoist.table, keptAddress, keptSerial, decodedPtr, isNew)) {
                             kept = true;
                             entry.SetOverwritten(position, keptSerial);
                         }
@@ -10297,6 +10328,10 @@ private:
                 return false;
             }
             entry.SetSlot(position, slot);
+            if (const auto& record = entry.records[position]; record != nullptr && hoist.table != nullptr && buriesImages()) {
+                if (isNew) hoist.table->NoteRegistered(record, priorId, base->id, std::chrono::steady_clock::now());
+                else if (!record->registered.Known() && base->id != 0u) hoist.table->NoteSeen(record, base->id, std::chrono::steady_clock::now());
+            }
             if (slot != prevSlot) anyOverrideChanged = true;
             if (entry.owners[position].get() != prevOwner || entry.records[position].get() != prevRecord || slot != prevSlot) {
                 retireOwnerBlockAt(position);
@@ -17866,6 +17901,41 @@ private:
         return hash;
     }
 
+    static constexpr std::uint64_t BuriedMark = std::uint64_t{1} << 63u;
+
+    static bool memoryRevives(std::uint64_t address, std::uint64_t bytes, std::uint64_t overwritten) {
+        const auto stamp = overwritten & ~BuriedMark;
+        return (overwritten & BuriedMark) != 0u ? Events::Shared().ChangedSince(address, bytes, stamp) : Events::Shared().ChangedByCpuSince(address, bytes, stamp);
+    }
+
+    static bool buriesImages() {
+        static const bool buries = [] {
+            const char* value = std::getenv("APS5_RECODE_BURY_IMAGES");
+            return (value == nullptr || std::string_view(value) != "0") && keepsOverwrittenAcrossTables() && takesTablesOver();
+        }();
+        return buries;
+    }
+
+    void giveUpBuried() {
+        const auto frame = ResidencyService::Get().Frame();
+        if (frame == lastBurialFrame || !buriesImages()) return;
+        lastBurialFrame = frame;
+        auto* table = Resolve::Surfaces();
+        if (table == nullptr) return;
+        constexpr std::size_t ExaminedPerFrame = 64;
+        const auto now = std::chrono::steady_clock::now();
+        static_cast<void>(table->ExamineRegistrations(ExaminedPerFrame, now));
+        const auto pressure = Images::CurrentVideoPressure();
+        if (pressure == Images::VideoPressure::None) return;
+        constexpr std::uint64_t StepBytes = std::uint64_t{8} << 20u;
+        for (const auto& surface : table->TakeBuried(pressure == Images::VideoPressure::High ? 4u * StepBytes : StepBytes, now)) {
+            surface->handedToWrite = true;
+            surface->handedToWriteSerial = std::max<std::uint64_t>(Events::Shared().Serial(), 1u) | BuriedMark;
+            noteOverwrittenShape(surface->key, surface->handedToWriteSerial);
+            table->GiveUp(surface);
+        }
+    }
+
     static std::uint64_t markHandedToWrite(Images::Surface& record) {
         const auto serial = std::max<std::uint64_t>(Events::Shared().Serial(), 1u);
         record.handedToWrite = true;
@@ -17879,7 +17949,7 @@ private:
         overwrittenShapes[shapeHash(key)] = serial;
     }
 
-    bool overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& address, std::uint64_t& serial, const Images::ImageKey* predecoded = nullptr) {
+    bool overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& address, std::uint64_t& serial, const Images::ImageKey* predecoded = nullptr, bool isNew = false) {
         if (overwrittenShapes.empty() || table == nullptr) return false;
         std::string why;
         std::optional<Images::ImageKey> decoded;
@@ -17893,9 +17963,13 @@ private:
         if (key.surface.bytes == 0u) return false;
         const auto found = overwrittenShapes.find(shapeHash(key.surface));
         if (found == overwrittenShapes.end()) return false;
+        if (isNew && (found->second & BuriedMark) != 0u) {
+            overwrittenShapes.erase(found);
+            return false;
+        }
         const bool seeded = table->HoldsSeededBacking(key.surface);
-        if (seeded || Events::Shared().ChangedByCpuSince(key.surface.address, key.surface.bytes, found->second)) {
-            const auto* source = seeded ? "a record of the shape" : Events::Shared().SourceWithoutOwner(key.surface.address, key.surface.bytes, found->second);
+        if (seeded || memoryRevives(key.surface.address, key.surface.bytes, found->second)) {
+            const auto* source = seeded ? "a record of the shape" : Events::Shared().SourceWithoutOwner(key.surface.address, key.surface.bytes, found->second & ~BuriedMark);
             totals.overwrittenDropSources[source != nullptr ? source : "untracked"]++;
             overwrittenShapes.erase(found);
             totals.overwrittenShapesDropped++;
@@ -17959,7 +18033,7 @@ private:
             stamp = 0u;
             return false;
         }
-        if (table->HoldsSeededBacking(key->surface) || Events::Shared().ChangedByCpuSince(key->surface.address, key->surface.bytes, stamp)) {
+        if (table->HoldsSeededBacking(key->surface) || memoryRevives(key->surface.address, key->surface.bytes, stamp)) {
             stamp = 0u;
             totals.tableOverwrittenRevived++;
             return false;
@@ -21056,6 +21130,9 @@ private:
     Tables::ChangeFeed tableImageChanges{Events::Images()};
     std::uint64_t tableCompareTurn = 0;
     std::unordered_map<std::uint64_t, std::uint64_t> lineageLastId;
+    std::vector<std::uint64_t> movedRequestsScratch;
+    std::vector<std::size_t> claimingScratch;
+    std::uint64_t lastBurialFrame = 0;
     std::uint64_t tableImagesClock = 0;
     std::size_t tableImagesSweepAt = TableImagesExpiredSweepMin;
     std::uint64_t lastTableLineage = 0;

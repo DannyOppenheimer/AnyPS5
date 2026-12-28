@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -611,6 +612,92 @@ void testPressure() {
     Expect(PressureOf(15u * GiB, 12u * GiB, 12u * GiB) == VideoPressure::High, "at the limit the pressure is high");
 }
 
+void testNewTexturesBuryTheOnesUnderThem() {
+    const auto place = [](std::uint64_t address, std::uint64_t bytes, std::uint32_t size) {
+        auto key = Key(address);
+        key.bytes = bytes;
+        key.width = key.height = size;
+        return key;
+    };
+    const auto older = place(0xe00000000ull, 0x40000, 512);
+    Expect(!Buries(place(0xe00000000ull, 0x80000, 1024), older), "a texture at the same address is another view of the same one");
+    Expect(Buries(place(0xdfffe0000ull, 0x80000, 1024), older) && Buries(place(0xe00010000ull, 0x40000, 512), older), "one that covers most of it from elsewhere takes its memory");
+    Expect(!Buries(place(0xe00030000ull, 0x40000, 512), older), "one that covers a quarter does not");
+    auto layers = place(0xdfffc0000ull, 0x100000, 512);
+    layers.depth = 3;
+    Expect(!Buries(layers, older) && !Buries(older, layers), "a layer of an array and the array are one content");
+
+    using namespace std::chrono_literals;
+    Events::ChangeLog shared;
+    Events::ChangeLog writes;
+    FakeDevice device;
+    SurfaceTable table(device, shared, writes);
+    std::string reason;
+    const auto start = std::chrono::steady_clock::now() + 1h;
+    const auto ready = [&](const SurfaceKey& key) {
+        const auto surface = table.Create(key, words, reason);
+        table.MarkReady(*surface, shared.Serial(), writes.Serial());
+        return surface;
+    };
+    const auto load = [&](std::uint64_t address, std::uint64_t bytes) { static_cast<void>(shared.NoteCpu(address, bytes, "a texture is loaded")); };
+    const auto settle = [&](std::chrono::steady_clock::time_point at) { static_cast<void>(table.ExamineRegistrations(~std::size_t{0}, at + RegistrationDelay)); };
+    const auto taken = [&](std::chrono::steady_clock::time_point at) { return table.TakeBuried(~std::uint64_t{0}, at + RegistrationDelay + BurialDelay); };
+    const auto lost = ready(older);
+    const auto beside = ready(place(0xe00100000ull, 0x40000, 512));
+    const auto unwritten = ready(place(0xe00200000ull, 0x40000, 512));
+    for (const auto& surface : {lost, beside, unwritten}) table.NoteSeen(surface, 10u, start);
+    settle(start);
+    load(0xe00010000ull, 0x40000);
+    const auto taker = ready(place(0xe00010000ull, 0x40000, 1024));
+    const auto other = ready(place(0xe00210000ull, 0x40000, 1024));
+    table.NoteRegistered(taker, 10u, 11u, start + 1s);
+    table.NoteRegistered(other, 10u, 11u, start + 1s);
+    Expect(table.ExamineRegistrations(8u, start + 1s) == 0u, "a texture just registered is not looked at before its memory had time to change");
+    settle(start + 1s);
+    Expect(table.TakeBuried(~std::uint64_t{0}, start + 1s + RegistrationDelay + BurialDelay / 2).empty(), "nothing is given up before the delay is over");
+    const auto first = taken(start + 1s);
+    Expect(first.size() == 1u && first.front() == lost, "only the texture whose memory was written since goes");
+    table.GiveUp(lost);
+    Expect(lost->retired && table.HasEvicted() && table.TakeEvicted().size() == 1u && !beside->retired && !unwritten->retired && !taker->retired, "it is held until the GPU is done");
+
+    const auto again = ready(older);
+    Expect(again->registered.by == 10u, "what is known about an entry outlives its image");
+    settle(start + 2s);
+    Expect(taken(start + 2s).size() == 1u && !again->retired, "made again under the one that has the memory, it is given up again");
+
+    const auto late = ready(place(0xe00000000ull - 0x10000, 0x60000, 2048));
+    load(0xe00000000ull - 0x10000, 0x60000);
+    table.NoteRegistered(late, 5u, 12u, start + 3s);
+    settle(start + 3s);
+    Expect(!taker->buried, "an entry that may be older than the other takes nothing from it");
+    table.Retire(late, "test");
+
+    table.NoteRegistered(again, 9u, 12u, start + 4s);
+    Expect(again->registered.after == 0u, "a change that is already known is no new registration");
+    table.NoteRegistered(again, 11u, 12u, start + 4s);
+    settle(start + 4s);
+    Expect(again->registered.by == 12u && taker->buried, "whoever is written into the table last has the memory");
+    Expect(taken(start + 4s).size() == 1u, "the one before it is given up");
+
+    const auto large = ready(place(0xe01000000ull, 0x100000, 1024));
+    const auto inner = ready(place(0xe01010000ull, 0xc0000, 768));
+    table.NoteSeen(large, 12u, start + 5s);
+    table.NoteSeen(inner, 12u, start + 5s);
+    settle(start + 5s);
+    load(0xe01000000ull, 0x100000);
+    table.NoteRegistered(inner, 13u, 14u, start + 6s);
+    settle(start + 6s);
+    Expect(!large->buried, "an entry known before that is copied into another place takes nothing from the texture around it");
+    const auto inside = ready(place(0xe01020000ull, 0xc0000, 640));
+    load(0xe01020000ull, 0xc0000);
+    table.NoteRegistered(inside, 14u, 15u, start + 7s);
+    settle(start + 7s);
+    Expect(large->buried && inner->buried, "a new texture inside it does, once its own memory is loaded");
+    table.MarkGpuWritten(*large);
+    const auto drawn = taken(start + 7s);
+    Expect(drawn.size() == 1u && drawn.front() == inner, "what the GPU drew is never given up");
+}
+
 void testReliefNeeded() {
     constexpr VkDeviceSize GiB = VkDeviceSize{1} << 30u;
     Expect(CardNearlyFull(15u * GiB, 14u * GiB) && !CardNearlyFull(15u * GiB, 13u * GiB) && !CardNearlyFull(0u, GiB), "images in use go only from 92 % of the card's budget");
@@ -1009,6 +1096,7 @@ int main() {
     testReclaimEvictsIdleReadySurfaces();
     testReliefKeepsImagesUntilTheGpuIsDone();
     testReliefNeeded();
+    testNewTexturesBuryTheOnesUnderThem();
     testIdleReliefTakesOnlyImagesUnusedForLong();
     testPressure();
     testSmallCardsKeepOneGigabyteFree();

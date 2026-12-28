@@ -1339,6 +1339,26 @@ Optimisations have broken these before, so:
   nothing leaves it set. The work is published before the sign is read, both `seq_cst`.
   Tests: `agc_unified_waits` (`testALateWakerLosesNoWake` forces the order, `testNoWakeIsLostUnderLoad`).
 
+- **I76. The texture that was written into the table last has the memory.** Symptom (007, 28 Dec, 20 minutes of play): video memory grew from 12.6 to
+  15.1 GB, over the limit of I45, then frames of half a second. Cause: 007 streams textures through one pool of memory and leaves the entries of
+  freed textures in its table. We keep an image for every entry, so 9,300 images of 5.6 GB stood for 2.4 GB of the game's memory. The relief of I45
+  could take none of them, because the table holds them all, and each was filled again whenever its memory changed.
+  A wrongly given up texture is black, so an image goes only when all of this is proven (`SurfaceTable::outdatesLocked`):
+  (a) *Order.* Every image knows between which two versions of the table its entry appeared (`Registration`: not yet in `after`, there in `by`). One
+  outdates another only if its `after` is no older than the other's `by`. Several programs read the same table through columns of their own and see
+  changes late: what they see late has an old `after` and proves nothing. A change that is already known is not counted again (`by > after`).
+  Entries that were there when a program first saw the table have no `after` and outdate nothing.
+  (b) *Place.* The newer one starts at another address, covers at least half of the older one and is no layer of the same array (`Buries`).
+  (c) *Writing.* The memory they share, and the newer one's memory outside of the older one, was written since the older one was registered. A newer one that lies
+  wholly inside the older one also has to be new to us: a game that copies an old entry to another place must not blank the texture around it.
+  (d) Entries that only moved inside the table, and versions in which more than a sixteenth of the entries changed, register nothing.
+  (e) Neither of the two was drawn by the GPU, and at least 100 ms lie between them.
+  They are looked at half a second later (`ExamineRegistrations`, 64 a frame), when the new texture's own writes are known. What is outdated goes 2
+  seconds later, only from two thirds of the limit on, 8 MiB a frame, 32 when memory is nearly full, and through `evictedHold`, so the GPU is
+  done with it. Its entries show the placeholder (I20) until the memory changes in any way, a record is made at the address, or the game
+  writes the entry again. What is known about an entry outlives its image (`registrations`), so an image made again is judged the same way.
+  Switch: `APS5_RECODE_BURY_IMAGES=0`. Report: `[recode-image-kinds]`. Test: `agc_unified_images` (`testNewTexturesBuryTheOnesUnderThem`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
