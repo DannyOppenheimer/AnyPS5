@@ -185,10 +185,11 @@ bool ChangeLog::ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, 
         return true;
     };
     if (!recent) return coarse();
+    const auto settled = partsMode == PartsMode::Compare ? SettledSerial() : 0u;
     const auto before = recentNext.load(std::memory_order_acquire);
     if (const auto exact = exactSince(address, bytes, stamp, owner); exact == Exact::Unchanged || (exact == Exact::Changed && changedOwner == nullptr)) {
         knownExactly.Add();
-        if (partsMode == PartsMode::Compare) compareWithNotes(address, bytes, stamp, owner, exact == Exact::Changed, before);
+        if (partsMode == PartsMode::Compare) compareWithNotes(address, bytes, stamp, owner, exact == Exact::Changed, before, settled);
         return exact == Exact::Changed;
     }
     searched.Add();
@@ -200,7 +201,7 @@ bool ChangeLog::ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, 
     return walk == Walk::Lost ? coarse() : walk == Walk::Stopped;
 }
 
-void ChangeLog::compareWithNotes(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool answer, std::uint64_t before) const {
+void ChangeLog::compareWithNotes(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool answer, std::uint64_t before, std::uint64_t settled) const {
     constexpr std::uint64_t Printed = 8;
     const auto now = recentNext.load(std::memory_order_acquire);
     for (auto position = before; answer && position < now; ++position) {
@@ -209,7 +210,7 @@ void ChangeLog::compareWithNotes(std::uint64_t address, std::uint64_t bytes, std
     }
     RecentEntry found;
     const auto walk = walkNotes(answer ? now : before, stamp, [&](const RecentEntry& entry) {
-        if (entry.begin >= address + bytes || entry.end <= address || (owner != 0u && entry.owner == owner)) return false;
+        if (entry.begin >= address + bytes || entry.end <= address || (owner != 0u && entry.owner == owner) || (!answer && entry.epoch > settled)) return false;
         found = entry;
         return true;
     });

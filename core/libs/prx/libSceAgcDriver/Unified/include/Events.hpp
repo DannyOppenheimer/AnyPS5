@@ -200,7 +200,7 @@ private:
     bool anyIn(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, Look&& look) const;
     [[nodiscard]] Exact exactIn(const Bucket& bucket, const Parts& held, const Wanted& wanted, std::uint64_t stamp) const;
     [[nodiscard]] Exact exactSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner) const;
-    void compareWithNotes(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool answer, std::uint64_t before) const;
+    void compareWithNotes(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool answer, std::uint64_t before, std::uint64_t settled) const;
     std::uint64_t noteImpl(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source, bool isCpu, bool found = false);
     [[nodiscard]] bool sleptIn(std::uint64_t address, std::uint64_t bytes) const noexcept;
     [[nodiscard]] bool changedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool* exempted) const;
