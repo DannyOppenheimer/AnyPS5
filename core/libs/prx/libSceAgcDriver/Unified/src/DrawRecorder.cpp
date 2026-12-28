@@ -1,6 +1,6 @@
 #include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceAgcDriver/Unified/include/KnownBuffers.hpp"
-#include "prx/libSceAgcDriver/Unified/include/BuildBudget.hpp"
+#include "prx/libSceAgcDriver/Unified/include/BuildNotes.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
@@ -2931,6 +2931,8 @@ void runDrawPipelineBuilds() {
         }
         const auto started = TickClock::now();
         try {
+            std::deque<BuildNote> notes;
+            for (const auto& result : job->results) notes.emplace_back(result->spirv.ContentHash().low, false);
             const Graphics::PipelineSetLayouts layouts{job->main, job->fragment, job->split, job->mainKey, job->fragmentKey, job->heap};
             static_cast<void>(Graphics::CachedPipeline(job->context, *job->state, job->vertexInput, layouts, job->shaders, VK_IMAGE_LAYOUT_GENERAL));
         } catch (const std::exception&) {
@@ -8455,6 +8457,7 @@ private:
     static std::shared_ptr<ComputePipeline> buildComputePipeline(const PipelineJob& job) {
         const auto& context = job.context;
         const auto& result = *job.result;
+        const BuildNote note(result.spirv.ContentHash().low, job.merged);
         auto made = std::make_shared<ComputePipeline>();
         made->device = context.device;
         made->destroyPipeline = context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline");

@@ -1454,6 +1454,8 @@ Optimisations have broken these before, so:
   kept apart; our `HelperMerges` cleared that mark for speed and so put it into the loop. His core alone builds the same shader.
   Rule: `SpecializeSpirv` drops image queries nobody uses and, in a module with a loop, moves the ones that are left for 3D images into a small `DontInline` function (`isolateVolumeLevelQueries`).
   Whoever clears `DontInline` marks (`HelperMerges`, `allowInliningSmallHelpers`) leaves that function alone. Tests: `agc_volume_levels`, `agc_unified_helper_merges`.
+- **I94. A crash report names the shaders being built.** It took four runs to find the shader of I93. `BuildNote` keeps thread and module of every pipeline build of our core in the note of the crash
+  report. New code that builds pipelines puts a `BuildNote` around it. Test: `agc_unified_build_notes`.
 
 **Checking a change against these rules**
 
@@ -1887,6 +1889,20 @@ functions nobody calls (`work/merge/dead.py` lists them).
 
 Then `Resolve`, `RecordLoop`, `MemoryCore` with `MemoryCoreOwned`, `PageTable`, `Programs` in the same way. No file over about 1,500 lines.
 The record thread is the bottleneck: what is inlined into the short paths stays in the header or beside its caller, and one timed run compares the split with the build before it.
+
+### 6.4 Taking in boykopovar's main: the same steps every time
+
+The merge of 28 Dec brought faults no test of either side knew (I86 to I93). What found them is now a fixed list; no step is left out because the one before was good.
+
+1. Merge in a tree of its own, never in the one that is installed. Ours stays in `Unified/` or behind `#if ANYPS5_UNIFIED`, his text stays his (I82, I91).
+2. Every test program builds. One that does not compile stays silent (I90).
+3. `scripts/aftermerge.sh`: our code is behind the switch; the saved shaders of 007 and Astro Bot (`refs/shaders`) through the old and the new compiler: all made, all valid, none on slower lanes (I92),
+   no level count of a 3D texture in a loop (I93); then the installed graphics driver builds each one in a process of its own, the way our core does. A crash there names the shader.
+4. All test groups for both cores. A test that fails is run on his untouched code first; only what our change broke is ours to fix.
+5. 007 and Astro Bot start with an empty shader cache and run to the scene. A start with warm caches proves nothing about new shaders.
+6. One timed run of each against the version before. Only then push and install.
+
+A fault found on the way gets a test in the repository and a rule in 3.1 before the merge goes on, so the next merge finds it by itself. New shaders of a game that showed a fault go to `refs/shaders`.
 
 ## 7. Not done, and closed ideas
 
