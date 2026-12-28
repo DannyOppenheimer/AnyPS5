@@ -1,7 +1,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -72,7 +74,11 @@ VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorS
             }
         }
         if (next < ring.pools.size()) {
+#if ANYPS5_UNIFIED
             Check(Unified::CommandEncoder::ResetCompletedDescriptorPool(context.device, ring.pools[next], 0, context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool")), resetWhat);
+#else
+            Check(context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool")(context.device, ring.pools[next], 0), resetWhat);
+#endif
             ring.standaloneUsers[next] = false;
         } else {
             VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
