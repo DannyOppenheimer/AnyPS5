@@ -1203,6 +1203,10 @@ Optimisations have broken these before, so:
   (c) Whoever follows the notes, or remembers whole regions instead of asking for a range, has to register its memory first
   (`ChangeLog::Watch`, done by `AppendRegions` and `ChangeFeed::Watch`). Such pages never sleep.
   (d) A question about an open page counts as a read. So memory somebody asks about in every frame stays awake and is followed exactly.
+  The exception are questions that only choose between a copy and the mirror ("is this constant clean, or do I copy it?", `constantClean`):
+  a wrong "not clean" costs a copy and nothing else. `wakeFor` leaves such ranges asleep as well, but only if every use of exactly this range
+  is one that is copied, and no page of it holds GPU results (`copiedIfChanged`); a buffer that has to come from the mirror after all is woken
+  there and then (`serveKnownBuffers`).
   (e) Falling asleep takes the busy mark away. The check for newly written memory ignores busy pages because a collection compared them, which
   nobody does for a sleeping one.
   (f) Pages with GPU results, driver stores, or bytes the mirror got ahead never sleep.
@@ -1211,17 +1215,21 @@ Optimisations have broken these before, so:
   (h) Memory under an image or depth record never sleeps (`SurfaceTable::indexSurface` and `DepthRecords` register it). For most readers a
   wrong "changed" only costs time. For an image the GPU drew into it means "the CPU overwrote it", and the drawn picture is dropped. Only such
   records may ask with `RecordChangedSince`, which does not look for sleepers.
-  (i) A page that a read had to wake stays awake for up to 2,048 frames. Reads of a closed page are not seen, so memory that is written and read
-  now and then would otherwise fall asleep again and again and be collected by the recorder each time.
+  (i) A page that the recorder had to wake stays awake for up to 2,048 frames. Reads of a closed page are not seen, so memory that is written and
+  read now and then would otherwise fall asleep again and again and be collected by the recorder each time. Builders and `rc ahead` wake what an
+  operation reads before the recorder gets there (`wakeAhead`); such pages may sleep again as soon as nobody reads them.
+  (k) Two changes in eight frames are enough. Astro Bot keeps three sets of per-frame memory, 15 MB each, and rewrites one of them in every
+  frame; 3,700 of the 5,300 pages collected per frame lay there, although nearly all of their constants are copied and never read in the mirror.
   (j) The questions stand in front of every draw, so they must cost next to nothing. `SleepFilter` (one bit for each 2 MiB, 512 bytes in all)
   answers first. Without it the searches cost 5.7 ms a frame in Age of Mythology and 1.8 ms in 007, more than the sleeping saved. Where fewer
   than 1,024 pages sleep, all of them wake with a collection that takes them, and nothing sleeps for 2,048 frames. Marking them awake without
   taking them would lose their last changes.
-  Switch: `APS5_RECODE_SLEEPING_PAGES=0`. Self-check: `APS5_RECODE_SLEEP_VERIFY=1` looks at the memory of an operation right after it was asked
+  Switches: `APS5_RECODE_SLEEPING_PAGES=0`; `APS5_RECODE_SLEEP_CYCLES=0` for (k), the exception in (d) and the waking ahead in (i). Self-check: `APS5_RECODE_SLEEP_VERIFY=1` looks at the memory of an operation right after it was asked
   for and counts pages that still sleep, except those the game opened for a later submission (I24); `[recode-sleeping]` must say `NOT WOKEN 0`.
   Looking later, or at every range a draw names, gives false alarms: small ones are copied, and the game goes on writing. Tests:
   `agc_unified_page_table` (`testUnreadPagesFallAsleep`, `testSleepingPagesWakeForReads`, `testAskedPagesStayAwake`,
-  `testSleepPausesWhereLittleSleeps`, `testReadersNeverMissAWrite` and others), `agc_unified_images` (`testMemoryUnderRecordsStaysAwake`).
+  `testSleepPausesWhereLittleSleeps`, `testReadersNeverMissAWrite`, `testMemoryWrittenEveryThirdFrameFallsAsleep`,
+  `testAQuestionAboutACopyIsNoRead`, `testPagesWokenAheadMaySleepAgain` and others), `agc_unified_images` (`testMemoryUnderRecordsStaysAwake`).
 
 - **I69. A row of draws goes on past the end of its pack, and draws that write buffers may follow in it.** No picture fault behind it. Rows
   (I62) used to end with their pack of 16 draws and at every draw that writes a buffer.

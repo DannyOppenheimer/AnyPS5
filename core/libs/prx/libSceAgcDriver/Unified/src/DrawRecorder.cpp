@@ -3412,6 +3412,18 @@ public:
         }
     }
 
+    static void wakeAhead(const Resolve::ResolvedDraw& work) {
+        const auto& pages = MemoryCore::Get().Pages();
+        if (!RouteMemory::SleepsInCycles() || !pages.AnySleeping()) return;
+        static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> sleepersTls;
+        auto& sleepers = sleepersTls.Get();
+        sleepers.clear();
+        for (const auto& use : work.uses) {
+            if (use.size != 0u && pages.SleepingIn(use.address, use.size) && !copiedIfChanged(work, use)) sleepers.emplace_back(use.address, use.size);
+        }
+        if (!sleepers.empty()) static_cast<void>(RouteMemory::ConsumeIn(sleepers, true));
+    }
+
     static std::size_t ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool& busy) {
         struct Scratch {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
@@ -3422,6 +3434,8 @@ public:
         static FastTls<Scratch> scratchTls;
         auto& scratch = scratchTls.Get();
         const bool readsPageTable = std::ranges::any_of(work.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
+        const PageTable::WakesAhead ahead;
+        wakeAhead(work);
         collectLargeReads(readsPageTable ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(work.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, work.stages, scratch.reads);
         if (scratch.reads.empty()) return 0;
         DrawChain::SortReads(scratch.reads, readsPageTable ? work.decodeReads.size() : 0u);
@@ -6141,7 +6155,7 @@ private:
                 auto& core = MemoryCore::Get();
                 const auto busyFloor = core.BusyCheckFloor();
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{address, bytes}}};
-                if (busyFloor != 0u && pageState.AlreadyCheckedIn(checkSpan, busyFloor, 262144u) && core.BusyCheckFloor() == busyFloor) {
+                if (busyFloor != 0u && pageState.AlreadyCheckedIn(checkSpan, busyFloor, 262144u, true, !RouteMemory::SleepsInCycles()) && core.BusyCheckFloor() == busyFloor) {
                     alreadyChecked = true;
                 }
             }
@@ -6163,6 +6177,14 @@ private:
                 return true;
             };
             if ((!preferOwned || cpuDirty || pendingRead) && copyReadOnly()) continue;
+            if (!copiedSawGpuWritten && pageState.SleepingIn(address, bytes)) {
+                RouteMemory::WakeFor(address, bytes);
+                if (context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
+                    std::vector<std::shared_ptr<void>> kept;
+                    static_cast<void>(RouteMemory::RecordUploads(context.recorder->Commands(), kept));
+                    for (auto& object : kept) context.recorder->Keep(std::move(object));
+                }
+            }
             if (bytes > DrawInputs::KnownCopyLimitBytes) {
                 const auto& mappedEntry = mappedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (mappedKnownCache.size() - 1u)];
                 if (mappedEntry.mapped != 0u && mappedEntry.gpuWritten && mappedEntry.address == address && mappedEntry.bytes == bytes && mappedEntry.removals == currentRemovals) {
@@ -7520,7 +7542,7 @@ private:
                     auto& core = MemoryCore::Get();
                     const auto busyFloor = rehashEveryDraw ? std::uint64_t{0} : core.BusyCheckFloor();
                     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{span.address, span.bytes}}};
-                    if (busyFloor == 0u || !pages.AlreadyCheckedIn(checkSpan, busyFloor, 262144u) || core.BusyCheckFloor() != busyFloor) return KnownEmit::Derive;
+                    if (busyFloor == 0u || !pages.AlreadyCheckedIn(checkSpan, busyFloor, 262144u, true, !RouteMemory::SleepsInCycles()) || core.BusyCheckFloor() != busyFloor) return KnownEmit::Derive;
                 }
                 if (ownedEntry.gpuWrittenEpoch != currentGpuWrittenEpoch) {
                     if (pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) return KnownEmit::Derive;
@@ -8875,12 +8897,29 @@ private:
         }
     }
 
+    [[nodiscard]] static bool copiedIfChanged(const Resolve::ResolvedDraw& operation, const GuestUse& use) {
+        if (use.write || !RouteMemory::SleepsInCycles()) return false;
+        std::size_t copies = 0;
+        if (use.size <= DrawInputs::KnownCopyLimitBytes) {
+            for (const auto& stage : operation.stages) {
+                copies += static_cast<std::size_t>(std::ranges::count_if(stage.knownBuffers, [&](const auto& known) { return known.address == use.address && known.bytes == use.size && !known.written; }));
+            }
+        }
+        const bool decodes = std::ranges::any_of(operation.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
+        if (!decodes) copies += static_cast<std::size_t>(std::ranges::count(operation.decodeReads, std::pair{use.address, use.size}));
+        if (copies == 0u) return false;
+        const auto same = [&](const GuestUse& other) { return other.address == use.address && other.size == use.size; };
+        if (static_cast<std::size_t>(std::ranges::count_if(operation.uses, same)) > copies) return false;
+        const auto& pages = MemoryCore::Get().Pages();
+        return pages.NoGpuOwnedIn(use.address, use.size) && !pages.GpuWrittenIn(use.address, use.size);
+    }
+
     bool wakeFor(const Resolve::ResolvedDraw& operation) {
         auto& pages = MemoryCore::Get().Pages();
         if (!pages.AnySleeping()) return false;
         sleepingSpans.clear();
         for (const auto& use : operation.uses) {
-            if (use.size != 0u && pages.SleepingIn(use.address, use.size)) sleepingSpans.emplace_back(use.address, use.size);
+            if (use.size != 0u && pages.SleepingIn(use.address, use.size) && !copiedIfChanged(operation, use)) sleepingSpans.emplace_back(use.address, use.size);
         }
         if (readsUnknownAddresses(operation)) wakePointed(pages, operation);
         if (sleepingSpans.empty()) return false;
@@ -8903,7 +8942,7 @@ private:
     void checkAwake(const Resolve::ResolvedDraw& operation, const char* path, std::uint64_t rounds) {
         if (!countsSleepers(rounds)) return;
         auto& core = MemoryCore::Get();
-        const auto found = std::ranges::find_if(operation.uses, [&](const auto& use) { return use.size != 0u && core.Pages().SleepingIn(use.address, use.size, core.BusyCheckFloor()); });
+        const auto found = std::ranges::find_if(operation.uses, [&](const auto& use) { return use.size != 0u && core.Pages().SleepingIn(use.address, use.size, core.BusyCheckFloor()) && !copiedIfChanged(operation, use); });
         if (found != operation.uses.end() && core.Pages().SleepRounds() == rounds) noteSleeper(operation, path, "memory", found->address, found->size);
     }
 
@@ -13978,14 +14017,16 @@ private:
         return index;
     }
 
-    static bool chainClean(std::uint64_t address, std::uint64_t bytes) {
+    static bool chainClean(std::uint64_t address, std::uint64_t bytes, bool reads = true) {
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
         if (pages.QuietIn(address, bytes)) return true;
         const auto floor = core.BusyCheckFloor();
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
-        return floor != 0u && pages.AlreadyCheckedIn(span, floor, CleanConsumePageLimit) && core.BusyCheckFloor() == floor;
+        return floor != 0u && pages.AlreadyCheckedIn(span, floor, CleanConsumePageLimit, true, reads) && core.BusyCheckFloor() == floor;
     }
+
+    static bool constantClean(std::uint64_t address, std::uint64_t bytes) { return chainClean(address, bytes, !RouteMemory::SleepsInCycles()); }
 
     DrawChain::Miss findArguments(Hand& hand, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
         using DrawChain::Miss;
@@ -14020,7 +14061,7 @@ private:
     [[nodiscard]] bool copiesChangedInput(const Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) const {
         if (!DrawChain::CopiesInputs() || !copiesInputs() || bytes > DrawInputs::InputCopyLimitBytes) return false;
         DrawChain::Served served;
-        if (hand.chainRanges.Find(address, bytes, served) || chainClean(address, bytes)) return false;
+        if (hand.chainRanges.Find(address, bytes, served) || constantClean(address, bytes)) return false;
         const auto& pages = MemoryCore::Get().Pages();
         return pages.NoGpuOwnedIn(address, bytes) && !pages.GpuWrittenIn(address, bytes) && !gpuPending(address, bytes) && !recorder.PendingWriteOverlaps(address, static_cast<std::size_t>(bytes));
     }
@@ -14156,7 +14197,7 @@ private:
                 } else {
                     const bool owned = prefersOwned && !span.pointer;
                     DrawChain::Served served;
-                    if (span.bytes > DrawInputs::KnownCopyLimitBytes || (owned && (hand.chainRanges.Find(span.address, span.bytes, served) || chainClean(span.address, span.bytes)))) {
+                    if (span.bytes > DrawInputs::KnownCopyLimitBytes || (owned && (hand.chainRanges.Find(span.address, span.bytes, served) || constantClean(span.address, span.bytes)))) {
                         known.ask = askChain(hand, span.address, span.bytes, Level::Served);
                     } else {
                         known.copies = true;
@@ -14470,7 +14511,7 @@ private:
         using DrawChain::Level;
         place = {};
         DrawChain::Served served;
-        if (constant.bytes > DrawInputs::KnownCopyLimitBytes || (constant.owned && (hand.chainRanges.Find(constant.address, constant.bytes, served) || chainClean(constant.address, constant.bytes)))) place.ask = askChain(hand, constant.address, constant.bytes, Level::Served);
+        if (constant.bytes > DrawInputs::KnownCopyLimitBytes || (constant.owned && (hand.chainRanges.Find(constant.address, constant.bytes, served) || constantClean(constant.address, constant.bytes)))) place.ask = askChain(hand, constant.address, constant.bytes, Level::Served);
         else if (!hand.chainRanges.Holds(constant.address, constant.bytes, Level::Ordered)) static_cast<void>(askChain(hand, constant.address, constant.bytes, Level::Ordered));
     }
 

@@ -1050,8 +1050,8 @@ struct SleepBench {
 
     static constexpr std::uint32_t Restless = 64;
 
-    SleepBench(std::uint64_t pages, bool sleeps = true, std::uint32_t worthwhile = 0) {
-        table.SetSleeping(sleeps, {.restlessFrames = Restless, .worthwhilePages = worthwhile});
+    SleepBench(std::uint64_t pages, bool sleeps = true, std::uint32_t worthwhile = 0, int afterWrites = 3) {
+        table.SetSleeping(sleeps, {.restlessFrames = Restless, .worthwhilePages = worthwhile, .afterWrites = afterWrites});
         static_cast<void>(table.Register(Base, pages * PageBytes));
         static_cast<void>(table.ConsumeDirty(changes, written));
     }
@@ -1226,6 +1226,62 @@ void testFilterNeverHidesASleeper() {
     Expect(!table.SleepingIn(Base, PageBytes) && table.SleepingIn(Far, PageBytes) && table.SleepingHalf(Far) == Far && table.SleepingHalf(Base) == 0u, "waking one leaves the other asleep");
 }
 
+void testMemoryWrittenEveryThirdFrameFallsAsleep() {
+    const auto sleeps = [](int afterWrites) {
+        SleepBench bench(1, true, 0, afterWrites);
+        for (std::uint32_t frame = 0; frame < PageTable::UnreadFrames * 6u; ++frame) {
+            bench.table.AdvanceFrame();
+            if (frame % 3u == 0u) bench.Write(0);
+            static_cast<void>(bench.Submission());
+        }
+        return bench.Sleeps(0);
+    };
+    Expect(sleeps(2), "a page of three sets that take turns falls asleep if two writes in eight frames are enough");
+    Expect(!sleeps(3), "with three writes in eight frames asked for it stays awake");
+}
+
+void testPagesWokenAheadMaySleepAgain() {
+    const auto sleepsAgain = [](bool ahead) {
+        SleepBench bench(1);
+        const auto quietFrames = [&](std::uint32_t frames) {
+            for (std::uint32_t frame = 0; frame < frames; ++frame) {
+                bench.table.AdvanceFrame();
+                bench.Write(0);
+                static_cast<void>(bench.Submission());
+            }
+        };
+        quietFrames(PageTable::UnreadFrames * 3u);
+        Expect(bench.Sleeps(0), "the page sleeps before it is read");
+        if (ahead) {
+            const PageTable::WakesAhead helper;
+            Expect(!bench.Read(0).empty(), "a read ahead of the recorder reports the page");
+        } else {
+            Expect(!bench.Read(0).empty(), "the recorder's read reports the page");
+        }
+        Expect(!bench.Sleeps(0), "a read wakes it either way");
+        quietFrames(PageTable::UnreadFrames * 3u);
+        return bench.Sleeps(0);
+    };
+    Expect(sleepsAgain(true), "a page a helper woke may sleep again once it goes unread");
+    Expect(!sleepsAgain(false), "a page the recorder had to wake stays awake for longer");
+}
+
+void testAQuestionAboutACopyIsNoRead() {
+    const auto sleeps = [](bool reads) {
+        SleepBench bench(1);
+        const SleepBench::Spans span{{Base, PageBytes}};
+        for (std::uint32_t frame = 0; frame < PageTable::UnreadFrames * 6u; ++frame) {
+            bench.table.AdvanceFrame();
+            bench.Write(0);
+            static_cast<void>(bench.Submission());
+            static_cast<void>(bench.table.AlreadyCheckedIn(span, 1u, 1024u, true, reads));
+        }
+        return bench.Sleeps(0);
+    };
+    Expect(!sleeps(true), "a question on behalf of a read keeps a page awake");
+    Expect(sleeps(false), "a question that only chooses between a copy and the mirror does not");
+}
+
 void testUnregisteredPagesLeaveNoSleeper() {
     SleepBench bench(2);
     bench.Frames(PageTable::UnreadFrames * 3u);
@@ -1313,6 +1369,9 @@ int main() {
     testMemoryWrittenNowAndThenStaysAwake();
     testSleepPausesWhereLittleSleeps();
     testFilterNeverHidesASleeper();
+    testMemoryWrittenEveryThirdFrameFallsAsleep();
+    testAQuestionAboutACopyIsNoRead();
+    testPagesWokenAheadMaySleepAgain();
     testUnregisteredPagesLeaveNoSleeper();
     testReadersNeverMissAWrite();
     testOpenGpuWritesChangeNothing();

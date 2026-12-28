@@ -73,6 +73,7 @@ Totals& Counts();
 void RegisterUses(std::span<const GuestUse> uses);
 [[nodiscard]] bool SleepsUnread();
 void WakeFor(std::uint64_t address, std::uint64_t bytes);
+[[nodiscard]] bool SleepsInCycles();
 void RegisterMapping(const GuestAllocations::Mapped& ranges);
 void RegisterAccess(GuestRanges reads, GuestRanges writes, bool unknown);
 bool RegisterProofRanges(GuestRanges ranges);

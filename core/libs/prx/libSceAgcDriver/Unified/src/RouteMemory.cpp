@@ -231,6 +231,14 @@ bool SleepsUnread() {
     return on;
 }
 
+bool SleepsInCycles() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_SLEEP_CYCLES");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return on;
+}
+
 void WakeFor(std::uint64_t address, std::uint64_t bytes) {
     if (!MemoryCore::Get().Pages().SleepingIn(address, bytes)) return;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};

@@ -237,6 +237,19 @@ void PageTable::KeepAwake(std::uint64_t address) {
     if (auto* region = regionOf(page, false); region != nullptr) region->awakeHalves.fetch_or(static_cast<std::uint8_t>(1u << (slotOf(page) * PageBytes / StreamRegionBytes)), std::memory_order_release);
 }
 
+namespace {
+
+FastTlsScalar& wakingAhead() {
+    static FastTlsScalar ahead;
+    return ahead;
+}
+
+}
+
+PageTable::WakesAhead::WakesAhead() noexcept : before(wakingAhead().Get()) { wakingAhead().Get() = 1u; }
+
+PageTable::WakesAhead::~WakesAhead() noexcept { wakingAhead().Get() = before; }
+
 void PageTable::wake(Region& region, std::uint64_t page) {
     const auto slot = slotOf(page);
     const auto bit = std::uint64_t{1} << (slot % 64);
@@ -263,7 +276,7 @@ void PageTable::putToSleep(std::vector<std::uint64_t>& found) {
         if (((region->gpuWritten[word].load(std::memory_order_acquire) | region->unproven[word].load(std::memory_order_acquire) | region->failedOpen[word].load(std::memory_order_acquire) | region->mirrorAhead[word].load(std::memory_order_acquire)) & bit) != 0u) return false;
         if ((region->awakeHalves.load(std::memory_order_acquire) >> (slot * PageBytes / StreamRegionBytes) & 1u) != 0u) return false;
         const auto gap = frameEpoch - region->lastConsume[slot];
-        if (gap >= HistoryFrames || std::popcount(static_cast<std::uint8_t>(region->history[slot] << gap)) < SleepAfterWrites) return false;
+        if (gap >= HistoryFrames || std::popcount(static_cast<std::uint8_t>(region->history[slot] << gap)) < sleepRules.afterWrites) return false;
         setBusy(*region, slot, 0u);
         forget(*region, slot);
         sleepFilter.Mark(page * PageBytes);
@@ -1001,6 +1014,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
     pages.clear();
     regionsScratch.clear();
     slotsScratch.clear();
+    const bool wokenAhead = wakingAhead().Get() != 0u;
     const auto skipEpoch = callbacks.skipBusyEpoch;
     const auto busyFloor = callbacks.busyFloor != 0u ? std::min(callbacks.busyFloor, skipEpoch) : skipEpoch;
     for (const auto& [first, end] : mergedSpans) {
@@ -1036,7 +1050,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
                             noteRead(*region, word, std::uint64_t{1} << bit);
                             if ((region->asleep[word].load(std::memory_order_relaxed) & (std::uint64_t{1} << bit)) != 0u) {
                                 wake(*region, regionBase + bitSlot);
-                                region->restless[word] |= std::uint64_t{1} << bit;
+                                if (!wokenAhead) region->restless[word] |= std::uint64_t{1} << bit;
                                 dirty.push_back(regionBase + bitSlot);
                             }
                             pages.push_back(regionBase + bitSlot);
@@ -1942,7 +1956,7 @@ bool PageTable::NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t
     return true;
 }
 
-bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor, std::uint64_t pageLimit, bool skipsLaterWrites) const {
+bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor, std::uint64_t pageLimit, bool skipsLaterWrites, bool reads) const {
     std::uint64_t total = 0;
     for (const auto& [address, size] : spans) {
         if (size == 0u) continue;
@@ -1979,7 +1993,7 @@ bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::u
                         const auto kept = dirty;
                         if (hasSkip) dirty &= ~region.busyChecked[word].load(std::memory_order_acquire);
                         written |= dirty;
-                        if (sleeps) {
+                        if (sleeps && reads) {
                             auto asked = kept;
                             if (word == firstWord) asked &= ~std::uint64_t{0} << (slot % 64u);
                             if (word == lastWord) asked &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);

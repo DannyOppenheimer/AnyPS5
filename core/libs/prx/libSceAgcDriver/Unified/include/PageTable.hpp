@@ -132,6 +132,7 @@ struct TakeNotice {
 struct SleepRules {
     std::uint32_t restlessFrames = 2048;
     std::uint32_t worthwhilePages = 0;
+    int afterWrites = 3;
 };
 
 class SleepFilter {
@@ -180,7 +181,6 @@ public:
     static constexpr std::uint32_t QuietEpochs = 2;
     static constexpr std::uint32_t HistoryFrames = 8;
     static constexpr std::uint32_t UnreadFrames = 8;
-    static constexpr int SleepAfterWrites = 3;
     static constexpr std::uint32_t PoorSleepRounds = 16;
     static constexpr std::uint32_t RestFrames = 2048;
 
@@ -197,6 +197,16 @@ public:
         sleeps = enabled;
         sleepRules = rules;
     }
+    class WakesAhead {
+    public:
+        WakesAhead() noexcept;
+        ~WakesAhead() noexcept;
+        WakesAhead(const WakesAhead&) = delete;
+        WakesAhead& operator=(const WakesAhead&) = delete;
+
+    private:
+        std::uint64_t before;
+    };
     [[nodiscard]] bool AnySleeping() const noexcept { return sleepingPages.load(std::memory_order_acquire) != 0u; }
     [[nodiscard]] std::uint64_t SleepingCount() const noexcept { return sleepingPages.load(std::memory_order_acquire); }
     [[nodiscard]] bool SleepingIn(std::uint64_t address, std::uint64_t size, std::uint64_t busyFloor = 0) const noexcept;
@@ -252,7 +262,7 @@ public:
     [[nodiscard]] bool GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool OpenForGpu(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t pageLimit) const;
-    [[nodiscard]] bool AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor, std::uint64_t pageLimit = 262144u, bool skipsLaterWrites = true) const;
+    [[nodiscard]] bool AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor, std::uint64_t pageLimit = 262144u, bool skipsLaterWrites = true, bool reads = true) const;
     void NoteHostWrite(std::uint64_t address, std::uint64_t size, std::uint64_t epoch);
     [[nodiscard]] bool NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 32768u) const;
     [[nodiscard]] bool NoFreshDirtyIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 262144u, bool includeWatched = true) const;
