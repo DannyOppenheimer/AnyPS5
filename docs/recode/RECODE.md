@@ -1366,6 +1366,7 @@ Optimisations have broken these before, so:
   Rule: the page table holds one bit for each page (`PageTable::MarkShared`, `SharedPage`), set under the memory core's lock before the range counts as marked, and
   nothing else decides it. A new quick look-up is exact, or it counts its false hits.
   Tried and dropped: taking a mark back once the GPU has left a page alone for 64 frames. The GPU came back to 2,270 of 2,308 pages.
+  With it 13 write faults a frame took the slow way in 007, without it 63: about 0.5 ms of waiting, spread over the game's threads.
   Report: the last line of `[recode-frame]`. Test: `agc_unified_page_table` (`testSharedMarksAreExact`).
 - **I78. Nothing that runs every frame asks Windows for the run of pages around an address.** Symptom (Age of Mythology, 28 Dec, reported by the user): every frame in which
   the mouse moved took 161 ms instead of 17. Cause: `VirtualQuery` walks to the end of the pages that share the address's attributes. This game's heap is one such run of
