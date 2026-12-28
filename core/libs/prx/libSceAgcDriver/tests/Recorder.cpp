@@ -24809,9 +24809,14 @@ void unknownImageReadRunAccessTests(const Device& device, Recorder& recorder) {
     bool overlapped = true;
     static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&b, 1), anyImageRead, &covered, overlapped, PassBreak::Dispatch, &coveredStages));
     Require(!overlapped, "unknown image read overlapped an open image write");
+#if ANYPS5_UNIFIED
+    constexpr VkAccessFlags expectedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    constexpr VkPipelineStageFlags expectedStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+#else
     constexpr VkAccessFlags expectedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    Require((covered & expectedAccess) == expectedAccess, "flushed dispatch run did not report covered accesses");
     const VkPipelineStageFlags expectedStages = Recorder::MergeBarriers() ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+#endif
+    Require((covered & expectedAccess) == expectedAccess, "flushed dispatch run did not report covered accesses");
     Require(coveredStages == expectedStages, "flushed dispatch run reported unexpected covered stages");
 
     recorder.DeferDispatchBarrier(1, std::span<const void* const>(&a, 1), anyImageRead);

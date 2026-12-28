@@ -117,7 +117,6 @@ void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, 
     auto work = submission.flipWork;
     Unified::Loop::HandFlip(queueId, serial, static_cast<std::uint32_t>(cursor), [this, flip, handle, queueId, serial, cursor, work, holds, working] {
         if (holds) releaseFlipHold();
-        GuestMemory::NoteFrame();
         ++flipsCounted;
         auto frame = std::make_shared<FrameTiming>(++frameSerial);
         const auto now = FrameTiming::Clock::now();

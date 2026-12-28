@@ -1646,11 +1646,9 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
         if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory)) return false;
         const auto regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
         if (regionEnd <= address) return false;
-        auto chunkEnd = std::min<std::uintptr_t>(regionEnd, start + bytes);
-        if (memory.State != MEM_COMMIT || (memory.Protect & PAGE_GUARD) != 0) return false;
-        if ((memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
-            if (!WatchedWritable(address, &chunkEnd) || chunkEnd <= address) return false;
-        }
+        const auto chunkEnd = std::min<std::uintptr_t>(regionEnd, start + bytes);
+        if (memory.State != MEM_COMMIT || (memory.Protect & PAGE_GUARD) != 0 ||
+            (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
         std::memcpy(target + (address - start), from + (address - start), chunkEnd - address);
         address = chunkEnd;
     }
@@ -1710,15 +1708,22 @@ extern "C" bool GuestCopyOutRows_nid_no_patch(void* destination, std::size_t des
             }
             MEMORY_BASIC_INFORMATION memory{};
             if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
+#if ANYPS5_UNIFIED
                 (memory.Protect & PAGE_GUARD) != 0) return false;
+#else
+                (memory.Protect & PAGE_GUARD) != 0 ||
+                (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
+#endif
             writableStart = reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
             writableEnd = writableStart + memory.RegionSize;
+#if ANYPS5_UNIFIED
             if ((memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
                 auto watchedEnd = writableEnd;
                 if (!WatchedWritable(address, &watchedEnd) || watchedEnd <= address) return false;
                 writableStart = address;
                 writableEnd = watchedEnd;
             }
+#endif
             address = writableEnd;
         }
     }

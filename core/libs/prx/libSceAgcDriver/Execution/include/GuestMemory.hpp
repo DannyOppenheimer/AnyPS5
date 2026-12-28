@@ -333,7 +333,6 @@ struct Observation {
 };
 Observation Observe(std::uint64_t address, std::size_t bytes);
 void SetObservationHookForTest(void (*hook)(int point));
-void NoteFrame();
 void SetObservationFailureForTest(bool fail);
 void SetWriteChangedIfHeldHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
 // The tracker's current generation (every collect and MarkWritten bumps it): a stamp taken after

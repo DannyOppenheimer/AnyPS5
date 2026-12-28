@@ -53,11 +53,15 @@ std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuHostWriteDoneHook{nullptr}
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(HostWriteCount::Count)> hostWriteCounts{};
 
 bool fastHostWrites() {
+#if ANYPS5_UNIFIED
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_FAST_HOST_WRITES");
         return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
     }();
     return on;
+#else
+    return false;
+#endif
 }
 
 void countHostWrite(HostWriteCount kind, std::uint64_t value = 1) {

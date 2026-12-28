@@ -655,7 +655,9 @@ public:
 
     bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
+#if !ANYPS5_UNIFIED
         if (ownedHostStores.empty() && waitingHostStores.empty()) return false;
+#endif
         return hostStoresOverlap(pointerImportSpans(address, address + bytes));
     }
 
@@ -663,7 +665,15 @@ public:
         std::lock_guard lock(mutex);
         const auto end = address + bytes;
         auto spans = pointerImportSpans(address, end);
+#if ANYPS5_UNIFIED
+        for (const auto& [first, last] : spans) markInterest(first, last);
+        if (hostStoresOverlap(spans)) {
+            for (const auto& [first, last] : spans) settleInterest(first, last);
+            return false;
+        }
+#else
         if (hostStoresOverlap(spans)) return false;
+#endif
         openPointerImports.push_back({GetCurrentThreadId(), address, end, std::move(spans)});
         return true;
     }
@@ -674,7 +684,13 @@ public:
         const auto end = address + bytes;
         const auto found = std::find_if(openPointerImports.rbegin(), openPointerImports.rend(), [&](const PointerImport& open) { return open.thread == thread && open.address == address && open.end == end; });
         if (found == openPointerImports.rend()) return;
+#if ANYPS5_UNIFIED
+        const auto spans = std::move(found->spans);
         openPointerImports.erase(std::next(found).base());
+        for (const auto& [first, last] : spans) settleInterest(first, last);
+#else
+        openPointerImports.erase(std::next(found).base());
+#endif
         pointerImportsDone.notify_all();
     }
 
@@ -1504,7 +1520,7 @@ private:
             if ((word.load(std::memory_order_relaxed) & bit) == 0) continue;
             const auto base = granule * PlainGranuleBytes;
             const auto view = views.lower_bound(base);
-            if ((view != views.end() && view->first < base + PlainGranuleBytes) || ownedWords.contains(base)) continue;
+            if ((view != views.end() && view->first < base + PlainGranuleBytes) || ownedWords.contains(base) || importsGranule(base)) continue;
             word.fetch_and(~bit, std::memory_order_seq_cst);
         }
     }
@@ -1542,8 +1558,17 @@ private:
         return spans;
     }
 
+    bool importsGranule(std::uintptr_t base) const {
+        return std::any_of(openPointerImports.begin(), openPointerImports.end(), [&](const PointerImport& open) {
+            return std::any_of(open.spans.begin(), open.spans.end(), [&](const auto& span) { return span.first < base + PlainGranuleBytes && base < span.second; });
+        });
+    }
+
     bool hostStoresOverlap(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans) const {
         return std::any_of(spans.begin(), spans.end(), [&](const auto& span) {
+#if ANYPS5_UNIFIED
+            if (plainWriteOverlaps(span.first, span.second)) return true;
+#endif
             return overlapsOwnedRange(ownedHostStores, span.first, span.second) || std::any_of(waitingHostStores.begin(), waitingHostStores.end(), [&](const WaitingHostStore& waiting) { return waiting.address < span.second && span.first < waiting.end; });
         });
     }

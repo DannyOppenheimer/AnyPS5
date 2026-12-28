@@ -14,7 +14,7 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "VulkanTestDevice.hpp"
 #if ANYPS5_UNIFIED
-#include "../ViewedGuestBlock.hpp"
+#include "prx/libSceAgcDriver/Unified/tests/ViewedGuestBlock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
