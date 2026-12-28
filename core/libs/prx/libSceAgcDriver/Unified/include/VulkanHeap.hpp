@@ -20,6 +20,7 @@ public:
     [[nodiscard]] VkDescriptorSetLayout Layout() const { return layout; }
     [[nodiscard]] VkDescriptorSet Set() const { return set; }
     [[nodiscard]] std::uint32_t SampledSlotCount() const { return sampledSlots; }
+    [[nodiscard]] std::uint32_t WideSlotCount() const { return wideSlots; }
     [[nodiscard]] std::uint32_t SamplerSlotCount() const { return samplerSlots; }
     [[nodiscard]] std::uint32_t StorageSlotCount() const { return storageSlots; }
 
@@ -31,6 +32,7 @@ private:
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     std::uint32_t sampledSlots = 0;
+    std::uint32_t wideSlots = 0;
     std::uint32_t samplerSlots = 0;
     std::uint32_t storageSlots = 0;
 };

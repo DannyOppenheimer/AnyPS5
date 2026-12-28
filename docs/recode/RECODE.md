@@ -1367,6 +1367,20 @@ Optimisations have broken these before, so:
   nothing else decides it. A new quick look-up is exact, or it counts its false hits.
   Tried and dropped: taking a mark back once the GPU has left a page alone for 64 frames. The GPU came back to 2,270 of 2,308 pages.
   Report: the last line of `[recode-frame]`. Test: `agc_unified_page_table` (`testSharedMarksAreExact`).
+- **I79. A texture table that fills the descriptor heap must not leave the next one without places.** Symptom (Age of Mythology, 28 Dec, reported by the user): back in the
+  menu after a full match, large parts of the background are black and the game runs at 5 fps (`refs/aom/menu-after-match-20261228.png`). Cause: each of the 28 kinds of
+  sampled image had 32,768 slots. The game keeps about 32,700 different views of plain 2D textures in its table all the time. The menu's textures came on top
+  while programs of the match still held the match's table. From then on every bind searched all 32,768 slots for a dead owner, found none (0.3 to 1 ms each,
+  1,600 a second) and the draw was dropped, with the wrong reason "another shape of a recode record".
+  Rule: (a) Plain 2D float textures (`WideSampledKind`) have 131,072 slots as far as the card allows (`WideSlotsWithin`); arrays in the shaders have no
+  size, so nothing is compiled anew by us, but the card's driver builds each pipeline once more after such a change.
+  (b) A search of a large kind that freed nothing is not repeated for 5 ms.
+  (c) A kind with less than a quarter free shows pressure (`SampledPressure`). Then, as when video memory is short, tables no draw used for 30 s are given up
+  (`tablesCrowded`). Without that every program of an earlier match keeps its last table, and its images, for good.
+  (d) A bind that fails for want of a slot says so.
+  Switches: `APS5_RECODE_HEAP_WIDE_SLOTS=0`, `APS5_RECODE_DROP_UNUSED_TABLES=0`. Report: `[recode-resolve]` ("full", "fullest kind"). Test: `agc_unified_heap`
+  (`testPlainImagesHaveMoreRoom`, `testAFullTableIsNotSearchedForEveryImage`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

@@ -1524,7 +1524,7 @@ public:
             ReadLists::AllowImageSizes(!context->shaderImageMinLod);
             Images::LogChangedSurfaces(gpuImages != nullptr);
             Images::LogReadyImages(gpuImages != nullptr);
-            table = std::make_unique<Heap::SlotTable>(*heap, heap->SampledSlotCount(), heap->SamplerSlotCount(), heap->StorageSlotCount());
+            table = std::make_unique<Heap::SlotTable>(*heap, heap->SampledSlotCount(), heap->SamplerSlotCount(), heap->StorageSlotCount(), heap->WideSlotCount());
             memo = std::make_unique<Heap::Memo>(Events::Shared(), Events::Images());
             refill = std::make_unique<Heap::Refill>(*table, *memo, [this](const Heap::SlotRequest& request) { return image(request); }, [this](const Heap::SlotRequest& request) { return sampler(request); });
             if (dispatchesRouted() && storageDispatches()) refill->SetDeferTest([this](const Heap::SlotRequest& request) { return storageWrittenRead(request); });
@@ -1539,7 +1539,7 @@ public:
             hasRefill.store(true, std::memory_order_release);
             published.store(heap.get(), std::memory_order_release);
             publishedTable.store(table.get(), std::memory_order_release);
-            std::fprintf(stderr, "[recode-resolve] descriptor heap: %u sampled, %u storage, %u sampler slots\n", heap->SampledSlotCount(), heap->StorageSlotCount(), heap->SamplerSlotCount());
+            std::fprintf(stderr, "[recode-resolve] descriptor heap: %u plain and %u other sampled, %u storage, %u sampler slots\n", heap->WideSlotCount(), heap->SampledSlotCount(), heap->StorageSlotCount(), heap->SamplerSlotCount());
         } catch (const std::exception& error) {
             std::fprintf(stderr, "[recode-resolve] descriptor heap unavailable: %s\n", error.what());
             hasRefill.store(false, std::memory_order_release);
@@ -2132,6 +2132,11 @@ public:
     bool StorageHeapPressure() const noexcept {
         const auto* current = publishedTable.load(std::memory_order_acquire);
         return current != nullptr && current->StoragePressure();
+    }
+
+    bool SampledHeapPressure() const noexcept {
+        const auto* current = publishedTable.load(std::memory_order_acquire);
+        return current != nullptr && current->SampledPressure();
     }
 
     std::size_t SweepStorageHeap() {
@@ -3589,6 +3594,8 @@ public:
             const auto slotCounts = table->Counts();
             std::snprintf(text, sizeof(text), "; memo %llu hits, %llu lookups, %llu placeholders, %llu deferred to record; heap %llu writes, %llu recycled, %llu full", static_cast<unsigned long long>(refills.memoHits), static_cast<unsigned long long>(refills.lookups), static_cast<unsigned long long>(refills.placeholders), static_cast<unsigned long long>(refills.deferred), static_cast<unsigned long long>(slotCounts.writes), static_cast<unsigned long long>(slotCounts.recycled), static_cast<unsigned long long>(slotCounts.full));
             line += text;
+            std::snprintf(text, sizeof(text), ", %llu sweeps, fullest kind %u with %u of %u", static_cast<unsigned long long>(slotCounts.sweeps), slotCounts.fullestKind, slotCounts.fullestSlots, slotCounts.fullestCapacity);
+            line += text;
             if (memo != nullptr) {
                 const auto memoCounts = memo->Counts();
                 line += " (descriptor memo " + std::to_string(memo->Size()) + " held, " + std::to_string(memoCounts.stale) + " stale, " + std::to_string(memoCounts.expired) + " expired, " + std::to_string(memoCounts.stores) + " stored, " + std::to_string(memoCounts.clears) + " cleared when full)";
@@ -4424,6 +4431,10 @@ std::shared_ptr<Images::Surface> BindRecordSlot(const Heap::SlotRequest& request
 
 bool StorageHeapPressure() {
     return shared().StorageHeapPressure();
+}
+
+bool SampledHeapPressure() {
+    return shared().SampledHeapPressure();
 }
 
 std::size_t SweepStorageHeap() {

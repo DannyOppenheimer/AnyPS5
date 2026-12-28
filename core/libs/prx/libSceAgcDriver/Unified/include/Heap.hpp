@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -19,6 +20,8 @@ inline constexpr std::uint32_t LastSampledKind = 28;
 inline constexpr std::uint32_t LastStorageKind = 56;
 inline constexpr std::uint32_t SamplerKind = 57;
 inline constexpr std::uint32_t SampledSlots = 32768;
+inline constexpr std::uint32_t WideSampledKind = FirstImageKind + 2u;
+inline constexpr std::uint32_t WideSampledSlots = 131072;
 inline constexpr std::uint32_t SamplerSlots = 4096;
 inline constexpr std::uint32_t StorageSlots = 8192;
 inline constexpr std::uint32_t FirstSamplerSlot = 2;
@@ -44,16 +47,24 @@ struct SlotCounts {
     std::uint64_t hits = 0;
     std::uint64_t recycled = 0;
     std::uint64_t full = 0;
+    std::uint64_t sweeps = 0;
+    std::uint32_t fullestKind = 0;
+    std::uint32_t fullestSlots = 0;
+    std::uint32_t fullestCapacity = 0;
 };
+
+[[nodiscard]] std::uint32_t WideSlotsWithin(std::uint32_t sampledSlots, std::uint32_t wanted, std::uint32_t limit);
 
 class SlotTable {
 public:
-    explicit SlotTable(HeapDevice& device, std::uint32_t sampledSlots = SampledSlots, std::uint32_t samplerSlots = SamplerSlots, std::uint32_t storageSlots = StorageSlots);
+    explicit SlotTable(HeapDevice& device, std::uint32_t sampledSlots = SampledSlots, std::uint32_t samplerSlots = SamplerSlots, std::uint32_t storageSlots = StorageSlots, std::uint32_t wideSlots = 0u);
 
     [[nodiscard]] std::uint32_t ImageSlot(std::uint32_t kind, const ImageRef& image, std::uint32_t minFreeSlots = 0u);
     [[nodiscard]] std::uint32_t SamplerSlot(std::uint64_t sampler, std::shared_ptr<const void> keep);
     [[nodiscard]] SlotCounts Counts() const;
     [[nodiscard]] bool StoragePressure() const noexcept { return storagePressure.load(std::memory_order_acquire); }
+    [[nodiscard]] bool SampledPressure() const noexcept { return sampledPressure.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint32_t Capacity(std::uint32_t kind) const noexcept;
     std::size_t SweepStorage();
 
 private:
@@ -86,17 +97,26 @@ private:
         std::unordered_map<SlotKey, Entry, SlotKeyHash> slots;
         std::vector<std::uint32_t> free;
         std::uint32_t next = 1;
+        std::chrono::steady_clock::time_point sweptAt{};
+        bool sweptInVain = false;
+        bool crowded = false;
+
+        [[nodiscard]] std::uint32_t Remaining(std::uint32_t capacity) const { return (capacity > next ? capacity - next : 0u) + static_cast<std::uint32_t>(free.size()); }
     };
 
     void updateStoragePressureLocked(std::uint32_t kind) noexcept;
+    void updateSampledPressureLocked(std::uint32_t kind);
+    std::size_t sweepLocked(KindSlots& table);
 
     HeapDevice& device;
     std::uint32_t sampledSlots;
     std::uint32_t samplerSlots;
     std::uint32_t storageSlots;
+    std::uint32_t wideSlots;
     std::array<KindSlots, LastStorageKind + 1> kinds;
     std::array<bool, LastStorageKind + 1> kindPressured{};
     std::atomic<bool> storagePressure{false};
+    std::atomic<bool> sampledPressure{false};
     std::unordered_map<std::uint64_t, std::uint32_t> samplers;
     std::vector<std::shared_ptr<const void>> keptSamplers;
     std::uint32_t nextSampler = FirstSamplerSlot;

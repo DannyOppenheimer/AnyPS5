@@ -559,6 +559,8 @@ constexpr std::uint64_t MapBudgetBytes = 256ull << 20u;
 constexpr std::size_t TableImagesBound = 4096;
 constexpr std::size_t TableImagesExpiredSweepMin = 256;
 constexpr std::uint64_t TableImagesIdleUses = 16384;
+constexpr std::chrono::seconds TableImagesIdleTime{30};
+constexpr std::chrono::seconds CrowdedTablesInterval{1};
 constexpr std::chrono::milliseconds TableRetirementSweepInterval{16};
 
 std::uint64_t tableImagesBudgetBytes() {
@@ -653,6 +655,7 @@ struct TableImages {
     std::uint64_t comparedStamp = 0;
     std::uint64_t retirements = 0;
     std::uint64_t lastUse = 0;
+    std::chrono::steady_clock::time_point usedAt{};
     std::uint64_t lastBatchSerial = 0;
     Tables::ElementIndex index;
     Tables::SharedList<Heap::DeferredImage> elements;
@@ -932,6 +935,7 @@ struct Totals {
     std::uint64_t mapsCopiedLarge = 0;
     std::uint64_t tablesTakenOver = 0;
     std::uint64_t tablesReturned = 0;
+    std::uint64_t tablesDroppedUnused = 0;
     std::uint64_t tablesFromPrevious = 0;
     std::uint64_t tableChangesListed = 0;
     std::uint64_t tableOwnerRunsBuilt = 0;
@@ -4616,7 +4620,7 @@ public:
         line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list; helper merges " + std::to_string(helperMergesAtOnce.load(std::memory_order_relaxed)) + " at once, " + std::to_string(helperMergesBuilt.load(std::memory_order_relaxed)) + " built behind, " + std::to_string(helperMergesSkipped.load(std::memory_order_relaxed)) + " skipped, " + std::to_string(helperMergesRefused.load(std::memory_order_relaxed)) + " refused, " + std::to_string(helperMerges.Waiting()) + " waiting";
         std::snprintf(text, sizeof(text), "; table maps %llu hits, %llu uploads (%.1f MiB), %llu retired, %zu held (%.1f MiB); table images %llu reused, %llu bound (%llu whole), %llu elements bound, %llu checked for a refresh, %llu depth kept, %llu retired, %zu held, %llu rebased (%llu elements kept, %llu changed), elements stale %llu touched and %llu unbound; compressed records beside another format %llu; consumes for CPU-written mirror inputs %llu",static_cast<unsigned long long>(totals.mapHits), static_cast<unsigned long long>(totals.mapUploads), static_cast<double>(totals.mapUploadBytes) / 1048576.0, static_cast<unsigned long long>(totals.mapRetired), maps.size(), static_cast<double>(mapBytes) / 1048576.0, static_cast<unsigned long long>(totals.tableImageHits), static_cast<unsigned long long>(totals.tableImageBuilds), static_cast<unsigned long long>(totals.tableImageWhole), static_cast<unsigned long long>(totals.tableImageBinds), static_cast<unsigned long long>(totals.tableImageRefreshes), static_cast<unsigned long long>(totals.tableImageDepthKept), static_cast<unsigned long long>(totals.tableImageRetired), tableImages.size(), static_cast<unsigned long long>(totals.tableImageRebased), static_cast<unsigned long long>(totals.tableImageRebasedKept), static_cast<unsigned long long>(totals.tableImageRebasedChanged), static_cast<unsigned long long>(totals.tableImageStaleTouched), static_cast<unsigned long long>(totals.tableImageStaleUnbound), static_cast<unsigned long long>(totals.compressedAliases), static_cast<unsigned long long>(inputConsumes().load(std::memory_order_relaxed)));
         line += text;
-        line += "; table maps written ahead " + std::to_string(totals.mapsPrepared) + " (large ones copied when recorded " + std::to_string(totals.mapsCopiedLarge) + "), tables taken over while still referenced " + std::to_string(totals.tablesTakenOver) + ", changed back to an older version " + std::to_string(totals.tablesReturned) + ", followed the version they were built from " + std::to_string(totals.tablesFromPrevious) + ", changes listed by the mirror " + std::to_string(totals.tableChangesListed) + ", chains opened from another " + std::to_string(totals.tableLineagesOpened) + ", moved whole " + std::to_string(totals.tableFullRebases) + ", owner runs built " + std::to_string(totals.tableOwnerRunsBuilt) + " of " + std::to_string(totals.tableOwnerRunsHeld);
+        line += "; table maps written ahead " + std::to_string(totals.mapsPrepared) + " (large ones copied when recorded " + std::to_string(totals.mapsCopiedLarge) + "), tables given up unused while slots or video memory are short " + std::to_string(totals.tablesDroppedUnused) + ", taken over while still referenced " + std::to_string(totals.tablesTakenOver) + ", changed back to an older version " + std::to_string(totals.tablesReturned) + ", followed the version they were built from " + std::to_string(totals.tablesFromPrevious) + ", changes listed by the mirror " + std::to_string(totals.tableChangesListed) + ", chains opened from another " + std::to_string(totals.tableLineagesOpened) + ", moved whole " + std::to_string(totals.tableFullRebases) + ", owner runs built " + std::to_string(totals.tableOwnerRunsBuilt) + " of " + std::to_string(totals.tableOwnerRunsHeld);
         line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; tessellated draws " + std::to_string(totals.tessellationDraws) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
         line += "; table image entries dropped for retired records " + std::to_string(totals.tableImageEntriesDropped);
         line += "; memory changes read for tables " + std::to_string(tableChanges.Counts().notes) + ", over a table's image " + std::to_string(tableChanges.Counts().kept) + " in " + std::to_string(tableChanges.Ranges()) + " places (" + std::to_string(tableChanges.Counts().evicted) + " places dropped, " + std::to_string(tableChanges.Counts().lost) + " changes lost), whole tables checked " + std::to_string(totals.tableChangesWhole) + ", images asked for a refresh " + std::to_string(totals.tableImageRefreshesAsked) + ", compared " + std::to_string(totals.tableChangesCompared) + " (" + std::to_string(totals.tableChangesMissed) + " missed, " + std::to_string(totals.tableChangesTooFar) + " too far back to compare); map tails patched " + std::to_string(totals.tableTailsPatched) + " (" + std::to_string(totals.tableTailsDiffering) + " differing)";
@@ -9376,6 +9380,25 @@ private:
         return entry.bound != nullptr && std::ranges::any_of(stageOverridesScratch, [&](const StageOverride& held) { return held.tableMap == entry.bound; });
     }
 
+    static bool dropsUnusedTables() {
+        static const bool drops = [] {
+            const char* value = std::getenv("APS5_RECODE_DROP_UNUSED_TABLES");
+            return value == nullptr || std::string_view(value) != "0";
+        }();
+        return drops;
+    }
+
+    [[nodiscard]] bool tablesCrowded() {
+        if (const auto frame = ResidencyService::Get().Frame(); frame != tableFrame) {
+            tableFrame = frame;
+            tableNow = std::chrono::steady_clock::now();
+        }
+        if (tableNow - crowdedTablesAt < CrowdedTablesInterval || !dropsUnusedTables()) return false;
+        if (!Resolve::SampledHeapPressure() && Images::CurrentVideoPressure() == Images::VideoPressure::None) return false;
+        crowdedTablesAt = tableNow;
+        return true;
+    }
+
     static bool tableBaseUnreferenced(const TableImages& entry) noexcept {
         const long selfRefs = (entry.bound != nullptr && entry.bound->source.get() == entry.basePtr) ? 1l : 0l;
         return entry.base.use_count() <= selfRefs;
@@ -9392,14 +9415,17 @@ private:
         const auto imagesNoted = tableImageChanges.Pull();
         const auto comparedStamp = tableChangesFollowed() == TableCheck::Compare ? Events::Shared().SettledSerial() : sharedStamp;
         const auto depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
-        if (tableImages.size() >= tableImagesSweepAt) {
+        const bool crowded = tablesCrowded();
+        if (tableImages.size() >= tableImagesSweepAt || crowded) {
             TableReaper::RetiredBatch batch;
             for (auto it = tableImages.begin(); it != tableImages.end();) {
                 const auto lin = it->second.lineage != 0u ? lineageLastId.find(it->second.lineage) : lineageLastId.end();
                 const bool isLatestLineage = lin != lineageLastId.end() && lin->second == it->first;
                 const bool expired = tableBaseUnreferenced(it->second);
                 const bool idle = tableImagesClock > it->second.lastUse && (tableImagesClock - it->second.lastUse) >= TableImagesIdleUses;
-                if (expired && (!isLatestLineage || idle)) {
+                const bool unused = crowded && tableNow - it->second.usedAt >= TableImagesIdleTime;
+                if (unused) totals.tablesDroppedUnused++;
+                if (unused || (expired && (!isLatestLineage || idle))) {
                     if (isLatestLineage) lineageLastId.erase(lin);
                     if (it->second.bound != nullptr) retireMapId(it->second.bound->id);
                     removeLineageTable(tableGroupKey(it->second.lineage, it->first), it->first);
@@ -9725,6 +9751,7 @@ private:
         }
         const auto& prev = seedSource != nullptr ? *seedSource : entry;
         entry.lastUse = ++tableImagesClock;
+        entry.usedAt = tableNow;
         if (!sweepsAll && surfaces != nullptr) entry.retirements = retirements;
         else if (entry.retirements != retirements) releaseRetired(entry);
         if (!retiredBatch.records.empty() || !retiredBatch.owners.empty() || !retiredBatch.bounds.empty() || !retiredBatch.tables.empty()) {
@@ -19409,8 +19436,9 @@ private:
         }
         std::uint32_t slot = 0;
         auto slotOwner = record != nullptr ? record->SlotOwner() : nullptr;
-        if (view == 0u || record == nullptr || record->device == nullptr || slotOwner == nullptr || !Resolve::BindViewSlot(deferred.request, view, record->device->Layout(), slotOwner, slot, record->device)) {
-            noteRefusedImage("sampled: " + (why.empty() ? std::string("another shape of a recode record") : why));
+        const bool hasView = view != 0u && record != nullptr && record->device != nullptr && slotOwner != nullptr;
+        if (!hasView || !Resolve::BindViewSlot(deferred.request, view, record->device->Layout(), slotOwner, slot, record->device)) {
+            noteRefusedImage("sampled: " + (!why.empty() ? why : std::string(hasView ? "no free slot in the descriptor heap" : "another shape of a recode record")));
             return false;
         }
         if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get()); vulkan != nullptr && vulkan->OptimalLayout() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -21135,6 +21163,9 @@ private:
     std::uint64_t lastBurialFrame = 0;
     std::uint64_t tableImagesClock = 0;
     std::size_t tableImagesSweepAt = TableImagesExpiredSweepMin;
+    std::uint64_t tableFrame = ~std::uint64_t{0};
+    std::chrono::steady_clock::time_point tableNow{};
+    std::chrono::steady_clock::time_point crowdedTablesAt{};
     std::uint64_t lastTableLineage = 0;
     TableImages* lastTableEntry = nullptr;
     struct ColorPromoteKey {

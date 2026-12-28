@@ -146,6 +146,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_SHORT_DISPATCH_STARTS` | `on` | `0` | The first compute job after other work takes the short path too. |
 | `APS5_RECODE_STORED_PAGES` | `on` | `0` | "Stored over since?" is answered per page of 4 KiB instead of 64 KiB. |
 | `APS5_RECODE_BURY_IMAGES` | `on` | `0` | Images of textures whose memory the game gave to another texture are given up. |
+| `APS5_RECODE_HEAP_WIDE_SLOTS` | `131072` | `0` | Places for plain 2D textures that shaders can reach at the same time. |
+| `APS5_RECODE_DROP_UNUSED_TABLES` | `on` | `0` | Texture tables no draw used for 30 s give up their images when room is short. |
 | `APS5_RECODE_JOB_RECYCLING` | `on` | `0` | The decode lanes use the job of a finished draw again instead of allocating a new one. |
 | `APS5_RECODE_RECORDER_FIRST` | `on` | `0` | The record thread keeps trying for a taken lock instead of sleeping; the others hold back meanwhile (needs a processor core kept free for it). |
 | `APS5_RECODE_FOLLOW_WRITES` | `on` | `0` | Draws that write buffers may follow in a row of repeated draws. |

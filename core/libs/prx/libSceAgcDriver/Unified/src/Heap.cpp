@@ -1,9 +1,14 @@
 #include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
+#include <algorithm>
 #include <utility>
 
 namespace AgcDriver::Unified::Heap {
 
 namespace {
+
+constexpr std::size_t LargeTable = 1024;
+constexpr std::chrono::milliseconds VainSweepPause{5};
+constexpr std::chrono::seconds CrowdedSweepPause{1};
 
 bool SameControlBlock(const std::weak_ptr<const void>& a, const std::shared_ptr<const void>& b) {
     return !a.owner_before(b) && !b.owner_before(a);
@@ -21,7 +26,47 @@ void AttachOwner(std::weak_ptr<const void>& primary, std::vector<std::weak_ptr<c
 
 }
 
-SlotTable::SlotTable(HeapDevice& device, std::uint32_t sampledSlots, std::uint32_t samplerSlots, std::uint32_t storageSlots) : device(device), sampledSlots(sampledSlots), samplerSlots(samplerSlots), storageSlots(storageSlots) {}
+std::uint32_t WideSlotsWithin(std::uint32_t sampledSlots, std::uint32_t wanted, std::uint32_t limit) {
+    constexpr std::uint64_t OtherSets = 16384;
+    if (wanted <= sampledSlots) return sampledSlots;
+    if (limit == 0u) return wanted;
+    const auto taken = static_cast<std::uint64_t>(sampledSlots) * (LastSampledKind - FirstImageKind) + OtherSets;
+    if (limit <= taken + sampledSlots) return sampledSlots;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(wanted, limit - taken));
+}
+
+SlotTable::SlotTable(HeapDevice& device, std::uint32_t sampledSlots, std::uint32_t samplerSlots, std::uint32_t storageSlots, std::uint32_t wideSlots) : device(device), sampledSlots(sampledSlots), samplerSlots(samplerSlots), storageSlots(storageSlots), wideSlots(std::max(wideSlots, sampledSlots)) {}
+
+std::uint32_t SlotTable::Capacity(std::uint32_t kind) const noexcept {
+    if (kind == WideSampledKind) return wideSlots;
+    return kind <= LastSampledKind ? sampledSlots : storageSlots;
+}
+
+std::size_t SlotTable::sweepLocked(KindSlots& table) {
+    const auto freed = std::erase_if(table.slots, [&](const auto& entry) {
+        if (entry.second.Alive()) return false;
+        table.free.push_back(entry.second.index);
+        return true;
+    });
+    table.sweptAt = std::chrono::steady_clock::now();
+    table.sweptInVain = freed == 0u;
+    counts.sweeps++;
+    return freed;
+}
+
+void SlotTable::updateSampledPressureLocked(std::uint32_t kind) {
+    if (kind > LastSampledKind) return;
+    auto& table = kinds[kind];
+    const auto capacity = Capacity(kind);
+    if (table.Remaining(capacity) < capacity / 4u) {
+        if (std::chrono::steady_clock::now() - table.sweptAt < CrowdedSweepPause) return;
+        static_cast<void>(sweepLocked(table));
+    } else if (!table.crowded) {
+        return;
+    }
+    table.crowded = table.Remaining(capacity) < capacity / 4u;
+    sampledPressure.store(std::any_of(kinds.begin() + FirstImageKind, kinds.begin() + LastSampledKind + 1u, [](const KindSlots& slots) { return slots.crowded; }), std::memory_order_release);
+}
 
 void SlotTable::updateStoragePressureLocked(std::uint32_t kind) noexcept {
     if (kind <= LastSampledKind || kind > LastStorageKind || storageSlots <= 1u) return;
@@ -43,23 +88,14 @@ std::size_t SlotTable::SweepStorage() {
     std::lock_guard lock(mutex);
     std::size_t freed = 0;
     for (auto kind = LastSampledKind + 1u; kind <= LastStorageKind; ++kind) {
-        auto& table = kinds[kind];
-        for (auto at = table.slots.begin(); at != table.slots.end();) {
-            if (at->second.Alive()) {
-                ++at;
-                continue;
-            }
-            table.free.push_back(at->second.index);
-            at = table.slots.erase(at);
-            ++freed;
-        }
+        freed += sweepLocked(kinds[kind]);
         updateStoragePressureLocked(kind);
     }
     return freed;
 }
 
 std::uint32_t SlotTable::ImageSlot(std::uint32_t kind, const ImageRef& image, std::uint32_t minFreeSlots) {
-    const auto capacity = kind <= LastSampledKind ? sampledSlots : storageSlots;
+    const auto capacity = Capacity(kind);
     if (kind < FirstImageKind || kind > LastStorageKind || capacity <= 1u || image.view == 0u || image.owner == nullptr) return NoSlot;
     std::lock_guard lock(mutex);
     auto& table = kinds[kind];
@@ -83,17 +119,11 @@ std::uint32_t SlotTable::ImageSlot(std::uint32_t kind, const ImageRef& image, st
         counts.recycled++;
         return found->second.index;
     }
-    auto remaining = (capacity > table.next ? capacity - table.next : 0u) + static_cast<std::uint32_t>(table.free.size());
+    auto remaining = table.Remaining(capacity);
     if (remaining == 0u || (minFreeSlots != 0u && remaining <= minFreeSlots)) {
-        for (auto at = table.slots.begin(); at != table.slots.end();) {
-            if (at->second.Alive()) {
-                ++at;
-                continue;
-            }
-            table.free.push_back(at->second.index);
-            at = table.slots.erase(at);
-        }
-        remaining = (capacity > table.next ? capacity - table.next : 0u) + static_cast<std::uint32_t>(table.free.size());
+        const bool waits = table.sweptInVain && table.slots.size() >= LargeTable && std::chrono::steady_clock::now() - table.sweptAt < VainSweepPause;
+        if (!waits) static_cast<void>(sweepLocked(table));
+        remaining = table.Remaining(capacity);
     }
     if (minFreeSlots != 0u && remaining <= minFreeSlots) {
         if (kind > LastSampledKind) updateStoragePressureLocked(kind);
@@ -109,12 +139,14 @@ std::uint32_t SlotTable::ImageSlot(std::uint32_t kind, const ImageRef& image, st
     } else {
         counts.full++;
         if (kind > LastSampledKind) updateStoragePressureLocked(kind);
+        else updateSampledPressureLocked(kind);
         return NoSlot;
     }
     table.slots.emplace(slotKey, Entry{index, image.owner, image.viewOwner, {}});
     device.WriteImage(kind, index, image.view, image.layout);
     counts.writes++;
     if (kind > LastSampledKind) updateStoragePressureLocked(kind);
+    else updateSampledPressureLocked(kind);
     return index;
 }
 
@@ -139,7 +171,19 @@ std::uint32_t SlotTable::SamplerSlot(std::uint64_t sampler, std::shared_ptr<cons
 
 SlotCounts SlotTable::Counts() const {
     std::lock_guard lock(mutex);
-    return counts;
+    auto now = counts;
+    double most = -1.0;
+    for (auto kind = FirstImageKind; kind <= LastStorageKind; ++kind) {
+        const auto capacity = Capacity(kind);
+        const auto used = static_cast<std::uint32_t>(kinds[kind].slots.size());
+        const auto share = capacity != 0u ? static_cast<double>(used) / capacity : 0.0;
+        if (share <= most) continue;
+        most = share;
+        now.fullestKind = kind;
+        now.fullestSlots = used;
+        now.fullestCapacity = capacity;
+    }
+    return now;
 }
 
 std::size_t Memo::KeyHash::operator()(const DescriptorKey& key) const {

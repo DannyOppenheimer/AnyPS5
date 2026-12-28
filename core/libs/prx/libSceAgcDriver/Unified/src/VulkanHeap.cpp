@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
 #include "RuntimeAbi.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
@@ -21,6 +22,11 @@ std::uint32_t limited(std::uint32_t wanted, std::uint32_t limit, std::uint32_t k
     return limit == 0u ? wanted : std::min(wanted, limit / kinds);
 }
 
+std::uint32_t wideSlotsWanted() {
+    const char* value = std::getenv("APS5_RECODE_HEAP_WIDE_SLOTS");
+    return value != nullptr && *value != '\0' ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)) : WideSampledSlots;
+}
+
 VkDescriptorType typeOf(std::uint32_t kind) {
     return kind <= LastSampledKind ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 }
@@ -35,13 +41,16 @@ VulkanHeapDevice::VulkanHeapDevice(const Graphics::Context& context, std::uint64
     if (!Supported(context)) throw std::runtime_error("descriptor heap: the device lacks update-after-bind descriptor indexing");
     const auto& limits = context.descriptorIndexingLimits;
     sampledSlots = limited(SampledSlots, limits.maxDescriptorSetUpdateAfterBindSampledImages, SampledKinds);
+    const auto perStage = limits.maxPerStageDescriptorUpdateAfterBindSampledImages;
+    const auto wholeSet = limits.maxDescriptorSetUpdateAfterBindSampledImages;
+    wideSlots = WideSlotsWithin(sampledSlots, wideSlotsWanted(), perStage != 0u && wholeSet != 0u ? std::min(perStage, wholeSet) : std::max(perStage, wholeSet));
     samplerSlots = limited(SamplerSlots, limits.maxDescriptorSetUpdateAfterBindSamplers, 1u);
     storageSlots = context.storageImageUpdateAfterBind ? limited(StorageSlots, limits.maxDescriptorSetUpdateAfterBindStorageImages, StorageKinds) : 0u;
     const VkShaderStageFlags stages = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT | (context.meshShader ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : VkShaderStageFlags{0});
     constexpr VkDescriptorBindingFlags bindingFlags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
     std::vector<VkDescriptorSetLayoutBinding> bindings;
     for (auto kind = FirstImageKind; kind <= LastStorageKind; ++kind) {
-        const auto count = kind <= LastSampledKind ? sampledSlots : storageSlots;
+        const auto count = kind == WideSampledKind ? wideSlots : kind <= LastSampledKind ? sampledSlots : storageSlots;
         if (count != 0u) bindings.push_back({Abi::DirectHeapBindingBase + kind, typeOf(kind), count, stages, nullptr});
     }
     bindings.push_back({Abi::DirectHeapBindingBase + SamplerKind, VK_DESCRIPTOR_TYPE_SAMPLER, samplerSlots, stages, nullptr});
@@ -57,7 +66,7 @@ VulkanHeapDevice::VulkanHeapDevice(const Graphics::Context& context, std::uint64
     layoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     layoutInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
     layoutInfo.pBindings = bindings.data();
-    std::vector<VkDescriptorPoolSize> sizes{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sampledSlots * SampledKinds}, {VK_DESCRIPTOR_TYPE_SAMPLER, samplerSlots}};
+    std::vector<VkDescriptorPoolSize> sizes{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sampledSlots * (SampledKinds - 1u) + wideSlots}, {VK_DESCRIPTOR_TYPE_SAMPLER, samplerSlots}};
     if (storageSlots != 0u) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, storageSlots * StorageKinds});
     if (imageTableHeader != 0u) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u});
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};

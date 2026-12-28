@@ -1,6 +1,9 @@
 #include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <thread>
 #include <vector>
 
 using namespace AgcDriver::Unified;
@@ -201,6 +204,51 @@ void testMemoExpiryAndBound() {
     Expect(memo.Size() <= 2u && memo.Counts().clears == 1u && memo.Find(Key(4)) == 4u, "a full memo clears and keeps the newest entry");
 }
 
+void testPlainImagesHaveMoreRoom() {
+    constexpr std::uint32_t Nvidia = 1048576u;
+    Expect(WideSlotsWithin(SampledSlots, WideSampledSlots, Nvidia) == WideSampledSlots, "a card with a million sampled images has room for the wide kind");
+    Expect(WideSlotsWithin(SampledSlots, WideSampledSlots, 0u) == WideSampledSlots, "a card that names no limit gets it too");
+    Expect(WideSlotsWithin(SampledSlots, WideSampledSlots, 28u * SampledSlots) == SampledSlots, "a card with room for the even split only keeps that");
+    const auto between = WideSlotsWithin(SampledSlots, WideSampledSlots, 28u * SampledSlots + 60000u);
+    Expect(between > SampledSlots && between + 27u * SampledSlots <= 28u * SampledSlots + 60000u, "a card in between gives what is left");
+    Expect(WideSlotsWithin(SampledSlots, 0u, Nvidia) == SampledSlots, "switched off, every kind has the same room");
+    FakeDevice device;
+    SlotTable table(device, 4u, 4u, 4u, 8u);
+    const auto owner = Owner();
+    std::uint32_t wide = 0;
+    std::uint32_t other = 0;
+    for (std::uint64_t view = 1; view <= 8u; ++view) {
+        wide += table.ImageSlot(WideSampledKind, {view, 0, owner}) != NoSlot ? 1u : 0u;
+        other += table.ImageSlot(WideSampledKind + 1u, {view, 0, owner}) != NoSlot ? 1u : 0u;
+    }
+    Expect(wide == 7u && other == 3u, "the wide kind takes its own number of images, the others theirs");
+    Expect(table.Counts().fullestKind == WideSampledKind + 1u || table.Counts().fullestKind == WideSampledKind, "the report names a full kind");
+}
+
+void testAFullTableIsNotSearchedForEveryImage() {
+    constexpr std::uint32_t Slots = 4096;
+    FakeDevice device;
+    SlotTable table(device, Slots, 4u, 4u);
+    std::vector<std::shared_ptr<const void>> owners;
+    for (std::uint32_t view = 1; view < Slots; ++view) {
+        owners.push_back(Owner());
+        static_cast<void>(table.ImageSlot(1, {view, 0, owners.back()}));
+    }
+    const auto late = Owner();
+    const auto before = table.Counts().sweeps;
+    const auto started = std::chrono::steady_clock::now();
+    for (std::uint64_t view = 0; view < 2000u; ++view) Expect(table.ImageSlot(1, {0x100000u + view, 0, late}) == NoSlot, "a full table has no slot");
+    const auto allowed = 2 + std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count() / 5;
+    Expect(static_cast<std::int64_t>(table.Counts().sweeps - before) <= allowed, "a search that found nothing is not repeated at once");
+    Expect(table.SampledPressure(), "a full kind shows pressure");
+    owners.clear();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Expect(table.ImageSlot(1, {0x200000u, 0, late}) != NoSlot, "slots given back later are found");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+    for (std::uint64_t view = 0; view < 4u; ++view) static_cast<void>(table.ImageSlot(1, {0x300000u + view, 0, late}));
+    Expect(!table.SampledPressure(), "with room again the pressure ends");
+}
+
 void testStorageReserveAndPressureSweep() {
     FakeDevice device;
     SlotTable table(device, 8u, 8u, 8u);
@@ -234,6 +282,8 @@ int main() {
     testExpiredOwnerRecyclesInPlace();
     testLiveHandoffPreservesEarlierOwnerAcrossSweep();
     testFullTableSweepsExpiredOwners();
+    testPlainImagesHaveMoreRoom();
+    testAFullTableIsNotSearchedForEveryImage();
     testSamplerSlots();
     testMemoHitsUntilAWrite();
     testMemoDropsOnImageWrites();

@@ -160,6 +160,7 @@ struct SurfaceAccess {
 [[nodiscard]] std::shared_ptr<Images::Surface> BindDeferredRecord(const Heap::SlotRequest& request, std::uint32_t& slot);
 [[nodiscard]] std::shared_ptr<Images::Surface> BindRecordSlot(const Heap::SlotRequest& request, std::shared_ptr<Images::Surface> record, std::uint32_t& slot, std::uint32_t layer = 0, std::uint32_t reserveSlots = 0u, bool* heapFull = nullptr);
 [[nodiscard]] bool StorageHeapPressure();
+[[nodiscard]] bool SampledHeapPressure();
 std::size_t SweepStorageHeap();
 void NoteStorageHeapFull();
 [[nodiscard]] bool StorageRecordShape(const Heap::SlotRequest& request);
