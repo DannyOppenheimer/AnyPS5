@@ -1463,6 +1463,13 @@ Optimisations have broken these before, so:
 - **I96. Text the game passes in every frame is read without a Windows call.** `1d13d36253` made the marker calls of `libSceAgc` read their text with a check, up to 2 KB through `ReadProcessMemory`,
   0.9 ms a frame of 007's render thread. The texts lie in the game's own program image, where the guarded copy is as safe.
   Rule: `CopyGuestBytes` uses the guarded copy for the program image (`InProgramImage`) as for the stack and the arena. Test: `guest_copy_guest_string`.
+- **I97. A shader pays for exactness only where it can be seen.** The merge of 28 Dec added three things to our shaders: every point sample asked for the size and the level count of its image and chose the
+  texel with 64-bit arithmetic (`f1e4908120`), every sampled value and every 16-bit result was checked for the bits of an invalid number (`d3d745007f`, `494a25c8d6`), and so was every interpolated value
+  (`b040573ae8`, `f6a487a00d`). 007: 16.4 to 18.9 ms of GPU work a frame in the same scene, all of it in about 14 compute shaders, the largest (`46bc8ad8`) 1.07 to 1.75 ms.
+  The texel choice stays: the RTX 5080 cuts a coordinate off where the console rounds it to 1/256, and at a texel edge (every half resolution pass) 67 % of the samples read another texel (`work/slower/pointprobe`).
+  Rule: the bits of invalid numbers are kept only with `ExactF32Arithmetic()` (his core), for 16-bit numbers as for 32-bit ones. A point sample asks once, for the size; `PointSampleSnapNear` gives the console's
+  texel with 32-bit arithmetic, `PointRoundCoordBaseLevel` says when the level is known to be the first. Test: `agc_driver_unified_point_sample_texels` (his strict test on our path). The cost of the
+  saved shaders is part of `scripts/aftermerge.sh`.
 
 **Checking a change against these rules**
 
@@ -1904,10 +1911,10 @@ The merge of 28 Dec brought faults no test of either side knew (I86 to I93). Wha
 1. Merge in a tree of its own, never in the one that is installed. Ours stays in `Unified/` or behind `#if ANYPS5_UNIFIED`, his text stays his (I82, I91).
 2. Every test program builds. One that does not compile stays silent (I90).
 3. `scripts/aftermerge.sh`: our code is behind the switch; the saved shaders of 007 and Astro Bot (`refs/shaders`) through the old and the new compiler: all made, all valid, none on slower lanes (I92),
-   no level count of a 3D texture in a loop (I93); then the installed graphics driver builds each one in a process of its own, the way our core does. A crash there names the shader.
+   no level count of a 3D texture in a loop (I93), hardly any larger than before and no more questions for texture sizes (I97); then the installed graphics driver builds each one in a process of its own, the way our core does. A crash there names the shader.
 4. All test groups for both cores. A test that fails is run on his untouched code first; only what our change broke is ours to fix.
 5. 007 and Astro Bot start with an empty shader cache and run to the scene. A start with warm caches proves nothing about new shaders.
-6. One timed run of each against the version before. Only then push and install.
+6. One timed run of each against the version before, with `work/slower/gputime.py` for the GPU time a frame. More GPU time: `work/slower/gpuprog.py` names the shaders. Only then push and install.
 
 A fault found on the way gets a test in the repository and a rule in 3.1 before the merge goes on, so the next merge finds it by itself. New shaders of a game that showed a fault go to `refs/shaders`.
 

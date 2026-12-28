@@ -491,6 +491,7 @@ IrU32 TranslationContext::quietNan16(IrU32 bits) {
 }
 
 IrU32 TranslationContext::nanResultF16(IrU32 result, std::initializer_list<IrU32> sources) {
+    if (!ExactF32Arithmetic()) return result;
     const auto isNan = [&](const IrU32& bits) { return IrU1(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u))); };
     if (nanFast) {
         noteNan(isNan(result).Value(), result.Value(), NanCheckLowHalf);

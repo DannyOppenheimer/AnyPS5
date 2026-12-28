@@ -452,6 +452,7 @@ std::uint32_t EmitAttributeValue(SpirvEmitterState& state, std::uint32_t attr, s
 }
 
 std::uint32_t SelectParameterDeltaNan(SpirvEmitterState& state, std::uint32_t lhsF32, std::uint32_t rhsF32, std::uint32_t otherBits) {
+    if (!ExactF32Arithmetic()) return otherBits;
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
     const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);

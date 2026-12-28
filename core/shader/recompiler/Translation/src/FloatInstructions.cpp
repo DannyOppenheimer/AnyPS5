@@ -71,7 +71,7 @@ bool TranslationContext::packedFloat16(const RdnaInstruction& inst, IrOpcode opc
         return sourceBits[index][lane];
     };
     const bool native = nativeFloat16 && !directedAdd && !directedMul && !directedFma && !flushResults && inst.destination.omod == 0u && (opcode == IrOpcode::FPAdd32 || opcode == IrOpcode::FPMul32 || (nativeFloat16Fma && opcode == IrOpcode::FPFma32));
-    const bool hostNans = native && hostFloat16Nans(inst, accumulator ? 3u : inst.sourceCount, accumulator);
+    const bool hostNans = ExactF32Arithmetic() && native && hostFloat16Nans(inst, accumulator ? 3u : inst.sourceCount, accumulator);
     const auto nativeSecond = [&](bool high) {
         const IrU32 first = sourceLaneBits(0u, high);
         const IrU32 second = sourceLaneBits(1u, high);
@@ -116,8 +116,7 @@ bool TranslationContext::packedFloat16(const RdnaInstruction& inst, IrOpcode opc
                 }
                 lane = IrU32(ir.Select(overflow.Value(), ir.BitwiseOr(ir.BitwiseAnd(lane.Value(), ir.Constant(0x8000u)), ir.Constant(0x7bffu)), lane.Value()));
             }
-            if (hostNans) return lane;
-            if (nanFast) return lane;
+            if (hostNans || nanFast || !ExactF32Arithmetic()) return lane;
             lane = IrU32(ir.Select(isNan(lane).Value(), ir.Constant(0xfe00u), lane.Value()));
             for (std::uint32_t index = count; index-- > 0u;) {
                 IrU1 selected = isNan(bits[index]);
@@ -355,6 +354,10 @@ bool TranslationContext::float16Ternary(const RdnaInstruction& inst, IrOpcode op
         const IrF32 addend(*args[2]);
         IrF32 result = directedF16Rounding() ? directedF16Result(IrOpcode::FPFma32, IrF32(*args[0]), IrF32(*args[1]), &addend) : fmaF16RoundedToOdd(IrF32(*args[0]), IrF32(*args[1]), addend);
         if (!directedF16Rounding() && measured && (floatMode->floatMode & 0x80u) == 0u) result = flushTinyF16Value(result, 0x387ff000u);
+        if (!ExactF32Arithmetic()) {
+            writeF16(inst.destination, result, {args[0], args[1], args[2]});
+            return true;
+        }
         std::array<IrU32, 3> bits{};
         for (std::uint32_t index = 0u; index < bits.size(); ++index) {
             bits[index] = readF16Bits(accumulator && index == 2u ? accumulatorOperand(inst) : sourceAt(inst, index));
@@ -391,7 +394,7 @@ bool TranslationContext::float16Ternary(const RdnaInstruction& inst, IrOpcode op
         const auto nan = [&](IrValue& value) -> IrValue& { return ir.UGreaterThan(ir.BitwiseAnd(ir.BitCastU32(value), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)); };
         if (nanFast) {
             noteNan(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u)), bits.Value(), NanCheckLowHalf);
-        } else {
+        } else if (ExactF32Arithmetic()) {
             IrValue* nanBits = nullptr;
             IrValue* nanSource = &ir.ConstantBool(false);
             for (std::uint32_t index = args.size(); index-- > 0u;) {
@@ -418,14 +421,14 @@ bool TranslationContext::float16Native(const RdnaInstruction& inst, IrOpcode opc
     const IrU32 rhs = readF16Bits(rhsOperand);
     const IrU32 second = opcode == IrOpcode::FPSub32 ? IrU32(ir.BitwiseXor(rhs.Value(), ir.Constant(0x8000u))) : rhs;
     const auto isNan = [&](const IrU32& value) { return IrU1(ir.UGreaterThan(ir.BitwiseAnd(value.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u))); };
-    const bool hostNans = hostFloat16Nans(inst, 2u, false);
+    const bool hostNans = ExactF32Arithmetic() && hostFloat16Nans(inst, 2u, false);
     const bool reverse = inst.op == RdnaOpcode::VSubrevF16;
     const IrU32& first = reverse ? second : lhs;
     const IrU32& last = reverse ? lhs : second;
     const IrU32 left = hostNans ? IrU32(ir.Select(isNan(first).Value(), first.Value(), lhs.Value())) : lhs;
     const IrU32 right = hostNans ? IrU32(ir.Select(isNan(first).Value(), first.Value(), second.Value())) : second;
     IrU32 result(ir.Emit(opcode == IrOpcode::FPMul32 ? IrOpcode::FPMul16x2 : IrOpcode::FPAdd16x2, IrType::U32, {&left.Value(), &right.Value()}));
-    if (!hostNans) {
+    if (!hostNans && ExactF32Arithmetic()) {
         result = IrU32(ir.Select(isNan(result).Value(), ir.Constant(0xfe00u), result.Value()));
         result = IrU32(ir.Select(isNan(last).Value(), quietNan16(last).Value(), result.Value()));
         result = IrU32(ir.Select(isNan(first).Value(), quietNan16(first).Value(), result.Value()));
@@ -458,7 +461,7 @@ bool TranslationContext::float16NativeFma(const RdnaInstruction& inst, bool accu
     const auto magnitude = [&](const IrU32& value) { return IrU32(ir.BitwiseAnd(value.Value(), ir.Constant(0x7fffu))); };
     const auto infinite = [&](const IrU32& value) { return IrU1(ir.IEqual(magnitude(value).Value(), ir.Constant(0x7c00u))); };
     const auto nan = [&](const IrU32& value) { return IrU1(ir.UGreaterThan(magnitude(value).Value(), ir.Constant(0x7c00u))); };
-    const bool hostNans = hostFloat16Nans(inst, 3u, accumulator);
+    const bool hostNans = ExactF32Arithmetic() && hostFloat16Nans(inst, 3u, accumulator);
     const IrU32 second = hostNans ? IrU32(ir.Select(nan(sources[0]).Value(), sources[0].Value(), sources[1].Value())) : sources[1];
     IrU32 result(ir.BitwiseAnd(ir.Emit(IrOpcode::FPFma16x2, IrType::U32, {&sources[0].Value(), &second.Value(), &sources[2].Value()}), ir.Constant(0xffffu)));
     if (fp16Overflow()) {
@@ -466,7 +469,7 @@ bool TranslationContext::float16NativeFma(const RdnaInstruction& inst, bool accu
         const IrU1 overflow(ir.LogicalAnd(infinite(result).Value(), ir.LogicalNot(infiniteSource.Value())));
         result = IrU32(ir.Select(overflow.Value(), ir.BitwiseOr(ir.BitwiseAnd(result.Value(), ir.Constant(0x8000u)), ir.Constant(0x7bffu)), result.Value()));
     }
-    if (!hostNans) {
+    if (!hostNans && ExactF32Arithmetic()) {
         if (nanFast) noteNan(nan(result).Value(), result.Value(), NanCheckLowHalf);
         else result = IrU32(ir.Select(nan(result).Value(), fmaF16NanBits(sources, false).Value(), result.Value()));
     }

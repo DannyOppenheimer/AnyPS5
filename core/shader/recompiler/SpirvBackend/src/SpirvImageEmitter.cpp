@@ -582,7 +582,7 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
 
 std::uint32_t CanonicalSampleNans(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t bits, IrTextureNumericClass numericClass, bool dref) {
     auto& state = ctx.state;
-    if (numericClass != IrTextureNumericClass::Float || dref || access.mem.dataBits != 32u || access.image.depthBits || access.image.depthUnorm16) return bits;
+    if (!ExactF32Arithmetic() || numericClass != IrTextureNumericClass::Float || dref || access.mem.dataBits != 32u || access.image.depthBits || access.image.depthUnorm16) return bits;
     std::uint32_t component[4] = {};
     for (std::uint32_t index = 0; index < 4u; index++) {
         const auto scalar = state.module.AllocateId();
@@ -2954,7 +2954,31 @@ std::uint32_t PointSampleSnapFunction(SpirvEmitterState& state) {
     return id;
 }
 
+std::uint32_t PointSampleSnapNear(SpirvEmitterState& state, std::uint32_t value, std::uint32_t extent) {
+    constexpr float HalfStep = 1.0f / 512.0f;
+    constexpr float ExactTexels = 16384.0f;
+    const auto f32 = TypeF32(state);
+    const auto boolean = TypeBool(state);
+    const auto ext = [&](std::uint32_t op, std::initializer_list<std::uint32_t> args) {
+        const auto result = state.module.AllocateId();
+        std::array<std::uint32_t, 8> words{spv::OpExtInst, f32, result, GlslStd450(state), op};
+        std::copy(args.begin(), args.end(), words.begin() + 5);
+        state.module.AddFunction(std::span<const std::uint32_t>(words.data(), 5u + args.size()));
+        return result;
+    };
+    const auto size = Unary(state, spv::OpConvertUToF, f32, extent);
+    const auto scaled = Binary(state, spv::OpFMul, f32, value, size);
+    const auto lost = ext(GLSLstd450Fma, {value, size, Unary(state, spv::OpFNegate, f32, scaled)});
+    const auto floored = ext(GLSLstd450Floor, {Binary(state, spv::OpFAdd, f32, scaled, ConstantF32Value(state, HalfStep))});
+    const auto onThreshold = Binary(state, spv::OpFOrdEqual, boolean, scaled, Binary(state, spv::OpFSub, f32, floored, ConstantF32Value(state, HalfStep)));
+    const auto below = Binary(state, spv::OpLogicalAnd, boolean, onThreshold, Binary(state, spv::OpFOrdLessThan, boolean, lost, ZeroF32(state)));
+    const auto centre = Binary(state, spv::OpFAdd, f32, floored, Select(state, f32, below, ConstantF32Value(state, -0.5f), ConstantF32Value(state, 0.5f)));
+    const auto near = Binary(state, spv::OpFOrdLessThanEqual, boolean, ext(GLSLstd450FAbs, {scaled}), ConstantF32Value(state, ExactTexels));
+    return Select(state, f32, near, Binary(state, spv::OpFDiv, f32, centre, size), value);
+}
+
 std::uint32_t PointSampleSnapComponent(SpirvEmitterState& state, std::uint32_t value, std::uint32_t extent) {
+    if (!ExactF32Arithmetic()) return PointSampleSnapNear(state, value, extent);
     if (state.module.InHelperFunction() && state.pointSampleSnapFunction == 0u) return PointSampleSnapValue(state, value, extent);
     const auto function = PointSampleSnapFunction(state);
     const auto result = state.module.AllocateId();
@@ -2980,7 +3004,11 @@ std::uint32_t PointSampleCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess
         return compose({one, one, one});
     }, [&] {
         const auto image = LoadSampledImageDescriptor(state, access.mem.resource);
-        const auto level = PointSampleLevelU32(ctx, access, setup, image, pointState, setup.coord);
+        auto level = PointSampleLevelU32(ctx, access, setup, image, pointState, setup.coord);
+        if (!ExactF32Arithmetic() && setup.layout.clamp == NoImageComponent) {
+            const auto readsBase = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, u32, pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordBaseLevel)), ConstantU32(state, 0u));
+            level = Select(state, u32, readsBase, ConstantU32(state, 0u), level);
+        }
         return compose(PointSampleExtents(ctx, access, setup, image, level));
     });
     std::array<std::uint32_t, 3> values{};

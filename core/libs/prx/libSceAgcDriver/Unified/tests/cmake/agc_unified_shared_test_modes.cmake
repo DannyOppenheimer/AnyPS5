@@ -29,6 +29,7 @@ agc_unified_test_mode(agc_driver_unified_idle_labels_inline agc_driver_finisher_
         ENVIRONMENT ${agcUnifiedRouted} APS5_RECODE_HOST_COPY_THREAD=0)
 agc_unified_test_mode(agc_driver_unified_idle_labels_threaded agc_driver_finisher_label_order_tests TIMEOUT 45 ARGS --threaded
         ENVIRONMENT ${agcUnifiedRouted} APS5_RECODE_HOST_COPY_THREAD=1)
+agc_unified_test_mode(agc_driver_unified_point_sample_texels agc_driver_trunc_coord_host_sampler_tests SKIPS TIMEOUT 120 ENVIRONMENT ${agcUnifiedRouted})
 agc_unified_test_mode(agc_driver_flips_queued_first agc_driver_flip_tests SKIPS TIMEOUT 30 ARGS flips-queued-first
         ENVIRONMENT ANYPS5_NO_SHADER_CACHE=1 APS5_RECODE_QUEUE_FLIPS_FIRST=1)
 agc_unified_test_mode(agc_driver_recode_gds_copy_order agc_driver_gds_dma_fill_tests SKIPS TIMEOUT 30

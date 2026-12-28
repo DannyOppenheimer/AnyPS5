@@ -619,6 +619,24 @@ bool PointRoundFixedLevel(const ShaderInfo& info, const ResourceSnapshot& snapsh
     return used;
 }
 
+bool PointRoundBaseLevel(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
+    const auto& words = snapshot.samplers.at(index).dwords;
+    const bool samplerReadsBase = ((words[2] >> 26u) & 3u) == 0u || SamplerMaxLod(words[1]) < 128u;
+    bool used = false;
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.sampler != index) continue;
+        used = true;
+        if (info.images.at(pair.image).table != NoTable) return false;
+        if (pair.image >= snapshot.images.size() || snapshot.images.at(pair.image).dwordCount != 8u) return false;
+        const auto& image = snapshot.images.at(pair.image).dwords;
+        const auto baseLevel = (image[3] >> 12u) & 0xfu;
+        const auto lastLevel = (image[3] >> 16u) & 0xfu;
+        const bool raisesLod = ((image[1] >> 8u) & 0xfffu) > baseLevel * 256u;
+        if (lastLevel > baseLevel && (!samplerReadsBase || raisesLod)) return false;
+    }
+    return used;
+}
+
 std::uint32_t PointFilteredSamplerWord(std::uint32_t word0, std::uint32_t filter) {
     if (ReducesBetweenTexels(word0, filter)) {
         fail("DescriptorBindingBuilder: a min or max reduction sampler that filters between texels or mip levels samples an image that needs point filtering (sint, converted or depth-bits format), which is not implemented");
@@ -727,6 +745,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             auto state = sampler.table == NoTable ? PointRoundCoordState(sampler, snapshot.samplers.at(index)) : 0u;
             if (state != 0u && !PointRoundSingleLevel(info, snapshot, index)) state = 0u;
             if (state != 0u && PointRoundFixedLevel(info, snapshot, index)) state |= PipelineSpecialization::PointRoundCoordFixedLevel;
+            if (state != 0u && !ExactF32Arithmetic() && PointRoundBaseLevel(info, snapshot, index)) state |= PipelineSpecialization::PointRoundCoordBaseLevel;
             pointStates[index] = state;
             plan.specialization.push_back({PipelineSpecialization::PointRoundCoordBase + index, state});
         }
