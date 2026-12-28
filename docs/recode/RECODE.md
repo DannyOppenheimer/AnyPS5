@@ -1399,7 +1399,11 @@ CMASK) is read for its clears and otherwise derived.
 
 Layered depth arrays are gathered from the depth records of their layers. Which record feeds which layer is kept in a
 list (`GatherPlan`) that holds plain pointers, so every change of the depth records or of the arrays must clear it under
-the same lock (`invalidateExtentsLocked`). Off: `APS5_RECODE_GATHER_PLANS=0`.
+the same lock (`invalidateExtentsLocked`). Off: `APS5_RECODE_GATHER_PLANS=0`. The arrays are looked at again only after one of their
+layers changed: whatever makes a record's content newer or drawn for the first time has to go through `DepthRecord::bumpSerial`.
+GTA 5 writes colour over its shadow maps every frame, so 8 records and 4 arrays go and come back each time; the arrays' images are used again like
+the records' own (`keepSpareDepthArray`: only from the destructor, so the GPU is done with them, and the new array starts empty). Test:
+`recode_image_round_trip` (`testDepthArraysFollowTheirLayers`).
 
 ### 4.5 Descriptors and addresses
 
@@ -1469,6 +1473,16 @@ all games; its plan is 6.2.
 - **Astro Bot:** the cape is missing for single frames.
 - **Stray:** the background is slightly brighter than the reference. Beside one hanging vine a thin dark streak shows from some
   camera angles (seen with drivers from before the direct open too).
+- **007, cutscene on land (reported 28 Dec, about 14:00, driver `a737d3c790`):** at "Base: I need a status. This is base. Report back." the face of the man with the
+  earpiece is almost black, while his hand, jacket and hair beside it are lit. Not looked into; not known whether older drivers show it too.
+  Picture: `Recode/refs/007/face-black-20261228.png`.
+- **Age of Mythology, "detailed" graphics mode (reported 28 Dec): the graphics card is lost within seconds of the first terrain drawn that way, or the vertices are all over
+  the screen.** In the released driver too, so old. Reproduced 6 times in 7 runs, 30 s after the start, by setting `lastselectedconsolegraphicspreset` to 1 in the save
+  (`work/mouse/detailed.sh`). Without tessellation (`APS5_RECODE_NO_TESSELLATION=1`) it runs. NVIDIA's crash file (`APS5_DUMP_DEVICE_FAULT`, the first 56 bytes cut off, then
+  `nv-aftermath-format -j`) names a tessellation evaluation shader, always at instruction 0x10f20, reading address 0: program `18265e1abf73e551`, module `1844bf7ff0ed78b1`.
+  The address is in a helper function for reads through the page table, not in the reads of constants: all pointers we hand over are right
+  in the first 12 draws, on the short path and off it. In the vertex half (`Local`) constant pointer 2 (816 bytes) and what hangs on it are 0. Next: test again after the merge of
+  upstream; then compare the compiled code with I36 (a spill read before it is written) and look at that null pointer.
 - **007, one GPU hang (27 Dec 08:16, cutscene at 107 s), cause unknown:** a shader ran forever, no bad address, with the first
   build of I25 (l) and (m). Not seen again in about 30 runs since, 22 of them only to look for it. If it comes back: repeat with
   `APS5_GPU_CHECKPOINTS=1`, then without `APS5_RECODE_CHAIN_DIRECT_OPEN`, `_COPY_REUSE`, `_UNNAMED_READS`, `_COPY_ARGUMENTS`.

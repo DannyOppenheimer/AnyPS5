@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -269,6 +271,109 @@ void testStencilWritesKeepDepth(const Context& context) {
     require(records.RetireOverlapping(target.address, 64u) == 1u && record->Retired(), "a write of the depth plane retires the record");
 }
 
+std::vector<std::uint16_t> layerValues(const Context& context, VkImage image, std::uint32_t size, std::uint32_t layers) {
+    Buffer readback(context, static_cast<std::size_t>(size) * size * layers * sizeof(std::uint16_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    CommandBatch batch(context);
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, layers};
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, layers};
+    region.imageExtent = {size, size, 1u};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(batch.Handle(), image, VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1, &region);
+    const VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
+    batch.SubmitAndWait();
+    readback.Invalidate();
+    std::vector<std::uint16_t> texels(static_cast<std::size_t>(size) * size * layers);
+    std::memcpy(texels.data(), readback.Bytes().data(), texels.size() * sizeof(std::uint16_t));
+    std::vector<std::uint16_t> values(layers);
+    for (std::uint32_t layer = 0u; layer < layers; ++layer) {
+        const auto first = texels.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(size) * size * layer);
+        values[layer] = *first;
+        Require(std::all_of(first, first + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(size) * size), [&](std::uint16_t value) { return value == *first; }), "depth arrays: layer " + std::to_string(layer) + " holds more than one value");
+    }
+    return values;
+}
+
+void testDepthArraysFollowTheirLayers(const Context& context) {
+    namespace Images = AgcDriver::Unified::Images;
+    constexpr std::uint32_t size = 256u;
+    constexpr std::uint32_t layers = 6u;
+    constexpr std::uint64_t base = 0x4100000000ull;
+    constexpr std::uint64_t layerBytes = static_cast<std::uint64_t>(size) * size * 2u;
+    Images::DepthRecords records;
+    std::string reason;
+    const auto targetOf = [&](std::uint32_t layer) {
+        DepthTarget target{};
+        target.address = base + layerBytes * layer;
+        target.extent = {size, size};
+        target.format = VK_FORMAT_D16_UNORM;
+        return target;
+    };
+    const auto draw = [&](std::uint32_t layer, float depth) {
+        const auto record = records.Find(context, targetOf(layer), reason);
+        Require(record != nullptr && record->PlaneBytes() == layerBytes, "depth arrays: no record for layer " + std::to_string(layer));
+        CommandBatch batch(context);
+        record->Initialize(batch.Handle(), depth, 0u);
+        batch.SubmitAndWait();
+        return record;
+    };
+    const auto gather = [&](std::uint64_t drawing) {
+        std::size_t gathered = 0u;
+        CommandBatch batch(context);
+        auto wanted = records.Gathers(drawing);
+        for (auto& pending : wanted) gathered += pending.array->Gather(batch.Handle(), pending.sources) ? 1u : 0u;
+        batch.SubmitAndWait();
+        return gathered;
+    };
+    const auto unorm = [](float depth) { return static_cast<int>(depth * 65535.0f + 0.5f); };
+    const auto near = [&](std::uint16_t value, float depth) { return std::abs(static_cast<int>(value) - unorm(depth)) <= 1; };
+    const auto reusedBefore = Images::ReusedDepthArrays();
+    VkImage firstImage = VK_NULL_HANDLE;
+    {
+        std::vector<std::shared_ptr<Images::DepthRecord>> held;
+        for (std::uint32_t layer = 0u; layer + 1u < layers; ++layer) held.push_back(draw(layer, 0.125f * static_cast<float>(layer + 1u)));
+        std::vector<std::shared_ptr<Images::DepthRecord>> sources;
+        const auto array = records.ArrayAt(context, base, layers, sources);
+        Require(array != nullptr && sources.size() == layers && sources.back() == nullptr, "depth arrays: no array over five drawn layers");
+        firstImage = array->Image();
+        Require(gather(0u) == 1u, "depth arrays: a new array is not gathered");
+        Require(gather(0u) == 0u && gather(base) == 0u, "depth arrays: gathered again without a change");
+        auto values = layerValues(context, array->Image(), size, layers);
+        for (std::uint32_t layer = 0u; layer + 1u < layers; ++layer) Require(near(values[layer], 0.125f * static_cast<float>(layer + 1u)), "depth arrays: layer " + std::to_string(layer) + " holds " + std::to_string(values[layer]));
+        Require(values.back() == 65535u, "depth arrays: a layer nothing drew is not at the far plane");
+        static_cast<void>(draw(2u, 0.75f));
+        Require(gather(base + layerBytes * 2u) == 0u, "depth arrays: gathered while one of its layers is drawn");
+        Require(gather(base + layerBytes * 2u) == 0u, "depth arrays: gathered while one of its layers is still drawn");
+        Require(gather(0u) == 1u, "depth arrays: a drawn layer is forgotten once another target is drawn");
+        static_cast<void>(draw(5u, 0.5f));
+        Require(gather(0u) == 1u, "depth arrays: a layer drawn for the first time is not gathered");
+        values = layerValues(context, array->Image(), size, layers);
+        Require(near(values[2], 0.75f) && near(values[5], 0.5f) && near(values[0], 0.125f), "depth arrays: the drawn layers do not show");
+        const auto generation = records.Generation();
+        Require(records.RetireOverlapping(base - layerBytes, layerBytes) == 0u && records.RetireOverlapping(base + layerBytes * layers, layerBytes) == 0u && records.Generation() == generation, "depth arrays: a write beside the layers retires something");
+        Require(records.RetireOverlapping(base + layerBytes * 3u - 1u, 2u) == 2u && records.Generation() != generation, "depth arrays: a write across two layers does not retire both");
+        Require(records.RetireOverlapping(base + layerBytes * 3u - 1u, 2u) == 0u, "depth arrays: retired records are retired again");
+    }
+    Require(gather(0u) == 0u, "depth arrays: an array of retired layers is still gathered");
+    for (std::uint32_t layer = 0u; layer < layers; ++layer) static_cast<void>(draw(layer, layer == 4u ? 0.875f : 0.0625f));
+    std::vector<std::shared_ptr<Images::DepthRecord>> sources;
+    const auto again = records.ArrayAt(context, base, layers, sources);
+    Require(again != nullptr && again->Image() == firstImage && Images::ReusedDepthArrays() == reusedBefore + 1u, "depth arrays: the image of a retired array is not used again");
+    Require(again->NeedsGather(sources) && gather(0u) == 1u, "depth arrays: an array on a reused image takes over the old layers");
+    const auto values = layerValues(context, again->Image(), size, layers);
+    for (std::uint32_t layer = 0u; layer < layers; ++layer) Require(near(values[layer], layer == 4u ? 0.875f : 0.0625f), "depth arrays: layer " + std::to_string(layer) + " on the reused image holds " + std::to_string(values[layer]));
+    std::puts("depth arrays test passed");
+}
+
 void roundTrip(const Context& context, TextureDetiler& detiler, const Case& one) {
     GuestTextureResource resource{};
     resource.baseAddress = 0x100000000ull;
@@ -405,6 +510,12 @@ int main() {
             }
             try {
                 testStencilWritesKeepDepth(context);
+            } catch (const std::exception& error) {
+                std::cerr << "FAIL " << error.what() << '\n';
+                ++failed;
+            }
+            try {
+                testDepthArraysFollowTheirLayers(context);
             } catch (const std::exception& error) {
                 std::cerr << "FAIL " << error.what() << '\n';
                 ++failed;

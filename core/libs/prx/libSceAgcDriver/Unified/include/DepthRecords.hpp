@@ -77,7 +77,7 @@ public:
         SetInitialized();
         writtenAspects.store(0u, std::memory_order_release);
         stencilMoved.store(false, std::memory_order_release);
-        drawSerial.fetch_add(1u, std::memory_order_acq_rel);
+        bumpSerial();
     }
     [[nodiscard]] bool PendingClear() const { return pendingClear; }
     bool TakePendingClear(float& depthOut, std::uint8_t& stencilOut) {
@@ -95,6 +95,8 @@ public:
     [[nodiscard]] VkImageView SampledView(bool stencil);
     [[nodiscard]] VkImageView SampledArrayView();
     [[nodiscard]] std::uint64_t DrawSerial() const { return drawSerial.load(std::memory_order_acquire); }
+    void FeedArray() const { feedsArray.store(true, std::memory_order_release); }
+    [[nodiscard]] static std::uint64_t LayerChanges() { return layerChanges.load(std::memory_order_acquire); }
     [[nodiscard]] VkImageAspectFlags Aspects() const { return aspects; }
     void SetTiling(std::uint32_t swizzleMode, std::uint32_t xorBits) {
         swizzle = swizzleMode;
@@ -105,7 +107,7 @@ public:
     void MarkDrawn() { MarkDrawn(aspects); }
     void MarkDrawn(VkImageAspectFlags planes) {
         drawn.Mark(planes & aspects);
-        drawSerial.fetch_add(1u, std::memory_order_acq_rel);
+        bumpSerial();
     }
     [[nodiscard]] bool Drawn() const { return drawn.Held(aspects) != 0u; }
     [[nodiscard]] VkImageAspectFlags DrawnIn(VkImageAspectFlags planes) const { return drawn.Held(planes & aspects); }
@@ -115,7 +117,9 @@ public:
     [[nodiscard]] bool ReusedImage() const { return reusedImage; }
     [[nodiscard]] bool TakeReusedImage() { return std::exchange(reusedImage, false); }
     void SetInitialized() {
-        if (!std::exchange(initialized, true)) NoteReadyDepth(key);
+        if (std::exchange(initialized, true)) return;
+        NoteReadyDepth(key);
+        bumpSerial();
     }
     void NoteHtileWrite() { htileWritten.store(true, std::memory_order_release); }
     [[nodiscard]] bool TakeHtileWrite() { return htileWritten.exchange(false, std::memory_order_acq_rel); }
@@ -161,6 +165,13 @@ public:
     }
 
 private:
+    void bumpSerial() {
+        drawSerial.fetch_add(1u, std::memory_order_acq_rel);
+        if (feedsArray.load(std::memory_order_acquire)) layerChanges.fetch_add(1u, std::memory_order_acq_rel);
+    }
+
+    inline static std::atomic<std::uint64_t> layerChanges{0};
+    mutable std::atomic<bool> feedsArray{false};
     bool expandBlocked = false;
     std::vector<std::shared_ptr<DepthRecord>> predecessors;
     VkDevice device = VK_NULL_HANDLE;
@@ -235,6 +246,7 @@ private:
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    VkDeviceSize allocatedBytes = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
@@ -538,6 +550,10 @@ private:
     std::atomic<bool> hasArrays{false};
     mutable std::vector<GatherPlan> gatherPlans;
     mutable bool gatherPlansCurrent = false;
+    mutable bool gathersNothing = false;
+    mutable bool gathersNothingButDrawn = false;
+    mutable std::uint64_t gathersNothingDepth = 0;
+    mutable std::uint64_t gathersNothingChanges = 0;
     mutable std::vector<Extent> extents;
     mutable std::vector<std::shared_ptr<DepthRecord>> ordered;
     mutable std::vector<HtileSpan> htileSpans;
@@ -570,6 +586,8 @@ private:
 DepthRecords& Depths();
 [[nodiscard]] bool DepthRecordsOn();
 [[nodiscard]] std::uint64_t ReusedDepthImages();
+[[nodiscard]] std::uint64_t DepthArraysMade();
+[[nodiscard]] std::uint64_t ReusedDepthArrays();
 [[nodiscard]] std::uint64_t LiveDepthBytes();
 
 }

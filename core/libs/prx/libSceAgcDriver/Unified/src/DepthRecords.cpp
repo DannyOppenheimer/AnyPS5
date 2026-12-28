@@ -157,10 +157,91 @@ bool keepSpareDepthImage(SpareDepthImage spare) {
     return true;
 }
 
+struct SpareDepthArray {
+    VkDevice device = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t layers = 0;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkDeviceSize bytes = 0;
+    PFN_vkDestroyImageView destroyView = nullptr;
+    PFN_vkDestroyImage destroyImage = nullptr;
+    PFN_vkFreeMemory freeMemory = nullptr;
+};
+
+struct SpareDepthArrays {
+    std::mutex mutex;
+    std::vector<SpareDepthArray> spares;
+    VkDeviceSize bytes = 0;
+    std::atomic<std::uint64_t> made{0};
+    std::atomic<std::uint64_t> reused{0};
+};
+
+constexpr std::size_t SpareArrayLimit = 48;
+constexpr VkDeviceSize SpareArrayBytes = VkDeviceSize{96} << 20u;
+
+SpareDepthArrays& spareDepthArrays() {
+    static auto* spares = new SpareDepthArrays;
+    return *spares;
+}
+
+std::optional<SpareDepthArray> takeSpareDepthArray(VkDevice device, VkFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t layers) {
+    auto& shared = spareDepthArrays();
+    shared.made.fetch_add(1, std::memory_order_relaxed);
+    if (!reusesDepthImages()) return std::nullopt;
+    std::lock_guard lock(shared.mutex);
+    for (std::size_t i = shared.spares.size(); i-- > 0;) {
+        const auto& spare = shared.spares[i];
+        if (spare.device != device || spare.format != format || spare.width != width || spare.height != height || spare.layers != layers) continue;
+        const auto taken = spare;
+        shared.spares.erase(shared.spares.begin() + static_cast<std::ptrdiff_t>(i));
+        shared.bytes -= taken.bytes;
+        shared.reused.fetch_add(1, std::memory_order_relaxed);
+        return taken;
+    }
+    return std::nullopt;
+}
+
+bool keepSpareDepthArray(const SpareDepthArray& spare) {
+    if (!reusesDepthImages() || spare.bytes > SpareArrayBytes / 4u) return false;
+    const bool crowded = CurrentVideoPressure() != VideoPressure::None;
+    std::vector<SpareDepthArray> evicted;
+    {
+        auto& shared = spareDepthArrays();
+        std::lock_guard lock(shared.mutex);
+        if (!crowded) {
+            shared.spares.push_back(spare);
+            shared.bytes += spare.bytes;
+        }
+        while (!shared.spares.empty() && (crowded || shared.spares.size() > SpareArrayLimit || shared.bytes > SpareArrayBytes)) {
+            shared.bytes -= shared.spares.front().bytes;
+            evicted.push_back(shared.spares.front());
+            shared.spares.erase(shared.spares.begin());
+        }
+    }
+    for (const auto& old : evicted) {
+        old.destroyView(old.device, old.view, nullptr);
+        old.destroyImage(old.device, old.image, nullptr);
+        old.freeMemory(old.device, old.memory, nullptr);
+    }
+    return !crowded;
+}
+
 }
 
 std::uint64_t ReusedDepthImages() {
     return spareDepthImages().reused.load(std::memory_order_relaxed);
+}
+
+std::uint64_t DepthArraysMade() {
+    return spareDepthArrays().made.load(std::memory_order_relaxed);
+}
+
+std::uint64_t ReusedDepthArrays() {
+    return spareDepthArrays().reused.load(std::memory_order_relaxed);
 }
 
 std::uint64_t LiveDepthBytes() {
@@ -342,7 +423,7 @@ void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::ui
     SetInitialized();
     reusedImage = false;
     writtenAspects.store(0u, std::memory_order_release);
-    drawSerial.fetch_add(1u, std::memory_order_acq_rel);
+    bumpSerial();
 }
 
 void DepthRecord::TransitionForAttachmentClear(VkCommandBuffer commands, VkImageLayout requestedLayout) {
@@ -432,6 +513,13 @@ DepthArray::DepthArray(const Graphics::Context& context, VkFormat format, std::u
     pipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
     copyImage = context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage");
     clearImage = context.Function<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage");
+    if (const auto spare = takeSpareDepthArray(device, format, width, height, layers)) {
+        image = spare->image;
+        memory = spare->memory;
+        view = spare->view;
+        allocatedBytes = spare->bytes;
+        return;
+    }
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = format;
@@ -440,7 +528,7 @@ DepthArray::DepthArray(const Graphics::Context& context, VkFormat format, std::u
     info.arrayLayers = layers;
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     Graphics::Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage recode depth array");
@@ -455,6 +543,7 @@ DepthArray::DepthArray(const Graphics::Context& context, VkFormat format, std::u
         image = VK_NULL_HANDLE;
         Graphics::Check(allocated, "vkAllocateMemory recode depth array");
     }
+    allocatedBytes = requirements.size;
     Graphics::Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, memory, 0), "vkBindImageMemory recode depth array");
     VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     viewInfo.image = image;
@@ -465,6 +554,7 @@ DepthArray::DepthArray(const Graphics::Context& context, VkFormat format, std::u
 }
 
 DepthArray::~DepthArray() {
+    if (view != VK_NULL_HANDLE && image != VK_NULL_HANDLE && memory != VK_NULL_HANDLE && keepSpareDepthArray({device, format, width, height, layers, image, memory, view, allocatedBytes, destroyView, destroyImage, freeMemory})) return;
     if (view != VK_NULL_HANDLE) destroyView(device, view, nullptr);
     if (image != VK_NULL_HANDLE) destroyImage(device, image, nullptr);
     if (memory != VK_NULL_HANDLE) freeMemory(device, memory, nullptr);
@@ -909,6 +999,11 @@ std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t
         const char* value = std::getenv("APS5_RECODE_STENCIL_WRITES_KEEP_DEPTH");
         return value == nullptr || std::string_view(value) != "0";
     }();
+    if (extentsCurrent) {
+        thread_local std::vector<std::size_t> orders;
+        overlapping(address, bytes, orders);
+        if (orders.empty()) return 0;
+    }
     const auto end = address + bytes;
     std::size_t removed = 0;
     bool moved = false;
@@ -1044,7 +1139,7 @@ std::shared_ptr<DepthArray> DepthRecords::ArrayAt(const Graphics::Context& conte
     if (made == nullptr) {
         gatherPlansCurrent = false;
         made = std::make_shared<DepthArray>(context, foundFormat, width, height, layers);
-        std::fprintf(stderr, "[recode-depth] array 0x%llx %u layers %ux%u format %d gathered from its layer records\n", static_cast<unsigned long long>(address), layers, width, height, static_cast<int>(foundFormat));
+        if (DepthArraysMade() <= 64u) std::fprintf(stderr, "[recode-depth] array 0x%llx %u layers %ux%u format %d gathered from its layer records\n", static_cast<unsigned long long>(address), layers, width, height, static_cast<int>(foundFormat));
     }
     return made;
 }
@@ -1069,15 +1164,18 @@ std::shared_ptr<DepthRecord> DepthRecords::LayerAt(std::uint64_t address, std::u
 void DepthRecords::indexGatherPlans() const {
     if (gatherPlansCurrent) return;
     gatherPlans.clear();
+    gathersNothing = false;
     for (const auto& [shape, array] : arrays) {
         const auto& [address, layers, format, width, height] = shape;
         const DepthKey head{address, 0u, 0u, width, height, format, 0u};
         const auto layerBytes = planeBytes(head);
         GatherPlan plan{address, address + layerBytes * layers, array.get(), {}};
-        for (const auto& [key, record] : records) {
-            if (key.samples != 1u || key.format != format || key.width != width || key.height != height || key.address < address) continue;
+        for (auto at = records.lower_bound(DepthKey{address}); at != records.end() && at->first.address < plan.end; ++at) {
+            const auto& [key, record] = *at;
+            if (key.samples != 1u || key.format != format || key.width != width || key.height != height) continue;
             const auto offset = key.address - address;
-            if (offset % layerBytes != 0u || offset / layerBytes >= layers) continue;
+            if (offset % layerBytes != 0u) continue;
+            record->FeedArray();
             plan.layers.push_back({static_cast<std::uint32_t>(offset / layerBytes), record.get()});
         }
         std::ranges::stable_sort(plan.layers, {}, &GatherLayer::layer);
@@ -1095,9 +1193,21 @@ std::vector<PendingGather> DepthRecords::Gathers(std::uint64_t drawingDepth) {
     }();
     if (plans) {
         indexGatherPlans();
-        if (std::ranges::none_of(gatherPlans, [&](const GatherPlan& plan) {
-                return (drawingDepth < plan.begin || drawingDepth >= plan.end) && plan.array->NeedsGather(std::span<const GatherLayer>(plan.layers));
-            })) return {};
+        const auto changes = DepthRecord::LayerChanges();
+        if (gathersNothing && gathersNothingChanges == changes && (!gathersNothingButDrawn || gathersNothingDepth == drawingDepth)) return {};
+        bool wanted = false;
+        bool drawnOnly = false;
+        for (const auto& plan : gatherPlans) {
+            if (!plan.array->NeedsGather(std::span<const GatherLayer>(plan.layers))) continue;
+            wanted = drawingDepth < plan.begin || drawingDepth >= plan.end;
+            if (wanted) break;
+            drawnOnly = true;
+        }
+        gathersNothing = !wanted;
+        gathersNothingButDrawn = drawnOnly;
+        gathersNothingDepth = drawingDepth;
+        gathersNothingChanges = changes;
+        if (!wanted) return {};
     }
     std::vector<PendingGather> found;
     for (const auto& [shape, array] : arrays) {
