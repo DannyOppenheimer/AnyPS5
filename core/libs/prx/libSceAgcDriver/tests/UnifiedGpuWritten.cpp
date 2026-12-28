@@ -326,7 +326,7 @@ void testHostLoadOverGpuBytes(bool noted) {
         core->NoteMirrorAhead(host.base + Offset, PageBytes);
         static_cast<void>(core->PrepareHostWrite(host.base + Offset, 1));
         host.guest[Offset] = std::byte{0x44};
-        Expect(core->ConsumeDirty() == std::vector<DirtyRange>{{host.base + Offset, 1}}, "a write-back over part of a page leaves its other bytes alone");
+        Expect(core->ConsumeDirty() == std::vector<DirtyRange>{{host.base + Offset, 4}}, "a write-back over part of a page leaves its other words alone");
     }
     core->Unregister(host.base, PageBytes);
     core->SetHost(nullptr);
@@ -364,7 +364,40 @@ void testDriverStoreBesideMirror(bool sharedBefore) {
            "a value written over a label reaches the GPU whole and its neighbours stay");
     static_cast<void>(core->PrepareHostWrite(host.base + Label, 1));
     host.guest[Label] = std::byte{0x11};
-    Expect(upload() == std::vector<DirtyRange>{{host.base + Label, 1}}, "the label is sent again once");
+    Expect(upload() == std::vector<DirtyRange>{{host.base + Label, 4}}, "the label is sent again once");
+    core->Unregister(host.base, PageBytes);
+    core->SetHost(nullptr);
+}
+
+void testSharedPagesSendWholeWords() {
+    PlaneHost host;
+    auto core = std::make_unique<MemoryCore>();
+    core->Protection().Track([](std::uintptr_t, std::size_t, std::uint32_t, bool* held) {
+        *held = false;
+        return true;
+    });
+    core->SetHost(&host);
+    core->Register(host.base, PageBytes);
+    static_cast<void>(core->PrepareHostWrite(host.base, PageBytes));
+    host.guest.fill(std::byte{0x28});
+    static_cast<void>(core->ConsumeDirty());
+    core->TrackGpuShared(host.base, PageBytes);
+    static_cast<void>(core->PrepareHostWrite(host.base, PageBytes));
+    host.guest[0x100] = std::byte{1};
+    static_cast<void>(core->ConsumeDirty());
+    const auto change = [&](std::initializer_list<std::size_t> places) {
+        static_cast<void>(core->PrepareHostWrite(host.base, PageBytes));
+        for (const auto at : places) host.guest[at] ^= std::byte{0x41};
+        return core->ConsumeDirty();
+    };
+    using Ranges = std::vector<DirtyRange>;
+    Expect(change({0x203, 0x204, 0x209, 0x20e, 0x212}) == Ranges{{host.base + 0x200, 0x14}}, "words with a changed byte that follow each other go up as one piece");
+    Expect(change({0x301, 0x30a, 0xfff}) == Ranges{{host.base + 0x300, 4}, {host.base + 0x308, 4}, {host.base + 0xffc, 4}}, "words between them stay");
+    static_cast<void>(core->Written().Note(host.base + 0x402, 2, 9));
+    static_cast<void>(core->Written().Note(host.base + 0x40c, 4, 9));
+    const auto beside = change({0x3fc, 0x401, 0x405, 0x408});
+    Expect(beside == Ranges{{host.base + 0x3fc, 4}, {host.base + 0x401, 1}, {host.base + 0x404, 8}}, "beside bytes the GPU wrote only the changed bytes go up");
+    core->Written().Discard(host.base, PageBytes);
     core->Unregister(host.base, PageBytes);
     core->SetHost(nullptr);
 }
@@ -587,6 +620,7 @@ int main() {
     testHostLoadOverGpuBytes(false);
     testDriverStoreBesideMirror(true);
     testDriverStoreBesideMirror(false);
+    testSharedPagesSendWholeWords();
     testPlaneReplacement();
     testNotedBytesArePending();
     testTakeWaitsForTheWritingBatch();

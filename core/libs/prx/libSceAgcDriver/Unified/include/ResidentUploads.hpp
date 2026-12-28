@@ -32,6 +32,7 @@ struct FlatUpload {
     std::uint64_t guest = 0;
     const std::byte* data = nullptr;
     std::size_t dataSize = 0;
+    std::uint64_t device = 0;
 };
 
 class UploadByteSlab {

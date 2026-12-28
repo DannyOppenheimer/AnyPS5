@@ -1142,6 +1142,23 @@ Optimisations have broken these before, so:
   and it is finished when the GPU is. `vkResetCommandBuffer` goes through the encoder's ring in order, like the begin after it.
   Switches: `APS5_RECODE_PREPARE_ON_BUILDERS=0`, `APS5_RECODE_POOL_RESET_LOCKED=1`. Tests: `agc_unified_gpu_owned`, `agc_unified_record_queue`.
 
+- **I66. Changed memory goes to the graphics card as one block, and a compute job spreads it.** No picture fault behind it. The mirror was
+  brought up to date by one copy command with a region for every changed piece. A region costs the card 0.4 to 0.75 us whatever its size, and
+  Stray had 17,000 of them a frame: 6.4 ms of its 28 ms. Now 0.55 ms; frame 24.5 to 21.5 ms (28 Dec).
+  Rule: (a) `UploadScatter` takes pieces of up to 16 KiB whose address and size are whole words. Larger and uneven ones are copied as before,
+  between the same two barriers. Without the pipeline or the scratch buffer everything is copied.
+  (b) The pieces of a list are spread in no order, so none may name a byte twice. `KeepNewest` leaves every byte to the last piece that names it,
+  as the order of the copies did. It has to stay one sweep over the sorted pieces: while Astro Bot loads, tens of thousands overlap, and comparing
+  each with each stood still for 80 s.
+  (c) The scratch buffer is used again within a list only after a barrier from compute to copy. Between lists the barrier in front of every list
+  does that; its source has to hold the compute stage.
+  (d) Recording uploads now binds a compute pipeline and pushes constants. Whoever records a dispatch binds its own after the uploads, never before.
+  (e) Pages that both sides write are compared with their last known content (`narrowShared`). The changed runs are widened to whole words, since a
+  float with one changed byte is one store of the game. Beside bytes that the write log names as written by the GPU they stay exact.
+  Counter: `[recode-upload-scatter]`. Switches: `APS5_RECODE_UPLOAD_SCATTER=0`, `APS5_RECODE_SHARED_RUN_WORDS=0`. Tests: `agc_unified_residency`
+  (`testScatterDescribesEveryByte`, `testNewestPieceWins`), `agc_unified_gpu_written` (`testSharedPagesSendWholeWords`),
+  `agc_driver_unified_upload_scatter` (every byte on the card and the time both ways, needs a GPU).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

@@ -1407,6 +1407,14 @@ bool MemoryCore::copiesWithoutProbe(std::uint64_t page) const {
     return Protector::Readable(page);
 }
 
+static std::size_t sharedRunUnit() {
+    static const std::size_t unit = [] {
+        const char* value = std::getenv("APS5_RECODE_SHARED_RUN_WORDS");
+        return value != nullptr && std::string_view(value) == "0" ? std::size_t{1} : sizeof(std::uint32_t);
+    }();
+    return unit;
+}
+
 std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges, bool useView) {
     if (sharedPages.empty() && sharedPreImages.empty()) return ranges;
     auto* currentHost = useView ? host.load(std::memory_order_acquire) : nullptr;
@@ -1483,15 +1491,31 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                 at = stop;
                 continue;
             }
+            const auto unit = sharedRunUnit();
+            const auto gpuPieces = written.Any(page, PageBytes) ? written.In(page, PageBytes) : std::vector<WrittenRange>{};
+            const auto holdsGpu = [&](std::size_t first, std::size_t last) {
+                return std::ranges::any_of(gpuPieces, [&](const WrittenRange& piece) { return piece.begin < page + last && page + first < piece.end; });
+            };
             auto offset = beginOff;
             while (offset < endOff) {
                 while (offset + 8u <= endOff && std::memcmp(now + offset, before.data() + offset, 8u) == 0) offset += 8u;
                 while (offset < endOff && now[offset] == before[offset]) ++offset;
                 if (offset >= endOff) break;
-                auto last = offset + 1u;
-                while (last < endOff && now[last] != before[last]) ++last;
-                emit(page + offset, last - offset);
-                sharedNarrowedBytes.fetch_add(last - offset, std::memory_order_relaxed);
+                const auto word = offset & ~(unit - 1u);
+                auto first = std::max(beginOff, word);
+                auto last = std::min(endOff, word + unit);
+                if (holdsGpu(first, last)) {
+                    first = offset;
+                    const auto wordEnd = last;
+                    for (last = offset + 1u; last < wordEnd && now[last] != before[last];) ++last;
+                } else {
+                    for (auto next = last; last < endOff; last = next) {
+                        next = std::min(endOff, last + unit);
+                        if (std::memcmp(now + last, before.data() + last, next - last) == 0 || holdsGpu(last, next)) break;
+                    }
+                }
+                emit(page + first, last - first);
+                sharedNarrowedBytes.fetch_add(last - first, std::memory_order_relaxed);
                 offset = last;
             }
             if (stillDirty) {

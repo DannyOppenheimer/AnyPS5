@@ -16,7 +16,8 @@ if(ANYPS5_GPU_BACKEND STREQUAL "unified")
         "CmaskColorClearUint.frag|CmaskColorClearUintFrag|CMASK_COLOR_CLEAR_UINT_FRAG_SPV"
         "CmaskColorClearSint.frag|CmaskColorClearSintFrag|CMASK_COLOR_CLEAR_SINT_FRAG_SPV"
         "HtileScan.comp|HtileScan|HTILE_SCAN_SPV"
-        "HtileClear.vert|HtileClearVert|HTILE_CLEAR_VERT_SPV")
+        "HtileClear.vert|HtileClearVert|HTILE_CLEAR_VERT_SPV"
+        "UploadScatter.comp|UploadScatter|UPLOAD_SCATTER_SPV")
     foreach(agcUnifiedShader IN LISTS agcUnifiedShaders)
         string(REPLACE "|" ";" agcUnifiedShaderParts "${agcUnifiedShader}")
         list(GET agcUnifiedShaderParts 0 agcUnifiedShaderFile)

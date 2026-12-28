@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidentUploads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
+#include "prx/libSceAgcDriver/Unified/include/UploadScatter.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <algorithm>
 #include <array>
@@ -799,6 +800,7 @@ void testGuardedDirtyUploadSkipsNewerGpuWrite() {
            flat[0].guest == base && flat[0].dataSize == 0x100 &&
            flat[1].guest == base + 0x180 && flat[1].dataSize == PageBytes - 0x180,
            "guarded dirty upload carves out ranges written by the GPU after capture sequence");
+    Expect(flat.size() == 2u && flat[0].device != 0u && flat[1].device == flat[0].device + 0x180u && flat[1].offset == flat[0].offset + 0x180u, "every piece knows its device address");
     const auto beforeDispatchSeq = core.Written().Capture(0u).sequence;
     uploads.NoteDirtyUnlessWrittenAfter(std::array{DirtyRange{base, PageBytes}}, beforeDispatchSeq);
     static_cast<void>(core.Written().Note(base, PageBytes, 11));
@@ -806,6 +808,89 @@ void testGuardedDirtyUploadSkipsNewerGpuWrite() {
     core.Written().Discard(base, PageBytes);
     Expect(flat.size() == 1u && flat[0].guest == base && flat[0].dataSize == PageBytes,
            "already-queued guarded CPU upload is preserved when a later dispatch notes a GPU write before RecordUploads");
+}
+
+void testScatterDescribesEveryByte() {
+    std::mt19937 random(11u);
+    constexpr std::uint64_t Device = 0x7000000000u;
+    std::vector<std::uint32_t> target(1u << 20u);
+    std::vector<std::uint32_t> expected(target.size());
+    std::vector<std::uint32_t> words(target.size());
+    for (auto& word : words) word = static_cast<std::uint32_t>(random());
+    std::vector<FlatUpload> uploads;
+    std::uint32_t blocks = 0;
+    std::size_t gathered = 0;
+    for (std::size_t at = 3; at < target.size() - 5000u; at += random() % 700u) {
+        const auto count = 1u + random() % (uploads.size() % 3u == 0u ? 4000u : 60u);
+        uploads.push_back({1u, at * 4u, 0u, reinterpret_cast<const std::byte*>(words.data() + at), count * 4u, Device + at * 4u});
+        std::copy_n(words.begin() + static_cast<std::ptrdiff_t>(at), count, expected.begin() + static_cast<std::ptrdiff_t>(at));
+        blocks += UploadScatter::BlocksOf(uploads.back());
+        gathered += uploads.back().dataSize;
+        at += count;
+    }
+    Expect(std::ranges::all_of(uploads, UploadScatter::Fits) && UploadScatter::Holds(gathered, blocks), "small aligned pieces are spread");
+    std::vector<std::uint32_t> source(gathered / 4u);
+    std::vector<UploadScatter::Block> table(blocks);
+    auto* next = table.data();
+    std::size_t at = 0;
+    for (const auto& upload : uploads) {
+        std::memcpy(source.data() + at / 4u, upload.data, upload.dataSize);
+        next = UploadScatter::Describe(next, at, upload);
+        at += upload.dataSize;
+    }
+    Expect(next == table.data() + table.size(), "every piece takes as many blocks as counted");
+    for (const auto& block : table) {
+        Expect(block.words != 0u && block.words <= UploadScatter::BlockBytes / 4u && block.source + block.words <= source.size(), "a block stays inside the gathered bytes");
+        std::copy_n(source.begin() + block.source, block.words, target.begin() + static_cast<std::ptrdiff_t>((block.target - Device) / 4u));
+    }
+    Expect(target == expected, "the blocks write every piece and nothing else");
+    Expect(!UploadScatter::Fits({1u, 2u, 0u, uploads.front().data, 4u, Device + 2u}) && !UploadScatter::Fits({1u, 0u, 0u, uploads.front().data, 6u, Device}) && !UploadScatter::Fits({1u, 0u, 0u, uploads.front().data, UploadScatter::LargestPiece + 4u, Device}) && !UploadScatter::Fits({1u, 0u, 0u, uploads.front().data, 4u, 0u}), "uneven, large and unplaced pieces are copied");
+}
+
+void testNewestPieceWins() {
+    std::mt19937 random(12u);
+    constexpr std::uint64_t Device = 0x7000000000u;
+    constexpr std::size_t Bytes = 1u << 18u;
+    std::vector<std::byte> data(1u << 20u);
+    for (auto& byte : data) byte = static_cast<std::byte>(random());
+    bool exact = true;
+    bool apart = true;
+    std::uint32_t changed = 0;
+    for (std::uint32_t round = 0; round < 400u; ++round) {
+        std::vector<FlatUpload> uploads;
+        const auto count = 1u + random() % 120u;
+        const auto spread = round % 4u == 0u ? 4096u : Bytes;
+        for (std::uint32_t index = 0; index < count; ++index) {
+            const auto size = 4u * (1u + random() % (round % 3u == 0u ? 1000u : 40u));
+            const auto at = 4u * (random() % ((spread - 4000u) / 4u));
+            const auto source = random() % (data.size() - size);
+            if (index != 0u && random() % 5u == 0u) uploads.push_back({uploads.back().handle, uploads.back().offset, uploads.back().guest, data.data() + source % (data.size() - uploads.back().dataSize), uploads.back().dataSize, uploads.back().device});
+            else uploads.push_back({9u, 0x100u + at, 0x1000u + at, data.data() + source, size, Device + at});
+        }
+        std::vector<std::byte> expected(Bytes);
+        for (const auto& upload : uploads) std::memcpy(expected.data() + (upload.device - Device), upload.data, upload.dataSize);
+        changed += UploadScatter::KeepNewest(uploads) ? 1u : 0u;
+        std::vector<std::byte> got(Bytes);
+        std::vector<unsigned char> written(Bytes);
+        for (const auto& upload : uploads) {
+            const auto at = upload.device - Device;
+            if (upload.dataSize == 0u || upload.handle != 9u || upload.offset != 0x100u + at || upload.guest != 0x1000u + at) exact = false;
+            std::memcpy(got.data() + at, upload.data, upload.dataSize);
+            for (std::size_t byte = 0; byte < upload.dataSize; ++byte) apart = apart && written[at + byte]++ == 0u;
+        }
+        exact = exact && got == expected;
+    }
+    Expect(changed > 100u, "lists that name memory twice are found");
+    Expect(exact, "the newest piece wins everywhere and nothing is lost");
+    Expect(apart, "no byte is written twice");
+    std::vector<FlatUpload> touching{{1u, 0u, 0u, data.data(), 64u, Device + 64u}, {1u, 0u, 0u, data.data(), 64u, Device}, {1u, 0u, 0u, data.data(), 4u, Device + 128u}};
+    Expect(!UploadScatter::KeepNewest(touching) && touching.size() == 3u, "pieces that only touch stay as they are");
+    std::vector<FlatUpload> chained;
+    for (std::uint32_t index = 0; index < 300000u; ++index) chained.push_back({1u, 0u, 0u, data.data() + index % 4096u, 4096u, Device + (index * 7919ull % 300000u) * 8u});
+    Expect(UploadScatter::KeepNewest(chained) && chained.size() < 600000u, "a long chain of overlapping pieces is settled in one sweep");
+    std::uint64_t end = Device;
+    const bool whole = std::ranges::all_of(chained, [&](const FlatUpload& upload) { return upload.dataSize != 0u && upload.device == std::exchange(end, upload.device + upload.dataSize); });
+    Expect(whole && end == Device + 299999u * 8u + 4096u, "the chain is covered without a hole");
 }
 
 void testRunsOfOnePageUploadLikeSingleRanges() {
@@ -1080,6 +1165,8 @@ int main() {
     testBusyUploadReceipts();
     testGuardedDirtyUploadSkipsNewerGpuWrite();
     testRunsOfOnePageUploadLikeSingleRanges();
+    testScatterDescribesEveryByte();
+    testNewestPieceWins();
     testSupersededUpload(false);
     testSupersededUpload(true);
     testChangingUploadView(true);

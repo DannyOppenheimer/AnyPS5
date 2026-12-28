@@ -169,6 +169,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_POOL_REPLAYS` | `16` | Draws handed to a builder thread at once to replay their lane plans; `0` replays on the decode thread. |
 | `APS5_RECODE_PENDING_LIMIT` | `384` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
 | `APS5_RECODE_LANE_ROOM_WAIT` | `on` | `0` | A lane that is too far ahead waits for room, not for the lock of the commit thread. |
+| `APS5_RECODE_UPLOAD_SCATTER` | `on` | `0` | Changed memory goes over as one block and a compute job spreads it. |
+| `APS5_RECODE_SHARED_RUN_WORDS` | `on` | `0` | Changed runs of pages that both sides write are uploaded as whole words. |
 | `APS5_RECODE_PREPARE_ON_BUILDERS` | `on` | `0` | The builder that replayed a draw also takes its changed memory and finds its pipeline. |
 | `APS5_RECODE_POOL_RESET_LOCKED` | `off` | any value | Resets finished descriptor pools under the lock of the command pools, as before. |
 | `APS5_RECODE_PLAN_TAKES_SIZES` | `on` | `0` | A stored plan serves draws whose constant buffers have other lengths. |

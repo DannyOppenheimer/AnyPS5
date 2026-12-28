@@ -44,6 +44,7 @@ bool evictsMirrorOnBudget() {
 
 namespace Abi = ShaderRecompiler::BdaAbi;
 
+constexpr std::uint64_t UploadTimingKey = 0x7ec0de02;
 constexpr unsigned UseGranuleShift = 21;
 constexpr std::size_t StagingMinBytes = std::size_t{1} << 20u;
 constexpr std::size_t StagingChunkBytes = std::size_t{8} << 20u;
@@ -168,6 +169,8 @@ void ResidencyService::Detach() {
     activeStaging.reset();
     activeStagingOffset = 0;
     stagingPool.clear();
+    scatter.reset();
+    scatterMade = false;
     {
         std::lock_guard poolLock(readBackStagingMutex);
         readBackStagingPool.clear();
@@ -1133,6 +1136,14 @@ void ResidencyService::SetBatchedBinds(bool enabled) {
     preparesOffRecordMutex.store(context.has_value() && (batchedBinds || (context->sparseQueue != VK_NULL_HANDLE && context->sparseQueueMutex != nullptr)), std::memory_order_release);
 }
 
+bool ResidencyService::scattersLocked(std::vector<FlatUpload>& taken) {
+    if (taken.size() < UploadScatter::FewestBlocks || !UploadScatter::Enabled()) return false;
+    if (!std::exchange(scatterMade, true)) scatter = UploadScatter::Make(*context);
+    if (scatter == nullptr) return false;
+    if (UploadScatter::KeepNewest(taken)) ++scatterOverlaps;
+    return true;
+}
+
 std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept, bool required) {
     if (!Attached()) return 0;
     BindLock lock(*this, BindLock::Work::Submit);
@@ -1161,6 +1172,7 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
     const auto& taken = takenUploadsScratch;
     refreshPendingLocked();
     if (taken.empty()) return 0;
+    const bool scatters = scattersLocked(takenUploadsScratch);
     std::vector<GuestSpan> spans;
     spans.reserve(taken.size());
     for (const auto& upload : taken) spans.push_back({upload.guest, upload.dataSize});
@@ -1177,8 +1189,12 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
             Downgrades::WatchWords("that upload", upload.guest, std::span<const std::byte>(upload.data, upload.dataSize));
         }
     }
+    auto* const recorder = context->recorder != nullptr && context->recorder->RecordingInto(commands) ? context->recorder : nullptr;
+    const auto timing = recorder != nullptr ? recorder->BeginGpuTiming(UploadTimingKey) : Graphics::Recorder::NoTiming;
     Graphics::RecordMemoryBarrier(*context, commands, ResidentStages, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
     if (cmdCopyBufferFn == nullptr) cmdCopyBufferFn = context->Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+    bool scattered = false;
+    if (scatters) scatter->Begin();
     for (std::size_t chunkStart = 0; chunkStart < taken.size();) {
         std::size_t chunkEnd = chunkStart;
         std::size_t chunkBytes = 0;
@@ -1189,6 +1205,20 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
             ++chunkEnd;
             if (chunkBytes >= StagingChunkBytes) break;
         }
+        std::size_t gathered = 0;
+        std::uint32_t blocks = 0;
+        for (std::size_t idx = chunkStart; scatters && idx < chunkEnd; ++idx) {
+            if (!UploadScatter::Fits(taken[idx])) continue;
+            gathered += taken[idx].dataSize;
+            blocks += UploadScatter::BlocksOf(taken[idx]);
+        }
+        if (!UploadScatter::Holds(gathered, blocks)) {
+            gathered = 0;
+            blocks = 0;
+        }
+        const auto table = UploadScatter::TableOffset(gathered);
+        const auto alone = table + blocks * sizeof(UploadScatter::Block);
+        chunkBytes += alone - gathered;
         std::shared_ptr<Graphics::Buffer> staging;
         std::size_t baseOffset = 0;
         const bool suballoc = chunkBytes <= StagingSuballocMaxBytes;
@@ -1206,35 +1236,50 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         } else {
             staging = this->staging(chunkBytes);
         }
-        auto bytes = staging->Bytes();
-        std::size_t at = baseOffset;
-        for (std::size_t idx = chunkStart; idx < chunkEnd; ++idx) {
-            const auto& upload = taken[idx];
-            if (upload.dataSize != 0u) CpuCacheProfile::CopyNonTemporal(bytes.data() + at, upload.data, upload.dataSize);
-            at += upload.dataSize;
-        }
-        at = baseOffset;
+        const auto bytes = staging->Bytes().subspan(baseOffset);
+        auto* block = reinterpret_cast<UploadScatter::Block*>(bytes.data() + table);
+        std::size_t packed = 0;
+        std::size_t at = alone;
         copyRegionsScratch.clear();
         std::uint64_t batchHandle = 0;
-        for (std::size_t idx = chunkStart; idx < chunkEnd; ++idx) {
-            const auto& upload = taken[idx];
-            if (!copyRegionsScratch.empty() && upload.handle != batchHandle) {
-                cmdCopyBufferFn(commands, staging->Handle(), bufferOf(batchHandle), static_cast<std::uint32_t>(copyRegionsScratch.size()), copyRegionsScratch.data());
-                copyRegionsScratch.clear();
-            }
-            batchHandle = upload.handle;
-            copyRegionsScratch.push_back(VkBufferCopy{at, upload.offset, upload.dataSize});
-            at += upload.dataSize;
-        }
-        if (!copyRegionsScratch.empty()) {
+        const auto copyAlone = [&] {
+            if (copyRegionsScratch.empty()) return;
             cmdCopyBufferFn(commands, staging->Handle(), bufferOf(batchHandle), static_cast<std::uint32_t>(copyRegionsScratch.size()), copyRegionsScratch.data());
             copyRegionsScratch.clear();
+        };
+        for (std::size_t idx = chunkStart; idx < chunkEnd; ++idx) {
+            const auto& upload = taken[idx];
+            if (upload.dataSize == 0u) continue;
+            if (blocks != 0u && UploadScatter::Fits(upload)) {
+                CpuCacheProfile::CopyNonTemporal(bytes.data() + packed, upload.data, upload.dataSize);
+                block = UploadScatter::Describe(block, packed, upload);
+                packed += upload.dataSize;
+                continue;
+            }
+            CpuCacheProfile::CopyNonTemporal(bytes.data() + at, upload.data, upload.dataSize);
+            if (upload.handle != batchHandle) copyAlone();
+            batchHandle = upload.handle;
+            copyRegionsScratch.push_back(VkBufferCopy{baseOffset + at, upload.offset, upload.dataSize});
+            at += upload.dataSize;
+        }
+        copyAlone();
+        if (blocks != 0u) {
+            scatter->Record(commands, staging->Handle(), baseOffset, gathered, blocks);
+            scattered = true;
+            scatterBlocks += blocks;
         }
         if (!suballoc || kept.empty() || kept.back() != staging) kept.push_back(std::move(staging));
         chunkStart = chunkEnd;
     }
-    Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentStages, VK_ACCESS_TRANSFER_WRITE_BIT, ResidentAccess);
-    if (context->recorder != nullptr && context->recorder->RecordingInto(commands)) context->recorder->MarkCovered(ResidentAccess);
+    if (scattered) {
+        kept.push_back(scatter);
+        ++scatterJobs;
+    }
+    Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | (scattered ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u), ResidentStages, VK_ACCESS_TRANSFER_WRITE_BIT | (scattered ? VK_ACCESS_SHADER_WRITE_BIT : 0u), ResidentAccess);
+    if (recorder != nullptr) {
+        recorder->EndGpuTiming(timing, uploadBytes);
+        recorder->MarkCovered(ResidentAccess);
+    }
     recordedUploads += taken.size();
     recordedBytes += uploadBytes;
     return taken.size();
@@ -1430,6 +1475,11 @@ std::string ResidencyService::Line() const {
     if (settleReadBacks != 0 || readBackFailures != 0) {
         char text[160];
         std::snprintf(text, sizeof(text), "[recode-readback] %llu read-backs on the settle queue, %llu failed\n", static_cast<unsigned long long>(settleReadBacks), static_cast<unsigned long long>(readBackFailures));
+        spaces += text;
+    }
+    if (scatterJobs != 0 || scatterOverlaps != 0) {
+        char text[192];
+        std::snprintf(text, sizeof(text), "[recode-upload-scatter] %llu jobs spread %llu blocks, %llu lists named memory twice\n", static_cast<unsigned long long>(scatterJobs), static_cast<unsigned long long>(scatterBlocks), static_cast<unsigned long long>(scatterOverlaps));
         spaces += text;
     }
     {

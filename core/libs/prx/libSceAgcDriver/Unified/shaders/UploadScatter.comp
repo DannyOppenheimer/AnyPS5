@@ -1,0 +1,29 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint words[]; };
+
+struct Block {
+    uint source;
+    uint count;
+    Words target;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Blocks { Block blocks[]; };
+
+layout(push_constant) uniform Push {
+    Blocks table;
+    Words data;
+    uint first;
+} push;
+
+const uint WordsEach = 4u;
+
+void main() {
+    Block block = push.table.blocks[push.first + gl_WorkGroupID.x];
+    uint begin = gl_LocalInvocationID.x * WordsEach;
+    uint end = min(begin + WordsEach, block.count);
+    for (uint at = begin; at < end; ++at) block.target.words[at] = push.data.words[block.source + at];
+}

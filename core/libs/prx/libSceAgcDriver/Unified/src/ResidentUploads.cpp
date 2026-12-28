@@ -163,7 +163,7 @@ void removeDeferred(std::vector<FlatUpload>& pending, const Intervals& deferred)
         const auto keep = [&](std::uint64_t end) {
             if (cursor >= end) return;
             const auto offset = cursor - item.guest;
-            kept.push_back({item.handle, item.offset + offset, cursor, item.data + offset, end - cursor});
+            kept.push_back({item.handle, item.offset + offset, cursor, item.data + offset, end - cursor, item.device + offset});
         };
         for (; it != deferred.end() && it->first < stop; ++it) {
             keep(it->first);
@@ -238,7 +238,7 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
             if (first == end) return;
             const auto bytes = static_cast<std::size_t>(end - first);
             const auto offset = first - cursor;
-            pending.push_back({piece.device.handle, piece.device.offset + offset, first, dst + (first - base), bytes});
+            pending.push_back({piece.device.handle, piece.device.offset + offset, first, dst + (first - base), bytes, piece.device.address + offset});
             if (busy && full && !whole) busy->ForgetBusy(first, bytes);
             else if (busy) busy->StageBusy(first, {dst + (first - base), bytes});
             if (full) {
@@ -336,7 +336,7 @@ bool ResidentUploads::snapshotRuns(std::span<const DirtyRange> runs) {
         const auto size = static_cast<std::size_t>(run.size);
         auto* held = pendingBytes.Allocate(size);
         std::memcpy(held, page.data() + offset, size);
-        pending.push_back({pieces[0].device.handle, pieces[0].device.offset + offset, run.address, held, size});
+        pending.push_back({pieces[0].device.handle, pieces[0].device.offset + offset, run.address, held, size, pieces[0].device.address + offset});
         counts.dirtyBytes += size;
     }
     counts.dirtyUploads += runs.size();
@@ -561,7 +561,7 @@ void ResidentUploads::trim(const std::vector<GuestSpan>& released) {
     kept.reserve(pending.size());
     for (const auto& upload : pending) {
         for (const auto& piece : residency.ResidentPieces(upload.guest, upload.dataSize)) {
-            kept.push_back({piece.device.handle, piece.device.offset, piece.guest, upload.data + (piece.guest - upload.guest), piece.device.bytes});
+            kept.push_back({piece.device.handle, piece.device.offset, piece.guest, upload.data + (piece.guest - upload.guest), piece.device.bytes, piece.device.address});
         }
     }
     pending.swap(kept);

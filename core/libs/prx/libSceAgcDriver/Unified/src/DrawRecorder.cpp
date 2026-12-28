@@ -124,7 +124,6 @@ std::string HexHash(std::uint64_t hash) {
 
 using Graphics::Context;
 
-constexpr std::uint64_t UploadTimingKey = 0x7ec0de02;
 constexpr std::uint64_t DrawTimingKey = Graphics::Recorder::DrawTimingFlag;
 constexpr std::uint64_t DispatchTimingKey = 0x7ec0de04;
 constexpr std::uint64_t RefusedIndirectDrawWork = 1ull << 24u;
@@ -16163,7 +16162,6 @@ private:
             std::vector<std::shared_ptr<void>> kept;
             VkAccessFlags priorCovered = 0u;
             const auto uploadCommands = recorder->Commands(&priorCovered);
-            const auto uploadTiming = recorder->BeginGpuTiming(UploadTimingKey);
             if (RouteMemory::RecordPendingUploads(uploadCommands, kept) != 0u) {
                 totals.residencyLands++;
                 constexpr VkAccessFlags colorDepth = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -16172,7 +16170,6 @@ private:
             } else if (priorCovered != 0u) {
                 recorder->MarkCovered(priorCovered);
             }
-            recorder->EndGpuTiming(uploadTiming);
             for (auto& object : kept) recorder->Keep(std::move(object));
             const auto uploadSpent = elapsed(phase);
             totals.hotSplit[3] += uploadSpent;

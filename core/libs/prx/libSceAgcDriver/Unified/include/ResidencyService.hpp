@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidentUploads.hpp"
+#include "prx/libSceAgcDriver/Unified/include/UploadScatter.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanResidency.hpp"
 #include "BdaAbi.hpp"
 #include <array>
@@ -196,6 +197,12 @@ private:
     PFN_vkFreeCommandBuffers settleFreeCmdFn = nullptr;
     PFN_vkCmdCopyBuffer cmdCopyBufferFn = nullptr;
     std::vector<VkBufferCopy> copyRegionsScratch;
+    [[nodiscard]] bool scattersLocked(std::vector<FlatUpload>& taken);
+    std::shared_ptr<UploadScatter> scatter;
+    bool scatterMade = false;
+    std::uint64_t scatterJobs = 0;
+    std::uint64_t scatterBlocks = 0;
+    std::uint64_t scatterOverlaps = 0;
     std::vector<FlatUpload> takenUploadsScratch;
     UploadByteSlab takenBytesScratch;
     void clearMappedCache() const;
