@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <optional>
+#include <set>
 #include <spirv/unified1/spirv.hpp>
 
 #ifdef _WIN32
@@ -23,6 +24,8 @@ constexpr std::uint32_t MostThreads = 32;
 constexpr std::size_t HeaderWords = 5;
 constexpr std::size_t FunctionWords = 5;
 constexpr std::size_t FunctionControlWord = 3;
+constexpr std::size_t ResultWord = 2;
+constexpr std::size_t OperandWord = 3;
 
 std::optional<std::uint32_t> requestedThreads() {
     static const auto requested = []() -> std::optional<std::uint32_t> {
@@ -36,12 +39,19 @@ std::optional<std::uint32_t> requestedThreads() {
 template<typename Visit>
 bool visitMergeable(std::span<const std::uint32_t> words, const Visit& visit) {
     if (words.size() < HeaderWords || words[0] != spv::MagicNumber) return false;
+    std::set<std::uint32_t> volumeTypes;
+    std::set<std::uint32_t> volumes;
+    std::size_t separate = 0u;
     for (std::size_t offset = HeaderWords; offset < words.size();) {
         const std::size_t count = words[offset] >> spv::WordCountShift;
         if (count == 0u || count > words.size() - offset) return false;
         const auto op = words[offset] & spv::OpCodeMask;
         const auto control = offset + FunctionControlWord;
-        if (op == spv::OpFunction && count >= FunctionWords && (words[control] & spv::FunctionControlDontInlineMask) != 0u) visit(control);
+        if (op == spv::OpFunction) separate = count >= FunctionWords && (words[control] & spv::FunctionControlDontInlineMask) != 0u ? control : 0u;
+        if (op == spv::OpTypeImage && count > OperandWord && words[offset + OperandWord] == spv::Dim3D) volumeTypes.insert(words[offset + 1u]);
+        if (op == spv::OpLoad && count > OperandWord && volumeTypes.contains(words[offset + 1u])) volumes.insert(words[offset + ResultWord]);
+        if (op == spv::OpImageQueryLevels && count > OperandWord && volumes.contains(words[offset + OperandWord])) separate = 0u;
+        if (op == spv::OpFunctionEnd && separate != 0u) visit(separate);
         offset += count;
     }
     return true;

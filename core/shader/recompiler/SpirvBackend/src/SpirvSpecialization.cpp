@@ -203,6 +203,11 @@ bool PureInstruction(const Instruction& instruction, const IdOnlyExtInstImports&
     case spv::OpPtrAccessChain:
     case spv::OpInBoundsPtrAccessChain:
     case spv::OpArrayLength:
+    case spv::OpImageQuerySizeLod:
+    case spv::OpImageQuerySize:
+    case spv::OpImageQueryLod:
+    case spv::OpImageQueryLevels:
+    case spv::OpImageQuerySamples:
     case spv::OpPhi:
         return true;
     case spv::OpExtInst:
@@ -226,6 +231,11 @@ bool ReusableValue(const Instruction& instruction, const IdOnlyExtInstImports& e
     case spv::OpDPdxCoarse:
     case spv::OpDPdyCoarse:
     case spv::OpFwidthCoarse:
+    case spv::OpImageQuerySizeLod:
+    case spv::OpImageQuerySize:
+    case spv::OpImageQueryLod:
+    case spv::OpImageQueryLevels:
+    case spv::OpImageQuerySamples:
     case spv::OpPhi:
     case spv::OpLoad:
         return false;
@@ -357,6 +367,7 @@ public:
         values.Reset(bound);
         resultTypes.Reset(bound);
         vectorTypes.Reset(bound);
+        volumeTypes.Reset(bound);
         removed.Reset(bound);
         decoratedResults.Reset(bound);
         aliases.Reset(bound);
@@ -378,6 +389,7 @@ public:
             if (op == spv::OpTypeBool) types.emplace(instruction.at(1), ScalarType{1u, true});
             if (op == spv::OpTypeInt) types.emplace(instruction.at(1), ScalarType{instruction.at(2), false, instruction.at(3) != 0u});
             if (op == spv::OpTypeVector) vectorTypes.insert(instruction.at(1));
+            if (op == spv::OpTypeImage && instruction.at(3) == spv::Dim3D) volumeTypes.insert(instruction.at(1));
             if (op == spv::OpConstant && types.contains(instruction.at(1)) && types.at(instruction[1]).width <= 32u) values.emplace(instruction.at(2), instruction.at(3) & types.at(instruction[1]).mask());
             if (op == spv::OpConstantTrue || op == spv::OpConstantFalse) values.emplace(instruction.at(2), op == spv::OpConstantTrue ? 1u : 0u);
             if ((op == spv::OpConstant || op == spv::OpConstantTrue || op == spv::OpConstantFalse) && values.contains(instruction.at(2))) canonical.emplace(std::pair{instruction.at(1), values.at(instruction[2])}, instruction[2]);
@@ -427,7 +439,9 @@ public:
         removeUnusedConstants();
         orderPhis();
         allowInliningSmallHelpers();
+        if (isolateVolumeLevelQueries()) removeDeadComputations();
         std::vector<std::uint32_t> words = header;
+        words[3] = bound;
         bool inserted = false;
         for (const auto& instruction : instructions) {
             if (instruction.empty()) continue;
@@ -1200,15 +1214,17 @@ private:
             const std::size_t calls = funcId < callCounts.size() ? callCounts[funcId] : 0u;
             std::size_t end = index + 1u;
             std::size_t bodyCount = 0u;
+            std::set<std::uint32_t> passed;
             bool allow = calls > 0u && !entryPoints.contains(funcId) && !named.contains(funcId) && (funcInst[3] & spv::FunctionControlDontInlineMask) != 0u;
             for (; end < instructions.size(); ++end) {
                 const auto& inst = instructions[end];
                 if (inst.empty()) continue;
                 const auto op = Opcode(inst);
                 if (op == spv::OpFunctionEnd) break;
+                if (op == spv::OpFunctionParameter || (op == spv::OpLoad && passed.contains(inst.at(3)))) passed.insert(inst.at(2));
                 if (op == spv::OpFunctionParameter || op == spv::OpLabel || op == spv::OpLine || op == spv::OpNoLine) continue;
                 ++bodyCount;
-                if (bodyCount > MaxHelperInstructions || op == spv::OpLoopMerge || op == spv::OpFunctionCall || op == spv::OpControlBarrier || op == spv::OpMemoryBarrier || isAtomic(op) || (op == spv::OpSwitch && inst.size() > 3u)) {
+                if (bodyCount > MaxHelperInstructions || op == spv::OpLoopMerge || op == spv::OpFunctionCall || (volumeLevelQuery(inst) && passed.contains(inst[3])) || op == spv::OpControlBarrier || op == spv::OpMemoryBarrier || isAtomic(op) || (op == spv::OpSwitch && inst.size() > 3u)) {
                     allow = false;
                 }
             }
@@ -1219,6 +1235,81 @@ private:
             }
             index = end;
         }
+    }
+
+    bool volumeLevelQuery(const Instruction& instruction) const {
+        if (Opcode(instruction) != spv::OpImageQueryLevels) return false;
+        const auto* image = resultTypes.find(instruction.at(3));
+        return image != nullptr && volumeTypes.contains(*image);
+    }
+
+    std::uint32_t functionType(std::uint32_t result, std::uint32_t parameter) {
+        for (const auto* list : {&std::as_const(instructions), &std::as_const(constants)}) {
+            for (const auto& instruction : *list) {
+                if (!instruction.empty() && Opcode(instruction) == spv::OpTypeFunction && instruction.size() == 4u && instruction[2] == result && instruction[3] == parameter) return instruction[1];
+            }
+        }
+        const auto type = bound++;
+        constants.push_back(Make(spv::OpTypeFunction, {type, result, parameter}));
+        return type;
+    }
+
+    bool isolateVolumeLevelQueries() {
+        struct Helper {
+            std::uint32_t function = 0u;
+            std::uint32_t resultType = 0u;
+            std::uint32_t pointerType = 0u;
+            std::uint32_t imageType = 0u;
+            bool nonUniform = false;
+            bool operator==(const Helper& other) const { return resultType == other.resultType && pointerType == other.pointerType && imageType == other.imageType && nonUniform == other.nonUniform; }
+        };
+        if (std::ranges::none_of(instructions, [](const Instruction& instruction) { return !instruction.empty() && Opcode(instruction) == spv::OpLoopMerge; })) return false;
+        std::set<std::uint32_t> nonUniform;
+        std::set<std::uint32_t> parameters;
+        std::map<std::uint32_t, std::uint32_t> pointers;
+        std::vector<Helper> helpers;
+        std::size_t decorationsEnd = 0u;
+        for (std::size_t index = 0; index < instructions.size(); ++index) {
+            auto& instruction = instructions[index];
+            if (instruction.empty()) continue;
+            const auto op = Opcode(instruction);
+            if (op == spv::OpDecorate) {
+                decorationsEnd = index + 1u;
+                if (instruction.at(2) == spv::DecorationNonUniform) nonUniform.insert(instruction[1]);
+            } else if (op == spv::OpFunctionParameter) {
+                parameters.insert(instruction.at(2));
+            } else if (op == spv::OpLoad && volumeTypes.contains(instruction.at(1))) {
+                pointers.insert_or_assign(instruction[2], instruction[3]);
+            }
+            if (!volumeLevelQuery(instruction)) continue;
+            const auto image = instruction[3];
+            const auto pointer = pointers.find(image);
+            if (pointer == pointers.end() || parameters.contains(pointer->second)) continue;
+            Helper wanted{0u, instruction[1], resultTypes.at(pointer->second), resultTypes.at(image), nonUniform.contains(image) || nonUniform.contains(pointer->second)};
+            auto found = std::ranges::find(helpers, wanted);
+            if (found == helpers.end()) {
+                wanted.function = bound++;
+                found = helpers.insert(helpers.end(), wanted);
+            }
+            instruction = Make(spv::OpFunctionCall, {instruction[1], instruction[2], found->function, pointer->second});
+        }
+        for (const auto& helper : helpers) {
+            const auto type = functionType(helper.resultType, helper.pointerType);
+            const auto parameter = bound++;
+            const auto label = bound++;
+            const auto image = bound++;
+            const auto levels = bound++;
+            instructions.push_back(Make(spv::OpFunction, {helper.resultType, helper.function, spv::FunctionControlDontInlineMask, type}));
+            instructions.push_back(Make(spv::OpFunctionParameter, {helper.pointerType, parameter}));
+            instructions.push_back(Make(spv::OpLabel, {label}));
+            instructions.push_back(Make(spv::OpLoad, {helper.imageType, image, parameter}));
+            instructions.push_back(Make(spv::OpImageQueryLevels, {helper.resultType, levels, image}));
+            instructions.push_back(Make(spv::OpReturnValue, {levels}));
+            instructions.push_back(Make(spv::OpFunctionEnd, {}));
+            if (!helper.nonUniform) continue;
+            for (const auto id : {parameter, image}) instructions.insert(instructions.begin() + static_cast<std::ptrdiff_t>(decorationsEnd), Make(spv::OpDecorate, {id, spv::DecorationNonUniform}));
+        }
+        return !helpers.empty();
     }
 
     void shareConstants() {
@@ -1433,6 +1524,7 @@ private:
     IdTable<std::uint32_t> values;
     IdTable<std::uint32_t> resultTypes;
     IdSet vectorTypes;
+    IdSet volumeTypes;
     IdSet removed;
     IdSet decoratedResults;
     IdTable<std::uint32_t> aliases;

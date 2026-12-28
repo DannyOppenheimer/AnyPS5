@@ -1448,6 +1448,12 @@ Optimisations have broken these before, so:
   an exchange when a barrier hangs on them, and took every wave-mask branch for a barrier, also the ones `LaneRegions` had freed. The barrier of a wait for stores (`835d6c6418`) was not known to `LaneRegions` either.
   Rule: `independentRegionBlocks` names the blocks that run lane by lane and a planner that adds exchanges skips them; an instruction that brings a barrier is listed in `needsWholeWave` and
   decided before `PlanIndependentSelectionBranches`. After a merge translate the saved shaders with both compilers (`scripts/lanemodes.sh`): no shader with one wave in its group may run two lanes per invocation. Test: `agc_wave_lanes`.
+- **I93. The level count of a 3D texture is asked in a function of its own that nobody inlines.** 28 Dec, after the merge: 007 died 13 to 52 seconds into every start with an access violation in
+  NVIDIA's shader compiler (617.42, `nvgpucomp64.dll+0x6b5fb6`) while it built a small volume shader. That compiler crashes on `OpImageQueryLevels` of a 3D image in the body of a loop: 61 combinations
+  tried, only 3D, only inside the loop, also through a function it inlines, never with `DontInline`. boykopovar's `65060ba22f` asks for the count at every sample of a 3D texture, inside a function
+  kept apart; our `HelperMerges` cleared that mark for speed and so put it into the loop. His core alone builds the same shader.
+  Rule: `SpecializeSpirv` drops image queries nobody uses and, in a module with a loop, moves the ones that are left for 3D images into a small `DontInline` function (`isolateVolumeLevelQueries`).
+  Whoever clears `DontInline` marks (`HelperMerges`, `allowInliningSmallHelpers`) leaves that function alone. Tests: `agc_volume_levels`, `agc_unified_helper_merges`.
 
 **Checking a change against these rules**
 

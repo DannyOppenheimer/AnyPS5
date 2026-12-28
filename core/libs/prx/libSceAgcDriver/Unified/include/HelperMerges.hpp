@@ -13,7 +13,7 @@
 namespace AgcDriver::Unified::HelperMerges {
 
 inline constexpr std::uint64_t AtOnceBytes = 80'000u;
-inline constexpr std::uint32_t RuleRevision = 3u;
+inline constexpr std::uint32_t RuleRevision = 4u;
 
 [[nodiscard]] bool MergesByDefault(std::uint32_t vendorId, std::uint32_t driverVersion);
 [[nodiscard]] std::uint32_t Threads(std::uint32_t vendorId, std::uint32_t driverVersion);

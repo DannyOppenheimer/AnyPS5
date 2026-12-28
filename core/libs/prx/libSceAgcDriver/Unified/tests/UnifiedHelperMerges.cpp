@@ -1,10 +1,18 @@
 #include "prx/libSceAgcDriver/Unified/include/HelperMerges.hpp"
+#include "SpirvBackend/SpirvSpecialization.hpp"
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <mutex>
+#include <span>
 #include <spirv/unified1/spirv.hpp>
+#include <string_view>
 #include <vector>
 
 using namespace AgcDriver::Unified;
@@ -73,6 +81,48 @@ void testHelpersThatTouchRawMemoryAreMergedToo() {
             Expect(HelperMerges::Merged(separate) == expected, "no helper is left apart, whatever memory it touches");
         }
     }
+}
+
+std::vector<std::uint32_t> levelsModule(spv::Dim dimension, std::uint32_t queryControl) {
+    std::vector<std::uint32_t> words{spv::MagicNumber, 0x00010400u, 0u, 100u, 0u};
+    append(words, spv::OpTypeImage, {50u, 3u, static_cast<std::uint32_t>(dimension), 0u, 0u, 0u, 1u, 0u});
+    for (const auto [function, control, asks] : {std::array{10u, queryControl, 1u}, std::array{20u, static_cast<std::uint32_t>(spv::FunctionControlMaskNone), 0u}}) {
+        append(words, spv::OpFunction, {4u, function, control, 2u});
+        append(words, spv::OpLabel, {function + 1u});
+        append(words, spv::OpLoad, {50u, function + 2u, 60u});
+        if (asks != 0u) append(words, spv::OpImageQueryLevels, {4u, function + 3u, function + 2u});
+        append(words, spv::OpReturn, {});
+        append(words, spv::OpFunctionEnd, {});
+    }
+    return words;
+}
+
+void testTheLevelsOfAVolumeStayApart() {
+    const auto volume = levelsModule(spv::Dim3D, spv::FunctionControlDontInlineMask);
+    Expect(!HelperMerges::Separate(volume) && HelperMerges::Merged(volume) == volume, "a helper that asks for the levels of a volume stays apart");
+    const auto plane = levelsModule(spv::Dim2D, spv::FunctionControlDontInlineMask);
+    Expect(HelperMerges::Separate(plane) && HelperMerges::Merged(plane) == levelsModule(spv::Dim2D, spv::FunctionControlMaskNone), "a helper that asks for the levels of a plane is merged");
+    auto both = volume;
+    const auto other = module({spv::FunctionControlDontInlineMask});
+    both.insert(both.end(), other.begin() + 8, other.end());
+    auto expected = volume;
+    const auto merged = module({spv::FunctionControlMaskNone});
+    expected.insert(expected.end(), merged.begin() + 8, merged.end());
+    Expect(HelperMerges::Separate(both) && HelperMerges::Merged(both) == expected, "a helper beside one that asks for the levels of a volume is merged");
+}
+
+int writeMerged(const std::filesystem::path& folder, std::span<char*> files) {
+    for (const std::filesystem::path from : files) {
+        std::ifstream in(from, std::ios::binary);
+        const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), {});
+        std::vector<std::uint32_t> words(bytes.size() / sizeof(std::uint32_t));
+        std::memcpy(words.data(), bytes.data(), words.size() * sizeof(std::uint32_t));
+        const auto merged = HelperMerges::Merged(ShaderRecompiler::SpecializeSpirv(words));
+        std::ofstream out(folder / from.filename(), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(merged.data()), static_cast<std::streamsize>(merged.size() * sizeof(std::uint32_t)));
+        if (words.empty() || !out) return 1;
+    }
+    return 0;
 }
 
 void testOnlyKnownGoodDriversMergeByDefault() {
@@ -149,9 +199,11 @@ void testDropForgetsWaitingJobsAndWaitsForTheRunningOne() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 3 && std::string_view(argv[1]) == "--write") return writeMerged(argv[2], std::span(argv, static_cast<std::size_t>(argc)).subspan(3u));
     testMergedClearsOnlyTheSeparateHelpers();
     testHelpersThatTouchRawMemoryAreMergedToo();
+    testTheLevelsOfAVolumeStayApart();
     testOnlyKnownGoodDriversMergeByDefault();
     testBrokenModulesStayAsTheyAre();
     testTheCheapestJobRunsFirst();
