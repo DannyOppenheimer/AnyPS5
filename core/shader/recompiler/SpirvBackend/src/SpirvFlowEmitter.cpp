@@ -1845,6 +1845,50 @@ SharedAccess WaveLdsAccessOf(const SpirvEmitterState& state, const IrValue* inst
     return address == AddressAccess::Read ? SharedAccess::Read : address == AddressAccess::Write ? SharedAccess::Write : SharedAccess::Atomic;
 }
 
+struct WaveStorePending {
+    bool stored = false;
+    bool waited = false;
+    bool operator==(const WaveStorePending&) const = default;
+};
+
+bool LoadsWaveStores(const IrProgram& program) {
+    std::unordered_map<const IrBlock*, WaveStorePending> left;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const IrBlock* block : program.BlockOrder()) {
+            if (block == nullptr) continue;
+            WaveStorePending pending;
+            for (const IrBlock* from : block->Predecessors()) {
+                const auto found = left.find(from);
+                if (found == left.end()) continue;
+                pending.stored |= found->second.stored;
+                pending.waited |= found->second.waited;
+            }
+            for (const IrValue* inst : block->Instructions()) {
+                const auto opcode = inst->Opcode();
+                if (opcode == IrOpcode::Barrier) {
+                    pending = {};
+                    continue;
+                }
+                if (opcode == IrOpcode::Waitcnt && inst->Flags<WaitcntFlags>().stores) {
+                    pending.waited |= pending.stored;
+                    continue;
+                }
+                const auto buffer = BufferAccessOf(opcode);
+                const auto address = AddressOpcodeInfoOf(opcode).access;
+                const auto image = ImageOpcodeInfoOf(opcode).access;
+                if (pending.waited && (buffer == BufferAccess::Read || address == AddressAccess::Read || image == ImageAccess::Read)) return true;
+                pending.stored |= buffer == BufferAccess::Write || buffer == BufferAccess::Atomic || address == AddressAccess::Write || address == AddressAccess::Atomic || image == ImageAccess::Write || image == ImageAccess::Atomic;
+            }
+            const auto [entry, added] = left.try_emplace(block, pending);
+            if (!added && entry->second == pending) continue;
+            changed |= !added || pending != WaveStorePending{};
+            entry->second = pending;
+        }
+    }
+    return false;
+}
+
 struct WaveLdsPending {
     bool written = false;
     bool read = false;
@@ -2913,7 +2957,7 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
     if (state.program.Resources().stage != IrShaderStage::Compute || state.program.WaveSize() != 64u || state.hostSubgroupSize != 32u) return false;
     if (state.requirements.computeDerivatives || state.program.Metadata().splitState ||
         state.requirements.ldsLock || state.requirements.ldsBufferInt64Atomics ||
-        state.requirements.bufferAtomicLocks || state.requirements.imageAtomicLocks) {
+        state.requirements.bufferAtomicLocks || state.requirements.imageAtomicLocks || LoadsWaveStores(state.program)) {
         return false;
     }
     const auto* workgroup = state.inputInfo.compute;

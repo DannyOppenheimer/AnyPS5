@@ -31,6 +31,7 @@ using AgcDriver::Graphics::Buffer;
 using AgcDriver::Graphics::Require;
 using ShaderRecompiler::RecompileResult;
 using ShaderRecompiler::ShaderStage;
+using ShaderRecompiler::SharedSpirv;
 namespace KnownFormat = ShaderRecompiler::KnownFormat;
 
 constexpr std::uint32_t Lanes = 32;
@@ -112,7 +113,8 @@ std::uint32_t loadsPastTheStride(const Descriptor& descriptor) {
     }));
 }
 
-std::uint32_t callsOf(std::span<const std::uint32_t> words, const std::string& prefix) {
+std::uint32_t callsOf(const SharedSpirv& module, const std::string& prefix) {
+    const auto words = module.Words();
     std::set<std::uint32_t> named;
     std::uint32_t calls = 0;
     for (std::size_t cursor = 5; cursor < words.size();) {

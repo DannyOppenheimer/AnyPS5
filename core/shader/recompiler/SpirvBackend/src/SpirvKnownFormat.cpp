@@ -299,10 +299,10 @@ public:
 
     [[nodiscard]] std::uint32_t Holds(std::uint32_t offset, std::uint32_t bytes) {
         const auto listed = less(parameters.index, parameters.records);
-        const auto room = Binary(state, spv::OpISub, TypeU32(state), parameters.records, parameters.scalar);
-        const auto raw = both(state, atMost(parameters.scalar, parameters.records), both(state, atMost(bytes, room), atMost(offset, Binary(state, spv::OpISub, TypeU32(state), room, bytes))));
+        const auto fits = [&](std::uint32_t space) { return both(state, atMost(bytes, space), atMost(offset, Binary(state, spv::OpISub, TypeU32(state), space, bytes))); };
+        const auto raw = both(state, atMost(parameters.scalar, parameters.records), fits(Binary(state, spv::OpISub, TypeU32(state), parameters.records, parameters.scalar)));
         const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), parameters.records, ConstantU32(state, 0u));
-        return Select(state, TypeBool(state), is(0u), both(state, listed, less(offset, stride)), Select(state, TypeBool(state), is(1u), listed, Select(state, TypeBool(state), is(2u), present, raw)));
+        return Select(state, TypeBool(state), is(0u), both(state, listed, fits(stride)), Select(state, TypeBool(state), is(1u), listed, Select(state, TypeBool(state), is(2u), present, raw)));
     }
 
     [[nodiscard]] std::uint32_t Byte(std::uint32_t offset) {
@@ -397,8 +397,9 @@ Reach reachOf(SpirvEmitterState& state, const Parameters& parameters, std::uint3
     const auto present = Binary(state, spv::OpINotEqual, boolean, parameters.records, ConstantU32(state, 0u));
     const auto based = atMost(parameters.scalar, parameters.records);
     const auto room = Binary(state, spv::OpISub, u32, parameters.records, parameters.scalar);
-    const auto structured = both(state, listed, both(state, less(parameters.offset, stride), less(last, stride)));
-    const auto raw = both(state, based, both(state, atMost(end, room), atMost(parameters.offset, Binary(state, spv::OpISub, u32, room, end))));
+    const auto fits = [&](std::uint32_t space) { return both(state, atMost(end, space), atMost(parameters.offset, Binary(state, spv::OpISub, u32, space, end))); };
+    const auto structured = both(state, listed, fits(stride));
+    const auto raw = both(state, based, fits(room));
     const auto wraps = Binary(state, spv::OpUGreaterThan, boolean, parameters.offset, ConstantU32(state, 0xffffffefu));
     const auto structuredPart = both(state, listed, either(state, wraps, either(state, less(parameters.offset, stride), less(last, stride))));
     const auto rawPart = both(state, based, either(state, wraps, either(state, less(parameters.offset, room), less(last, room))));
