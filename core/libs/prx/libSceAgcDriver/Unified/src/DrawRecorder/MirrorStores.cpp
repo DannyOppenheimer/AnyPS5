@@ -82,8 +82,13 @@ SampleLandingSlots& sampleLandingSlots() {
 }
 
 bool DumpSamplesToMirror(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks) {
-    const auto span = ResidencyService::Get().MirrorSpan(address, bytes);
-    if (!span || span->address == 0u || bytes > SampleLandingSlots::SlotBytes || !context.bufferDeviceAddress) {
+    auto& residency = ResidencyService::Get();
+    auto mirror = residency.TranslateMapped(address, bytes);
+    if (mirror == 0u) {
+        const auto span = residency.MirrorSpan(address, bytes);
+        mirror = span ? span->address : 0u;
+    }
+    if (mirror == 0u || bytes > SampleLandingSlots::SlotBytes || !context.bufferDeviceAddress) {
         static std::atomic<std::uint32_t> missing{0};
         if (missing.fetch_add(1, std::memory_order_relaxed) < 8u) std::fprintf(stderr, "[recode-fatal] occlusion dump at 0x%llx+0x%llx dropped: no mirror span or landing slot\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
         return false;
@@ -98,7 +103,7 @@ bool DumpSamplesToMirror(const Context& context, Graphics::Recorder& recorder, s
         slot = slots.next++ % SampleLandingSlots::Slots;
     }
     const auto offset = slot * SampleLandingSlots::SlotBytes;
-    if (!recorder.DumpSamples(span->address, address, blocks)) return false;
+    if (!recorder.DumpSamples(mirror, address, blocks)) return false;
     if (!recorder.DumpSamples(buffer->DeviceAddress() + offset, address, blocks)) return false;
     recorder.Keep(buffer);
     const std::array written{std::pair{address, address + bytes}};
