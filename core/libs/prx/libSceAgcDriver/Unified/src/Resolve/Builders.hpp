@@ -83,9 +83,9 @@ private:
         if (job.dispatch) {
             inputs.computeWave32 = &targets.wave32;
             inputs.computeWave64 = &targets.wave64;
-            job.built = BuildComputeProgram(inputs, job.operation.dispatch, job.Programs(), job.reason);
+            job.built = BuildComputeProgram(inputs, job.Op().dispatch, job.Programs(), job.reason);
         } else {
-            job.built = BuildPrograms(inputs, job.operation.draw, job.Programs(), job.reason);
+            job.built = BuildPrograms(inputs, job.Op().draw, job.Programs(), job.reason);
         }
     }
 
@@ -108,7 +108,7 @@ private:
         for (;;) {
             const auto job = take();
             const auto followers = std::move(job->followers);
-            const auto resolvingQueue = job->operation.queue;
+            const auto resolvingQueue = job->Op().queue;
             const bool batched = !followers.empty();
             bool asks = run(job, batched);
             for (const auto& follower : followers) asks = run(follower, true) || asks;
@@ -120,8 +120,9 @@ private:
     bool run(const std::shared_ptr<BuiltDrawJob>& job, bool batched) {
         const auto startedAt = std::chrono::steady_clock::now();
         bool replayed = false;
-        setResolvingQueue(job->operation.queue);
-        const TableUpdates::PointScope tablePoint({job->operation.queue, job->operation.submission, job->operation.packetOffset});
+        const auto resolvingQueue = job->Op().queue;
+        setResolvingQueue(resolvingQueue);
+        const TableUpdates::PointScope tablePoint({resolvingQueue, job->Op().submission, job->Op().packetOffset});
         try {
             replayed = job->replay != nullptr && job->replay(job->replayer, *job);
             if (replayed) job->built = false;
@@ -144,7 +145,7 @@ private:
             return false;
         }
         if (batched && !replayed && committed) {
-            committed(job->operation.queue);
+            committed(resolvingQueue);
             return false;
         }
         return true;

@@ -1516,7 +1516,10 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
     if (passTracked) rememberPass(*recorder, onPass, passSeeded ? std::optional<std::uint64_t>(seededValue) : std::nullopt, passResult, keyShape, key, pipelineHandle, framebufferExtent, framebuffer);
     const bool knownWrites = !passWrites.empty() && !access.anyWrites && access.step != 0u && (chainQuiet || harmlessNotes) && recorder->OpenBatchSerial() == serial && apartFromImages(passWrites);
     if (knownWrites) {
-        for (const auto& [begin, end] : passWrites) main.chainRanges.Remove(begin, end - begin);
+        for (const auto& [begin, end] : passWrites) {
+            main.chainRanges.Remove(begin, end - begin);
+            std::erase_if(main.chainVertices, [&](const VertexRange& held) { return held.address < end && begin < held.address + held.bytes; });
+        }
         ++main.chainRangesEpoch;
     } else if (!passWrites.empty() || !stageStorageImages.empty() || access.anyWrites) {
         drawChainBreaks().fetch_add(1u, std::memory_order_acq_rel);

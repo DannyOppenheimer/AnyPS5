@@ -18,6 +18,7 @@
 #include <numeric>
 #include <shared_mutex>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 namespace AgcDriver::Unified::DrawPacks {
@@ -511,12 +512,12 @@ void Writer::Close() {
     called.reset();
 }
 
-std::uint32_t Writer::spanFor(std::uint64_t first, std::uint64_t last) {
+std::uint32_t Writer::spanFor(std::uint64_t first, std::uint64_t last, bool vertex) {
     for (auto index = spans; index-- > 0u;) {
         const auto& held = pack->spans[index];
-        if (held.address <= first && last <= held.address + held.bytes) return index;
+        if (held.vertex == vertex && held.address <= first && last <= held.address + held.bytes) return index;
     }
-    pack->spans[spans] = {first, last - first};
+    pack->spans[spans] = {first, last - first, vertex};
     return spans++;
 }
 
@@ -528,20 +529,21 @@ void Writer::addInputs(Draw& entry) {
     std::sort(order.begin(), order.begin() + wantedCount, [&](std::uint8_t left, std::uint8_t right) {
         const auto& a = wanted[left];
         const auto& b = wanted[right];
-        return std::pair{wide(a), a.begin} < std::pair{wide(b), b.begin};
+        return std::tuple{left < vertexCount, wide(a), a.begin} < std::tuple{right < vertexCount, wide(b), b.begin};
     });
     for (std::uint32_t at = 0; at < wantedCount;) {
         const bool large = wide(wanted[order[at]]);
+        const bool vertex = order[at] < vertexCount;
         const auto first = wanted[order[at]].begin;
         auto last = wanted[order[at]].end;
         auto next = at + 1u;
         for (; next < wantedCount; ++next) {
             const auto& other = wanted[order[next]];
             const auto joined = std::max(last, other.end);
-            if (wide(other) != large || other.begin >= last || (!large && joined - first > limit)) break;
+            if ((order[next] < vertexCount) != vertex || wide(other) != large || other.begin >= last || (!large && joined - first > limit)) break;
             last = joined;
         }
-        const auto span = spanFor(first, last);
+        const auto span = spanFor(first, last, vertex);
         for (; at < next; ++at) wanted[order[at]].span = span;
     }
     for (std::uint32_t index = 0; index < wantedCount; ++index) {

@@ -260,10 +260,14 @@ void testSamePass() {
         auto next = makeState();
         change(open, next);
         Expect(DrawChain::SamePass(open, next) == expected, what);
-        open.passShape = DrawChain::PassShapeOf(open);
-        next.passShape = DrawChain::PassShapeOf(next);
+        open.passShape.number = DrawChain::PassShapeOf(open);
+        next.passShape.number = DrawChain::PassShapeOf(next);
         const bool sameTargets = expected == Miss::None || open.depthWrite != next.depthWrite;
-        Expect(open.passShape != 0u && (open.passShape == next.passShape) == sameTargets && DrawChain::SamePass(open, next) == expected, what);
+        Expect(open.passShape.number != 0u && (open.passShape.number == next.passShape.number) == sameTargets && DrawChain::SamePass(open, next) == expected, what);
+        auto moved = open;
+        const bool forgets = moved.passShape.number == 0u;
+        moved = open;
+        Expect(forgets && moved.passShape.number == 0u, "a copy of a state has no number of its own yet");
     };
     check(Miss::None, "a draw with the pass state of an open setup joins its pass", [](auto&, auto&) {});
     check(Miss::None, "another blend joins the pass", [](auto&, auto& next) {

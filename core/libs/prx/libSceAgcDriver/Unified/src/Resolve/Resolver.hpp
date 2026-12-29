@@ -12,7 +12,7 @@ public:
     void Attach(const std::shared_ptr<VulkanDevice>& device);
     static DrawOffsets frontOffsets(const ProgramSet& programs);
     static std::optional<Graphics::DepthExpandPass> depthExpandOf(const QueueState& state);
-    static Loop::Item loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state);
+    static Loop::ItemPtr loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state);
     void applyTableUpdate(const Operation& operation, const ResolveInput& state);
 
     struct PlanAttempt {
@@ -33,7 +33,7 @@ public:
 
     void holdDraw(const Operation& operation, const ResolveInput& state);
     bool holdMarker(const Operation& operation, const ResolveInput& state);
-    void pushBehindBuilds(const Operation& operation, Loop::Item item);
+    void pushBehindBuilds(const Operation& operation, Loop::ItemPtr item);
     void sendHeldDraws(std::uint32_t queue);
     static bool replayHeld(void* resolver, BuiltDrawJob& job);
     std::shared_ptr<EarlyDispatch> earlyDispatch(const Operation& operation, const ResolveInput& state);
@@ -127,9 +127,11 @@ private:
     void askCommit(std::uint32_t queue);
     void commitLoop();
     SrwMutex& commitMutexFor(std::uint32_t queue);
-    std::shared_ptr<BuiltDrawJob> takeReady(std::uint32_t queue, std::size_t keepLimit, std::shared_ptr<BuiltDrawJob>& waitFor);
+    void takeReady(std::uint32_t queue, std::size_t keepLimit, CommitBatch& batch, std::shared_ptr<BuiltDrawJob>& waitFor);
+    void commitBatch(std::uint32_t queue, CommitBatch& batch);
+    void handOver(std::uint32_t queue, std::vector<Loop::ItemPtr>& items);
 
-    void commitJob(std::uint32_t queue, BuiltDrawJob& job);
+    void commitJob(BuiltDrawJob& job);
     void commitReady(std::uint32_t queue);
     void awaitRoom(std::uint32_t queue, std::size_t keepLimit);
     void noteRoom(std::size_t pending);
@@ -207,13 +209,6 @@ private:
     static constexpr std::size_t FastQueueCounts = 64u;
     std::array<std::atomic<std::size_t>, FastQueueCounts> pendingQueueCounts{};
     std::array<std::atomic<std::size_t>, FastQueueCounts> inFlightQueueCounts{};
-    struct InFlightRelease {
-        Resolver* resolver;
-        std::uint32_t queue;
-        ~InFlightRelease() {
-            if (queue < FastQueueCounts) resolver->inFlightQueueCounts[queue].fetch_sub(1u, std::memory_order_release);
-        }
-    };
     void pushPendingLocked(std::uint32_t queue, std::shared_ptr<BuiltDrawJob> job);
     SrwMutex pendingMutex;
     std::map<std::uint32_t, std::deque<std::shared_ptr<BuiltDrawJob>>> pendingBuilds;

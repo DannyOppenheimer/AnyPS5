@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -54,7 +55,7 @@ bool sameTargets(const Graphics::State& left, const Graphics::State& right) {
 }
 
 bool sameNumber(const Graphics::State& left, const Graphics::State& right) {
-    return left.passShape != 0u && left.passShape == right.passShape;
+    return left.passShape.number != 0u && left.passShape.number == right.passShape.number;
 }
 
 bool sameExtent(const Graphics::State& left, const Graphics::State& right) {
@@ -294,7 +295,7 @@ std::uint64_t PassShapeOf(const Graphics::State& state) {
     constexpr std::size_t MostShapes = 1024;
     struct Shapes {
         SrwMutex mutex;
-        std::unordered_map<std::uint64_t, std::vector<Graphics::State>> held;
+        std::unordered_map<std::uint64_t, std::vector<std::unique_ptr<const Graphics::State>>> held;
         std::size_t count = 0;
         std::uint64_t last = 0;
     };
@@ -310,10 +311,11 @@ std::uint64_t PassShapeOf(const Graphics::State& state) {
     }
     auto& alike = shapes.held[hash.Value()];
     for (const auto& held : alike) {
-        if (sameTargets(held, state) && held.blends.size() == state.blends.size() && sameExtent(held, state) && sameSamples(held, state)) return held.passShape;
+        if (sameTargets(*held, state) && held->blends.size() == state.blends.size() && sameExtent(*held, state) && sameSamples(*held, state)) return held->passShape.number;
     }
-    alike.push_back(state);
-    alike.back().passShape = ++shapes.last;
+    auto kept = std::make_unique<Graphics::State>(state);
+    kept->passShape.number = ++shapes.last;
+    alike.push_back(std::move(kept));
     ++shapes.count;
     return shapes.last;
 }

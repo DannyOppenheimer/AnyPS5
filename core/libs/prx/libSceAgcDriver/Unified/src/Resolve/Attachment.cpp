@@ -113,11 +113,17 @@ inline std::optional<Graphics::DepthExpandPass> Resolver::depthExpandOf(const Qu
     }
 }
 
-inline Loop::Item Resolver::loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state) {
+inline Loop::ItemPtr Resolver::loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state) {
     Loop::Ensure(operation.queue);
-    Loop::Item item{operation, std::move(resolved), state.Held(), std::nullopt, {}, {}, state.Guards(), state.Live().sampleDumpBlocks};
+    auto made = Loop::NewItem();
+    auto& item = *made;
+    item.operation = operation;
+    item.resolved = std::move(resolved);
+    item.submission = state.Held();
+    item.guards = state.Guards();
+    item.sampleDumpBlocks = state.Live().sampleDumpBlocks;
     const auto* submission = state.CurrentSubmission();
-    if (submission == nullptr || operation.packetOffset >= submission->commands.size()) return item;
+    if (submission == nullptr || operation.packetOffset >= submission->commands.size()) return made;
     const auto header = submission->commands[operation.packetOffset];
     const auto count = std::min<std::size_t>(Pm4::PacketWords(header), submission->commands.size() - operation.packetOffset);
     const auto packet = std::span(submission->commands).subspan(operation.packetOffset, count);
@@ -144,7 +150,7 @@ inline Loop::Item Resolver::loopItem(const Operation& operation, std::shared_ptr
         }
     } catch (const std::exception&) {
     }
-    return item;
+    return made;
 }
 
 inline void Resolver::applyTableUpdate(const Operation& operation, const ResolveInput& state) {

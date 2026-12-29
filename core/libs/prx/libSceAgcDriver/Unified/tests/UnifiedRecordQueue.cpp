@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/DepthExpand.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -545,9 +546,56 @@ void testBlocksAreTakenWhileOthersPush() {
     Expect(queue.Popped() == Each && queue.Size() == 0u && !queue.FrontSubmission().has_value(), "nothing is left or counted twice");
 }
 
+void testItemsComeBackClean() {
+    const auto slot = std::make_shared<int>(0);
+    const std::shared_ptr<const Resolve::ResolvedDraw> draw(slot, reinterpret_cast<const Resolve::ResolvedDraw*>(slot.get()));
+    std::vector<const Loop::Item*> known;
+    std::vector<Loop::ItemPtr> batch;
+    for (std::uint32_t index = 0; index < 8u; ++index) {
+        auto item = Loop::NewItem();
+        item->resolved = draw;
+        item->words.assign(3u, index);
+        item->payload.resize(100000u);
+        item->offsetRefusal = "refused";
+        item->packDraw = index;
+        item->follows = true;
+        item->prepared = true;
+        known.push_back(item.get());
+        batch.push_back(std::move(item));
+    }
+    batch.push_back(nullptr);
+    Loop::RetireItems(batch);
+    Expect(batch.empty() && draw.use_count() == 2, "a retired item lets go of its work");
+    bool clean = true;
+    for (std::size_t index = 0; index < known.size(); ++index) {
+        batch.push_back(Loop::NewItem());
+        const auto& item = *batch.back();
+        clean = clean && std::ranges::find(known, &item) != known.end() && item.resolved == nullptr && item.words.empty() && item.payload.empty() && item.offsetRefusal == nullptr && item.packDraw == 0u && !item.follows && !item.prepared;
+    }
+    Expect(clean, "a kept item comes back empty");
+}
+
+void testABatchKeepsItsOrder() {
+    Loop::RecordQueue queue;
+    std::vector<Loop::ItemPtr> batch;
+    queue.Push(batch);
+    Expect(queue.Size() == 0u, "an empty batch adds nothing");
+    for (std::uint64_t sequence = 0; sequence < 40u; ++sequence) batch.push_back(std::make_unique<Loop::Item>(itemOf(sequence, OpKind::Marker)));
+    queue.Push(batch);
+    queue.Push(itemOf(40u, OpKind::Flip));
+    bool ordered = batch.empty() && queue.Size() == 41u && queue.Counts().pushed == 41u;
+    for (std::uint64_t sequence = 0; sequence <= 40u; ++sequence) {
+        const auto* const item = queue.Next();
+        ordered = ordered && item != nullptr && item->operation.sequence == sequence;
+    }
+    Expect(ordered && queue.Next() == nullptr && queue.Popped() == 41u, "a batch is taken in its order, before what came later");
+}
+
 }
 
 int main() {
+    testItemsComeBackClean();
+    testABatchKeepsItsOrder();
     testDepthBackingAliases();
     testFailedExpandSeed();
     testArgumentChecksEndWithTheirRun();

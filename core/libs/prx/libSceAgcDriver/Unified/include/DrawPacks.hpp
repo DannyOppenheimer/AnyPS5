@@ -155,6 +155,12 @@ struct Input {
     std::uint32_t offset = 0;
 };
 
+struct InputSpan {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    bool vertex = false;
+};
+
 struct KnownWord {
     std::uint32_t at = 0;
     std::uint32_t constant = 0;
@@ -227,7 +233,7 @@ struct Pack {
     std::array<Call, Draws> calls;
     std::array<ReadBits, Draws> readBits;
     std::array<std::shared_ptr<const Chunk>, Chunks> chunks;
-    std::array<Span, Spans> spans;
+    std::array<InputSpan, Spans> spans;
     std::array<Read, Reads> reads;
     std::array<Span, Pages> pages;
     std::array<Constant, Constants> constants;
@@ -328,7 +334,7 @@ private:
     void addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte* words);
     [[nodiscard]] Span notedPart(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::uint32_t constantFor(std::uint64_t address, std::uint32_t bytes, bool owned);
-    [[nodiscard]] std::uint32_t spanFor(std::uint64_t first, std::uint64_t last);
+    [[nodiscard]] std::uint32_t spanFor(std::uint64_t first, std::uint64_t last, bool vertex);
     [[nodiscard]] bool copyable(std::uint64_t address, std::uint64_t bytes, std::array<std::uint16_t, 2>& reads, std::array<std::uint8_t, 2>& places);
     [[nodiscard]] std::uint64_t copy(std::uint64_t address, std::uint64_t bytes);
     [[nodiscard]] PageEntry& pageEntry(std::uint64_t page);

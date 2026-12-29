@@ -69,7 +69,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
             hand.packCopies.push_back(span);
             continue;
         }
-        static_cast<void>(askChain(hand, pack.spans[span].address, pack.spans[span].bytes, Level::Served, true));
+        static_cast<void>(askChain(hand, pack.spans[span].address, pack.spans[span].bytes, Level::Served, true, false, pack.spans[span].vertex));
         hand.packSpans.push_back(span);
     }
     for (const auto span : hand.packCopies) static_cast<void>(askChain(hand, pack.spans[span].address, pack.spans[span].bytes, Level::Ordered));
@@ -113,7 +113,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
         verifyPackPart(hand, context, recorder, 0, hand.packWanted.size());
         hand.packAsks.swap(hand.chainAsks);
     }
-    const auto served = [&](ChainAsk& ask) { return whole || ask.held || hand.chainRanges.Find(ask.address, ask.bytes, ask.at); };
+    const auto served = [&](ChainAsk& ask) { return whole || ask.held || findServed(hand, ask, ask.at); };
     for (std::size_t at = 0; at < hand.packSpans.size(); ++at) use.served[hand.packSpans[at]] = served(hand.chainAsks[at]) ? hand.chainAsks[at].at : DrawChain::Served{};
     for (const auto span : hand.packCopies) {
         const auto& input = pack.spans[span];
@@ -159,7 +159,8 @@ inline bool DrawRecorder::packFails(Hand& hand, const DrawPacks::Pack& pack, std
     }
     for (std::uint32_t input = 0; input < entry.vertexCount + (entry.indexed ? 1u : 0u); ++input) {
         const auto span = pack.inputs[entry.inputsBegin + input].span;
-        if (use.served[span].handle == 0u && !hand.chainRanges.Find(pack.spans[span].address, pack.spans[span].bytes, use.served[span])) return true;
+        const auto& held = pack.spans[span];
+        if (use.served[span].handle == 0u && !hand.chainRanges.Find(held.address, held.bytes, use.served[span]) && !(held.vertex && findVertices(hand, held.address, held.bytes, use.served[span]))) return true;
     }
     for (auto at = entry.knownBegin; at < packKnownEnd(hand, entry); ++at) {
         const auto& constant = pack.constants[pack.known[at].constant];

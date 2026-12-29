@@ -644,6 +644,7 @@ private:
         std::uint64_t bytes = 0;
         DrawChain::Level level = DrawChain::Level::Ordered;
         bool held = false;
+        bool vertex = false;
         DrawChain::Served at;
     };
 
@@ -654,6 +655,13 @@ private:
         bool input = false;
         bool small = false;
         bool decode = false;
+        bool vertex = false;
+        DrawChain::Served at;
+    };
+
+    struct VertexRange {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
         DrawChain::Served at;
     };
 
@@ -731,6 +739,8 @@ private:
         std::vector<ChainWanted> packWanted;
         std::vector<ChainAsk> chainAsks;
         std::vector<ChainWanted> chainWanted;
+        std::vector<VertexRange> chainVertices;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> chainReads;
         DrawChain::PageIndex chainWantedPages;
         std::vector<ChainKnown> chainKnown;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> chainPairs;
@@ -960,7 +970,9 @@ private:
 
     void clearChainRanges(Hand& hand);
     void openChainRanges(Hand& hand, const Resolve::ResolvedDraw& draw, const Graphics::Recorder& recorder);
-    std::uint32_t askChain(Hand& hand, std::uint64_t address, std::uint64_t bytes, DrawChain::Level level, bool input = false, bool decode = false);
+    std::uint32_t askChain(Hand& hand, std::uint64_t address, std::uint64_t bytes, DrawChain::Level level, bool input = false, bool decode = false, bool vertex = false);
+    [[nodiscard]] static bool findVertices(const Hand& hand, std::uint64_t address, std::uint64_t bytes, DrawChain::Served& at);
+    [[nodiscard]] static bool findServed(const Hand& hand, const ChainAsk& ask, DrawChain::Served& at);
     static bool chainClean(std::uint64_t address, std::uint64_t bytes, bool reads = true);
 
     static bool constantClean(std::uint64_t address, std::uint64_t bytes) { return chainClean(address, bytes, false); }
@@ -969,7 +981,7 @@ private:
     DrawChain::Miss placeArguments(Hand& hand, const Context& context, const Pm4::DrawParameters& parameters, std::uint64_t completed);
     [[nodiscard]] bool copiesChangedInput(const Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::optional<DrawChain::Served> copyChangedInput(Hand& hand, std::uint64_t address, std::uint64_t bytes, std::uint64_t completed);
-    void askInput(Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes);
+    void askInput(Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, bool vertex);
     DrawChain::Miss copyChangedInputs(Hand& hand, std::uint64_t completed);
     DrawChain::Miss askChainInputs(Hand& hand, const Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
     DrawChain::Miss askChainKnown(Hand& hand, const Resolve::ResolvedDraw& draw);

@@ -241,8 +241,7 @@ struct JobFacts {
 };
 
 struct BuiltDrawJob : JobFacts {
-    Loop::Item item;
-    Operation& operation = item.operation;
+    Loop::ItemPtr held;
     JobState state;
     std::vector<PatchWord> patch;
     std::atomic<bool> done{false};
@@ -266,6 +265,8 @@ struct BuiltDrawJob : JobFacts {
         learned.clear();
     }
 
+    [[nodiscard]] Loop::Item& Item() { return *held; }
+    [[nodiscard]] Operation& Op() { return held->operation; }
     [[nodiscard]] const Registers& Shader() { return state.Shader(patch); }
     [[nodiscard]] const QueueState& Whole() { return state.Whole(patch); }
     [[nodiscard]] ProgramSet& Programs() {
@@ -273,6 +274,13 @@ struct BuiltDrawJob : JobFacts {
         return *programSet;
     }
     [[nodiscard]] const ProgramSet& Programs() const { return *programSet; }
+};
+
+struct CommitBatch {
+    static constexpr std::size_t Most = 16;
+
+    std::vector<std::shared_ptr<BuiltDrawJob>> jobs;
+    std::vector<Loop::ItemPtr> items;
 };
 
 inline const Registers& ResolveInput::Shader() const {

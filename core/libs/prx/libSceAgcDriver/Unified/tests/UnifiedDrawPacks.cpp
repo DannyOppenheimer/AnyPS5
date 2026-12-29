@@ -384,6 +384,19 @@ void testWordsAndInputs() {
     checkDraw(second, next, plainDraw, memory);
     checkDraw(first, draw, parameters, memory);
     Expect(pack.draws[1].spansEnd == 2u, "an input inside an earlier span takes no other");
+    auto within = makeDraw(programs, 50);
+    within.stages[0].program.vertexAttributes = {attributeAt(Vertices, 32, 100000)};
+    setReads(within, {{Targets + 0x10000000u, 100}});
+    auto inside = indexed();
+    inside.indexAddress = Vertices + 0x10000u;
+    Writer apart(arena, TestMemory);
+    const auto third = apart.Add(within, inside);
+    Expect(static_cast<bool>(third), "a draw with its indices inside its vertex buffer is packed");
+    if (!third) return;
+    checkDraw(third, within, inside, memory);
+    const auto& spans = third.pack->spans;
+    const auto& inputs = third.pack->inputs;
+    Expect(third.pack->draws[0].spansEnd == 2u && spans[inputs[0].span].vertex && !spans[inputs[1].span].vertex, "indices inside a vertex buffer keep a span of their own");
     bool counted = false;
     for (std::uint64_t place = 0; place < Places && !counted; ++place) counted = countsEachOnce(programs, guest.At(place * 4u * Page));
     Expect(counted, "a constant range is copied once, only one of another size is copied again, and no page is read twice");
@@ -991,7 +1004,7 @@ void testBlocks() {
         const auto& call = pack->calls[index];
         if (entry.indexed) {
             const auto& input = pack->inputs[entry.inputsBegin + entry.vertexCount];
-            const std::pair place{Input + input.span * 0x100ull, input.span * 0x1000ull + input.offset};
+            const std::pair<std::uint64_t, std::uint64_t> place{Input + input.span * 0x100ull, input.span * 0x1000ull + input.offset};
             if (index == 0u || place != lastIndex) {
                 const auto* bound = next('i');
                 Expect(bound != nullptr && bound->handle == place.first && bound->values.front() == place.second && bound->first == VK_INDEX_TYPE_UINT16, "an index buffer is bound when it changes");

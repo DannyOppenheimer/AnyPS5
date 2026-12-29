@@ -13,7 +13,6 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -63,7 +62,13 @@ struct Item {
     std::uint32_t packDraw = 0;
     bool prepared = false;
     [[nodiscard]] bool ReplacesDraw() const { return colorMetadataPass != nullptr || depthExpandPass != nullptr; }
+    void Reset();
 };
+
+using ItemPtr = std::unique_ptr<Item>;
+
+[[nodiscard]] ItemPtr NewItem();
+void RetireItems(std::vector<ItemPtr>& batch);
 
 struct QueueCounts {
     std::uint64_t pushed = 0;
@@ -94,7 +99,9 @@ public:
     static constexpr std::uint64_t NoSubmission = ~std::uint64_t{0};
 
     void Expect(std::uint64_t submission);
-    void Push(Item item);
+    void Push(Item item) { Push(std::make_unique<Item>(std::move(item))); }
+    void Push(ItemPtr item);
+    void Push(std::vector<ItemPtr>& batch);
     [[nodiscard]] std::optional<Item> Pop(std::chrono::milliseconds wait);
     [[nodiscard]] std::optional<Item> TryPop(Touches::Upcoming* upcoming = nullptr);
     [[nodiscard]] Item* Next(Touches::Upcoming* upcoming = nullptr);
@@ -102,7 +109,7 @@ public:
     [[nodiscard]] bool IndirectWithin(std::size_t count) const;
     void Skip(std::size_t count);
     void LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const;
-    [[nodiscard]] std::list<std::deque<Item>>& Passed() { return passed; }
+    [[nodiscard]] std::vector<std::vector<ItemPtr>>& Passed() { return passed; }
     void ForEachLeading(const std::function<bool(const Item&)>& visitor) const;
     bool TryForEachLeading(const std::function<bool(const Item&)>& visitor) const;
     std::size_t CollectLeadingDraws(std::size_t skip, std::size_t limit, std::vector<std::shared_ptr<const Resolve::ResolvedDraw>>& out) const;
@@ -121,6 +128,7 @@ private:
     void noteTaken(std::size_t count);
     template <typename Visit>
     std::size_t collectLeading(std::size_t skip, std::size_t limit, Visit&& visit) const;
+    void pushLocked(ItemPtr item);
     void takeWaitingLocked();
     void syncExpectedLocked();
     void noteTakenLocked(const Item& item);
@@ -128,10 +136,10 @@ private:
 
     mutable SrwMutex mutex;
     SrwCondVar ready;
-    std::deque<Item> items;
-    std::deque<Item> taken;
+    std::vector<ItemPtr> items;
+    std::vector<ItemPtr> taken;
     std::size_t cursor = 0;
-    std::list<std::deque<Item>> passed;
+    std::vector<std::vector<ItemPtr>> passed;
     std::deque<std::uint64_t> expected;
     std::deque<std::uint64_t> indirects;
     QueueCounts counts;

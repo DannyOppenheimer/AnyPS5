@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <string_view>
 
@@ -22,6 +23,7 @@ struct WakeSignal {
     std::atomic<std::uint32_t> waiters{0};
 };
 
+constexpr std::size_t Room = 256;
 constexpr std::size_t ItemAhead = 5;
 constexpr std::size_t DrawAhead = 3;
 constexpr std::size_t ListAhead = 1;
@@ -35,6 +37,71 @@ WakeSignal& wakeSignal() {
     return signal;
 }
 
+struct SpareItems {
+    static constexpr std::size_t Most = 16384;
+    static constexpr std::size_t Handful = 64;
+
+    SrwMutex mutex;
+    std::vector<ItemPtr> held;
+};
+
+SpareItems& spareItems() {
+    static auto& spare = *new SpareItems();
+    return spare;
+}
+
+}
+
+void Item::Reset() {
+    constexpr std::size_t KeptPayload = 4096;
+    resolved.reset();
+    submission.reset();
+    parameters.reset();
+    groups = {};
+    words.clear();
+    guards.clear();
+    sampleDumpBlocks = 0;
+    if (payload.capacity() > KeptPayload) payload = {};
+    else payload.clear();
+    colorMetadataPass.reset();
+    offsetRefusal = nullptr;
+    follows = false;
+    depthExpandPass.reset();
+    early.reset();
+    pack.reset();
+    packDraw = 0;
+    prepared = false;
+}
+
+ItemPtr NewItem() {
+    static FastTls<std::vector<ItemPtr>> ownTls;
+    auto& own = ownTls.Get();
+    if (own.empty()) {
+        auto& spare = spareItems();
+        std::lock_guard lock(spare.mutex);
+        const auto count = std::min(spare.held.size(), SpareItems::Handful);
+        const auto first = spare.held.end() - static_cast<std::ptrdiff_t>(count);
+        own.assign(std::make_move_iterator(first), std::make_move_iterator(spare.held.end()));
+        spare.held.erase(first, spare.held.end());
+    }
+    if (own.empty()) return std::make_unique<Item>();
+    auto item = std::move(own.back());
+    own.pop_back();
+    return item;
+}
+
+void RetireItems(std::vector<ItemPtr>& batch) {
+    for (const auto& item : batch) {
+        if (item != nullptr) item->Reset();
+    }
+    std::erase(batch, nullptr);
+    {
+        auto& spare = spareItems();
+        std::lock_guard lock(spare.mutex);
+        const auto count = std::min(batch.size(), SpareItems::Most - std::min(spare.held.size(), SpareItems::Most));
+        spare.held.insert(spare.held.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.begin() + static_cast<std::ptrdiff_t>(count)));
+    }
+    batch.clear();
 }
 
 std::uint64_t WakeSerial() {
@@ -75,8 +142,7 @@ void WaitForWake(std::uint64_t seen, std::chrono::microseconds limit) {
 
 void RecordQueue::takeWaitingLocked() {
     if (cursor != 0u) {
-        passed.push_back(std::move(taken));
-        taken = std::deque<Item>{};
+        passed.push_back(std::exchange(taken, {}));
         cursor = 0u;
     }
     taken.swap(items);
@@ -84,7 +150,7 @@ void RecordQueue::takeWaitingLocked() {
     if (taken.empty()) {
         hasFront.store(false, std::memory_order_release);
     } else {
-        frontSubmission.store(taken.front().operation.submission, std::memory_order_relaxed);
+        frontSubmission.store(taken.front()->operation.submission, std::memory_order_relaxed);
         hasFront.store(true, std::memory_order_release);
     }
 }
@@ -97,7 +163,7 @@ void RecordQueue::noteTaken(std::size_t count) {
 }
 
 Item& RecordQueue::takeNext() {
-    auto& item = taken[cursor++];
+    auto& item = *taken[cursor++];
     noteTaken(1u);
     if (takesArguments(item)) {
         std::lock_guard lock(mutex);
@@ -109,7 +175,7 @@ Item& RecordQueue::takeNext() {
         noteTakenLocked(item);
     }
     if (cursor != taken.size()) {
-        frontSubmission.store(taken[cursor].operation.submission, std::memory_order_relaxed);
+        frontSubmission.store(taken[cursor]->operation.submission, std::memory_order_relaxed);
     } else {
         std::lock_guard lock(mutex);
         takeWaitingLocked();
@@ -131,10 +197,10 @@ Item* RecordQueue::Next(Touches::Upcoming* upcoming) {
 
 void RecordQueue::LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const {
     const auto from = cursor + skip;
-    if (taken.size() > from + ItemAhead) upcoming.item = &taken[from + ItemAhead];
-    if (taken.size() > from + DrawAhead) upcoming.draw = taken[from + DrawAhead].resolved.get();
-    if (taken.size() > from + ListAhead && !taken[from + ListAhead].follows) upcoming.listed = taken[from + ListAhead].resolved.get();
-    const auto beginning = [&](std::size_t at) { return at < taken.size() && taken[at].packDraw == 0u ? taken[at].pack.get() : nullptr; };
+    if (taken.size() > from + ItemAhead) upcoming.item = taken[from + ItemAhead].get();
+    if (taken.size() > from + DrawAhead) upcoming.draw = taken[from + DrawAhead]->resolved.get();
+    if (taken.size() > from + ListAhead && !taken[from + ListAhead]->follows) upcoming.listed = taken[from + ListAhead]->resolved.get();
+    const auto beginning = [&](std::size_t at) { return at < taken.size() && taken[at]->packDraw == 0u ? taken[at]->pack.get() : nullptr; };
     upcoming.pack = beginning(from + PackAhead);
     upcoming.asked = beginning(from + AskedAhead);
 }
@@ -142,7 +208,7 @@ void RecordQueue::LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const
 std::size_t RecordQueue::Following(const Item& first, std::span<const Item*> out, bool crosses) const {
     std::size_t count = 0;
     for (auto at = cursor; at < taken.size() && count < out.size(); ++at, ++count) {
-        const auto& item = taken[at];
+        const auto& item = *taken[at];
         const auto& operation = item.operation;
         if (item.pack == nullptr || (!crosses && (item.pack != first.pack || item.packDraw != first.packDraw + count + 1u))) break;
         if (operation.kind != OpKind::Draw || operation.predicated || operation.submission != first.operation.submission) break;
@@ -162,7 +228,7 @@ void RecordQueue::Skip(std::size_t count) {
     cursor += count;
     noteTaken(count);
     if (cursor != taken.size()) {
-        frontSubmission.store(taken[cursor].operation.submission, std::memory_order_relaxed);
+        frontSubmission.store(taken[cursor]->operation.submission, std::memory_order_relaxed);
     } else {
         std::lock_guard lock(mutex);
         takeWaitingLocked();
@@ -220,23 +286,41 @@ std::optional<std::uint64_t> RecordQueue::ExpectedSubmission() const {
     return submission;
 }
 
-void RecordQueue::Push(Item item) {
+void RecordQueue::pushLocked(ItemPtr item) {
+    if (ahead != nullptr) feedAheadLocked(*item);
+    if (!hasFront.load(std::memory_order_relaxed)) frontSubmission.store(item->operation.submission, std::memory_order_relaxed);
+    if (takesArguments(*item)) {
+        if (indirects.empty()) nextIndirect.store(counts.pushed, std::memory_order_relaxed);
+        indirects.push_back(counts.pushed);
+    }
+    if (items.capacity() == 0u) items.reserve(Room);
+    items.push_back(std::move(item));
+    counts.pushed++;
+    counts.deepest = std::max(counts.deepest, items.size() + left.load(std::memory_order_relaxed));
+    hasFront.store(true, std::memory_order_release);
+}
+
+void RecordQueue::Push(ItemPtr item) {
     bool notify = false;
     {
         std::lock_guard lock(mutex);
-        if (ahead != nullptr) feedAheadLocked(item);
-        if (!hasFront.load(std::memory_order_relaxed)) frontSubmission.store(item.operation.submission, std::memory_order_relaxed);
-        if (takesArguments(item)) {
-            if (indirects.empty()) nextIndirect.store(counts.pushed, std::memory_order_relaxed);
-            indirects.push_back(counts.pushed);
-        }
-        items.push_back(std::move(item));
-        counts.pushed++;
-        counts.deepest = std::max(counts.deepest, items.size() + left.load(std::memory_order_relaxed));
-        hasFront.store(true, std::memory_order_release);
+        pushLocked(std::move(item));
         notify = popWaiters != 0u;
     }
     if (notify) ready.notify_one();
+    Wake();
+}
+
+void RecordQueue::Push(std::vector<ItemPtr>& batch) {
+    if (batch.empty()) return;
+    bool notify = false;
+    {
+        std::lock_guard lock(mutex);
+        for (auto& item : batch) pushLocked(std::move(item));
+        notify = popWaiters != 0u;
+    }
+    batch.clear();
+    if (notify) ready.notify_all();
     Wake();
 }
 
@@ -250,16 +334,18 @@ std::optional<Item> RecordQueue::TryPop(Touches::Upcoming* upcoming) {
 
 void RecordQueue::ForEachLeading(const std::function<bool(const Item&)>& visitor) const {
     if (!hasFront.load(std::memory_order_acquire)) return;
-    if (!std::all_of(taken.begin() + static_cast<std::ptrdiff_t>(cursor), taken.end(), visitor)) return;
+    const auto visits = [&](const ItemPtr& item) { return visitor(*item); };
+    if (!std::all_of(taken.begin() + static_cast<std::ptrdiff_t>(cursor), taken.end(), visits)) return;
     std::lock_guard lock(mutex);
-    static_cast<void>(std::ranges::all_of(items, visitor));
+    static_cast<void>(std::ranges::all_of(items, visits));
 }
 
 bool RecordQueue::TryForEachLeading(const std::function<bool(const Item&)>& visitor) const {
-    if (!hasFront.load(std::memory_order_acquire) || !std::all_of(taken.begin() + static_cast<std::ptrdiff_t>(cursor), taken.end(), visitor)) return true;
+    const auto visits = [&](const ItemPtr& item) { return visitor(*item); };
+    if (!hasFront.load(std::memory_order_acquire) || !std::all_of(taken.begin() + static_cast<std::ptrdiff_t>(cursor), taken.end(), visits)) return true;
     std::unique_lock lock(mutex, std::try_to_lock);
     if (!lock.owns_lock()) return false;
-    static_cast<void>(std::ranges::all_of(items, visitor));
+    static_cast<void>(std::ranges::all_of(items, visits));
     return true;
 }
 
@@ -267,10 +353,10 @@ template <typename Visit>
 std::size_t RecordQueue::collectLeading(std::size_t skip, std::size_t limit, Visit&& visit) const {
     if (!hasFront.load(std::memory_order_acquire)) return 0u;
     std::size_t looked = 0;
-    const auto look = [&](const std::deque<Item>& from, std::size_t start) {
+    const auto look = [&](const std::vector<ItemPtr>& from, std::size_t start) {
         const auto first = std::min(skip, from.size() - start);
         skip -= first;
-        for (auto at = start + first; at < from.size() && looked < limit; ++at, ++looked) visit(from[at]);
+        for (auto at = start + first; at < from.size() && looked < limit; ++at, ++looked) visit(*from[at]);
     };
     look(taken, cursor);
     if (looked == limit) return looked;

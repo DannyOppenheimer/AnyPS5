@@ -178,6 +178,19 @@ struct DepthTarget {
 
 enum class RasterDepthClamp : std::uint8_t { Disabled = 0, WithoutClip = 1, WithClip = 2 };
 
+#if ANYPS5_UNIFIED
+struct PassShape {
+    std::uint64_t number = 0;
+
+    PassShape() = default;
+    PassShape(const PassShape&) noexcept {}
+    PassShape& operator=(const PassShape&) noexcept {
+        number = 0;
+        return *this;
+    }
+};
+#endif
+
 struct State {
     ShaderStages stages;
     std::optional<DepthTarget> depth;
@@ -257,7 +270,7 @@ struct State {
     std::uint32_t samples = 1;
     std::array<std::uint8_t, 32> sampleLocations{};
 #if ANYPS5_UNIFIED
-    std::uint64_t passShape = 0;
+    PassShape passShape;
 #endif
     bool customSampleLocations = false;
     bool sampleLocationGrid = false;

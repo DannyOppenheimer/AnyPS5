@@ -6,6 +6,7 @@ namespace {
 
 inline void DrawRecorder::clearChainRanges(Hand& hand) {
     hand.chainRanges.Clear();
+    hand.chainVertices.clear();
     hand.chainOwed.clear();
     ++hand.chainRangesEpoch;
 }
@@ -26,14 +27,27 @@ inline void DrawRecorder::openChainRanges(Hand& hand, const Resolve::ResolvedDra
     ++chainCounts.cleared;
 }
 
-inline std::uint32_t DrawRecorder::askChain(Hand& hand, std::uint64_t address, std::uint64_t bytes, DrawChain::Level level, bool input, bool decode) {
+inline bool DrawRecorder::findVertices(const Hand& hand, std::uint64_t address, std::uint64_t bytes, DrawChain::Served& at) {
+    const auto found = std::ranges::find_if(hand.chainVertices, [&](const VertexRange& held) { return held.address <= address && address + bytes <= held.address + held.bytes; });
+    if (found == hand.chainVertices.end()) return false;
+    const auto into = address - found->address;
+    at = {found->at.device + into, found->at.handle, found->at.offset + into};
+    return true;
+}
+
+inline bool DrawRecorder::findServed(const Hand& hand, const ChainAsk& ask, DrawChain::Served& at) {
+    return hand.chainRanges.Find(ask.address, ask.bytes, at) || (ask.vertex && findVertices(hand, ask.address, ask.bytes, at));
+}
+
+inline std::uint32_t DrawRecorder::askChain(Hand& hand, std::uint64_t address, std::uint64_t bytes, DrawChain::Level level, bool input, bool decode, bool vertex) {
     using DrawChain::Level;
     const auto index = static_cast<std::uint32_t>(hand.chainAsks.size());
     auto& ask = hand.chainAsks.emplace_back();
     ask.address = address;
     ask.bytes = bytes;
     ask.level = level;
-    ask.held = level == Level::Served ? hand.chainRanges.Find(address, bytes, ask.at) : hand.chainRanges.Holds(address, bytes, level);
+    ask.vertex = vertex;
+    ask.held = level == Level::Served ? findServed(hand, ask, ask.at) : hand.chainRanges.Holds(address, bytes, level);
     if (ask.held) return index;
     auto [first, size] = hand.chainRanges.Unchecked(address, bytes, level);
     if (size == 0u) {
@@ -47,7 +61,7 @@ inline std::uint32_t DrawRecorder::askChain(Hand& hand, std::uint64_t address, s
     constexpr auto Page = DrawChain::CheckedRanges::Page;
     constexpr auto SmallBytes = DrawChain::CheckedRanges::SmallPages * Page;
     const auto covers = [&](ChainWanted& wanted) {
-        if (wanted.level < level || first < wanted.first || first + size > wanted.first + wanted.bytes) return false;
+        if (wanted.level < level || wanted.vertex != vertex || first < wanted.first || first + size > wanted.first + wanted.bytes) return false;
         wanted.input |= input;
         wanted.decode |= decode;
         return true;
@@ -71,6 +85,7 @@ inline std::uint32_t DrawRecorder::askChain(Hand& hand, std::uint64_t address, s
     wanted.input = input;
     wanted.small = input && bytes <= DrawInputs::InputCopyLimitBytes;
     wanted.decode = decode;
+    wanted.vertex = vertex;
     return index;
 }
 
@@ -143,11 +158,11 @@ inline std::optional<DrawChain::Served> DrawRecorder::copyChangedInput(Hand& han
     return DrawChain::Served{device, handleBits(ring->Handle()), device - ringAddress};
 }
 
-inline void DrawRecorder::askInput(Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) {
+inline void DrawRecorder::askInput(Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, bool vertex) {
     using DrawChain::Level;
     const bool copies = copiesChangedInput(hand, recorder, address, bytes);
     if (copies) hand.chainInputCopies.emplace_back(static_cast<std::uint32_t>(hand.chainAsks.size()), 0u);
-    static_cast<void>(askChain(hand, address, bytes, copies ? Level::Ordered : Level::Served, !copies));
+    static_cast<void>(askChain(hand, address, bytes, copies ? Level::Ordered : Level::Served, !copies, false, vertex));
 }
 
 inline DrawChain::Miss DrawRecorder::copyChangedInputs(Hand& hand, std::uint64_t completed) {
@@ -187,13 +202,13 @@ inline DrawChain::Miss DrawRecorder::askChainInputs(Hand& hand, const Graphics::
         const auto address = DrawInputs::VertexAddress(attribute);
         const auto extent = Graphics::VertexBufferExtent(attribute);
         if (address == 0u || extent == 0u) return Miss::Input;
-        askInput(hand, recorder, address, DrawInputs::UnclampedEnd(attribute, address, address + extent) - address);
+        askInput(hand, recorder, address, DrawInputs::UnclampedEnd(attribute, address, address + extent) - address, true);
     }
     if (parameters.indexed) {
         const auto bytes = static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize;
         if ((parameters.indexSize != 2u && parameters.indexSize != 4u) || parameters.indexAddress == 0u || bytes == 0u) return Miss::Index;
         if (draw.state->stages.mesh.has_value()) static_cast<void>(askChain(hand, parameters.indexAddress, bytes, Level::Ordered));
-        else askInput(hand, recorder, parameters.indexAddress, bytes);
+        else askInput(hand, recorder, parameters.indexAddress, bytes, false);
     }
     if (const auto miss = findArguments(hand, draw, parameters); miss != Miss::None) return miss;
     if (parameters.indirect.has_value()) static_cast<void>(askChain(hand, parameters.indirect->arguments, parameters.indirect->RangeBytes(), Level::Ordered));
@@ -344,9 +359,12 @@ inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& cont
     using DrawChain::Miss;
     if (hand.chainWanted.empty()) return Miss::None;
     auto& spans = hand.chainSpans;
+    auto& reads = hand.chainReads;
     spans.clear();
+    reads.clear();
     for (const auto& wanted : hand.chainWanted) {
         spans.emplace_back(wanted.first, wanted.bytes);
+        if (!wanted.vertex) reads.emplace_back(wanted.first, wanted.bytes);
         hand.chainPairs.emplace_back(wanted.first, wanted.first + wanted.bytes);
     }
     if (!hand.computes && RecordPlans::PassFeedback(true, hand.chainPairs, passTargets)) return Miss::Feedback;
@@ -354,7 +372,7 @@ inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& cont
     if (isGhostly && !readsBesideGhosts(hand)) return Miss::Ghosts;
     bool isBeside = false;
     refreshTapeDepth();
-    const bool isUnsaved = !RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, spans, {}) && readsUnsaved(spans);
+    const bool isUnsaved = !reads.empty() && !RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, reads, {}) && readsUnsaved(reads);
     isBeside = isUnsaved && readsBesideUnsaved(hand);
     if (isUnsaved && !isBeside) return Miss::Records;
     for (auto& wanted : hand.chainWanted) {
@@ -371,13 +389,16 @@ inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& cont
     if (queuedStoresTouch(recorder, hand.chainPairs)) return Miss::Stores;
     for (const auto& wanted : hand.chainWanted) {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{wanted.first, wanted.bytes}}};
-        if ((!isBeside || !readsUnsaved(span)) && (!isGhostly || !pendingGhostsOverlap(span))) hand.chainRanges.Add(wanted.first, wanted.bytes, wanted.level, wanted.at);
+        const bool ordered = !isGhostly || !pendingGhostsOverlap(span);
+        const bool holdsImages = ordered && (isBeside || wanted.vertex) && readsUnsaved(span);
+        if (ordered && !holdsImages) hand.chainRanges.Add(wanted.first, wanted.bytes, wanted.level, wanted.at);
+        else if (ordered && wanted.vertex) hand.chainVertices.push_back({wanted.first, wanted.bytes, wanted.at});
         if (wanted.input) recorder.NotePendingRead(wanted.first, static_cast<std::size_t>(wanted.bytes), Graphics::Recorder::ReadKind::DrawInput);
     }
     ++chainCounts.checkedDraws;
     chainCounts.checkedRanges += hand.chainWanted.size();
     for (auto& ask : hand.chainAsks) {
-        if (ask.held || ask.level != Level::Served || hand.chainRanges.Find(ask.address, ask.bytes, ask.at)) continue;
+        if (ask.held || ask.level != Level::Served || findServed(hand, ask, ask.at)) continue;
         RouteMemory::OwnedSpan span;
         if (!RouteMemory::ServeOwned(context, ask.address, ask.bytes, &span) || span.handle == 0u || span.address == 0u) return Miss::Unmapped;
         ask.at = {span.address, span.handle, ask.address - span.origin};

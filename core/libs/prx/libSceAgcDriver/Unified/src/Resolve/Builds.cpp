@@ -18,8 +18,8 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDispatch(BuiltDr
         return nullptr;
     }
     const auto slotsStarted = std::chrono::steady_clock::now();
-    ResolvedDraw dispatch{job.operation, {}, {}, true};
-    const auto& facts = job.operation.dispatch;
+    ResolvedDraw dispatch{job.Op(), {}, {}, true};
+    const auto& facts = job.Op().dispatch;
     if (facts.indirect) {
         dispatchTotals.indirect++;
         if (facts.indirectAddress != 0u) dispatch.uses.push_back({facts.indirectAddress, 3u * sizeof(std::uint32_t), false});
@@ -55,8 +55,8 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDraw(BuiltDrawJo
         firstBuilt = true;
         std::fprintf(stderr, "[recode-resolve] first program set: %zu stages\n", job.Programs().stages.size());
     }
-    ResolvedDraw draw{job.operation, {}, {}, true};
-    const auto& facts = job.operation.draw;
+    ResolvedDraw draw{job.Op(), {}, {}, true};
+    const auto& facts = job.Op().draw;
     if (facts.indexed && facts.indexAddress != 0u) draw.uses.push_back({facts.indexAddress, static_cast<std::uint64_t>(facts.indexCount) * facts.indexSize, false});
     if (facts.indirect) {
         totals.indirect++;
@@ -75,7 +75,7 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDraw(BuiltDrawJo
     draw.targetBegin = beforeTargets;
     draw.targetEnd = draw.uses.size();
     auto state = std::make_shared<Graphics::State>(job.Programs().decode.state);
-    state->passShape = DrawChain::PassShapeOf(*state);
+    state->passShape.number = DrawChain::PassShapeOf(*state);
     draw.state = std::move(state);
     draw.offsets = frontOffsets(job.Programs());
     return resolveStages(totals, std::move(draw), job.Programs(), job.Whole(), beforeTargets, slotsStarted, learned);

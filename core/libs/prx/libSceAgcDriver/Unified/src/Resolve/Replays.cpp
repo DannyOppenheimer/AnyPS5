@@ -107,9 +107,9 @@ inline void Resolver::finishReplayed(const Operation& operation, const ResolvedD
 inline void Resolver::pushReplayed(const Operation& operation, const ResolveInput& state, std::shared_ptr<const ResolvedDraw> resolved, bool dispatch, std::shared_ptr<EarlyDispatch> early, DrawPacks::Reference packed) {
     const auto queue = operation.queue;
     auto item = loopItem(operation, resolved, state);
-    item.early = std::move(early);
-    item.pack = std::move(packed.pack);
-    item.packDraw = packed.index;
+    item->early = std::move(early);
+    item->pack = std::move(packed.pack);
+    item->packDraw = packed.index;
     if (queue < FastQueueCounts && inFlightQueueCounts[queue].load(std::memory_order_acquire) == 0u) {
         finishReplayed(operation, *resolved, dispatch);
         Loop::QueueFor(queue).Push(std::move(item));
@@ -132,7 +132,7 @@ inline void Resolver::pushReplayed(const Operation& operation, const ResolveInpu
         job->passthrough = true;
         job->replayed = true;
         job->dispatch = dispatch;
-        job->item = std::move(item);
+        job->held = std::move(item);
         job->done.store(true, std::memory_order_release);
         {
             std::lock_guard pendingLock(pendingMutex);
@@ -148,7 +148,7 @@ inline void Resolver::pushReplayed(const Operation& operation, const ResolveInpu
 
 inline void Resolver::learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw) {
     const auto frame = Plans::Frame();
-    const auto key = job.operation.structure.key;
+    const auto key = job.Op().structure.key;
     const auto refuse = [&](const char* reason) {
         auto marker = std::make_shared<Plans::Plan>();
         marker->key = key;
@@ -160,7 +160,7 @@ inline void Resolver::learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw) {
     };
     if (!draw.complete) return refuse("incomplete");
     if (job.learned.size() != draw.stages.size() || draw.stages.empty()) return refuse("stages not learned");
-    if (job.patch.size() != job.operation.structure.patchCount) return refuse("patch truncated");
+    if (job.patch.size() != job.Op().structure.patchCount) return refuse("patch truncated");
     auto plan = std::make_shared<Plans::Plan>();
     plan->key = key;
     plan->dispatch = job.dispatch;
@@ -171,7 +171,7 @@ inline void Resolver::learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw) {
         if (draw.stages.size() != 1u || job.Programs().computeSnapshot == nullptr || !job.Programs().compute.has_value()) return refuse("dispatch without its program");
         plan->compute = job.Programs().compute;
         auto applied = *job.Programs().compute;
-        ApplyPartialThreads(applied, job.operation.dispatch, job.Shader());
+        ApplyPartialThreads(applied, job.Op().dispatch, job.Shader());
         plan->partialThreads = applied.partialThreads;
         Plans::StageSource source;
         source.snapshot = job.Programs().computeSnapshot;
@@ -213,7 +213,7 @@ inline void Resolver::learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw) {
         if (draw.state == nullptr) return refuse("no state");
         plan->targetUses.assign(draw.uses.begin() + static_cast<std::ptrdiff_t>(draw.targetBegin), draw.uses.begin() + static_cast<std::ptrdiff_t>(draw.targetEnd));
         plan->state = draw.state;
-        plan->instancePatches = Plans::InstancePatches(*draw.state, job.operation.draw);
+        plan->instancePatches = Plans::InstancePatches(*draw.state, job.Op().draw);
         Plans::OverlapPattern(draw, plan->overlaps);
     }
     for (std::size_t index = 0; index < draw.stages.size(); ++index) {
@@ -278,8 +278,9 @@ inline void Resolver::learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw) {
 }
 
 inline bool Resolver::deferBehindBuilds(const Operation& operation, const ResolveInput& state) {
-    if (operation.queue < FastQueueCounts && pendingQueueCounts[operation.queue].load(std::memory_order_acquire) == 0u) return false;
-    {
+    if (operation.queue < FastQueueCounts) {
+        if (inFlightQueueCounts[operation.queue].load(std::memory_order_acquire) == 0u) return false;
+    } else {
         std::lock_guard pendingLock(pendingMutex);
         auto found = pendingBuilds.find(operation.queue);
         if (found == pendingBuilds.end() || found->second.empty()) return false;
@@ -287,7 +288,7 @@ inline bool Resolver::deferBehindBuilds(const Operation& operation, const Resolv
     auto job = newJob(operation.queue);
     job->passthrough = true;
     job->done.store(true, std::memory_order_release);
-    job->item = loopItem(operation, nullptr, state);
+    job->held = loopItem(operation, nullptr, state);
     {
         std::lock_guard pendingLock(pendingMutex);
         pushPendingLocked(operation.queue, std::move(job));

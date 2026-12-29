@@ -33,8 +33,8 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
                 return;
             }
             auto job = dispatchJob(operation, state);
-            job->item = loopItem(operation, nullptr, state);
-            job->item.early = early;
+            job->held = loopItem(operation, nullptr, state);
+            job->Item().early = early;
             job->early = std::move(early);
             takeAttempt(*job, std::move(attempt));
             {
@@ -79,14 +79,14 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
         if (const auto metadata = Graphics::DecodeColorMetadataPass(state.Live())) {
             if (poolsReplays(operation.queue)) {
                 auto item = loopItem(operation, nullptr, state);
-                item.colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
+                item->colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
                 pushBehindBuilds(operation, std::move(item));
                 return;
             }
             sendHeldDraws(operation.queue);
             drainQueue(operation.queue, 0u, false, "awaiting builds: before a color metadata pass");
             auto item = loopItem(operation, nullptr, state);
-            item.colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
+            item->colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
             Loop::QueueFor(operation.queue).Push(std::move(item));
             notePushed(operation);
             return;
@@ -94,14 +94,14 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
             if (auto expand = depthExpandOf(state.Live())) {
                 if (poolsReplays(operation.queue)) {
                     auto item = loopItem(operation, nullptr, state);
-                    item.depthExpandPass = std::make_shared<Graphics::DepthExpandPass>(*expand);
+                    item->depthExpandPass = std::make_shared<Graphics::DepthExpandPass>(*expand);
                     pushBehindBuilds(operation, std::move(item));
                     return;
                 }
                 sendHeldDraws(operation.queue);
                 drainQueue(operation.queue, 0u, false, "awaiting builds: before a depth expand pass");
                 auto item = loopItem(operation, nullptr, state);
-                item.depthExpandPass = std::make_shared<Graphics::DepthExpandPass>(*expand);
+                item->depthExpandPass = std::make_shared<Graphics::DepthExpandPass>(*expand);
                 Loop::QueueFor(operation.queue).Push(std::move(item));
                 notePushed(operation);
                 return;
@@ -158,8 +158,8 @@ inline void Resolver::ConsumeFailed(const Operation& operation, const char* what
         lastRefusal = reason;
         if (thrown.insert(reason.substr(0, 80)).second) std::fprintf(stderr, "[recode-resolve] first exception while resolving: %s\n", what);
     }
-    Loop::Item failed;
-    failed.operation = operation;
+    auto failed = Loop::NewItem();
+    failed->operation = operation;
     Loop::QueueFor(operation.queue).Push(std::move(failed));
 }
 

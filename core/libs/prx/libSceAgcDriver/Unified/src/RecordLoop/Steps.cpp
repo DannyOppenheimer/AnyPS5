@@ -66,12 +66,13 @@ public:
         rest.Wake(mutex, wake, [] {});
     }
 
-    void RetirePassed(std::list<std::deque<Item>>& passed) {
+    void RetirePassed(std::vector<std::vector<ItemPtr>>& passed) {
         if (passed.empty()) return;
         {
             std::lock_guard lock(mutex);
-            pendingPassed.splice(pendingPassed.end(), passed);
+            for (auto& batch : passed) pendingPassed.push_back(std::move(batch));
         }
+        passed.clear();
         rest.Wake(mutex, wake, [] {});
     }
 
@@ -79,7 +80,7 @@ private:
     void run() {
         AgcDriver::DriverDetail::NameDriverThread("rc item reaper");
         std::vector<Item> local;
-        std::list<std::deque<Item>> localPassed;
+        std::vector<std::vector<ItemPtr>> localPassed;
         for (;;) {
             {
                 std::unique_lock lock(mutex);
@@ -88,6 +89,7 @@ private:
                 localPassed.swap(pendingPassed);
             }
             local.clear();
+            for (auto& batch : localPassed) RetireItems(batch);
             localPassed.clear();
         }
     }
@@ -96,7 +98,7 @@ private:
     std::condition_variable wake;
     Waits::SleepFlag rest;
     std::vector<Item> pending;
-    std::list<std::deque<Item>> pendingPassed;
+    std::vector<std::vector<ItemPtr>> pendingPassed;
 };
 
 ItemReaper& itemReaper() {

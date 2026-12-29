@@ -50,10 +50,11 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::newJob(std::uint32_t queue) {
 
 inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& operation, const ResolveInput& state) {
     auto job = std::make_shared<BuiltDrawJob>();
-    job->operation = operation;
+    job->held = Loop::NewItem();
+    job->Op() = operation;
     job->state.Take(state.Live(), state.versions, banksFor(operation.queue));
     job->submission = state.CurrentSubmission();
-    job->item.submission = state.Held();
+    job->Item().submission = state.Held();
     job->targets = buildTargets.load(std::memory_order_acquire);
     job->dispatch = true;
     return job;
@@ -65,7 +66,7 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::drawJob(const Operation& operatio
     job->patch.assign(patch.begin(), patch.end());
     job->state.Take(state.Live(), state.versions, banksFor(operation.queue), patch.empty() || patch.size() >= StructKeys::PatchLimit ? 0u : state.shaderBase);
     job->submission = state.CurrentSubmission();
-    job->item = loopItem(operation, nullptr, state);
+    job->held = loopItem(operation, nullptr, state);
     job->targets = buildTargets.load(std::memory_order_acquire);
     return job;
 }
@@ -83,7 +84,7 @@ inline bool Resolver::holdMarker(const Operation& operation, const ResolveInput&
     if (operation.kind != OpKind::Marker || operation.queue >= LaneQueues || heldDraws[operation.queue].Empty()) return false;
     auto job = newJob(operation.queue);
     job->passthrough = true;
-    job->item = loopItem(operation, nullptr, state);
+    job->held = loopItem(operation, nullptr, state);
     job->done.store(true, std::memory_order_release);
     auto& held = heldDraws[operation.queue];
     held.Hold(std::move(job), false);
@@ -91,10 +92,10 @@ inline bool Resolver::holdMarker(const Operation& operation, const ResolveInput&
     return true;
 }
 
-inline void Resolver::pushBehindBuilds(const Operation& operation, Loop::Item item) {
+inline void Resolver::pushBehindBuilds(const Operation& operation, Loop::ItemPtr item) {
     auto job = newJob(operation.queue);
     job->passthrough = true;
-    job->item = std::move(item);
+    job->held = std::move(item);
     job->done.store(true, std::memory_order_release);
     if (auto& held = heldDraws[operation.queue]; !held.Empty()) {
         held.Hold(std::move(job), false);
@@ -128,19 +129,19 @@ inline bool Resolver::replayHeld(void* resolver, BuiltDrawJob& job) {
     state.job = &job;
     state.submission = job.submission;
     state.patch = job.patch;
-    auto attempt = self.attemptReplay(job.operation, state, false, false, job.item.parameters ? &*job.item.parameters : nullptr);
+    auto attempt = self.attemptReplay(job.Op(), state, false, false, job.Item().parameters ? &*job.Item().parameters : nullptr);
     if (attempt.resolved == nullptr) {
         job.learn = attempt.learn;
         return false;
     }
-    if (job.item.parameters) job.item.offsetRefusal = ApplyDrawOffsets(*attempt.resolved, *job.item.parameters);
-    job.item.resolved = std::move(attempt.resolved);
-    job.item.pack = std::move(attempt.packed.pack);
-    job.item.packDraw = attempt.packed.index;
+    if (job.Item().parameters) job.Item().offsetRefusal = ApplyDrawOffsets(*attempt.resolved, *job.Item().parameters);
+    job.Item().resolved = std::move(attempt.resolved);
+    job.Item().pack = std::move(attempt.packed.pack);
+    job.Item().packDraw = attempt.packed.index;
     job.passthrough = true;
     job.replayed = true;
-    job.item.prepared = Record::PrepareOnBuilder(*job.item.resolved, job.operation.submission);
-    if (job.item.parameters && job.item.offsetRefusal == nullptr) job.item.follows = DrawPacks::NoteCall({job.item.pack, job.item.packDraw}, job.item.resolved, *job.item.parameters);
+    job.Item().prepared = Record::PrepareOnBuilder(*job.Item().resolved, job.Op().submission);
+    if (job.Item().parameters && job.Item().offsetRefusal == nullptr) job.Item().follows = DrawPacks::NoteCall({job.Item().pack, job.Item().packDraw}, job.Item().resolved, *job.Item().parameters);
     return true;
 }
 
@@ -198,16 +199,16 @@ inline void Resolver::renewDispatch(BuiltDrawJob& job, EarlyDispatch& early) {
     std::shared_ptr<VulkanDevice> device;
     const Graphics::Context* bound = nullptr;
     const auto previous = currentResolvingQueue();
-    setResolvingQueue(job.operation.queue);
+    setResolvingQueue(job.Op().queue);
     try {
-        const TableUpdates::PointScope tablePoint({job.operation.queue, job.operation.submission, job.operation.packetOffset});
+        const TableUpdates::PointScope tablePoint({job.Op().queue, job.Op().submission, job.Op().packetOffset});
         {
             std::lock_guard lock(mutex);
             dispatch = finishBuiltDispatch(job);
             device = attached;
             bound = context.get();
         }
-        noteWriters(job.operation, dispatch.get());
+        noteWriters(job.Op(), dispatch.get());
         if (dispatch != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *dispatch);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[recode-resolve] decoding a dispatch again threw: %s\n", error.what());

@@ -38,25 +38,55 @@ inline SrwMutex& Resolver::commitMutexFor(std::uint32_t queue) {
     return *slot;
 }
 
-inline std::shared_ptr<BuiltDrawJob> Resolver::takeReady(std::uint32_t queue, std::size_t keepLimit, std::shared_ptr<BuiltDrawJob>& waitFor) {
+inline void Resolver::takeReady(std::uint32_t queue, std::size_t keepLimit, CommitBatch& batch, std::shared_ptr<BuiltDrawJob>& waitFor) {
+    batch.jobs.clear();
     std::lock_guard pendingLock(pendingMutex);
     auto found = pendingBuilds.find(queue);
-    if (found == pendingBuilds.end() || found->second.size() <= keepLimit) return nullptr;
-    if (!found->second.front()->done.load(std::memory_order_acquire)) {
-        waitFor = found->second.front();
-        return nullptr;
+    if (found == pendingBuilds.end()) return;
+    auto& waiting = found->second;
+    while (waiting.size() > keepLimit && batch.jobs.size() < CommitBatch::Most) {
+        if (!waiting.front()->done.load(std::memory_order_acquire)) {
+            if (batch.jobs.empty()) waitFor = waiting.front();
+            break;
+        }
+        batch.jobs.push_back(std::move(waiting.front()));
+        waiting.pop_front();
     }
-    auto job = std::move(found->second.front());
-    found->second.pop_front();
-    if (queue < FastQueueCounts) noteRoom(pendingQueueCounts[queue].fetch_sub(1u, std::memory_order_seq_cst) - 1u);
-    return job;
+    const auto count = batch.jobs.size();
+    if (count != 0u && queue < FastQueueCounts) noteRoom(pendingQueueCounts[queue].fetch_sub(count, std::memory_order_seq_cst) - count);
 }
 
-inline void Resolver::commitJob(std::uint32_t queue, BuiltDrawJob& job) {
+inline void Resolver::handOver(std::uint32_t queue, std::vector<Loop::ItemPtr>& items) {
+    if (items.empty()) return;
+    const auto count = items.size();
+    std::vector<Operation> waits;
+    for (const auto& item : items) {
+        if (queue != 0u && orderingWait(item->operation)) waits.push_back(item->operation);
+    }
+    Loop::QueueFor(queue).Push(items);
+    for (const auto& operation : waits) notePushed(operation);
+    if (queue < FastQueueCounts) inFlightQueueCounts[queue].fetch_sub(count, std::memory_order_release);
+}
+
+inline void Resolver::commitBatch(std::uint32_t queue, CommitBatch& batch) {
+    for (auto& job : batch.jobs) {
+        if (!job->passthrough) handOver(queue, batch.items);
+        try {
+            commitJob(*job);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[recode-resolve] commit on a builder threw: %s\n", error.what());
+            job->Item().resolved = nullptr;
+        }
+        batch.items.push_back(std::move(job->held));
+        job->Release();
+    }
+    handOver(queue, batch.items);
+    batch.jobs.clear();
+}
+
+inline void Resolver::commitJob(BuiltDrawJob& job) {
     if (job.passthrough) {
-        if (job.replayed && job.item.resolved != nullptr) finishReplayed(job.operation, *job.item.resolved, job.dispatch);
-        Loop::QueueFor(queue).Push(std::move(job.item));
-        notePushed(job.operation);
+        if (job.replayed && job.Item().resolved != nullptr) finishReplayed(job.Op(), *job.Item().resolved, job.dispatch);
         return;
     }
     StageCosts::Note(StageCosts::Stage::Resolve, 0u, 1u);
@@ -71,29 +101,27 @@ inline void Resolver::commitJob(std::uint32_t queue, BuiltDrawJob& job) {
         bound = context.get();
     }
     if (job.learn && draw != nullptr) learnPlan(job, *draw);
-    noteWriters(job.operation, draw.get());
+    noteWriters(job.Op(), draw.get());
     if (draw != nullptr && device != nullptr && bound != nullptr) {
         if (job.dispatch) Record::PrebuildDispatch(*bound, *device, *draw);
         else static_cast<void>(Record::RecordDrawPipelinePending(*bound, *draw, false));
     }
-    if (!job.dispatch && draw != nullptr && job.item.parameters) {
-        auto packed = DrawPacks::Add(*draw, *job.item.parameters);
-        job.item.pack = std::move(packed.pack);
-        job.item.packDraw = packed.index;
-        job.item.offsetRefusal = ApplyDrawOffsets(*draw, *job.item.parameters);
+    if (!job.dispatch && draw != nullptr && job.Item().parameters) {
+        auto packed = DrawPacks::Add(*draw, *job.Item().parameters);
+        job.Item().pack = std::move(packed.pack);
+        job.Item().packDraw = packed.index;
+        job.Item().offsetRefusal = ApplyDrawOffsets(*draw, *job.Item().parameters);
     }
     if (job.dispatch && draw != nullptr) {
         auto packed = DrawPacks::AddDispatch(*draw);
-        job.item.pack = std::move(packed.pack);
-        job.item.packDraw = packed.index;
+        job.Item().pack = std::move(packed.pack);
+        job.Item().packDraw = packed.index;
     }
-    job.item.resolved = std::move(draw);
-    if (!job.dispatch && job.item.resolved != nullptr) {
-        job.item.prepared = Record::PrepareOnBuilder(*job.item.resolved, job.operation.submission);
-        if (job.item.parameters && job.item.offsetRefusal == nullptr) job.item.follows = DrawPacks::NoteCall({job.item.pack, job.item.packDraw}, job.item.resolved, *job.item.parameters);
+    job.Item().resolved = std::move(draw);
+    if (!job.dispatch && job.Item().resolved != nullptr) {
+        job.Item().prepared = Record::PrepareOnBuilder(*job.Item().resolved, job.Op().submission);
+        if (job.Item().parameters && job.Item().offsetRefusal == nullptr) job.Item().follows = DrawPacks::NoteCall({job.Item().pack, job.Item().packDraw}, job.Item().resolved, *job.Item().parameters);
     }
-    Loop::QueueFor(queue).Push(std::move(job.item));
-    notePushed(job.operation);
 }
 
 inline void Resolver::commitReady(std::uint32_t queue) {
@@ -101,20 +129,12 @@ inline void Resolver::commitReady(std::uint32_t queue) {
     std::lock_guard commitLock(commitMutex);
     const auto previous = currentResolvingQueue();
     setResolvingQueue(queue);
+    CommitBatch batch;
     for (;;) {
         std::shared_ptr<BuiltDrawJob> waitFor;
-        auto job = takeReady(queue, 0u, waitFor);
-        if (job == nullptr) break;
-        const InFlightRelease release{this, queue};
-        try {
-            commitJob(queue, *job);
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "[recode-resolve] commit on a builder threw: %s\n", error.what());
-            job->item.resolved = nullptr;
-            Loop::QueueFor(queue).Push(std::move(job->item));
-            notePushed(job->operation);
-        }
-        job->Release();
+        takeReady(queue, 0u, batch, waitFor);
+        if (batch.jobs.empty()) break;
+        commitBatch(queue, batch);
     }
     setResolvingQueue(previous);
 }
@@ -163,6 +183,7 @@ inline void Resolver::drainQueue(std::uint32_t queue, std::size_t keepLimit, boo
         }
     }
     auto& commitMutex = commitMutexFor(queue);
+    CommitBatch batch;
     for (;;) {
         std::shared_ptr<BuiltDrawJob> waitFor;
         {
@@ -173,11 +194,9 @@ inline void Resolver::drainQueue(std::uint32_t queue, std::size_t keepLimit, boo
                 return;
             }
             for (;;) {
-                auto job = takeReady(queue, keepLimit, waitFor);
-                if (job == nullptr) break;
-                const InFlightRelease release{this, queue};
-                commitJob(queue, *job);
-                job->Release();
+                takeReady(queue, keepLimit, batch, waitFor);
+                if (batch.jobs.empty()) break;
+                commitBatch(queue, batch);
             }
         }
         if (waitFor == nullptr || onlyReady) return;
