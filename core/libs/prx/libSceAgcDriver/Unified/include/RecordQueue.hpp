@@ -147,6 +147,7 @@ private:
 
 [[nodiscard]] bool OwnsLoop();
 [[nodiscard]] bool QueuesFlipsFirst();
+[[nodiscard]] bool ReleasesRecordedFlips();
 [[nodiscard]] RecordQueue& QueueFor(std::uint32_t queue);
 [[nodiscard]] std::uint64_t WakeSerial();
 void Wake();

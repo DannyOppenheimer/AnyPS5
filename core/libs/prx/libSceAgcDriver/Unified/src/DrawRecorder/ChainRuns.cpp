@@ -81,24 +81,34 @@ inline bool DrawRecorder::openInRun(Hand& hand, const Context& context, const Ru
     return false;
 }
 
+inline bool DrawRecorder::endsRun(Follow& follow, RunEnd why, DrawChain::Miss miss) {
+    follow.end = why;
+    follow.miss = miss;
+    return false;
+}
+
 inline bool DrawRecorder::followDraw(Hand& hand, const Context& context, Graphics::Recorder& recorder, const RunDraw& item, Follow& follow) {
     using DrawChain::Miss;
     const auto& draw = **item.draw;
     const auto& entry = item.pack->draws[item.packDraw];
-    if (entry.step != follow.step && (recorder.PassHoldsWrites() || passDepth.read != 0u)) return false;
-    if (draw.state == nullptr || draw.aheadPipeline.Get() == nullptr || comparesNext()) return false;
+    if (entry.step != follow.step && (recorder.PassHoldsWrites() || passDepth.read != 0u)) return endsRun(follow, RunEnd::Step);
+    if (draw.state == nullptr || draw.aheadPipeline.Get() == nullptr) return endsRun(follow, RunEnd::Pipeline);
+    if (comparesNext()) return endsRun(follow, RunEnd::Compared);
     const bool otherState = draw.state.get() != follow.state;
     if (otherState) {
-        if (draw.state->stages.mesh.has_value() || draw.state->stages.tessellation.has_value()) return false;
+        if (draw.state->stages.mesh.has_value() || draw.state->stages.tessellation.has_value()) return endsRun(follow, RunEnd::Stages);
         const auto written = depthWritesOf(*draw.state);
-        if ((written & ~follow.allowed) != 0u) return false;
+        if ((written & ~follow.allowed) != 0u) return endsRun(follow, RunEnd::DepthAspects);
         follow.written = written;
     }
     auto shape = Miss::None;
-    if (chainCurrent(hand, context, draw, shape) != Miss::None || (shape == Miss::None && hand.chain->picksImages)) return false;
+    if (const auto miss = chainCurrent(hand, context, draw, shape); miss != Miss::None) return endsRun(follow, RunEnd::Items, miss);
+    if (shape == Miss::None && hand.chain->picksImages) return endsRun(follow, RunEnd::PicksImages);
     auto* const base = hand.chain;
     const bool opens = shape != Miss::None;
-    if (opens ? !openInRun(hand, context, item, shape) : !hand.chain->prepared || !shareDepth(passStepOf(draw), hand.chain->samplesDepth, follow.written != 0u)) return false;
+    if (opens && !openInRun(hand, context, item, shape)) return endsRun(follow, RunEnd::Items, runMiss == Miss::None ? shape : runMiss);
+    if (!opens && !hand.chain->prepared) return endsRun(follow, RunEnd::Unprepared);
+    if (!opens && !shareDepth(passStepOf(draw), hand.chain->samplesDepth, follow.written != 0u)) return endsRun(follow, RunEnd::DepthTurn);
     if (followOnSetup(hand, context, recorder, item, opens, otherState, follow)) return true;
     if (opens) closeDirect(hand, base);
     return false;
@@ -109,18 +119,21 @@ inline bool DrawRecorder::followOnSetup(Hand& hand, const Context& context, Grap
     const auto& draw = **item.draw;
     const auto& parameters = *item.parameters;
     const PackedDraw source{item.pack, item.packDraw};
-    if (chainReadsUnnamed(hand) && wakeFor(draw)) return false;
+    if (chainReadsUnnamed(hand) && wakeFor(draw)) return endsRun(follow, RunEnd::Sleeping);
     openChainRanges(hand, draw, recorder);
     hand.packReader = &draw;
     const auto* const packed = packedDraw(hand, context, recorder, source);
-    if (packed == nullptr || !notePackWrites(hand, *source.pack, *packed) || (opens && verifyDirect(hand, recorder) != Miss::None) || verifyUnnamed(hand, recorder) != Miss::None) return false;
+    if (packed == nullptr) return endsRun(follow, RunEnd::Pack);
+    if (!notePackWrites(hand, *source.pack, *packed)) return endsRun(follow, RunEnd::Writes);
+    if (opens && verifyDirect(hand, recorder) != Miss::None) return endsRun(follow, RunEnd::Images);
+    if (verifyUnnamed(hand, recorder) != Miss::None) return endsRun(follow, RunEnd::UnnamedReads);
     auto& next = hand.chain->Next();
     next.arguments = VK_NULL_HANDLE;
     next.argumentOffset = 0;
     next.argumentCopy = 0;
     next.mesh.reset();
-    if (buildPacked(hand, context, *source.pack, *packed, parameters, next, recorder.CompletedThrough()) != Miss::None) return false;
-    if (!continueFollowed(hand, recorder, draw, follow)) return false;
+    if (buildPacked(hand, context, *source.pack, *packed, parameters, next, recorder.CompletedThrough()) != Miss::None) return endsRun(follow, RunEnd::Data);
+    if (!continueFollowed(hand, recorder, draw, follow)) return endsRun(follow, RunEnd::Pass);
     follow.emitted = true;
     if (opens) {
         keepDirect(hand, recorder, draw);
@@ -195,6 +208,11 @@ inline std::size_t DrawRecorder::followRun(Hand& hand, const Context& context, s
     }
     leaveBase(hand);
     runStopped = done < run.size() ? run[done].draw->get() : nullptr;
+    ++totals.runs;
+    if (done == run.size()) ++totals.runEnds[static_cast<std::size_t>(RunEnd::Items)];
+    else if (!reason.empty()) ++totals.runEnds[static_cast<std::size_t>(RunEnd::Failed)];
+    else if (follow.miss != DrawChain::Miss::None) ++totals.runMisses[static_cast<std::size_t>(follow.miss)];
+    else ++totals.runEnds[static_cast<std::size_t>(follow.end)];
     if (Events::ThreadNotes() != follow.notes && done < run.size()) takeNotes(follow.notes);
     if (follow.last != nullptr) endRun(context, recorder, follow, *run[done == 0u ? 0u : done - 1u].parameters, done);
     const auto spent = elapsed(started);

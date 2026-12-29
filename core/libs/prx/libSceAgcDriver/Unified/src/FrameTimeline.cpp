@@ -157,6 +157,7 @@ struct TracedEvent {
     std::uint64_t first = 0;
     std::uint64_t second = 0;
     Event event = Event::Submitted;
+    const char* name = nullptr;
 };
 
 struct TraceRing {
@@ -184,11 +185,12 @@ TraceRing& traceRing() {
 }
 
 void printTrace(const TraceRing& ring, const TraceWindow& window) {
-    static constexpr std::array<const char*, 15> names{"submitted", "flip-held", "work-held", "lane-takes", "lane-begins", "lane-ends", "record-begins", "record-ends", "recorder-waited", "flip-recorded", "flip-ready", "batch-submitted", "batch-done", "label-stored", "consumed"};
+    static constexpr std::array<const char*, 21> names{"submitted", "flip-held", "work-held", "lane-takes", "lane-begins", "lane-ends", "record-begins", "record-ends", "recorder-waited", "flip-recorded", "flip-ready", "batch-submitted", "batch-done", "label-stored", "consumed", "long-step", "held-for-earlier", "queue-parked", "queue-resumed", "lane-waited", "label-recorded"};
     const auto count = std::min(ring.next.load(std::memory_order_acquire), ring.events.size());
+    std::fprintf(stderr, "[recode-loop-event-zero] %lld ns of the steady clock\n", static_cast<long long>(window.begin));
     for (std::size_t index = 0; index < count; ++index) {
         const auto& traced = ring.events[index];
-        std::fprintf(stderr, "[recode-loop-event] %.3f %s 0x%llx 0x%llx\n", static_cast<double>(traced.at - window.begin) / 1e6, names[static_cast<std::size_t>(traced.event)], static_cast<unsigned long long>(traced.first), static_cast<unsigned long long>(traced.second));
+        std::fprintf(stderr, "[recode-loop-event] %.3f %s 0x%llx 0x%llx%s%s\n", static_cast<double>(traced.at - window.begin) / 1e6, names[static_cast<std::size_t>(traced.event)], static_cast<unsigned long long>(traced.first), static_cast<unsigned long long>(traced.second), traced.name != nullptr ? " " : "", traced.name != nullptr ? traced.name : "");
     }
 }
 
@@ -202,6 +204,10 @@ bool Tracing() {
 }
 
 void Trace(Event event, std::uint64_t first, std::uint64_t second) {
+    TraceNamed(event, first, second, nullptr);
+}
+
+void TraceNamed(Event event, std::uint64_t first, std::uint64_t second, const char* name) {
     const auto& window = traceWindow();
     if (window.end == 0) return;
     const auto t = now();
@@ -211,7 +217,7 @@ void Trace(Event event, std::uint64_t first, std::uint64_t second) {
         if (!ring.printed.exchange(true, std::memory_order_acq_rel)) printTrace(ring, window);
         return;
     }
-    if (const auto at = ring.next.fetch_add(1, std::memory_order_acq_rel); at < ring.events.size()) ring.events[at] = {t, first, second, event};
+    if (const auto at = ring.next.fetch_add(1, std::memory_order_acq_rel); at < ring.events.size()) ring.events[at] = {t, first, second, event, name};
 }
 
 void NoteSubmitted(std::uint64_t serial) {

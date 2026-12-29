@@ -1016,9 +1016,12 @@ private:
         bool fenced = false;
         bool anyReads = false;
         bool emitted = false;
+        RunEnd end = RunEnd::Items;
+        DrawChain::Miss miss = DrawChain::Miss::None;
         std::array<const Resolve::ResolvedDraw*, 4> writers{};
         const Resolve::ResolvedDraw* last = nullptr;
     };
+    static bool endsRun(Follow& follow, RunEnd why, DrawChain::Miss miss = DrawChain::Miss::None);
     static bool followsRuns();
     [[nodiscard]] static std::uint32_t depthWritesOf(const Graphics::State& state);
     [[nodiscard]] bool comparesNext();

@@ -130,6 +130,7 @@ void runSharedThread() {
                 continue;
             }
             if (runner->Resume()) {
+                FrameTimeline::Trace(FrameTimeline::Event::QueueResumed, runner->Queue());
                 shared.resumes.fetch_add(1, std::memory_order_relaxed);
                 ran = true;
                 allParked = false;
@@ -203,7 +204,9 @@ void runSharedThread() {
                     closeBurstBatch();
                     if (maySettle) releaseToken();
                 }
+                const auto stepStarted = FrameTimeline::Tracing() ? FrameTimeline::SteadyNow() : std::int64_t{0};
                 chosen->Step(std::move(*item), true);
+                if (stepStarted != 0) chosen->TraceStep(FrameTimeline::SteadyNow() - stepStarted);
                 ++stepped;
                 ran = true;
                 if (chosen->Parked()) {
@@ -288,7 +291,9 @@ void runSharedThread() {
         if (holding && !ran) {
             CommandEncoder::Flush();
             releaseToken();
+            const auto heldAt = FrameTimeline::Tracing() ? FrameTimeline::SteadyNow() : std::int64_t{0};
             static_cast<void>(Waits::Spin(Waits::Kind::Record, [&] { return WakeSerial() != wakeSeen; }));
+            if (heldAt != 0) FrameTimeline::Trace(FrameTimeline::Event::HeldForEarlier, static_cast<std::uint64_t>(FrameTimeline::SteadyNow() - heldAt), lowest);
             continue;
         }
         if (ran) continue;

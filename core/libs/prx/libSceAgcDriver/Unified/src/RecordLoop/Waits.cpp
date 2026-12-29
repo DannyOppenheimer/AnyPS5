@@ -105,6 +105,12 @@ inline bool Runner::probeWait(const Operation& operation, TickClock::time_point 
     return false;
 }
 
+inline void Runner::TraceStep(std::int64_t nanoseconds) const {
+    constexpr std::int64_t LongStep = 200000;
+    if (nanoseconds >= LongStep) FrameTimeline::TraceNamed(FrameTimeline::Event::LongStep, static_cast<std::uint64_t>(nanoseconds), queue, stageName);
+    if (parked) FrameTimeline::Trace(FrameTimeline::Event::QueueParked, parked->operation.address, queue);
+}
+
 inline void Runner::captureLoopEvent(const char* what, const Operation& operation, std::uint64_t address, std::uint64_t value, char source) const {
     if (!Record::CapturesLoopEvents()) return;
     char line[256];

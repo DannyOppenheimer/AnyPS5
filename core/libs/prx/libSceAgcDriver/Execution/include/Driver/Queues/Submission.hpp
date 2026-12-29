@@ -60,6 +60,10 @@ private:
 struct FlipWork {
     bool finished = false;
     std::uint64_t serial = 0;
+#if ANYPS5_UNIFIED
+    bool trails = false;
+    std::uint64_t earlierSerial = 0;
+#endif
     std::shared_ptr<FlipWork> previous;
 };
 

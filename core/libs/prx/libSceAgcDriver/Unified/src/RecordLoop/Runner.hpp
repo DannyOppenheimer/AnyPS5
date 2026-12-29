@@ -36,6 +36,7 @@ public:
     }
 
     [[nodiscard]] bool AwaitsOwnWork() const;
+    void TraceStep(std::int64_t nanoseconds) const;
 
     [[nodiscard]] std::uint32_t Queue() const {
         return queue;

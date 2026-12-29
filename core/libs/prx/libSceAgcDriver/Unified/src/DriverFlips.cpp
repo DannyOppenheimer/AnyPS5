@@ -31,7 +31,22 @@ void Driver::hookRouted() {
     });
 }
 
+void Driver::finishTrailingFlip(std::uint64_t serial) {
+    if (trailingFlipCount.load(std::memory_order_acquire) == 0u) return;
+    std::shared_ptr<FlipWork> work;
+    {
+        std::lock_guard lock(mutex);
+        const auto found = trailingFlips.find(serial);
+        if (found == trailingFlips.end()) return;
+        work = std::move(found->second);
+        trailingFlips.erase(found);
+        trailingFlipCount.fetch_sub(1u, std::memory_order_release);
+    }
+    finishFlipWork(work, submitFlipWork(0u, SubmitCause::EndOfSubmission));
+}
+
 void Driver::completeRouted(std::uint64_t serial) {
+    finishTrailingFlip(serial);
     markCompleted(serial);
     if (idleWaiters.load(std::memory_order_seq_cst) == 0u) return;
     {
@@ -70,6 +85,11 @@ bool Driver::enqueueRouted(Submission& submission) {
     }
     bool holds = submission.holdsFlip;
     bool working = submission.flipWork != nullptr;
+    if (working && submission.flipWork->trails) {
+        trailingFlips.emplace(submission.serial, submission.flipWork);
+        trailingFlipCount.fetch_add(1u, std::memory_order_release);
+        working = false;
+    }
     for (const auto& [cursor, flip] : submission.flips) handFlipToRecode(submission, cursor, std::exchange(holds, false), std::exchange(working, false));
     const auto serial = submission.serial;
     const bool emptyOrSuspend = submission.suspend || submission.commands.empty();

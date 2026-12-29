@@ -16,14 +16,21 @@ const char* swapLaneStage(std::uint32_t queue, const char* stage) {
 
 class LaneStage {
 public:
-    LaneStage(std::uint32_t queue, const char* stage) : queue(queue), previous(swapLaneStage(queue, stage)) {}
-    ~LaneStage() { swapLaneStage(queue, previous); }
+    LaneStage(std::uint32_t queue, const char* stage) : queue(queue), previous(swapLaneStage(queue, stage)), stage(stage), started(FrameTimeline::Tracing() ? FrameTimeline::SteadyNow() : 0) {}
+    ~LaneStage() {
+        swapLaneStage(queue, previous);
+        if (started == 0 || stage[0] != 'a') return;
+        constexpr std::int64_t LongWait = 50000;
+        if (const auto waited = FrameTimeline::SteadyNow() - started; waited >= LongWait) FrameTimeline::TraceNamed(FrameTimeline::Event::LaneWaited, static_cast<std::uint64_t>(waited), queue, stage);
+    }
     LaneStage(const LaneStage&) = delete;
     LaneStage& operator=(const LaneStage&) = delete;
 
 private:
     std::uint32_t queue;
     const char* previous;
+    const char* stage;
+    std::int64_t started;
 };
 
 struct SharedBank {

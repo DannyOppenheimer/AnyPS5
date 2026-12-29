@@ -26,7 +26,31 @@ enum class PassStartMiss : std::uint8_t {
     Count,
 };
 
+enum class RunEnd : std::uint8_t {
+    Items,
+    Step,
+    Pipeline,
+    Compared,
+    Stages,
+    DepthAspects,
+    PicksImages,
+    Unprepared,
+    DepthTurn,
+    Sleeping,
+    Pack,
+    Writes,
+    Images,
+    UnnamedReads,
+    Data,
+    Pass,
+    Failed,
+    Count,
+};
+
 struct Totals {
+    std::array<std::uint64_t, static_cast<std::size_t>(RunEnd::Count)> runEnds{};
+    std::array<std::uint64_t, static_cast<std::size_t>(DrawChain::Miss::Count)> runMisses{};
+    std::uint64_t runs = 0;
     std::uint64_t recorded = 0;
     std::uint64_t refused = 0;
     std::uint64_t existing = 0;

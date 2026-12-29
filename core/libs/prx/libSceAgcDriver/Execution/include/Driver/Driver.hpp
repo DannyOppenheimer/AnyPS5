@@ -547,6 +547,9 @@ private:
     [[nodiscard]] bool enqueueRouted(Submission& submission);
     [[nodiscard]] bool takeRouted(const Submission& submission, std::size_t cursor, std::span<const std::uint32_t> packet, bool& holds, bool& working);
     void completeRouted(std::uint64_t serial);
+#if ANYPS5_UNIFIED
+    void finishTrailingFlip(std::uint64_t serial);
+#endif
 #endif
     static std::optional<std::uint32_t> releaseInterrupt(std::span<const std::uint32_t> packet, std::uint32_t opcode, bool carriesFlip);
     void markCompleted(std::uint64_t serial);
@@ -710,6 +713,10 @@ private:
     std::map<std::uint32_t, std::uint32_t> flipsReadying;
     std::atomic<std::uint32_t> flipHolders{0};
     std::shared_ptr<FlipWork> lastFlipWork;
+#if ANYPS5_UNIFIED
+    std::map<std::uint64_t, std::shared_ptr<FlipWork>> trailingFlips;
+    std::atomic<std::uint32_t> trailingFlipCount{0};
+#endif
     std::atomic<bool> queue0AwaitsTitle{false};
     std::once_flag censusStarted;
     std::thread censusThread;

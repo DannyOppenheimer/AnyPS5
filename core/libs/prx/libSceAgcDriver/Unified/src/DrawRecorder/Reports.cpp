@@ -239,6 +239,20 @@ inline std::string DrawRecorder::Line() {
         startSeparator = ", ";
     }
     if (*startSeparator == ',') line += ")";
+    constexpr std::array<const char*, static_cast<std::size_t>(RunEnd::Count)> EndNames{"nothing left", "step", "pipeline", "comparison", "stages", "depth aspects", "images picked on the card", "setup not prepared", "depth read and written in turn", "sleeping pages", "pack", "writes", "images", "reads through addresses", "data", "pass", "failure"};
+    line += "; rows of draws " + std::to_string(totals.runs) + " (ended by";
+    const char* endSeparator = " ";
+    for (std::size_t index = 0; index < EndNames.size(); ++index) {
+        if (totals.runEnds[index] == 0u) continue;
+        line += endSeparator + std::string(EndNames[index]) + " " + std::to_string(totals.runEnds[index]);
+        endSeparator = ", ";
+    }
+    for (std::size_t index = 0; index < totals.runMisses.size(); ++index) {
+        if (totals.runMisses[index] == 0u) continue;
+        line += endSeparator + std::string(DrawChain::MissName(static_cast<DrawChain::Miss>(index))) + " " + std::to_string(totals.runMisses[index]);
+        endSeparator = ", ";
+    }
+    line += ")";
     line += "; strips with restarts read by the processor " + std::to_string(totals.meshRestartsRead) + ", converted by the card " + std::to_string(totals.meshRestartsConverted) + ", unchanged since " + std::to_string(totals.meshRestartsKept);
     line += "; image tables asked for again with nothing noted since " + std::to_string(totals.tableImageRepeats);
     line += "; open passes taken up again " + std::to_string(totals.passBasesOpened) + ", draws that missed all the same " + std::to_string(totals.passStartsInVain);

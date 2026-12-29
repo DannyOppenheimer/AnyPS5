@@ -19,6 +19,7 @@ inline void Runner::storeBytes(const Graphics::Context& context, std::uint64_t a
         std::uint64_t value = 0;
         std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
         recent[recentNext++ % recent.size()] = {address, std::min<std::size_t>(bytes.size(), 8u), value};
+        FrameTimeline::Trace(FrameTimeline::Event::LabelRecorded, address, value);
     }
     totals().labels.fetch_add(1, std::memory_order_relaxed);
     if (inStream && bytes.size() <= GpuStoreLimit && address % 4u == 0u && bytes.size() % 4u == 0u && !bytes.empty()) {

@@ -22,6 +22,7 @@
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
@@ -802,11 +803,32 @@ bool Driver::flipWorkDone(const std::shared_ptr<FlipWork>& work) {
     if (work == nullptr) return true;
     if (!work->finished || !flipWorkDone(work->previous)) return false;
     if (work->previous != nullptr) {
+#if ANYPS5_UNIFIED
+        work->earlierSerial = std::max({work->earlierSerial, work->previous->earlierSerial, work->previous->serial});
+#endif
         work->serial = std::max(work->serial, work->previous->serial);
         work->previous.reset();
     }
     return true;
 }
+
+#if ANYPS5_UNIFIED
+namespace {
+
+bool trailsItsFlip(const Submission& submission) {
+    const auto& commands = submission.commands;
+    for (auto cursor = submission.flips.rbegin()->first + Pm4::PacketWords(commands[submission.flips.rbegin()->first]); cursor < commands.size(); ++cursor) {
+        if (!Pm4::FillerPacket(commands[cursor])) return true;
+    }
+    return false;
+}
+
+std::uint64_t awaitedSerial(const FlipWork& earlier) {
+    return !earlier.trails && Unified::Loop::ReleasesRecordedFlips() ? earlier.earlierSerial : earlier.serial;
+}
+
+}
+#endif
 
 void Driver::holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier) {
     if (earlier == nullptr) return;
@@ -818,9 +840,16 @@ void Driver::holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier) {
     changed.wait(lock, [&] { return failure != nullptr || stopping.load(std::memory_order_acquire) || shutdownToken.stop_requested() || flipWorkDone(earlier) || queue0AwaitsTitle.load(std::memory_order_acquire); });
     flipHolders.fetch_sub(1, std::memory_order_acq_rel);
     if (failure != nullptr || stopping.load(std::memory_order_acquire) || shutdownToken.stop_requested() || !flipWorkDone(earlier)) return;
+#if ANYPS5_UNIFIED
+    const auto workSerial = awaitedSerial(*earlier);
+#else
     const auto workSerial = earlier->serial;
+#endif
     lock.unlock();
     waitFlipWork(workSerial);
+#if ANYPS5_UNIFIED
+    if (earlier->trails && Unified::Loop::OwnsLoop()) Unified::Record::WaitForPriorHostCopies();
+#endif
 }
 
 void Driver::waitFlipWork(std::uint64_t workSerial) {
@@ -1364,6 +1393,9 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
             submission.holdsFlip = true;
             flipsAhead.fetch_add(1, std::memory_order_acq_rel);
             submission.flipWork = std::make_shared<FlipWork>();
+#if ANYPS5_UNIFIED
+            submission.flipWork->trails = trailsItsFlip(submission);
+#endif
             submission.flipWork->previous = lastFlipWork;
             if (holdsWork) earlierFlipWork = lastFlipWork;
             lastFlipWork = submission.flipWork;

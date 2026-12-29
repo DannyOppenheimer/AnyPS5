@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string_view>
 
@@ -372,6 +373,14 @@ bool OwnsLoop() {
 
 bool QueuesFlipsFirst() {
     return RouteOn();
+}
+
+bool ReleasesRecordedFlips() {
+    static const bool on = [] {
+        const char* const value = std::getenv("APS5_RECODE_RELEASE_RECORDED_FLIPS");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return on && RouteOn();
 }
 
 }
