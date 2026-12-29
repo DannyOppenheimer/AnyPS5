@@ -12,11 +12,15 @@ void ResidencyService::Add(std::uint64_t address, std::uint64_t size) {
 void ResidencyService::prepareServedLocked(std::span<const DirtyRange> ranges, std::uint64_t now) {
     std::uint64_t preparedPage = ~std::uint64_t{0};
     std::uint64_t preparedEnd = 0;
+    renewMappedPagesLocked();
+    auto next = served.end();
     for (const auto& range : ranges) {
         if (range.address / PageBytes == preparedPage && range.address + range.size <= preparedEnd) continue;
-        auto it = served.upper_bound(range.address);
-        if (it == served.begin()) continue;
-        --it;
+        if (range.size != 0u && mappedPages.Holds(range.address, range.size)) continue;
+        const bool follows = next != served.begin() && (next == served.end() || range.address < next->first) && range.address >= std::prev(next)->first;
+        if (!follows) next = served.upper_bound(range.address);
+        if (next == served.begin()) continue;
+        const auto it = std::prev(next);
         if (range.address >= it->second) continue;
         const auto bytes = std::min(range.size, it->second - range.address);
         if (!uploads->Prepare(range.address, bytes, now)) continue;
@@ -24,6 +28,7 @@ void ResidencyService::prepareServedLocked(std::span<const DirtyRange> ranges, s
         if (!resident) continue;
         preparedPage = range.address / PageBytes;
         preparedEnd = range.address + resident->bytes;
+        static_cast<void>(learnMappedLocked(range.address));
     }
 }
 
@@ -182,11 +187,9 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPages(std::uint64_t address
 }
 
 void ResidencyService::renewMappedPagesLocked() const {
-    const auto curUnbinds = Residency::Unbinds();
     const auto curDetaches = detaches.load(std::memory_order_acquire);
-    if (curUnbinds == mappedCacheUnbinds.load(std::memory_order_relaxed) && curDetaches == mappedCacheDetaches.load(std::memory_order_relaxed)) return;
-    mappedPages.Clear();
-    mappedCacheUnbinds.store(curUnbinds, std::memory_order_release);
+    if (curDetaches != mappedCacheDetaches.load(std::memory_order_relaxed)) mappedPages.Clear();
+    mappedPages.Renew();
     mappedCacheDetaches.store(curDetaches, std::memory_order_release);
 }
 
@@ -199,7 +202,7 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std
     if (!Attached() || ranges.empty()) return missing;
     const auto unbinds = Residency::Unbinds();
     const auto detachGen = detaches.load(std::memory_order_acquire);
-    if (unbinds == mappedCacheUnbinds.load(std::memory_order_acquire) && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
+    if (unbinds == mappedPages.LearnedAt() && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
         const bool allHit = std::ranges::all_of(ranges, [&](const auto& range) {
             const auto [address, size] = range;
             if (address == 0 || size == 0) return true;

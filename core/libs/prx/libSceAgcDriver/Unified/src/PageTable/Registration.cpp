@@ -113,8 +113,7 @@ std::vector<std::uint64_t> PageTable::BusyPages(bool onlyRead) const {
             busy.push_back(page);
         }
     }
-    std::sort(busy.begin(), busy.end());
-    busy.erase(std::unique(busy.begin(), busy.end()), busy.end());
+    sortPages(busy);
     return busy;
 }
 

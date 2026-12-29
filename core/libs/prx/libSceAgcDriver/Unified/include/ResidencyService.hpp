@@ -216,7 +216,6 @@ private:
     void renewMappedPagesLocked() const;
     bool learnMappedLocked(std::uint64_t chunk) const;
     mutable MappedPages mappedPages;
-    mutable std::atomic<std::uint64_t> mappedCacheUnbinds{0};
     mutable std::atomic<std::uint64_t> mappedCacheDetaches{0};
     mutable std::atomic<std::uint64_t> windowDevice{0};
 };

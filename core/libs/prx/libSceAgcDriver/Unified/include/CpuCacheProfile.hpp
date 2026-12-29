@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace AgcDriver::Unified::CpuCacheProfile {
@@ -61,9 +62,11 @@ void CopyNonTemporal(void* dst, const void* src, std::size_t bytes);
 void CopyNonTemporalWith(void* dst, const void* src, std::size_t bytes, NtCopyIsa isa, std::size_t thresholdBytes);
 [[nodiscard]] bool AllBytesEqual(const void* data, std::size_t bytes, std::uint8_t value) noexcept;
 [[nodiscard]] bool AnyBitSet64(const std::uint64_t* words, std::size_t count) noexcept;
+bool ChangedWords(const void* now, const void* before, std::span<std::uint64_t> changed) noexcept;
 [[nodiscard]] bool AnyBitSetAndNot64(const std::uint64_t* bits, const std::uint64_t* maskOut, std::size_t count) noexcept;
 [[nodiscard]] bool AllBytesEqualWith(const void* data, std::size_t bytes, std::uint8_t value, bool avx2) noexcept;
 [[nodiscard]] bool AnyBitSet64With(const std::uint64_t* words, std::size_t count, bool avx2) noexcept;
+bool ChangedWordsWith(const void* now, const void* before, std::span<std::uint64_t> changed, bool avx2) noexcept;
 [[nodiscard]] bool AnyBitSetAndNot64With(const std::uint64_t* bits, const std::uint64_t* maskOut, std::size_t count, bool avx2) noexcept;
 
 inline void PrefetchRead(const void* ptr) noexcept {

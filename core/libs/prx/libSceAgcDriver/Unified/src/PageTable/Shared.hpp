@@ -27,6 +27,13 @@ std::size_t slotOf(std::uint64_t page) {
     return static_cast<std::size_t>(page % RegionPages);
 }
 
+[[maybe_unused]] void sortPages(std::vector<std::uint64_t>& pages) {
+    const auto sorted = std::is_sorted_until(pages.begin(), pages.end());
+    std::sort(sorted, pages.end());
+    std::inplace_merge(pages.begin(), sorted, pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+}
+
 FastTlsScalar& wakingAhead() {
     static FastTlsScalar ahead;
     return ahead;

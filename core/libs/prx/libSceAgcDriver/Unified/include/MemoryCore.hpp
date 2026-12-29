@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PageHashes.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
 #include <array>
@@ -527,14 +528,9 @@ private:
     std::atomic<std::size_t> busyHashCount{0};
     static constexpr std::size_t BusyFilterWords = 4096;
     std::array<std::atomic<std::uint64_t>, BusyFilterWords> busyFilter{};
-    std::unordered_map<std::uint64_t, std::optional<std::uint64_t>> busyHashes;
-    struct BusyHashEntry {
-        std::uint64_t page = 0;
-        std::uint64_t hash = 0;
-    };
+    PageHashes busyHashes;
     static constexpr std::size_t FastCacheSlots = 32768u;
     static constexpr unsigned FastCacheShift = 49u;
-    std::array<BusyHashEntry, FastCacheSlots> busyHashFast{};
     struct ReadablePageEntry {
         std::uint64_t page = 0;
         std::uint64_t gen = 0;

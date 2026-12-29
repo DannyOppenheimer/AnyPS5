@@ -1674,6 +1674,15 @@ Optimisations have broken these before, so:
   Rule: `MappedPages` is a table over the whole mirror window, one bit for each page, made in leaves of 64 MiB; spans inside a page that is mapped only in part are kept one by one. Everything in it is forgotten when memory is unbound (`Residency::Unbinds`) or the device changes. It never says "not mapped": that still takes the lock. Questions with the lock: 1,100 to 55 a frame.
   Test: `testMappedPagesKnowPartsOfAChunk` (`UnifiedResidency.cpp`).
 
+- **I128. A collection asks nothing twice.** No picture fault behind it. In Stray the recorder waits 4 to 5 ms a frame for memory collections (2.6 a frame, 9 to 10 ms in sum), and the frame loses about half of what they take.
+  Rule: (a) A page is compared with its old content in one sweep that marks the changed words (`CpuCacheProfile::ChangedWords`, AVX2 with a plain fallback); the pieces come from the marks. Only beside bytes that the write log names as written by the card is it compared byte by byte (I66 (e)).
+  (b) The hashes of pages kept open lie in one flat table (`PageHashes`); they are worked out before its lock is taken.
+  (c) Whether memory is on the card comes from `MappedPages` (I127) first; the ledger is searched only for what is not known there. The table belongs to one state of the bindings (`LearnedAt` against `Residency::Unbinds`): after an unbind inside the same call it must not be asked.
+  (d) New faults are found through the marks of their regions (`forEachDirtyRegion`), no longer by looking at every region.
+  (e) The list of open pages is sorted already; only what was added is sorted and merged in (`sortPages`).
+  (f) A page is still resolved to its second view before and after it is copied: the view can change without a new mapping number.
+  Stray, switched inside one run (all but (b)): 0.71 ms a frame less (error 0.10), a collection 2.33 to 1.99 ms. Tests: `testChangedWords` (`UnifiedCpuCacheProfile.cpp`), `testPageHashesAgreeWithAMap` (`UnifiedPageTable.cpp`), `testSharedPagesStayOpenAndExact`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

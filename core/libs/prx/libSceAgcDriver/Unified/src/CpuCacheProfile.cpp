@@ -309,7 +309,45 @@ bool anyBitSetAndNot64Scalar(const std::uint64_t* bits, const std::uint64_t* mas
     return false;
 }
 
+constexpr std::size_t WordsTogether = 64;
+
+bool changedWordsScalar(const std::byte* now, const std::byte* before, std::span<std::uint64_t> changed) noexcept {
+    std::uint64_t any = 0;
+    for (auto& group : changed) {
+        group = 0;
+        for (std::size_t word = 0; word < WordsTogether; word += 2u) {
+            std::uint64_t left = 0;
+            std::uint64_t right = 0;
+            std::memcpy(&left, now + word * sizeof(std::uint32_t), sizeof(left));
+            std::memcpy(&right, before + word * sizeof(std::uint32_t), sizeof(right));
+            const auto differs = left ^ right;
+            group |= ((static_cast<std::uint32_t>(differs) != 0u ? std::uint64_t{1} : 0u) | (differs >> 32u != 0u ? std::uint64_t{2} : 0u)) << word;
+        }
+        any |= group;
+        now += WordsTogether * sizeof(std::uint32_t);
+        before += WordsTogether * sizeof(std::uint32_t);
+    }
+    return any != 0u;
+}
+
 #if defined(__x86_64__) || defined(_M_X64)
+[[gnu::target("avx2")]] bool changedWordsAvx2(const std::byte* now, const std::byte* before, std::span<std::uint64_t> changed) noexcept {
+    std::uint64_t any = 0;
+    for (auto& group : changed) {
+        std::uint64_t same = 0;
+        for (std::size_t part = 0; part < 8u; ++part) {
+            const __m256i left = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now) + part);
+            const __m256i right = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(before) + part);
+            same |= static_cast<std::uint64_t>(static_cast<std::uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(left, right))))) << (part * 8u);
+        }
+        group = ~same;
+        any |= group;
+        now += WordsTogether * sizeof(std::uint32_t);
+        before += WordsTogether * sizeof(std::uint32_t);
+    }
+    return any != 0u;
+}
+
 [[gnu::target("avx2")]] bool allBytesEqualAvx2(const std::uint8_t* ptr, std::size_t bytes, std::uint8_t value) noexcept {
     const __m256i target = _mm256_set1_epi8(static_cast<char>(value));
     while (bytes >= 32u) {
@@ -606,6 +644,20 @@ bool AnyBitSetAndNot64With(const std::uint64_t* bits, const std::uint64_t* maskO
     static_cast<void>(avx2);
 #endif
     return anyBitSetAndNot64Scalar(bits, maskOut, count);
+}
+
+bool ChangedWordsWith(const void* now, const void* before, std::span<std::uint64_t> changed, bool avx2) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (avx2) return changedWordsAvx2(static_cast<const std::byte*>(now), static_cast<const std::byte*>(before), changed);
+#else
+    static_cast<void>(avx2);
+#endif
+    return changedWordsScalar(static_cast<const std::byte*>(now), static_cast<const std::byte*>(before), changed);
+}
+
+bool ChangedWords(const void* now, const void* before, std::span<std::uint64_t> changed) noexcept {
+    static const bool useAvx2 = Current().hardware.isa.avx2;
+    return ChangedWordsWith(now, before, changed, useAvx2);
 }
 
 bool AllBytesEqual(const void* data, std::size_t bytes, std::uint8_t value) noexcept {

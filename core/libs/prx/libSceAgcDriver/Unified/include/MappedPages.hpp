@@ -25,6 +25,15 @@ public:
         leaves = std::make_unique<std::atomic<Leaf*>[]>(leafCount);
     }
 
+    [[nodiscard]] std::uint64_t LearnedAt() const { return learnedAt.load(std::memory_order_acquire); }
+
+    void Renew() {
+        const auto unbinds = Residency::Unbinds();
+        if (learnedAt.load(std::memory_order_relaxed) == unbinds) return;
+        Clear();
+        learnedAt.store(unbinds, std::memory_order_release);
+    }
+
     [[nodiscard]] bool Holds(std::uint64_t address, std::uint64_t size) const {
         for (auto chunk = address / ChunkBytes; chunk <= (address + size - 1u) / ChunkBytes; ++chunk) {
             const auto needed = pagesOf(chunk, address, address + size);
@@ -101,6 +110,7 @@ private:
         return leaf != nullptr ? (*leaf)[at % LeafChunks].load(std::memory_order_acquire) : std::uint32_t{0};
     }
 
+    std::atomic<std::uint64_t> learnedAt{0};
     std::uint64_t start = 0;
     std::size_t leafCount = 0;
     std::unique_ptr<std::atomic<Leaf*>[]> leaves;

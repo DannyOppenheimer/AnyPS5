@@ -61,8 +61,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
             });
         }
         if (written && std::exchange(endsSleep, false)) takeSleeping(found);
-        std::sort(found.begin(), found.end());
-        found.erase(std::unique(found.begin(), found.end()), found.end());
+        sortPages(found);
         if (written) putToSleep(found);
         walkPages = std::move(found);
         walkNext = 0;

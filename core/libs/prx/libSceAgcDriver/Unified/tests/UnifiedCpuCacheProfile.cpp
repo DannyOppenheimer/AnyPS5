@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <random>
 #include <vector>
 
 namespace {
@@ -217,6 +219,34 @@ bool testSimdScans() {
     return true;
 }
 
+bool testChangedWords() {
+    std::mt19937 random(23u);
+    std::vector<std::uint8_t> now(4096u + 5u);
+    for (auto& byte : now) byte = static_cast<std::uint8_t>(random());
+    for (std::uint32_t round = 0; round < 400u; ++round) {
+        const std::size_t groups = 1u + random() % 16u;
+        const std::size_t shift = random() % 5u;
+        auto before = now;
+        std::vector<std::uint64_t> expected(groups);
+        for (std::uint32_t change = round % 4u == 0u ? 0u : random() % 200u; change != 0u; --change) {
+            const auto at = random() % (groups * 256u);
+            before[shift + at] ^= static_cast<std::uint8_t>(1u << (random() % 8u));
+        }
+        for (std::size_t word = 0; word < groups * 64u; ++word) {
+            for (std::size_t byte = 0; byte < 4u; ++byte) {
+                if (before[shift + word * 4u + byte] != now[shift + word * 4u + byte]) expected[word / 64u] |= std::uint64_t{1} << (word % 64u);
+            }
+        }
+        const bool any = std::ranges::any_of(expected, [](std::uint64_t bits) { return bits != 0u; });
+        for (const bool avx2 : {false, true}) {
+            if (avx2 && !Current().hardware.isa.avx2) continue;
+            std::vector<std::uint64_t> changed(groups, ~std::uint64_t{0});
+            if (!expect(ChangedWordsWith(now.data() + shift, before.data() + shift, changed, avx2) == any && changed == expected, "ChangedWords names every changed word and no other")) return false;
+        }
+    }
+    return true;
+}
+
 }
 
 int main() {
@@ -228,5 +258,6 @@ int main() {
     if (!testRecorderCore()) return 1;
     if (!testNonTemporalCopy()) return 1;
     if (!testSimdScans()) return 1;
+    if (!testChangedWords()) return 1;
     return 0;
 }

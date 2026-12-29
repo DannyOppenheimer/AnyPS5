@@ -247,11 +247,26 @@ bool ResidentUploads::copy(std::byte* destination, std::uint64_t address, std::s
     return false;
 }
 
+std::span<const ResidentPiece> ResidentUploads::piecesOf(std::uint64_t address, std::uint64_t size) {
+    const bool current = mapped != nullptr && mapped->LearnedAt() == Residency::Unbinds();
+    if (current && windowHandle != 0u && size != 0u && mapped->Holds(address, size)) {
+        const auto offset = address - MirrorGuestBase();
+        piecesScratch.assign(1u, {address, {windowHandle, offset, windowDevice + offset, size}});
+        return piecesScratch;
+    }
+    piecesScratch = residency.ResidentPieces(address, size);
+    if (piecesScratch.size() != 1u || piecesScratch[0].device.address == 0u || piecesScratch[0].device.offset != piecesScratch[0].guest - MirrorGuestBase() || piecesScratch[0].guest + piecesScratch[0].device.bytes > MirrorWindowEnd()) return piecesScratch;
+    windowHandle = piecesScratch[0].device.handle;
+    windowDevice = piecesScratch[0].device.address - piecesScratch[0].device.offset;
+    if (current) static_cast<void>(mapped->Learn(address, [&](std::uint64_t at, std::uint64_t bytes) { return residency.HeldPrefix(at, bytes); }));
+    return piecesScratch;
+}
+
 void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry) {
     if (filter != nullptr) filter->Add(address, address + size);
     std::uint64_t covered = 0;
     bool failed = false;
-    for (const auto& piece : residency.ResidentPieces(address, size)) {
+    for (const auto& piece : piecesOf(address, size)) {
         const auto cursor = piece.guest;
         const auto stop = cursor + piece.device.bytes;
         const auto len = static_cast<std::size_t>(stop - cursor);
@@ -355,8 +370,8 @@ bool ResidentUploads::maskRuns(std::span<const DirtyRange> runs) {
     const auto place = static_cast<std::size_t>(std::ranges::find(maskPages, page) - maskPages.begin());
     const bool known = place != masks.size();
     if ((!known && runs.size() < FewestMasked) || std::ranges::any_of(runs, [](const DirtyRange& run) { return (run.address | run.size) % Word != 0u; })) return false;
-    const auto pieces = residency.ResidentPieces(page, PageBytes);
-    if (pieces.size() != 1u || pieces[0].guest != page || pieces[0].device.bytes != PageBytes || pieces[0].device.address == 0u) return false;
+    const auto resident = piecesOf(page, PageBytes);
+    if (resident.size() != 1u || resident[0].guest != page || resident[0].device.bytes != PageBytes || resident[0].device.address == 0u) return false;
     const auto from = known ? std::min(masks[place].begin, begin) : begin;
     const auto to = known ? std::max(masks[place].end, end) : end;
     const auto bytes = static_cast<std::size_t>(to - from);
@@ -364,7 +379,7 @@ bool ResidentUploads::maskRuns(std::span<const DirtyRange> runs) {
     alignas(64) std::array<std::byte, PageBytes> held;
     if (!copy(held.data(), from, bytes)) return false;
     if (!known) {
-        const auto& device = pieces[0].device;
+        const auto& device = resident[0].device;
         masks.push_back({device.handle, device.offset, page, maskBytes.Allocate(PageBytes), device.address, 0u, 0u, 0u, {}});
         maskPages.push_back(page);
     }
@@ -389,12 +404,12 @@ bool ResidentUploads::snapshotRuns(std::span<const DirtyRange> runs) {
     const auto bytes = static_cast<std::size_t>(end - begin);
     if (overlapsAny(due, begin, end) || overlapsAny(deferred, begin, end)) return false;
     if (maskRuns(runs)) return true;
-    const auto pieces = residency.ResidentPieces(begin, bytes);
-    if (pieces.empty()) {
+    const auto resident = piecesOf(begin, bytes);
+    if (resident.empty()) {
         for (const auto& run : runs) counts.skippedBytes += run.size;
         return true;
     }
-    if (pieces.size() != 1u || pieces[0].guest != begin || pieces[0].device.bytes != bytes) return false;
+    if (resident.size() != 1u || resident[0].guest != begin || resident[0].device.bytes != bytes) return false;
     if (committed && !(accessible && accessible(reinterpret_cast<const void*>(begin), bytes, false))) return false;
     alignas(64) std::array<std::byte, PageBytes> page;
     if (!copy(page.data(), begin, bytes)) return false;
@@ -403,7 +418,7 @@ bool ResidentUploads::snapshotRuns(std::span<const DirtyRange> runs) {
         const auto size = static_cast<std::size_t>(run.size);
         auto* held = pendingBytes.Allocate(size);
         std::memcpy(held, page.data() + offset, size);
-        pending.push_back({pieces[0].device.handle, pieces[0].device.offset + offset, run.address, held, size, pieces[0].device.address + offset, ++queued});
+        pending.push_back({resident[0].device.handle, resident[0].device.offset + offset, run.address, held, size, resident[0].device.address + offset, ++queued});
         counts.dirtyBytes += size;
     }
     counts.dirtyUploads += runs.size();

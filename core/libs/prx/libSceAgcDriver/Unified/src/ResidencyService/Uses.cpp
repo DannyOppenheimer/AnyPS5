@@ -59,7 +59,7 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
         const auto unbinds = Residency::Unbinds();
         const auto detachGen = detaches.load(std::memory_order_acquire);
         const auto device = windowDevice.load(std::memory_order_acquire);
-        if (device != 0u && unbinds == mappedCacheUnbinds.load(std::memory_order_acquire) && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
+        if (device != 0u && unbinds == mappedPages.LearnedAt() && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
             if (mappedPages.Holds(address, size) && Residency::Unbinds() == unbinds && !bindBlocked.load(std::memory_order_acquire)) {
                 NoteUse(address, size);
                 return {device + (address - windowStart), size};

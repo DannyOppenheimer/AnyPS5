@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/Shared.hpp"
 
 namespace AgcDriver::Unified {
@@ -124,7 +125,9 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
             if (!proven && landed != landedInShared.end()) {
                 for (const auto& [first, last] : landed->second) std::memcpy(found->second.data() + first, now + first, last - first);
             }
-            const bool changed = proven || std::memcmp(now, found->second.data(), PageBytes) != 0;
+            std::array<std::uint64_t, PageBytes / sizeof(std::uint32_t) / 64u> changedWords{};
+            bool differs = CpuCacheProfile::ChangedWords(now, found->second.data(), changedWords);
+            const bool changed = proven || differs;
             if (!changed && (landed == landedInShared.end() || pages.MirrorAhead(page))) {
                 quietOpen.push_back({page, PageBytes});
                 if (!stillDirty) sharedPreImages.erase(found);
@@ -132,20 +135,24 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                 continue;
             }
             if (changed) changedOpen.push_back(page);
-            if (pages.TakeMirrorAhead(page)) {
+            const bool stored = landed != landedInShared.end();
+            const bool forced = pages.TakeMirrorAhead(page);
+            if (forced) {
                 for (std::size_t offset = 0; offset < PageBytes; ++offset) found->second[offset] = ~now[offset];
                 mirrorAheadUploads.fetch_add(1, std::memory_order_relaxed);
             }
-            if (landed != landedInShared.end()) {
+            if (stored) {
                 for (const auto& [first, last] : landed->second) {
                     for (auto offset = first; offset < last; ++offset) found->second[offset] = ~now[offset];
                 }
                 landedInShared.erase(landed);
             }
+            if (forced || stored) differs = CpuCacheProfile::ChangedWords(now, found->second.data(), changedWords);
             const auto& before = found->second;
             const auto beginOff = static_cast<std::size_t>(at - page);
             const auto endOff = static_cast<std::size_t>(stop - page);
-            if (std::memcmp(now + beginOff, before.data() + beginOff, endOff - beginOff) == 0) {
+            const bool whole = beginOff == 0u && endOff == PageBytes;
+            if (whole ? !differs : std::memcmp(now + beginOff, before.data() + beginOff, endOff - beginOff) == 0) {
                 if (!stillDirty) sharedPreImages.erase(found);
                 at = stop;
                 continue;
@@ -155,7 +162,19 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
             const auto holdsGpu = [&](std::size_t first, std::size_t last) {
                 return std::ranges::any_of(gpuPieces, [&](const WrittenRange& piece) { return piece.begin < page + last && page + first < piece.end; });
             };
-            auto offset = beginOff;
+            const bool byWords = whole && gpuPieces.empty();
+            for (std::size_t word = 0; byWords && word < PageBytes / unit;) {
+                const auto rest = changedWords[word / 64u] >> (word % 64u);
+                if (rest == 0u) {
+                    word = (word / 64u + 1u) * 64u;
+                    continue;
+                }
+                word += static_cast<std::size_t>(std::countr_zero(rest));
+                const auto run = std::min<std::size_t>(static_cast<std::size_t>(std::countr_one(changedWords[word / 64u] >> (word % 64u))), 64u - word % 64u);
+                emit(page + word * unit, run * unit);
+                word += run;
+            }
+            auto offset = byWords ? endOff : beginOff;
             while (offset < endOff) {
                 while (offset + 8u <= endOff && std::memcmp(now + offset, before.data() + offset, 8u) == 0) offset += 8u;
                 while (offset < endOff && now[offset] == before[offset]) ++offset;

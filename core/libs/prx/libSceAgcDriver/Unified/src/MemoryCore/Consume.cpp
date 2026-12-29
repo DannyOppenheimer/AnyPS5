@@ -58,11 +58,9 @@ void MemoryCore::LetWaitersPass() {
 }
 
 EarlyCheck MemoryCore::compareStored(std::uint64_t page, std::uint64_t hash) const {
-    const auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-    if (fast.page == page) return fast.hash == hash ? EarlyCheck::Same : EarlyCheck::Changed;
-    const auto found = busyHashes.find(page);
-    if (found == busyHashes.end()) return EarlyCheck::Unknown;
-    return found->second == hash ? EarlyCheck::Same : EarlyCheck::Changed;
+    const auto* found = busyHashes.Find(page);
+    if (found == nullptr) return EarlyCheck::Unknown;
+    return found->Is(hash) ? EarlyCheck::Same : EarlyCheck::Changed;
 }
 
 void MemoryCore::checkBusyEarly(EarlyChecks& early, bool onlyRead) {

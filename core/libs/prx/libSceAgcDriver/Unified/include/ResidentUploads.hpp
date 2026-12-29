@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MappedPages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PendingFilter.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
 #include <array>
@@ -105,6 +106,7 @@ public:
 
     void TrackBusy(MemoryCore& core) { busy = &core; }
     void TrackPending(PendingFilter& next);
+    void TrackMapped(MappedPages& pages) { mapped = &pages; }
     void SetView(View next);
     void SetAccessible(Accessible next);
     void NoteDirty(std::span<const DirtyRange> ranges);
@@ -127,6 +129,7 @@ public:
 private:
     void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false);
     [[nodiscard]] bool snapshotRuns(std::span<const DirtyRange> runs);
+    [[nodiscard]] std::span<const ResidentPiece> piecesOf(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool maskRuns(std::span<const DirtyRange> runs);
     void announce(std::span<const DirtyRange> ranges);
     void clearFilterLocked();
@@ -162,6 +165,10 @@ private:
     mutable std::size_t hullsIndexed = 0;
     mutable bool pendingIntervalsDirty = false;
     UploadCounts counts;
+    MappedPages* mapped = nullptr;
+    std::vector<ResidentPiece> piecesScratch;
+    std::uint64_t windowHandle = 0;
+    std::uint64_t windowDevice = 0;
 };
 
 }

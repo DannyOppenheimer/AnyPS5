@@ -170,8 +170,7 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
 void MemoryCore::SetStagedHashes(bool enabled) {
     {
         std::lock_guard lock(busyMutex);
-        busyHashes.clear();
-        busyHashFast.fill({});
+        busyHashes.Clear();
         stagedHashes = enabled;
         for (auto& word : busyFilter) word.store(0u, std::memory_order_relaxed);
         busyHashCount.store(0u, std::memory_order_release);
@@ -189,22 +188,11 @@ void MemoryCore::ForgetBusy(std::uint64_t address, std::uint64_t size) {
     bool erased = false;
     {
         std::lock_guard lock(busyMutex);
-        const auto before = busyHashes.size();
-        if (last - first > FastCacheSlots + busyHashes.size()) {
-            std::erase_if(busyHashes, [&](const auto& entry) { return entry.first >= first && entry.first <= last; });
-            for (auto& fast : busyHashFast) {
-                if (fast.page >= first && fast.page <= last) fast = {};
-            }
-        } else {
-            for (auto page = first; page <= last; ++page) {
-                auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-                if (fast.page == page) fast = {};
-                busyHashes.erase(page);
-            }
-        }
-        erased = busyHashes.size() != before;
-        busyHashCount.store(busyHashes.size(), std::memory_order_release);
-        if (erased) {}
+        const auto before = busyHashes.Size();
+        if (last - first > before) busyHashes.EraseIn(first, last);
+        else for (auto page = first; page <= last; ++page) static_cast<void>(busyHashes.Erase(page));
+        erased = busyHashes.Size() != before;
+        busyHashCount.store(busyHashes.Size(), std::memory_order_release);
     }
     if (erased) {
         pages.ClearBusyChecked(address, size);
@@ -230,26 +218,34 @@ void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> byt
     const auto startAddress = address;
     const auto totalSize = bytes.size();
     bool cleared = false;
-    {
+    while (!bytes.empty()) {
+        constexpr std::size_t Together = 16;
+        struct Staged {
+            std::uint64_t page = 0;
+            std::uint64_t hash = 0;
+            bool known = false;
+        };
+        std::array<Staged, Together> staged{};
+        std::size_t count = 0;
+        for (; count < staged.size() && !bytes.empty(); ++count) {
+            const auto size = std::min<std::size_t>(PageBytes - address % PageBytes, bytes.size());
+            auto& entry = staged[count];
+            entry.page = address / PageBytes;
+            entry.known = size == PageBytes && hashBytes(bytes.data(), entry.hash);
+            address += size;
+            bytes = bytes.subspan(size);
+        }
         std::lock_guard lock(busyMutex);
-        if (!stagedHashes || busyHashes.empty()) return;
-        while (!bytes.empty()) {
-            const auto page = address / PageBytes;
-            const auto count = std::min<std::size_t>(PageBytes - address % PageBytes, bytes.size());
-            if (auto entry = busyHashes.find(page); entry != busyHashes.end()) {
-                auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-                std::uint64_t hash = 0;
-                if (count == PageBytes && hashBytes(bytes.data(), hash)) {
-                    entry->second = hash;
-                    fast = {page, hash};
-                } else {
-                    entry->second.reset();
-                    if (fast.page == page) fast = {};
-                    cleared = true;
-                }
+        if (!stagedHashes) return;
+        for (const auto& entry : std::span(staged).first(count)) {
+            auto* const held = busyHashes.Find(entry.page);
+            if (held == nullptr) continue;
+            if (entry.known) {
+                held->Set(entry.hash);
+            } else {
+                held->Forget();
+                cleared = true;
             }
-            address += count;
-            bytes = bytes.subspan(count);
         }
     }
     if (cleared) {
@@ -259,20 +255,17 @@ void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> byt
 }
 
 bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash, std::shared_lock<SrwMutex>* busySharedLock) {
-    const auto fastSlot = (page * 0x9e3779b97f4a7c15ull) >> FastCacheShift;
     const bool hadShared = busySharedLock != nullptr && busySharedLock->owns_lock();
-    if (!proven && page != 0u) {
+    const auto unchanged = [&] {
+        const auto* held = busyHashes.Find(page);
+        return held != nullptr && held->Is(hash);
+    };
+    if (!proven) {
         if (hadShared) {
-            const auto& fast = busyHashFast[fastSlot];
-            if (fast.page == page && fast.hash == hash) {
-                return false;
-            }
+            if (unchanged()) return false;
         } else {
             std::shared_lock lock(busyMutex);
-            const auto& fast = busyHashFast[fastSlot];
-            if (fast.page == page && fast.hash == hash) {
-                return false;
-            }
+            if (unchanged()) return false;
         }
     }
     struct ReacquireShared {
@@ -284,28 +277,15 @@ bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash
     if (hadShared) busySharedLock->unlock();
     const ReacquireShared reacquire{hadShared ? busySharedLock : nullptr};
     std::lock_guard lock(busyMutex);
-    auto& fast = busyHashFast[fastSlot];
-    if (!proven && page != 0u && fast.page == page && fast.hash == hash) {
-        return false;
-    }
-    auto [entry, inserted] = busyHashes.try_emplace(page);
+    const auto [entry, inserted] = busyHashes.Insert(page);
     if (inserted) {
         const auto bit = page % (BusyFilterWords * 64u);
         busyFilter[bit / 64u].fetch_or(std::uint64_t{1} << (bit % 64u), std::memory_order_seq_cst);
-        busyHashCount.store(busyHashes.size(), std::memory_order_release);
+        busyHashCount.store(busyHashes.Size(), std::memory_order_release);
     }
-    auto& observed = entry->second;
-    if (!proven && observed == hash) {
-        fast = {page, hash};
-        return false;
-    }
-    if (!stagedHashes) {
-        observed = hash;
-        fast = {page, hash};
-    } else if (proven) {
-        observed.reset();
-        if (fast.page == page) fast = {};
-    }
+    if (!proven && entry->Is(hash)) return false;
+    if (!stagedHashes) entry->Set(hash);
+    else if (proven) entry->Forget();
     return true;
 }
 

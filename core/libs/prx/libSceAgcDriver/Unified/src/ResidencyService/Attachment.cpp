@@ -74,6 +74,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     MemoryCore::Get().SetStagedHashes(true);
     uploads->TrackBusy(MemoryCore::Get());
     uploads->TrackPending(pendingFilter);
+    uploads->TrackMapped(mappedPages);
     preparesOffRecordMutex.store(batchedBinds || (context->sparseQueue != VK_NULL_HANDLE && context->sparseQueueMutex != nullptr), std::memory_order_release);
     attached.store(true, std::memory_order_release);
     return true;

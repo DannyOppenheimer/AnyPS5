@@ -4,19 +4,22 @@ namespace AgcDriver::Unified {
 
 void PageTable::drainFaults() {
     if (pendingFaults.load(std::memory_order_acquire) == 0) return;
-    for (std::size_t at = 0; at < regions.size(); ++at) {
-        auto& region = *regions[at].second;
-        if (!region.hasFaults.load(std::memory_order_acquire)) continue;
-        if (!region.hasFaults.exchange(false, std::memory_order_acq_rel)) continue;
+    const auto drain = [&](std::uint64_t index, Region& region) {
+        if (!region.hasFaults.load(std::memory_order_acquire) || !region.hasFaults.exchange(false, std::memory_order_acq_rel)) return;
         for (std::size_t word = 0; word < region.faulted.size(); ++word) {
             auto bits = region.faulted[word].load(std::memory_order_acquire);
             while (bits != 0) {
                 const auto slot = word * 64 + static_cast<std::size_t>(std::countr_zero(bits));
                 bits &= bits - 1;
-                settle(region, regions[at].first * RegionPages + slot, true);
+                settle(region, index * RegionPages + slot, true);
             }
         }
-    }
+    };
+    static_cast<void>(forEachDirtyRegion(0u, LeafCount * LeafRegions, [&](std::uint64_t index, const Region& region) {
+        drain(index, const_cast<Region&>(region));
+        return false;
+    }));
+    for (const auto& [index, region] : farRegions) drain(index, *region);
 }
 
 bool PageTable::beginOpening(Region& region, std::size_t slot, bool requireHash) {

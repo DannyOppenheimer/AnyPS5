@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/PageHashes.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include <array>
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <random>
 #include <span>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace AgcDriver::Unified;
@@ -855,6 +857,61 @@ void testSharedPagesStayOpenWhileWritten() {
     Expect(hashed == 0u, "no look asked for a hash");
 }
 
+void testPageHashesAgreeWithAMap() {
+    PageHashes hashes;
+    std::map<std::uint64_t, std::pair<bool, std::uint64_t>> held;
+    std::mt19937_64 random(41u);
+    const auto pageOf = [&] { return random() % 4u == 0u ? random() % 64u : 0x1181400u + random() % 30000u; };
+    bool same = true;
+    for (std::uint32_t step = 0; step < 300000u && same; ++step) {
+        const auto page = pageOf();
+        switch (random() % 8u) {
+        case 0:
+        case 1:
+        case 2: {
+            const auto [entry, added] = hashes.Insert(page);
+            same = added == held.try_emplace(page).second && entry->Page() == page && (!added || !entry->HasHash());
+            break;
+        }
+        case 3: {
+            const auto hash = random() % 5u;
+            if (auto* const entry = hashes.Find(page); entry != nullptr) {
+                entry->Set(hash);
+                held[page] = {true, hash};
+            }
+            break;
+        }
+        case 4:
+            if (auto* const entry = hashes.Find(page); entry != nullptr) {
+                entry->Forget();
+                held[page].first = false;
+            }
+            break;
+        case 5: same = hashes.Erase(page) == (held.erase(page) != 0u); break;
+        case 6:
+            if (random() % 500u == 0u) {
+                hashes.EraseIn(page, page + 900u);
+                held.erase(held.lower_bound(page), held.upper_bound(page + 900u));
+            }
+            break;
+        default:
+            if (random() % 60000u == 0u) {
+                hashes.Clear();
+                held.clear();
+            }
+            break;
+        }
+        const auto asked = pageOf();
+        const auto found = held.find(asked);
+        const auto* const entry = std::as_const(hashes).Find(asked);
+        same = same && hashes.Size() == held.size() && (entry != nullptr) == (found != held.end());
+        if (same && entry != nullptr) same = entry->HasHash() == found->second.first && entry->Is(3u) == (found->second.first && found->second.second == 3u);
+    }
+    Expect(same && !held.empty(), "the table of page hashes answers like a map");
+    for (const auto& [page, state] : held) same = same && hashes.Find(page) != nullptr && hashes.Find(page)->HasHash() == state.first;
+    Expect(same, "every page is still found at the end");
+}
+
 void testAlreadyCheckedInAndLoopHooks() {
     PageTable table;
     std::vector<ProtectionChange> changes;
@@ -1605,6 +1662,7 @@ int main() {
     testLaterWritesNeedNoCheck();
     testUnprovenPageMarkedBusyCheckedInSameEpoch();
     testSharedPagesStayOpenWhileWritten();
+    testPageHashesAgreeWithAMap();
     testAlreadyCheckedInAndLoopHooks();
     testGpuWrittenGapNotCoalescedAndNeverPromotedBusy();
     testWriteWatchTracking();
