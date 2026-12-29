@@ -108,6 +108,7 @@ std::vector<std::uint64_t> PageTable::BusyPages(bool onlyRead) const {
             const auto slot = slotOf(page);
             if (region->busyUntil[slot] == 0 || region->states[slot] != PageState::CpuDirty) continue;
             const auto word = slot / 64u;
+            if (((region->shared[word].load(std::memory_order_acquire) >> (slot % 64u)) & 1u) != 0u) continue;
             if (onlyRead && (((region->readNow[word].load(std::memory_order_relaxed) | region->readBefore[word].load(std::memory_order_relaxed) | region->watchedReads[word].load(std::memory_order_acquire)) >> (slot % 64u)) & 1u) == 0u) continue;
             busy.push_back(page);
         }

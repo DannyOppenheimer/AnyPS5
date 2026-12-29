@@ -70,6 +70,7 @@ bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
             hostWritesOpened.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        if (state == PageState::CpuDirty) pages.NoteWriteProof(page);
         if (state == PageState::CpuClean && pages.HandleWrite(page, changes)) hostWritesOpened.fetch_add(1, std::memory_order_relaxed);
 #ifdef __linux__
         if (pages.OpeningForWrite(page)) GuestArena::GuestArenaAssistHostOpen_nid_no_patch(page, address, size);
@@ -113,7 +114,10 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
         if (raced(state, page)) return false;
         if (state == PageState::Untracked || state == PageState::Reserved) continue;
         anyTracked = true;
-        if (state != PageState::CpuClean) continue;
+        if (state != PageState::CpuClean) {
+            pages.NoteWriteProof(page);
+            continue;
+        }
         if (shared(page)) {
             note(FastHostWrite::Shared);
             return false;
@@ -210,6 +214,7 @@ void MemoryCore::FinishHostWrite(std::uint64_t address, std::uint64_t size) {
                 landedInShared[page].emplace_back(first, last);
             }
             if (state == PageState::CpuClean) static_cast<void>(pages.HandleWrite(page, changes));
+            else pages.NoteWriteProof(page);
         }
         protector.Apply(changes);
         consumeEpoch.fetch_add(1, std::memory_order_release);

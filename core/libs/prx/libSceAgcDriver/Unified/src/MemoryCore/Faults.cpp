@@ -84,6 +84,7 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
     }
     if (state != PageState::CpuClean) {
         staleFaults.fetch_add(1, std::memory_order_relaxed);
+        pages.NoteWriteProof(address);
         Events::Shared().NoteCpuFound(address & ~(PageBytes - 1), PageBytes, "write faults");
         const ProtectionChange reopen{address & ~(PageBytes - 1), PageBytes, Protection::ReadWrite};
         bool held = false;

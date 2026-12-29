@@ -1656,6 +1656,19 @@ Optimisations have broken these before, so:
   Stray, switched inside one run, (a) to (e): 0.48 ms a frame less (error 0.10), GPU 0.09 ms more (error 0.03). Counter: `[recode-upload-scatter]`, pages with a mask. Tests: `testManyChangesOfAPageGoAsOne` (`UnifiedResidency.cpp`, 400 random rounds, every byte), the masked cases of `agc_driver_unified_upload_scatter`,
   `testCpuWritesFindTheirPlanes` (`RecodeImageRoundTrip.cpp`).
 
+- **I126. Pages that both sides write stay open while the game writes them.** No picture fault behind it. A page the card had written once, often while loading, was closed again at every collection (the note of the card's write is never taken back). In Stray 650 of 900 write faults a frame hit such pages, on the two threads
+  the frame waits for (`RenderThread`, `RHIThread`: 6.3 ms a frame in the handler, half of it waiting for the lock of the memory core).
+  Rule: (a) Such a page stays open under the same conditions as any other: written in 3 of the last 8 frames. It closes after 8 frames without a change (`PageTable::staysOpen`).
+  (b) It is compared with its old content at every look, never by hash. A landed result changes the page and its old content together; a hash from before would call a value "unchanged" that the game has just set back.
+  (c) An open page faults no more, so a store of an equal value cannot be seen. What needs the proof of a write (I40: the card alone has the newest bytes) takes it from `NoteWriteProof`: every fault, every load into the page and every stale fault notes it, the next content check takes it. A page with that note (`mirrorAhead`) closes at the
+  next look and is not sent before the game has written it.
+  (d) Stores of the driver into guest memory (I42) are no change by the game: they neither keep the page open nor take the note of (c).
+  (e) Only pages with a change are reported as changed by the game (`withoutQuietOpen`), otherwise every open page would wake its readers at every collection.
+  (f) A page that the card has written and that is not marked as shared still closes at every collection: it has no old content to compare with.
+  (g) A store of the driver that settles an open page sends the changed words, no longer the whole page.
+  Stray, switched inside one run: 0.81 ms a frame less (error 0.11), record thread 0.85 less, GPU 0.40 less; faults 860 to 445 a frame, the two threads spend 2.4 instead of 6.3 ms a frame in them. Counter: `[recode-memory]`, "shared pages left open". Tests: `testSharedPagesStayOpenWhileWritten` (`UnifiedPageTable.cpp`), `testSharedPagesStayOpenAndExact` (`UnifiedGpuOwned.cpp`: a random mix of stores, loads, results, landings,
+  labels and write-backs; every word of both copies after every step). Seven faults put in on purpose were all found by it.
+
 - **I127. The addresses of mapped memory are known without the lock, down to single spans.** No picture fault behind it. The cache in front of the residency lock had 65,536 shared places and knew only whole pieces of 64 KiB. In Stray 11 % of the questions met a foreign entry or lay in a page that is mapped in part (the 1,000 occlusion results
   of a frame), and the record thread waited for the thread that uploads memory: 0.8 ms a frame, 1.65 while more was collected.
   Rule: `MappedPages` is a table over the whole mirror window, one bit for each page, made in leaves of 64 MiB; spans inside a page that is mapped only in part are kept one by one. Everything in it is forgotten when memory is unbound (`Residency::Unbinds`) or the device changes. It never says "not mapped": that still takes the lock. Questions with the lock: 1,100 to 55 a frame.

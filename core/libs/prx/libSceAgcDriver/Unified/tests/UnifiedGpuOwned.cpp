@@ -15,10 +15,14 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <random>
+#include <span>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef __linux__
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -608,6 +612,334 @@ void testFreshFaultCopies() {
         }
         f.core->SetWriteBackStaging(nullptr, {});
     }
+}
+
+class TwiceMapped {
+public:
+    explicit TwiceMapped(std::size_t bytes) : bytes(bytes) {
+#ifdef _WIN32
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, static_cast<DWORD>(bytes), nullptr);
+        guest = section != nullptr ? static_cast<std::byte*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, bytes)) : nullptr;
+        alias = section != nullptr ? static_cast<std::byte*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, bytes)) : nullptr;
+#else
+        section = memfd_create("twice", 0);
+        if (section < 0 || ftruncate(section, static_cast<off_t>(bytes)) != 0) return;
+        const auto map = [&] {
+            auto* const at = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, section, 0);
+            return at == MAP_FAILED ? nullptr : static_cast<std::byte*>(at);
+        };
+        guest = map();
+        alias = map();
+#endif
+    }
+    ~TwiceMapped() {
+#ifdef _WIN32
+        if (alias != nullptr) UnmapViewOfFile(alias);
+        if (guest != nullptr) UnmapViewOfFile(guest);
+        if (section != nullptr) CloseHandle(section);
+#else
+        if (alias != nullptr) munmap(alias, bytes);
+        if (guest != nullptr) munmap(guest, bytes);
+        if (section >= 0) close(section);
+#endif
+    }
+    TwiceMapped(const TwiceMapped&) = delete;
+    TwiceMapped& operator=(const TwiceMapped&) = delete;
+
+    std::size_t bytes = 0;
+    std::byte* guest = nullptr;
+    std::byte* alias = nullptr;
+
+private:
+#ifdef _WIN32
+    HANDLE section = nullptr;
+#else
+    int section = -1;
+#endif
+};
+
+class SharedMemoryModel {
+public:
+    static constexpr std::size_t PageCount = 4;
+    static constexpr std::size_t PageWords = PageBytes / sizeof(std::uint32_t);
+    static constexpr std::size_t Words = PageCount * PageWords;
+
+    explicit SharedMemoryModel(std::uint32_t seed) : random(seed), memory(PageCount * PageBytes) {
+        if (memory.guest == nullptr || memory.alias == nullptr) return;
+        host.base = reinterpret_cast<std::uintptr_t>(memory.guest);
+        host.alias = memory.alias;
+        core->Protection().Track([](std::uintptr_t, std::size_t, std::uint32_t, bool* held) {
+            *held = false;
+            return true;
+        });
+        core->SetHost(&host);
+        core->Register(host.base, memory.bytes);
+        collect();
+        core->Pages().NoteGpuWritten(host.base, (PageCount - 1u) * PageBytes);
+        core->TrackGpuShared(host.base, (PageCount - 1u) * PageBytes);
+        known.fill(true);
+    }
+    ~SharedMemoryModel() {
+        core->Unregister(host.base, memory.bytes);
+        core->SetHost(nullptr);
+    }
+
+    [[nodiscard]] bool Ready() const { return memory.guest != nullptr && memory.alias != nullptr; }
+    [[nodiscard]] std::uint64_t KeptOpen() const { return core->Pages().Counts().sharedKeptOpen; }
+
+    [[nodiscard]] const char* Step() {
+        switch (random() % 16u) {
+        case 0: core->AdvanceFrame(); break;
+        case 1:
+        case 2: collect(); break;
+        case 3:
+        case 4: storeByCard(); break;
+        case 5: complete(); break;
+        case 6: storeBeside(random() % (PageCount - 1u)); break;
+        case 7:
+            if (random() % 8u == 0u) writeBack();
+            break;
+        case 8:
+            if (random() % 4u == 0u) replaceByCard();
+            break;
+        case 9: loadByGame(random() % PageCount); break;
+        case 10: storeByDriver(); break;
+        default: storeByGame(); break;
+        }
+        return wrong();
+    }
+
+private:
+    struct Landing {
+        std::size_t first = 0;
+        std::vector<std::uint32_t> values;
+        std::uint64_t serial = 0;
+        std::uint64_t sequence = 0;
+    };
+
+    [[nodiscard]] std::uint32_t valueOf() { return random() % 3u == 0u ? 0u : random() % 4u; }
+    [[nodiscard]] std::uint64_t addressOf(std::size_t word) const { return host.base + word * sizeof(std::uint32_t); }
+    [[nodiscard]] bool pending(std::size_t word) const {
+        return std::ranges::any_of(landings, [&](const Landing& landing) { return landing.first <= word && word < landing.first + landing.values.size(); });
+    }
+    [[nodiscard]] bool pendingIn(std::size_t page) const {
+        return std::ranges::any_of(landings, [&](const Landing& landing) { return landing.first < (page + 1u) * PageWords && page * PageWords < landing.first + landing.values.size(); });
+    }
+    [[nodiscard]] PageState stateOf(std::size_t page) const { return core->Pages().StateOf(host.base + page * PageBytes); }
+
+    void upload(std::span<const DirtyRange> ranges) {
+        for (const auto& range : core->WithoutGpuWritten(ranges)) std::memcpy(host.mirror.data() + (range.address - host.base), memory.guest + (range.address - host.base), range.size);
+    }
+
+    void collect() {
+        static_cast<void>(core->BumpCheckEpoch());
+        upload(core->ConsumeDirty());
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> own{{{host.base + (PageCount - 1u) * PageBytes, PageBytes}}};
+        upload(core->ConsumeDirtyIn(own));
+        for (std::size_t page = 0; page < PageCount; ++page) settle(page);
+    }
+
+    void settle(std::size_t page) {
+        for (std::size_t word = page * PageWords; stored[page] && word < (page + 1u) * PageWords; ++word) {
+            if (!pending(word) && (ahead[page] || !known[word] || dirty[word])) {
+                card[word] = game[word];
+                known[word] = true;
+            }
+            dirty[word] = false;
+        }
+        if (std::exchange(stored[page], false)) ahead[page] = false;
+    }
+
+    void storeByGame() {
+        const auto page = random() % PageCount;
+        if (stateOf(page) == PageState::GpuOwned) complete();
+        for (std::uint32_t run = 0; run < 1u + random() % 4u; ++run) {
+            auto word = page * PageWords + random() % 24u * (random() % 2u == 0u ? 1u : 37u);
+            for (std::uint32_t left = 1u + random() % 3u; left != 0u && word < (page + 1u) * PageWords; --left, ++word) {
+                if (pending(word)) continue;
+                if (stateOf(page) != PageState::CpuDirty) fault(word);
+                const auto value = random() % 4u == 0u ? game[word] : valueOf();
+                std::memcpy(memory.guest + word * sizeof(value), &value, sizeof(value));
+                game[word] = value;
+                stored[page] = dirty[word] = true;
+            }
+        }
+    }
+
+    void fault(std::size_t word) {
+        withLandings([&] { Expect(core->HandleFault(addressOf(word), true), "the game may store"); });
+    }
+
+    template <typename TOpen>
+    void withLandings(TOpen&& open) {
+        std::array<bool, PageCount> owned{};
+        for (std::size_t page = 0; page < PageCount; ++page) owned[page] = stateOf(page) == PageState::GpuOwned;
+        open();
+        for (std::size_t page = 0; page < PageCount; ++page) {
+            if (owned[page] && stateOf(page) != PageState::GpuOwned) std::copy_n(card.begin() + static_cast<std::ptrdiff_t>(page * PageWords), PageWords, game.begin() + static_cast<std::ptrdiff_t>(page * PageWords));
+        }
+    }
+
+    void loadByGame(std::size_t page) {
+        const auto first = page * PageWords + (random() % 3u == 0u ? 0u : random() % 24u);
+        const auto last = random() % 6u == 0u ? (page + 1u) * PageWords : std::min(first + 1u + random() % 12u, (page + 1u) * PageWords);
+        if (stateOf(page) == PageState::GpuOwned) complete();
+        for (auto word = first; word < last; ++word) {
+            if (pending(word)) return;
+        }
+        const auto bytes = (last - first) * sizeof(std::uint32_t);
+        core->NoteHostWriteBegin(addressOf(first), bytes);
+        withLandings([&] { Expect(core->TryPrepareHostWrite(addressOf(first), bytes) || core->PrepareHostWrite(addressOf(first), bytes), "a load may store"); });
+        const auto meanwhile = random() % 4u;
+        if (meanwhile == 0u) collect();
+        for (auto word = first; word < last; ++word) {
+            const auto value = random() % 3u == 0u ? game[word] : valueOf();
+            std::memcpy(memory.guest + word * sizeof(value), &value, sizeof(value));
+            game[word] = value;
+            dirty[word] = true;
+        }
+        if (meanwhile == 1u) core->AdvanceFrame();
+        core->FinishHostWrite(addressOf(first), bytes);
+        stored[page] = true;
+    }
+
+    void storeByCard() {
+        const auto page = random() % (PageCount - 1u);
+        if (stateOf(page) == PageState::GpuOwned) return;
+        collect();
+        Landing landing;
+        landing.first = page * PageWords + random() % 24u * (random() % 2u == 0u ? 1u : 37u);
+        landing.values.resize(1u + random() % 3u);
+        for (auto& value : landing.values) value = valueOf();
+        landing.serial = ++serial;
+        const auto mark = core->NoteGpuWrite(addressOf(landing.first), landing.values.size() * sizeof(std::uint32_t), serial);
+        upload(mark.upload);
+        landing.sequence = mark.sequence;
+        write(landing);
+        landings.push_back(std::move(landing));
+    }
+
+    void replaceByCard() {
+        const auto page = random() % (PageCount - 1u);
+        if (pendingIn(page) || stateOf(page) == PageState::GpuOwned) return;
+        collect();
+        Landing landing;
+        landing.first = page * PageWords;
+        landing.values.resize(PageWords);
+        for (auto& value : landing.values) value = valueOf();
+        landing.serial = ++serial;
+        const auto mark = core->NoteGpuWrite(addressOf(landing.first), PageBytes, serial);
+        upload(mark.upload);
+        landing.sequence = mark.sequence;
+        write(landing);
+        ahead[page] = false;
+        if (mark.owned.empty()) landings.push_back(std::move(landing));
+    }
+
+    void write(const Landing& landing) {
+        std::memcpy(host.mirror.data() + landing.first * sizeof(std::uint32_t), landing.values.data(), landing.values.size() * sizeof(std::uint32_t));
+        for (std::size_t index = 0; index < landing.values.size(); ++index) {
+            card[landing.first + index] = landing.values[index];
+            known[landing.first + index] = true;
+        }
+    }
+
+    void complete() {
+        host.completed.store(serial);
+        for (const auto& landing : landings) {
+            core->LandGpuWrite(addressOf(landing.first), std::as_bytes(std::span(landing.values)), nullptr, landing.serial);
+            core->ReleaseLandedWrite(addressOf(landing.first), landing.values.size() * sizeof(std::uint32_t), landing.sequence);
+            std::ranges::copy(landing.values, game.begin() + static_cast<std::ptrdiff_t>(landing.first));
+        }
+        landings.clear();
+    }
+
+    void storeBeside(std::size_t page) {
+        const auto word = page * PageWords + random() % 24u;
+        if (pending(word) || stateOf(page) == PageState::GpuOwned) return;
+        const auto value = valueOf();
+        std::memcpy(memory.alias + word * sizeof(value), &value, sizeof(value));
+        core->NoteStoredBeside(addressOf(word), sizeof(value));
+        game[word] = value;
+        known[word] = false;
+    }
+
+    void storeByDriver() {
+        const auto page = random() % PageCount;
+        if (pendingIn(page) || stateOf(page) == PageState::GpuOwned) return;
+        const auto first = page * PageWords + random() % 24u;
+        std::vector<std::uint32_t> values(1u + random() % 3u);
+        for (auto& value : values) value = valueOf();
+        const auto bytes = values.size() * sizeof(std::uint32_t);
+        std::memcpy(memory.alias + first * sizeof(std::uint32_t), values.data(), bytes);
+        const bool open = stateOf(page) == PageState::CpuDirty;
+        upload(core->NoteDriverWrite(addressOf(first), bytes, addressOf(first), bytes));
+        if (open) settle(page);
+        std::memcpy(host.mirror.data() + first * sizeof(std::uint32_t), values.data(), bytes);
+        for (std::size_t index = 0; index < values.size(); ++index) {
+            game[first + index] = card[first + index] = values[index];
+            known[first + index] = true;
+        }
+    }
+
+    void writeBack() {
+        const auto page = random() % (PageCount - 1u);
+        if (pendingIn(page) || stateOf(page) == PageState::GpuOwned) return;
+        collect();
+        for (std::size_t word = page * PageWords; word < (page + 1u) * PageWords; ++word) {
+            card[word] = 0xff000000u | random() % 4u;
+            known[word] = true;
+            std::memcpy(host.mirror.data() + word * sizeof(std::uint32_t), &card[word], sizeof(std::uint32_t));
+        }
+        core->NoteMirrorAhead(host.base + page * PageBytes, PageBytes);
+        ahead[page] = true;
+        if (const auto next = random() % 3u; next == 0u) storeBeside(page);
+        else if (next == 1u) loadByGame(page);
+        collect();
+    }
+
+    [[nodiscard]] const char* wrong() const {
+        for (std::size_t word = 0; word < Words; ++word) {
+            const auto page = word / PageWords;
+            std::uint32_t held = 0;
+            std::memcpy(&held, memory.guest + word * sizeof(held), sizeof(held));
+            if (held != game[word] && stateOf(page) != PageState::GpuOwned) return "the game finds its own stores and the landed results";
+            std::memcpy(&held, host.mirror.data() + word * sizeof(held), sizeof(held));
+            if (known[word] && !dirty[word] && !(stored[page] && ahead[page]) && held != card[word]) return "the card finds its own results and every collected store of the game";
+        }
+        return nullptr;
+    }
+
+    std::mt19937 random;
+    TwiceMapped memory;
+    FakeHost host;
+    std::unique_ptr<MemoryCore> core = std::make_unique<MemoryCore>();
+    std::array<std::uint32_t, Words> game{};
+    std::array<std::uint32_t, Words> card{};
+    std::array<bool, Words> known{};
+    std::array<bool, Words> dirty{};
+    std::array<bool, PageCount> stored{};
+    std::array<bool, PageCount> ahead{};
+    std::vector<Landing> landings;
+    std::uint64_t serial = 0;
+};
+
+void testSharedPagesStayOpenAndExact() {
+    std::uint64_t kept = 0;
+    for (std::uint32_t seed = 1; seed <= 60u; ++seed) {
+        const auto model = std::make_unique<SharedMemoryModel>(seed);
+        Expect(model->Ready(), "a section is mapped twice");
+        if (!model->Ready()) return;
+        for (std::uint32_t step = 0; step < 1500u; ++step) {
+            const auto* const fault = model->Step();
+            if (fault == nullptr) continue;
+            std::fprintf(stderr, "seed %u, step %u\n", seed, step);
+            Expect(false, fault);
+            break;
+        }
+        kept += model->KeptOpen();
+    }
+    Expect(kept > 5000u, "shared pages stayed open meanwhile");
 }
 
 #ifdef _WIN32
@@ -1415,6 +1747,7 @@ int main() {
     testLargeSpanFlushEnrollsWriteBacksAndBatchesReadMirrorRanges();
     testWriteBackSlotsEvictCompletedLruAndProtectInFlight();
     testUnwrittenOwnedReadAndSubpageOffset();
+    testSharedPagesStayOpenAndExact();
 #ifdef _WIN32
     testOwnedPagesLandOnFault();
     testAViewLookupWaitsOutABusyResolver();

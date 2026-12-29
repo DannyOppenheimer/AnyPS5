@@ -165,12 +165,16 @@ std::vector<DirtyRange> MemoryCore::NoteDriverWrite(std::uint64_t address, std::
         settledDirty.erase(std::unique(settledDirty.begin(), settledDirty.end()), settledDirty.end());
     }
     if (settledDirty.empty()) return cpuBytes;
-    std::ranges::sort(notCpu);
+    std::vector<DirtyRange> settled;
     for (const auto page : settledDirty) {
         if (std::ranges::find(reopened, page) != reopened.end()) continue;
         driverDirtyPages.fetch_add(1, std::memory_order_relaxed);
-        auto cursor = page * PageBytes;
-        const auto end = cursor + PageBytes;
+        settled.push_back({page * PageBytes, PageBytes});
+    }
+    std::ranges::sort(notCpu);
+    for (const auto& range : narrowShared(std::move(settled))) {
+        auto cursor = range.address;
+        const auto end = range.address + range.size;
         for (const auto& [from, to] : notCpu) {
             if (to <= cursor || from >= end) continue;
             if (from > cursor) cpuBytes.push_back({cursor, from - cursor});

@@ -107,6 +107,7 @@ void PageTable::list(std::uint64_t page) {
     const auto prev = word.load(std::memory_order_relaxed);
     clearBusyChecked(*region, slot);
     if ((prev & bit) != 0) return;
+    region->writeProof[slot / 64].fetch_or(bit, std::memory_order_release);
     region->dirtyPages.fetch_add(1, std::memory_order_acq_rel);
     markRegionDirty(region->regionIndex);
     word.store(prev | bit, std::memory_order_release);

@@ -86,6 +86,8 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
     auto* currentHost = useView ? host.load(std::memory_order_acquire) : nullptr;
     std::vector<DirtyRange> narrowed;
     narrowed.reserve(ranges.size());
+    auto& changedOpen = changedOpenScratch;
+    changedOpen.clear();
     const auto emit = [&](std::uint64_t addr, std::uint64_t len) {
         if (len == 0u) return;
         if (!narrowed.empty() && narrowed.back().address + narrowed.back().size == addr) narrowed.back().size += len;
@@ -101,6 +103,7 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                 at = stop;
                 continue;
             }
+            const bool proven = pages.TakeWriteProof(page);
             const auto found = sharedPreImages.find(page);
             static FastTls<std::array<std::byte, PageBytes>> pageCopyTls;
             auto& pageCopy = pageCopyTls.Get();
@@ -117,6 +120,18 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                 continue;
             }
             const auto* now = pageCopy.data();
+            const bool stillDirty = pages.StateOf(page) == PageState::CpuDirty;
+            if (!proven && landed != landedInShared.end()) {
+                for (const auto& [first, last] : landed->second) std::memcpy(found->second.data() + first, now + first, last - first);
+            }
+            const bool changed = proven || std::memcmp(now, found->second.data(), PageBytes) != 0;
+            if (!changed && (landed == landedInShared.end() || pages.MirrorAhead(page))) {
+                quietOpen.push_back({page, PageBytes});
+                if (!stillDirty) sharedPreImages.erase(found);
+                at = stop;
+                continue;
+            }
+            if (changed) changedOpen.push_back(page);
             if (pages.TakeMirrorAhead(page)) {
                 for (std::size_t offset = 0; offset < PageBytes; ++offset) found->second[offset] = ~now[offset];
                 mirrorAheadUploads.fetch_add(1, std::memory_order_relaxed);
@@ -130,23 +145,8 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
             const auto& before = found->second;
             const auto beginOff = static_cast<std::size_t>(at - page);
             const auto endOff = static_cast<std::size_t>(stop - page);
-            const bool stillDirty = pages.StateOf(page) == PageState::CpuDirty;
             if (std::memcmp(now + beginOff, before.data() + beginOff, endOff - beginOff) == 0) {
-                if (stillDirty) {
-                    if (beginOff == 0u && endOff == PageBytes && stagedHashesActive.load(std::memory_order_acquire)) {
-                        std::uint64_t hash = 0;
-                        if (hashBytes(now, hash)) {
-                            const auto pageIndex = page / PageBytes;
-                            std::lock_guard busyLock(busyMutex);
-                            if (const auto entry = busyHashes.find(pageIndex); entry != busyHashes.end() && !entry->second.has_value()) {
-                                entry->second = hash;
-                                busyHashFast[(pageIndex * 0x9e3779b97f4a7c15ull) >> FastCacheShift] = {pageIndex, hash};
-                            }
-                        }
-                    }
-                } else {
-                    sharedPreImages.erase(found);
-                }
+                if (!stillDirty) sharedPreImages.erase(found);
                 at = stop;
                 continue;
             }
@@ -184,7 +184,26 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
             at = stop;
         }
     }
+    pages.NoteChanged(changedOpen);
     return narrowed;
+}
+
+std::vector<DirtyRange> MemoryCore::withoutQuietOpen(std::vector<DirtyRange> ranges) {
+    if (quietOpen.empty()) return ranges;
+    std::ranges::sort(quietOpen, {}, &DirtyRange::address);
+    std::vector<DirtyRange> kept;
+    kept.reserve(ranges.size() + quietOpen.size());
+    for (const auto& range : ranges) {
+        auto cursor = range.address;
+        const auto end = range.address + range.size;
+        for (auto quiet = std::ranges::lower_bound(quietOpen, cursor, {}, &DirtyRange::address); quiet != quietOpen.end() && quiet->address < end; ++quiet) {
+            if (quiet->address > cursor) kept.push_back({cursor, quiet->address - cursor});
+            cursor = quiet->address + quiet->size;
+        }
+        if (cursor < end) kept.push_back({cursor, end - cursor});
+    }
+    quietOpen.clear();
+    return kept;
 }
 
 void MemoryCore::NoteMirrorAhead(std::uint64_t address, std::uint64_t size) {

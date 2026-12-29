@@ -209,7 +209,9 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     if (!ranges.empty() && hooks.takesRanges != nullptr) hooks.takesRanges(hooks.context, ranges);
     std::vector<DirtyRange> notifyRanges;
     if (!ranges.empty()) notifyRanges = ranges;
+    quietOpen.clear();
     auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
+    notifyRanges = withoutQuietOpen(std::move(notifyRanges));
     lock.unlock();
     hashLock.unlock();
     if (deferred != nullptr) {
@@ -317,7 +319,9 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
         protector.Apply(changes);
         reopenRacedDirty(changes);
         if (!ranges.empty()) notifyRanges = ranges;
+        quietOpen.clear();
         narrowed = narrowShared(std::move(ranges));
+        notifyRanges = withoutQuietOpen(std::move(notifyRanges));
     }
     for (const auto& range : notifyRanges) Events::Shared().NoteCpuFound(range.address, range.size, "CPU dirty ranges");
     return narrowed;
@@ -469,7 +473,9 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     if (!watchedRanges.empty()) ranges.insert(ranges.end(), watchedRanges.begin(), watchedRanges.end());
     std::vector<DirtyRange> notifyRanges;
     if (!ranges.empty()) notifyRanges = ranges;
+    quietOpen.clear();
     auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
+    notifyRanges = withoutQuietOpen(std::move(notifyRanges));
     std::vector<ProtectionChange> toHash;
     if (!changes.empty()) toHash.swap(changes);
     lock.unlock();

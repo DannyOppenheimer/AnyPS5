@@ -24,6 +24,34 @@ bool PageTable::SharedPage(std::uint64_t address) const {
     return (region->shared[slot / 64u].load(std::memory_order_seq_cst) & (std::uint64_t{1} << (slot % 64u))) != 0u;
 }
 
+void PageTable::NoteWriteProof(std::uint64_t address) {
+    const auto page = firstPage(address);
+    auto* region = tracked(page);
+    if (region == nullptr) return;
+    const auto slot = slotOf(page);
+    region->writeProof[slot / 64u].fetch_or(std::uint64_t{1} << (slot % 64u), std::memory_order_acq_rel);
+}
+
+bool PageTable::TakeWriteProof(std::uint64_t address) {
+    const auto page = firstPage(address);
+    auto* region = tracked(page);
+    if (region == nullptr) return true;
+    const auto slot = slotOf(page);
+    const auto bit = std::uint64_t{1} << (slot % 64u);
+    auto& word = region->writeProof[slot / 64u];
+    return (word.load(std::memory_order_acquire) & bit) != 0u && (word.fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u;
+}
+
+void PageTable::NoteChanged(std::span<const std::uint64_t> addresses) {
+    if (addresses.empty()) return;
+    std::lock_guard lock(mutex);
+    const auto epoch = framePaced ? frameEpoch : consumeEpoch;
+    for (const auto address : addresses) {
+        const auto page = firstPage(address);
+        if (auto* region = regionOf(page, false); region != nullptr && region->busyUntil[slotOf(page)] != 0) static_cast<void>(noteWritten(*region, page, epoch));
+    }
+}
+
 void PageTable::NoteGpuWritten(std::uint64_t address, std::uint64_t size) {
     const auto end = endPage(address, size);
     bool allNoted = true;
@@ -69,6 +97,14 @@ void PageTable::NoteMirrorAhead(std::uint64_t address, std::uint64_t size) {
         auto& word = region->mirrorAhead[slot / 64u];
         if ((word.load(std::memory_order_acquire) & mask) != mask) word.fetch_or(mask, std::memory_order_acq_rel);
     }
+}
+
+bool PageTable::MirrorAhead(std::uint64_t address) const {
+    const auto page = firstPage(address);
+    const auto* region = tracked(page);
+    if (region == nullptr) return false;
+    const auto slot = slotOf(page);
+    return (region->mirrorAhead[slot / 64u].load(std::memory_order_acquire) & (std::uint64_t{1} << (slot % 64u))) != 0u;
 }
 
 bool PageTable::TakeMirrorAhead(std::uint64_t address) {

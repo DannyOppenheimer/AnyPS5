@@ -468,6 +468,7 @@ private:
     [[nodiscard]] bool copiesWithoutProbe(std::uint64_t page) const;
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges, bool useView = false);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
+    std::vector<DirtyRange> withoutQuietOpen(std::vector<DirtyRange> ranges);
     void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm, const ConsumeHooks& hooks = {});
     void applyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces, GpuWritten::Snapshot snapshot, std::pair<std::uint64_t, std::uint64_t> mapping = {});
     void tryPromoteToWatch(std::vector<ProtectionChange>& changes);
@@ -597,6 +598,8 @@ private:
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(FastHostWrite::Count)> fastHostWrites{};
     std::unordered_map<std::uint64_t, std::vector<std::byte>> sharedPreImages;
     std::unordered_map<std::uint64_t, std::vector<std::pair<std::size_t, std::size_t>>> landedInShared;
+    std::vector<DirtyRange> quietOpen;
+    std::vector<std::uint64_t> changedOpenScratch;
     std::atomic<std::uint64_t> cleaningsStarted{0};
     std::atomic<std::uint64_t> cleaningsFinished{0};
     std::atomic<std::uint64_t> hostWritesReopened{0};

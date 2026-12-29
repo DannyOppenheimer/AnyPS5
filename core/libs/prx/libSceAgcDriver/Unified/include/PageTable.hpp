@@ -60,6 +60,7 @@ struct PageTableCounts {
     std::uint64_t consumes = 0;
     std::uint64_t keptBusy = 0;
     std::uint64_t rangedBusy = 0;
+    std::uint64_t sharedKeptOpen = 0;
     std::uint64_t rearmed = 0;
     std::uint64_t unchangedBusy = 0;
     std::uint64_t busyLeftForFrame = 0;
@@ -238,7 +239,11 @@ public:
     [[nodiscard]] bool GpuWrittenIn(std::uint64_t address, std::uint64_t size) const;
     std::size_t MarkShared(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool SharedPage(std::uint64_t address) const;
+    void NoteWriteProof(std::uint64_t address);
+    [[nodiscard]] bool TakeWriteProof(std::uint64_t address);
+    void NoteChanged(std::span<const std::uint64_t> addresses);
     void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] bool MirrorAhead(std::uint64_t address) const;
     [[nodiscard]] bool TakeMirrorAhead(std::uint64_t page);
     [[nodiscard]] std::uint64_t GpuWrittenEpoch() const { return gpuWrittenEpoch.load(std::memory_order_acquire); }
     std::vector<ProtectionChange> Reclaim(std::uint64_t address, std::uint64_t size, bool forWrite);
@@ -330,6 +335,7 @@ private:
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> gpuWritten{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> shared{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> mirrorAhead{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> writeProof{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> asleep{};
         mutable std::array<std::atomic<std::uint64_t>, RegionPages / 64> readNow{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> readBefore{};
@@ -458,6 +464,8 @@ private:
         region.busyChangedInEpoch[slot / 64u] |= bit;
     }
     std::uint8_t noteWritten(Region& region, std::uint64_t page, std::uint32_t epoch);
+    [[nodiscard]] bool staysOpen(const Region& region, std::size_t slot) const;
+    void arm(Region& region, std::uint64_t page, std::vector<ProtectionChange>& changes);
     static void forget(Region& region, std::size_t slot);
     static bool unchangedOpenPage(const Region& region, std::size_t slot) { return ((region.unchangedOpen[slot / 64].load(std::memory_order_acquire) >> (slot % 64)) & 1u) != 0u; }
     void drainFaults();

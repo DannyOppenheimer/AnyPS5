@@ -790,6 +790,71 @@ void testGpuWrittenGapNotCoalescedAndNeverPromotedBusy() {
     }
 }
 
+void testSharedPagesStayOpenWhileWritten() {
+    PageTable table;
+    table.SetWindowed(true);
+    table.AdvanceFrame();
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.Register(Base, 2 * PageBytes));
+    static_cast<void>(table.ConsumeDirty(changes));
+    table.NoteGpuWritten(Base, PageBytes);
+    static_cast<void>(table.MarkShared(Base, PageBytes));
+    for (std::uint32_t frame = 0; frame < PageTable::HistoryFrames; ++frame) table.AdvanceFrame();
+    std::uint32_t hashed = 0;
+    const PageTable::WriteCheck written = [&](std::uint64_t, bool) {
+        ++hashed;
+        return true;
+    };
+    const std::array<std::uint64_t, 1> page{Base};
+    const std::vector<DirtyRange> whole{{Base, PageBytes}};
+    const auto open = [&] {
+        for (std::uint32_t frame = 0; frame < PageTable::BusyAfterWrites; ++frame) {
+            table.AdvanceFrame();
+            changes.clear();
+            Expect(table.HandleWrite(Base, changes), "a closed page faults");
+            changes.clear();
+            Expect(table.ConsumeDirty(changes, written) == whole && table.TakeWriteProof(Base) && !table.TakeWriteProof(Base), "a fault proves one write");
+        }
+        Expect(table.StateOf(Base) == PageState::CpuDirty && changes.empty() && table.HasBusyIn(Base, PageBytes), "a shared page written in three frames stays open");
+    };
+    open();
+    Expect(table.BusyPages().empty() && hashed == 0u, "a shared page is never settled by a hash");
+    for (std::uint32_t frame = 0; frame < 2u * PageTable::BusyConsumes; ++frame) {
+        table.AdvanceFrame();
+        Expect(table.ConsumeDirty(changes, written) == whole && !table.TakeWriteProof(Base) && changes.empty(), "an open shared page is reported at every look, to be compared");
+        table.NoteChanged(page);
+    }
+    std::uint32_t quiet = 0;
+    for (; quiet < 2u * PageTable::HistoryFrames && table.StateOf(Base) == PageState::CpuDirty; ++quiet) {
+        table.AdvanceFrame();
+        Expect(table.ConsumeDirty(changes, written) == whole, "a quiet page is still compared, also when it closes");
+    }
+    Expect(quiet == PageTable::HistoryFrames && changes.size() == 1u && changes[0] == ProtectionChange{Base, PageBytes, Protection::ReadOnly} && !table.TakeWriteProof(Base), "a shared page without changes closes after the frames of its history");
+    open();
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{Base, 64u}}};
+    changes.clear();
+    Expect(consumeIn(table, span, changes, written) == whole && !table.TakeWriteProof(Base) && changes.empty() && table.StateOf(Base) == PageState::CpuDirty, "an operation that reads the page has it compared and leaves it open");
+    table.NoteWriteProof(Base);
+    Expect(table.TakeWriteProof(Base), "a load into an open page is noted as well");
+    const auto take = table.TakeForGpu(Base, PageBytes);
+    Expect(take.owned.empty() && take.open == whole && take.dirty.empty(), "the card's results come into an open page piece by piece");
+    table.NoteMirrorAhead(Base, PageBytes);
+    Expect(table.ConsumeDirty(changes, written) == whole && table.StateOf(Base) == PageState::CpuClean && changes.size() == 1u, "a page whose newest bytes only the card has closes at once");
+    changes.clear();
+    static_cast<void>(table.HandleWrite(Base, changes));
+    static_cast<void>(table.ConsumeDirty(changes, written));
+    for (std::uint32_t frame = 0; frame < 6u; ++frame) {
+        table.AdvanceFrame();
+        static_cast<void>(table.HandleWrite(Base, changes));
+        static_cast<void>(table.ConsumeDirty(changes, written));
+        Expect(table.StateOf(Base) == PageState::CpuClean, "and never stays open while that lasts");
+    }
+    Expect(table.TakeMirrorAhead(Base), "the note is left for the content check");
+    for (std::uint32_t frame = 0; frame < PageTable::HistoryFrames; ++frame) table.AdvanceFrame();
+    open();
+    Expect(hashed == 0u, "no look asked for a hash");
+}
+
 void testAlreadyCheckedInAndLoopHooks() {
     PageTable table;
     std::vector<ProtectionChange> changes;
@@ -1539,6 +1604,7 @@ int main() {
     testBusyCheckServesEarlierFloors();
     testLaterWritesNeedNoCheck();
     testUnprovenPageMarkedBusyCheckedInSameEpoch();
+    testSharedPagesStayOpenWhileWritten();
     testAlreadyCheckedInAndLoopHooks();
     testGpuWrittenGapNotCoalescedAndNeverPromotedBusy();
     testWriteWatchTracking();
