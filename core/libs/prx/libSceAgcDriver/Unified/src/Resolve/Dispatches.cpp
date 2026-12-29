@@ -56,6 +56,7 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& oper
     job->submission = state.CurrentSubmission();
     job->Item().submission = state.Held();
     job->targets = buildTargets.load(std::memory_order_acquire);
+    job->memoryTicket = state.memoryTicket;
     job->dispatch = true;
     return job;
 }
@@ -68,7 +69,52 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::drawJob(const Operation& operatio
     job->submission = state.CurrentSubmission();
     job->held = loopItem(operation, nullptr, state);
     job->targets = buildTargets.load(std::memory_order_acquire);
+    job->memoryTicket = state.memoryTicket;
     return job;
+}
+
+inline void Resolver::awaitMemory(const Operation& operation, const ResolveInput& state) {
+    if (state.memoryTicket == 0u || Intake::MemoryCollected(state.memoryTicket)) return;
+    const LaneStage watched(operation.queue, "awaiting the memory the game changed");
+    Intake::AwaitMemory(state.memoryTicket);
+}
+
+inline bool Resolver::poolsDispatch(const Operation& operation, const ResolveInput& state) {
+    return state.memoryTicket != 0u && poolsReplays(operation.queue) && !Intake::MemoryCollected(state.memoryTicket);
+}
+
+inline void Resolver::poolDispatch(const Operation& operation, const ResolveInput& state) {
+    auto job = dispatchJob(operation, state);
+    const auto patch = state.Patch();
+    job->patch.assign(patch.begin(), patch.end());
+    job->held = loopItem(operation, nullptr, state);
+    job->replay = &Resolver::replayDispatch;
+    job->replayer = this;
+    {
+        std::lock_guard pendingLock(pendingMutex);
+        pushPendingLocked(operation.queue, job);
+    }
+    builderPool.Submit(std::move(job), [this](std::uint32_t queue) { askCommit(queue); }, [this](ProgramSet& programs) { prepareTables(programs); });
+    drainQueue(operation.queue, PendingLimit, false, "awaiting builds: pending limit at a dispatch");
+}
+
+inline bool Resolver::replayDispatch(void* resolver, BuiltDrawJob& job) {
+    auto& self = *static_cast<Resolver*>(resolver);
+    ResolveInput state;
+    state.job = &job;
+    state.submission = job.submission;
+    state.patch = job.patch;
+    auto attempt = Plans::Enabled() ? self.attemptReplay(job.Op(), state, true) : PlanAttempt{};
+    if (attempt.resolved == nullptr) {
+        job.learn = attempt.learn;
+        return false;
+    }
+    job.Item().resolved = std::move(attempt.resolved);
+    job.Item().pack = std::move(attempt.packed.pack);
+    job.Item().packDraw = attempt.packed.index;
+    job.passthrough = true;
+    job.replayed = true;
+    return true;
 }
 
 inline void Resolver::holdDraw(const Operation& operation, const ResolveInput& state) {

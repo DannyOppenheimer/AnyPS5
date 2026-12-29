@@ -26,6 +26,11 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
     }
     if (IsDispatch(operation.kind)) {
         if (attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
+            if (poolsDispatch(operation, state)) {
+                poolDispatch(operation, state);
+                return;
+            }
+            awaitMemory(operation, state);
             auto early = earlyDispatch(operation, state);
             auto attempt = attemptDispatch(operation, state, early.get());
             if (attempt.resolved != nullptr) {
@@ -46,6 +51,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
             drainQueue(operation.queue, 0u, true);
             return;
         }
+        awaitMemory(operation, state);
         drainQueue(operation.queue, 0u, false, "awaiting builds: before a serial dispatch");
         std::shared_ptr<const ResolvedDraw> dispatch;
         std::shared_ptr<VulkanDevice> device;
@@ -113,6 +119,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
             holdDraw(operation, state);
             return;
         }
+        awaitMemory(operation, state);
         awaitTurn(operation.queue);
         auto attempt = Plans::Enabled() ? attemptReplay(operation, state, false) : PlanAttempt{};
         if (attempt.resolved != nullptr) {
@@ -131,6 +138,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
         return;
     }
     sendHeldDraws(operation.queue);
+    awaitMemory(operation, state);
     drainQueue(operation.queue, 0u, false, "awaiting builds: before a serial draw");
     std::shared_ptr<const ResolvedDraw> draw;
     std::shared_ptr<VulkanDevice> device;

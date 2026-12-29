@@ -26,11 +26,23 @@ public:
                 worker();
             }).detach();
         }
+        if (const auto ticket = job->memoryTicket; early.Early(ticket)) {
+            early.Hold(ticket, std::move(job));
+            return;
+        }
         if (job->renew) queue.push_front(std::move(job));
         else queue.push_back(std::move(job));
         const bool wakes = noteWaiting();
         lock.unlock();
         if (wakes) cv.notify_one();
+    }
+
+    void NoteMemoryCollected(std::uint64_t ticket) {
+        std::unique_lock lock(mutex);
+        if (early.Cover(ticket, [&](std::shared_ptr<BuiltDrawJob> job) { queue.push_back(std::move(job)); }) == 0u) return;
+        const bool wakes = noteWaiting();
+        lock.unlock();
+        if (wakes) cv.notify_all();
     }
 
 private:
@@ -154,6 +166,7 @@ private:
     SrwMutex mutex;
     SrwCondVar cv;
     std::deque<std::shared_ptr<BuiltDrawJob>> queue;
+    HeldForTickets<std::shared_ptr<BuiltDrawJob>> early;
     alignas(64) std::atomic<std::size_t> waiting{0};
     std::size_t watching = 0;
     std::size_t sleeping = 0;

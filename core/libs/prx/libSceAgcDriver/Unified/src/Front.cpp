@@ -103,10 +103,10 @@ Front::Lane& Front::laneFor(std::uint32_t queue) {
     return *lane;
 }
 
-void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, std::uint64_t ticket, bool frameEnd) {
+void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, std::uint64_t ticket) {
     Lane& lane = laneFor(submission->queue);
     const bool reset = submission->queue == 0 && graphicsReset.exchange(false, std::memory_order_relaxed);
-    Input item{std::move(submission), reset, ticket, frameEnd};
+    Input item{std::move(submission), reset, ticket};
     if (lane.blocks) {
         while (!lane.input.TryPush(item)) {
             if (Waits::Spin(Waits::Kind::LaneRoom, [&] { return lane.input.TryPush(item); })) break;
@@ -134,11 +134,6 @@ void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, std
     lane.pushed.fetch_add(1, std::memory_order_release);
     lane.wake.fetch_add(1, std::memory_order_release);
     lane.wake.notify_one();
-}
-
-bool Front::Behind(std::uint32_t queue) {
-    const auto& lane = laneFor(queue);
-    return lane.pushed.load(std::memory_order_acquire) > lane.decoded.load(std::memory_order_acquire);
 }
 
 void Front::run(Lane& lane) {
@@ -172,14 +167,16 @@ void Front::run(Lane& lane) {
         const auto start = std::chrono::steady_clock::now();
         FrameTimeline::Trace(FrameTimeline::Event::LaneTakes, next->submission->serial, next->submission->queue);
         if (next->reset) lane.state.ResetQueueState();
+        std::uint64_t awaited = 0;
         if (next->ticket != 0u) {
             Prepare callback;
             {
                 std::lock_guard lock(prepareMutex);
                 callback = prepare;
             }
-            if (callback) callback(next->ticket, next->frameEnd);
+            if (callback) awaited = callback(next->ticket);
         }
+        lane.state.SetMemoryTicket(awaited);
         lane.state.Hold(next->submission);
         const auto decodeStart = std::chrono::steady_clock::now();
         const auto decodedBefore = lane.state.Counts().operations;

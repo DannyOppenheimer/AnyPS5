@@ -36,6 +36,11 @@ public:
     void pushBehindBuilds(const Operation& operation, Loop::ItemPtr item);
     void sendHeldDraws(std::uint32_t queue);
     static bool replayHeld(void* resolver, BuiltDrawJob& job);
+    static void awaitMemory(const Operation& operation, const ResolveInput& state);
+    static bool poolsDispatch(const Operation& operation, const ResolveInput& state);
+    void poolDispatch(const Operation& operation, const ResolveInput& state);
+    static bool replayDispatch(void* resolver, BuiltDrawJob& job);
+    void NoteMemoryCollected(std::uint64_t ticket) { builderPool.NoteMemoryCollected(ticket); }
     std::shared_ptr<EarlyDispatch> earlyDispatch(const Operation& operation, const ResolveInput& state);
     PlanAttempt attemptDispatch(const Operation& operation, const ResolveInput& state, EarlyDispatch* early);
     bool EarlyHolds(const Loop::Item& item);

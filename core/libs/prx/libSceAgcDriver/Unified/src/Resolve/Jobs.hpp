@@ -232,6 +232,7 @@ struct JobFacts {
     std::unique_ptr<ProgramSet> programSet;
     std::string reason;
     std::uint64_t buildNanoseconds = 0;
+    std::uint64_t memoryTicket = 0;
     std::int64_t submittedAt = 0;
     bool dispatch = false;
     bool passthrough = false;

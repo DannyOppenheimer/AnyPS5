@@ -2,6 +2,8 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RESOLVE_SHARED_HPP
 
 #include "prx/libSceAgcDriver/Unified/include/KnownBuffers.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ConsumeTickets.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/EarlyResolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
@@ -180,6 +182,7 @@ struct ResolveInput {
     BuiltDrawJob* job = nullptr;
     BankVersions versions;
     std::uint64_t shaderBase = 0;
+    std::uint64_t memoryTicket = 0;
 
     [[nodiscard]] const QueueState& Live() const { return *state; }
     [[nodiscard]] const Registers& Shader() const;

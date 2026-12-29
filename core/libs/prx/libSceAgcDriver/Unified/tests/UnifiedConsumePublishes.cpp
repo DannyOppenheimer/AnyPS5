@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace AgcDriver::Unified;
@@ -255,7 +256,7 @@ void testAheadCoversWaitingSubmissions() {
     std::uint64_t stale = 0;
     std::uint64_t late = 0;
     {
-        ConsumeAhead ahead(tickets, consume, nullptr);
+        ConsumeAhead ahead([&](std::uint64_t ticket) { static_cast<void>(tickets.Cover(ticket, consume)); }, nullptr);
         for (std::uint64_t round = 1; round <= Rounds; ++round) {
             written.store(round, std::memory_order_release);
             const auto ticket = tickets.Take();
@@ -272,6 +273,68 @@ void testAheadCoversWaitingSubmissions() {
     }
     Expect(late == 0u, "the helper wakes for every submission that waits");
     Expect(stale == 0u, "a consume made ahead sees what was written before the submission");
+}
+
+void testFramesEndWithTheirConsume() {
+    ConsumeTickets tickets;
+    std::vector<std::size_t> ended;
+    bool consumedFirst = true;
+    bool consumed = false;
+    const auto consume = [&] { consumed = true; };
+    const auto endFrames = [&](std::size_t frames) {
+        consumedFirst = consumedFirst && std::exchange(consumed, false);
+        ended.push_back(frames);
+    };
+    static_cast<void>(tickets.Take());
+    const auto last = tickets.Take(true);
+    const auto next = tickets.Take();
+    Expect(tickets.Cover(last, consume, endFrames) && ended == std::vector<std::size_t>{1u}, "the consume of a frame's last submission ends the frame");
+    Expect(!tickets.Cover(next, consume, endFrames) && ended.size() == 1u, "a covered submission ends no frame again");
+    const auto third = tickets.Take(true);
+    std::uint64_t during = 0;
+    Expect(tickets.Cover(third, [&] {
+        consume();
+        during = tickets.Take(true);
+    }, endFrames) && ended.back() == 1u, "a frame that ends while a consume runs is not ended by it");
+    Expect(tickets.Cover(during, consume, endFrames) && ended.back() == 1u, "it ends with the next one");
+    static_cast<void>(tickets.Take(true));
+    static_cast<void>(tickets.Take(true));
+    Expect(tickets.Cover(tickets.Take(), consume, endFrames) && ended.back() == 2u, "one consume can end several frames");
+    Expect(consumedFirst, "a frame ends after the memory of its last submission was collected");
+}
+
+void testWorkWaitsForItsTicket() {
+    HeldForTickets<int> held;
+    std::vector<int> given;
+    const auto give = [&](int item) { given.push_back(item); };
+    Expect(!held.Early(0u), "work without a ticket never waits");
+    Expect(held.Early(2u), "work waits for a ticket nobody covered");
+    held.Hold(2u, 20);
+    held.Hold(1u, 10);
+    held.Hold(3u, 30);
+    held.Hold(2u, 21);
+    Expect(held.Cover(2u, give) == 3u && given == std::vector<int>{20, 10, 21}, "covered work goes on in the order it came");
+    Expect(!held.Early(2u) && held.Early(3u), "a covered ticket holds nothing back");
+    Expect(held.Cover(1u, give) == 0u && !held.Early(2u), "an older ticket changes nothing");
+    Expect(held.Cover(9u, give) == 1u && given.back() == 30, "the rest follows its own ticket");
+}
+
+void testAwaitedMemoryIsCollected() {
+    constexpr std::uint64_t Rounds = 20000u;
+    ConsumeTickets tickets;
+    std::atomic<std::uint64_t> written{0};
+    std::atomic<std::uint64_t> collected{0};
+    std::uint64_t stale = 0;
+    ConsumeAhead ahead([&](std::uint64_t ticket) { static_cast<void>(tickets.Cover(ticket, [&] { collected.store(written.load(std::memory_order_acquire), std::memory_order_release); })); }, nullptr);
+    for (std::uint64_t round = 1; round <= Rounds; ++round) {
+        written.store(round, std::memory_order_release);
+        const auto ticket = tickets.Take();
+        ahead.Want(ticket);
+        tickets.Await(ticket);
+        if (collected.load(std::memory_order_acquire) < round) ++stale;
+        if (round % 1000u == 0u) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    Expect(stale == 0u, "whoever waited for a ticket sees the memory collected");
 }
 
 void testOneWaitCoversASubmission() {
@@ -436,6 +499,9 @@ int main() {
     testTicketsShareAConsume();
     testCoveredSubmissionsSeeTheirWrites();
     testAheadCoversWaitingSubmissions();
+    testFramesEndWithTheirConsume();
+    testWorkWaitsForItsTicket();
+    testAwaitedMemoryIsCollected();
     testOneWaitCoversASubmission();
     testCoveredOperationsSeeTheirSubmission();
     testPageTableAnnouncesBeforeItCleans();

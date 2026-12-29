@@ -96,6 +96,8 @@ public:
     [[nodiscard]] const DriverDetail::Submission* CurrentSubmission() const { return submission; }
     void Hold(std::shared_ptr<const DriverDetail::Submission> current) { held = std::move(current); }
     [[nodiscard]] const std::shared_ptr<const DriverDetail::Submission>& Held() const { return held; }
+    void SetMemoryTicket(std::uint64_t ticket) { memoryTicket = ticket; }
+    [[nodiscard]] std::uint64_t MemoryTicket() const { return memoryTicket; }
     [[nodiscard]] const std::vector<OperationGuard>& Guards() const { return guards; }
     [[nodiscard]] const Pm4::DrawParameters* LastDrawParameters(std::uint64_t opSequence) const { return (lastDraw.has_value() && lastDrawSequence == opSequence) ? &*lastDraw : nullptr; }
 
@@ -133,6 +135,7 @@ private:
     std::unique_ptr<StructKeys> structure;
     std::uint64_t targetContext = ~std::uint64_t{0};
     std::uint64_t sequence = 0;
+    std::uint64_t memoryTicket = 0;
     std::uint32_t barrierEpoch = 1;
     DecodeCounts counts;
 };

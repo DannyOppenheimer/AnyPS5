@@ -54,23 +54,33 @@ ConsumeTickets& consumeTickets() {
     return tickets;
 }
 
-bool consumesAhead() {
-    static const bool ahead = [] {
+bool collectsBeside() {
+    static const bool beside = [] {
         const char* const value = std::getenv("APS5_RECODE_CONSUME_AHEAD");
         return value == nullptr || std::string_view(value) != "0";
     }();
-    return ahead;
+    return beside;
 }
 
-void consumeSubmitted(bool ahead) {
+void collectMemory(bool beside) {
     const auto started = FrameTimeline::Tracing() ? FrameTimeline::SteadyNow() : std::int64_t{0};
     RouteMemory::ConsumeInSlices();
-    if (ahead) RouteMemory::Counts().consumesAhead.fetch_add(1, std::memory_order_relaxed);
-    if (started != 0) FrameTimeline::Trace(FrameTimeline::Event::Consumed, static_cast<std::uint64_t>(FrameTimeline::SteadyNow() - started), ahead ? 1u : 0u);
+    if (beside) RouteMemory::Counts().consumesAhead.fetch_add(1, std::memory_order_relaxed);
+    if (started != 0) FrameTimeline::Trace(FrameTimeline::Event::Consumed, static_cast<std::uint64_t>(FrameTimeline::SteadyNow() - started), beside ? 1u : 0u);
+}
+
+void endFrames(std::size_t frames) {
+    MemoryCore::Get().BumpStateEpoch();
+    for (; frames != 0u; --frames) RouteMemory::AdvanceFrame();
+}
+
+void coverTicket(std::uint64_t ticket, bool beside) {
+    if (consumeTickets().Cover(ticket, [&] { collectMemory(beside); }, endFrames)) Resolve::NoteMemoryCollected(consumeTickets().Covered());
+    else RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
 }
 
 ConsumeAhead& consumeHelper() {
-    static auto& helper = *new ConsumeAhead(consumeTickets(), [] { consumeSubmitted(true); }, [] {
+    static auto& helper = *new ConsumeAhead([](std::uint64_t ticket) { coverTicket(ticket, true); }, [] {
         AgcDriver::DriverDetail::NameDriverThread("rc consume");
         HostStall::MarkGuestBlockingThread();
     });
@@ -106,6 +116,14 @@ Front& Lanes() {
 
 bool Takes() {
     return RouteOn();
+}
+
+bool MemoryCollected(std::uint64_t ticket) {
+    return consumeTickets().Covered() >= ticket;
+}
+
+void AwaitMemory(std::uint64_t ticket) {
+    consumeTickets().Await(ticket);
 }
 
 void AttachDevice(const std::shared_ptr<VulkanDevice>& device) {
@@ -155,10 +173,10 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         MemoryCore::Get().BumpStateEpoch();
     } else {
         static const bool hooked = [] {
-            Lanes().SetPrepare([](std::uint64_t ticket, bool frameEnd) {
-                if (!consumeTickets().Cover(ticket, [] { consumeSubmitted(false); })) RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
-                MemoryCore::Get().BumpStateEpoch();
-                if (frameEnd) RouteMemory::AdvanceFrame();
+            Lanes().SetPrepare([](std::uint64_t ticket) -> std::uint64_t {
+                if (collectsBeside()) return MemoryCollected(ticket) ? 0u : ticket;
+                coverTicket(ticket, false);
+                return 0u;
             });
             return true;
         }();
@@ -166,12 +184,11 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         MemoryCore::Get().BumpStateEpoch();
         const bool hasFlips = !submission.flips.empty();
         Loop::QueueFor(submission.queue).Expect(submission.serial);
-        const bool behind = consumesAhead() && Lanes().Behind(submission.queue);
         auto taken = take();
         TableUpdates::NotePushed(taken);
-        const auto ticket = consumeTickets().Take();
-        Lanes().Push(std::move(taken), ticket, hasFlips);
-        if (behind) consumeHelper().Want(ticket);
+        const auto ticket = consumeTickets().Take(hasFlips);
+        if (collectsBeside()) consumeHelper().Want(ticket);
+        Lanes().Push(std::move(taken), ticket);
         Reports::Report();
         return;
     }

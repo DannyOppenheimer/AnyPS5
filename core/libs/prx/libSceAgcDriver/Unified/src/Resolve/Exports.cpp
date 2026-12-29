@@ -12,6 +12,7 @@ ResolveInput viewOf(const DecodeState& state, const Operation& operation) {
     input.held = state.Held();
     input.submission = state.CurrentSubmission();
     input.guards = &state.Guards();
+    input.memoryTicket = state.MemoryTicket();
     input.decodedDraw = state.LastDrawParameters(operation.sequence);
     if (plansOperation(operation)) input.patch = state.Patch(operation);
     return input;
@@ -49,6 +50,10 @@ void consumeInput(const Operation& operation, const ResolveInput& input) {
 
 void Consume(const Operation& operation, const DecodeState& state) {
     consumeInput(operation, viewOf(state, operation));
+}
+
+void NoteMemoryCollected(std::uint64_t ticket) {
+    shared().NoteMemoryCollected(ticket);
 }
 
 std::string LaneLine() {

@@ -31,16 +31,15 @@ public:
     Front(const Front&) = delete;
     Front& operator=(const Front&) = delete;
 
-    using Prepare = std::function<void(std::uint64_t ticket, bool frameEnd)>;
+    using Prepare = std::function<std::uint64_t(std::uint64_t ticket)>;
 
-    void Push(std::shared_ptr<const DriverDetail::Submission> submission, std::uint64_t ticket = 0u, bool frameEnd = false);
+    void Push(std::shared_ptr<const DriverDetail::Submission> submission, std::uint64_t ticket = 0u);
     void SetPrepare(Prepare next) {
         std::lock_guard lock(prepareMutex);
         prepare = std::move(next);
     }
     void NoteSuspend() { graphicsReset.store(true, std::memory_order_relaxed); }
     void Flush();
-    [[nodiscard]] bool Behind(std::uint32_t queue);
     [[nodiscard]] std::vector<LaneTotals> Totals(bool flush = true);
 
 private:
@@ -54,7 +53,6 @@ private:
         std::shared_ptr<const DriverDetail::Submission> submission;
         bool reset = false;
         std::uint64_t ticket = 0;
-        bool frameEnd = false;
     };
 
     Consumer consumer;

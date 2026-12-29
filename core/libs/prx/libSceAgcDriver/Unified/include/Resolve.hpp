@@ -135,6 +135,7 @@ struct ResolvedDraw {
 [[nodiscard]] bool Active();
 void Attach(const std::shared_ptr<VulkanDevice>& device);
 void Consume(const Operation& operation, const DecodeState& state);
+void NoteMemoryCollected(std::uint64_t ticket);
 [[nodiscard]] std::string Line();
 [[nodiscard]] std::string LaneLine();
 [[nodiscard]] std::string TakeRefusal();
