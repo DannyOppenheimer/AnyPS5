@@ -423,6 +423,14 @@ Miss SameKeyedShape(const Resolve::ResolvedDraw& opener, const Resolve::Resolved
     return sameState(opener, next);
 }
 
+bool DiffersInData(const Resolve::ResolvedDraw& last, const Resolve::ResolvedDraw& next) {
+    if (last.state != next.state || last.stages.size() != next.stages.size() || SameKeyedShape(last, next) != Miss::None) return false;
+    for (std::size_t index = 0; index < next.stages.size(); ++index) {
+        if (last.stages[index].owners != next.stages[index].owners) return false;
+    }
+    return true;
+}
+
 void SortReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::size_t sorted) {
     constexpr std::size_t InsertLimit = 16;
     if (reads.size() < 2u) return;

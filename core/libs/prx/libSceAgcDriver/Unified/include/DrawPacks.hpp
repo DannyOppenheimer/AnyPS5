@@ -191,6 +191,19 @@ struct Draw {
     std::uint8_t writtenEnd = 0;
 };
 
+struct Call {
+    std::uint32_t count = 0;
+    std::uint32_t instances = 0;
+    std::uint32_t firstVertex = 0;
+    std::uint32_t firstInstance = 0;
+    std::uint32_t indexSize = 0;
+    std::uint32_t position = 0;
+    std::uint64_t run = 0;
+    std::uint64_t key = 0;
+    bool plain = false;
+    bool follows = false;
+};
+
 struct Pack {
     static constexpr std::size_t Draws = 16;
     static constexpr std::size_t Spans = 256;
@@ -211,6 +224,7 @@ struct Pack {
     std::uint64_t allocations = 0;
     std::atomic<std::uint32_t> ready{0};
     std::array<Draw, Draws> draws;
+    std::array<Call, Draws> calls;
     std::array<ReadBits, Draws> readBits;
     std::array<std::shared_ptr<const Chunk>, Chunks> chunks;
     std::array<Span, Spans> spans;
@@ -266,6 +280,7 @@ public:
     Writer& operator=(const Writer&) = delete;
 
     [[nodiscard]] Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
+    void NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters);
     void Close();
 
 private:
@@ -324,6 +339,8 @@ private:
     Arena::Facts facts;
     std::shared_ptr<Pack> pack;
     std::shared_ptr<const Graphics::State> state;
+    std::shared_ptr<const Resolve::ResolvedDraw> called;
+    std::uint32_t calledAt = 0;
     std::uint64_t submission = 0;
     std::uint32_t queue = 0;
     std::shared_ptr<const Chunk> chunk;
@@ -361,6 +378,7 @@ private:
 };
 
 [[nodiscard]] Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
+void NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters);
 [[nodiscard]] bool TakesDispatch(const Resolve::ResolvedDraw& dispatch);
 [[nodiscard]] Reference AddDispatch(const Resolve::ResolvedDraw& dispatch);
 void Close();
@@ -382,6 +400,8 @@ struct Counts {
     std::uint64_t repeated = 0;
     std::uint64_t compared = 0;
     std::uint64_t differed = 0;
+    std::uint64_t blocks = 0;
+    std::uint64_t blockDraws = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(DrawChain::Miss::Count)> misses{};
 };
 

@@ -90,6 +90,7 @@ public:
     bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source);
     [[nodiscard]] std::uint64_t ShortDispatchesRecorded();
     [[nodiscard]] std::uint64_t FollowedDraws();
+    [[nodiscard]] std::uint64_t DrawsLeftToEncoder();
     [[nodiscard]] std::uint64_t PassesBegun();
     [[nodiscard]] std::uint64_t PassesStarted();
     [[nodiscard]] std::uint64_t PassesTakenUp();
@@ -580,6 +581,8 @@ private:
         bool picksImages = false;
         bool split = false;
         bool meshWindow = false;
+        bool encodes = false;
+        bool encoded = false;
         std::shared_ptr<const Resolve::ResolvedDraw> opener;
         std::shared_ptr<Graphics::Pipeline> pipeline;
         std::uint64_t recorder = 0;
@@ -690,6 +693,8 @@ private:
         bool changed = false;
         bool alone = false;
         bool failed = false;
+        bool sent = false;
+        bool unsendable = false;
         std::array<std::uint64_t, DrawPacks::Pack::Pages / 64> changedPages{};
         DrawPacks::Pack::ReadBits askedReads{};
         DrawPacks::Pack::ReadBits failedReads{};
@@ -746,6 +751,9 @@ private:
         bool computes = false;
     };
     Hand main;
+    bool encoding = false;
+    std::vector<EncodedDraws::Place> encodedPlaces;
+    std::vector<EncodedDraws::Input> encodedInputs;
 
     struct ComputeSetup {
         Chain chain;
@@ -987,7 +995,7 @@ private:
     [[nodiscard]] bool packCopyHolds(const Hand& hand, const DrawPacks::Constant& constant) const;
     void askPackConstant(Hand& hand, const DrawPacks::Constant& constant, PackPlace& place);
     void verifyPackPart(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::size_t begin, std::size_t end);
-    void askPack(Hand& hand, const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index);
+    void askPack(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source);
     bool packFails(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t index);
     const DrawPacks::Draw* packedDraw(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source);
     std::uint64_t placePackConstant(Hand& hand, const Context& context, const DrawPacks::Constant& constant, PackPlace& place, std::uint64_t completed);
@@ -1001,6 +1009,13 @@ private:
     void keepOwners(const Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw) const;
     void settleTargetMemo();
     static void followPlan(const Resolve::ResolvedDraw& draw);
+    [[nodiscard]] static bool encodesDraws();
+    void sendPlaces(Hand& hand, const Context& context, const PackedDraw& source);
+    [[nodiscard]] std::uint32_t encodedDraws(const Hand& hand, std::span<const RunDraw> rest) const;
+    [[nodiscard]] std::optional<EncodedDraws::Block> placeBlock(Hand& hand, const RunDraw& first, std::uint32_t count, std::uint64_t completed);
+    [[nodiscard]] bool sendExpected(Hand& hand, const Context& context, std::span<const RunDraw> draws, std::uint64_t completed);
+    void sendSetup(const Hand& hand);
+    void sendBlock(Hand& hand, const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, std::span<const RunDraw> draws, EncodedDraws::Block block);
 
     struct Follow {
         VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -1016,6 +1031,7 @@ private:
         bool fenced = false;
         bool anyReads = false;
         bool emitted = false;
+        std::uint32_t taken = 1;
         RunEnd end = RunEnd::Items;
         DrawChain::Miss miss = DrawChain::Miss::None;
         std::array<const Resolve::ResolvedDraw*, 4> writers{};
@@ -1027,8 +1043,8 @@ private:
     [[nodiscard]] bool comparesNext();
     [[nodiscard]] bool continueFollowed(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, Follow& follow);
     [[nodiscard]] bool openInRun(Hand& hand, const Context& context, const RunDraw& item, DrawChain::Miss shape);
-    [[nodiscard]] bool followDraw(Hand& hand, const Context& context, Graphics::Recorder& recorder, const RunDraw& item, Follow& follow);
-    [[nodiscard]] bool followOnSetup(Hand& hand, const Context& context, Graphics::Recorder& recorder, const RunDraw& item, bool opens, bool otherState, Follow& follow);
+    [[nodiscard]] bool followDraw(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::span<const RunDraw> rest, Follow& follow);
+    [[nodiscard]] bool followOnSetup(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::span<const RunDraw> rest, bool opens, bool otherState, Follow& follow);
     void endRun(const Context& context, Graphics::Recorder& recorder, const Follow& follow, const Pm4::DrawParameters& parameters, std::size_t count);
     std::size_t followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, const std::function<void(std::size_t)>& prefetches);
     void finishChained(Hand& hand, const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);

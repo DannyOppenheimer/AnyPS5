@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
+#include "prx/libSceAgcDriver/Unified/include/EncodedDraws.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <algorithm>
 #include <atomic>
@@ -755,7 +756,303 @@ void testReader() {
 
 }
 
+std::shared_ptr<int> pipelineOwner = std::make_shared<int>(0);
+
+void publishPipeline(const Resolve::ResolvedDraw& draw, std::uint64_t shape = 9u) {
+    auto found = std::make_unique<RecordAhead::FoundPipeline>();
+    found->device = 1u;
+    found->heap = 2u;
+    found->hash = shape;
+    found->pipeline = pipelineOwner;
+    found->shape = shape;
+    draw.aheadPipeline.Publish(std::move(found));
+}
+
+struct Added {
+    std::shared_ptr<const Resolve::ResolvedDraw> draw;
+    Pm4::DrawParameters parameters;
+    Reference reference;
+};
+
+Added addNoted(Writer& writer, Resolve::ResolvedDraw draw, const Pm4::DrawParameters& parameters, bool found = true) {
+    auto held = std::make_shared<const Resolve::ResolvedDraw>(std::move(draw));
+    if (found) publishPipeline(*held);
+    Added added{held, parameters, writer.Add(*held, parameters)};
+    writer.NoteCall(added.reference, held, parameters);
+    return added;
+}
+
+void testCalls() {
+    Arena arena;
+    const ArenaMemory memory(arena, 4);
+    Writer writer(arena, TestMemory);
+    const Programs programs;
+    PagesOf pages(4);
+    const auto make = [&](std::uint32_t seed) {
+        auto draw = makeDraw(programs, seed);
+        setReads(draw, {{pages.At(0), 64}});
+        draw.operation.structure = {seed + 100u, 4u, 0u, seed, 0u, 0u, false};
+        return draw;
+    };
+    const auto callOf = [](const Added& added) { return added.reference.pack->calls[added.reference.index]; };
+    auto parameters = indexed();
+    parameters.firstVertex = 5;
+    parameters.firstInstance = 6;
+    const auto first = addNoted(writer, make(1), parameters);
+    const auto second = addNoted(writer, make(2), parameters);
+    Expect(first.reference.pack == second.reference.pack, "both draws share a pack");
+    Expect(callOf(first).plain && !callOf(first).follows, "the first draw of a pack follows nothing");
+    Expect(callOf(second).plain && callOf(second).follows, "a draw with other data follows the one before");
+    const auto call = callOf(second);
+    Expect(call.count == 300u && call.instances == 1u && call.indexSize == 2u && call.firstVertex == 5u && call.firstInstance == 6u, "a pack says what is drawn");
+    Expect(call.run == 4u && call.position == 2u && call.key == 102u, "a pack names the place of a draw in its run");
+    auto other = make(3);
+    other.state = std::make_shared<Graphics::State>(*programs.state);
+    const auto third = addNoted(writer, std::move(other), parameters);
+    Expect(callOf(third).plain && !callOf(third).follows, "a draw with a state of its own is looked at");
+    auto later = make(4);
+    later.state = third.draw->state;
+    ++later.operation.barrierEpoch;
+    const auto fourth = addNoted(writer, std::move(later), parameters);
+    Expect(callOf(fourth).plain && !callOf(fourth).follows, "a draw behind a step is looked at");
+    auto kept = make(5);
+    kept.state = third.draw->state;
+    kept.operation.barrierEpoch = fourth.draw->operation.barrierEpoch;
+    kept.stages[1].owners.push_back(std::make_shared<int>(1));
+    const auto fifth = addNoted(writer, std::move(kept), parameters);
+    Expect(callOf(fifth).plain && !callOf(fifth).follows, "a draw that keeps something else alive is looked at");
+    auto unfound = make(6);
+    unfound.state = third.draw->state;
+    unfound.operation.barrierEpoch = fourth.draw->operation.barrierEpoch;
+    const auto sixth = addNoted(writer, std::move(unfound), parameters, false);
+    Expect(!callOf(sixth).plain, "a draw without its pipeline stays with the recorder");
+    auto after = make(7);
+    after.state = third.draw->state;
+    after.operation.barrierEpoch = fourth.draw->operation.barrierEpoch;
+    const auto seventh = addNoted(writer, std::move(after), parameters);
+    Expect(callOf(seventh).plain && !callOf(seventh).follows, "and nothing follows it");
+    auto writes = make(8);
+    writes.state = third.draw->state;
+    writes.operation.barrierEpoch = fourth.draw->operation.barrierEpoch;
+    writes.uses.push_back({pages.At(Page), 32, true});
+    writes.imageBegin = writes.uses.size();
+    DrawChain::CollectReadPages(writes);
+    const auto eighth = addNoted(writer, std::move(writes), parameters);
+    Expect(!eighth.reference || !callOf(eighth).plain, "a draw that writes memory stays with the recorder");
+}
+
+struct Issued {
+    char what = 0;
+    std::uint32_t first = 0;
+    std::uint64_t handle = 0;
+    std::vector<std::uint32_t> values;
+    std::vector<std::byte> bytes;
+};
+
+std::vector<Issued> issued;
+
+VKAPI_ATTR void VKAPI_CALL takeSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, std::uint32_t first, std::uint32_t, const VkDescriptorSet* sets, std::uint32_t count, const std::uint32_t* offsets) {
+    issued.push_back({'s', first, (std::uint64_t)sets[0], {offsets, offsets + count}, {}});
+}
+
+VKAPI_ATTR void VKAPI_CALL takePush(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags stages, std::uint32_t offset, std::uint32_t size, const void* values) {
+    const auto* const bytes = static_cast<const std::byte*>(values);
+    issued.push_back({'p', offset, stages, {}, {bytes, bytes + size}});
+}
+
+VKAPI_ATTR void VKAPI_CALL takeVertices(VkCommandBuffer, std::uint32_t first, std::uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
+    Issued out{'v', first, (std::uint64_t)buffers[0], {}, {}};
+    for (std::uint32_t index = 0; index < count; ++index) out.values.push_back(static_cast<std::uint32_t>(offsets[index]));
+    issued.push_back(std::move(out));
+}
+
+VKAPI_ATTR void VKAPI_CALL takeIndices(VkCommandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
+    issued.push_back({'i', static_cast<std::uint32_t>(type), (std::uint64_t)buffer, {static_cast<std::uint32_t>(offset)}, {}});
+}
+
+VKAPI_ATTR void VKAPI_CALL takeDraw(VkCommandBuffer, std::uint32_t count, std::uint32_t instances, std::uint32_t first, std::uint32_t firstInstance) {
+    issued.push_back({'d', 0u, 0u, {count, instances, first, firstInstance}, {}});
+}
+
+VKAPI_ATTR void VKAPI_CALL takeIndexed(VkCommandBuffer, std::uint32_t count, std::uint32_t instances, std::uint32_t firstIndex, std::int32_t first, std::uint32_t firstInstance) {
+    issued.push_back({'x', firstIndex, 0u, {count, instances, static_cast<std::uint32_t>(first), firstInstance}, {}});
+}
+
+constexpr CommandEncoder::DrawCalls TakenCalls{&takeSets, &takePush, &takeVertices, &takeIndices, &takeDraw, &takeIndexed};
+
+void testBlocks() {
+    constexpr std::uint32_t Count = 5;
+    constexpr std::uint64_t Large = 0x770000000ull;
+    constexpr std::uint64_t Input = 0x660000000ull;
+    constexpr std::uint32_t WordsAt = 0x4000;
+    Arena arena;
+    ArenaMemory memory(arena, 8);
+    Writer writer(arena, TestMemory);
+    const Programs programs;
+    PagesOf pages(24);
+    std::vector<Added> draws;
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        auto draw = makeDraw(programs, 1000u * std::min(index, 3u));
+        for (std::uint32_t at = 0; at < VertexKnown; ++at) draw.stages[0].knownBuffers[at] = knownAt(pages.At(index * 512u + at * 256u), 200u);
+        draw.stages[1].knownBuffers[0] = knownAt(pages.At(8u * Page + (index % 2u) * 2u * Page), 2u * Page);
+        draw.stages[1].knownBuffers[2] = knownAt(pages.At(5u * Page + index * 128u), 100u, true);
+        setReads(draw, {{pages.At(0), Page}});
+        auto parameters = indexed(Vertices + 0x100000u + (index / 2u) * 0x1000u, 300u + index);
+        parameters.firstInstance = index;
+        if (index == 4u) parameters.indexed = false;
+        draws.push_back(addNoted(writer, std::move(draw), parameters));
+    }
+    const auto pack = draws.front().reference.pack;
+    for (std::uint32_t index = 0; index < Count; ++index) Expect(draws[index].reference.pack == pack && draws[index].reference.index == index && pack->calls[index].plain && pack->calls[index].follows == (index != 0u), "the draws of a block stand behind each other in one pack");
+    EncodedDraws::Setup setup;
+    Expect(DrawPacks::LayOut(*draws.front().draw, Alignment, setup.layout), "a block can be laid out");
+    setup.sets = {(VkDescriptorSet)0x100ull, (VkDescriptorSet)0x200ull};
+    setup.setCount = 2u;
+    for (std::uint32_t index = 0; index < setup.layout.blockCount; ++index) ++setup.offsets[setup.layout.blocks[index].set];
+    setup.pushCount = 2u;
+    setup.pushes = {VkPushConstantRange{VK_SHADER_STAGE_VERTEX_BIT, 0, 128}, VkPushConstantRange{VK_SHADER_STAGE_FRAGMENT_BIT, 128, 128}};
+    const std::vector<std::uint32_t> slots{0xa1u, 0xa2u, 0xa3u, 0xa4u, 0xb1u, 0xb2u};
+    setup.slots = {4u, 2u, 0u, 0u};
+    auto expander = std::make_unique<EncodedDraws::Expander>();
+    expander->Open(3, setup, slots);
+    expander->Take(1, pack);
+    std::vector<EncodedDraws::Place> places;
+    std::vector<EncodedDraws::Input> inputs;
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        const auto& entry = pack->draws[index];
+        for (auto at = entry.knownBegin; at < entry.copiedBegin; ++at) places.push_back({pack->known[at].constant, Large + pack->known[at].constant * 0x10000ull});
+        for (std::uint32_t at = 0; at < entry.vertexCount + (entry.indexed ? 1u : 0u); ++at) {
+            const auto span = pack->inputs[entry.inputsBegin + at].span;
+            inputs.push_back({span, Input + span * 0x100ull, span * 0x1000ull});
+        }
+    }
+    Expect(!places.empty(), "large constants are left to the recorder");
+    expander->Put(1, places, inputs);
+    const auto stride = static_cast<std::uint32_t>((setup.layout.wordBytes + Alignment - 1u) / Alignment * Alignment);
+    std::vector<std::byte> ring(WordsAt + stride * Count);
+    const auto bytesOf = [&](std::uint32_t index) {
+        std::vector<std::byte> bytes(setup.layout.Bytes());
+        DrawPacks::FillWords(*draws[index].draw, setup.layout, bytes);
+        std::memcpy(bytes.data() + setup.layout.stages[0].slots, slots.data(), 16u);
+        std::memcpy(bytes.data() + setup.layout.stages[1].slots, slots.data() + 4u, 8u);
+        for (std::size_t stage = 0; stage < 2u; ++stage) {
+            const auto& known = draws[index].draw->stages[stage].knownBuffers;
+            for (std::size_t at = 0; at < known.size(); ++at) {
+                const auto found = std::ranges::find_if(pack->constants, [&](const auto& constant) { return constant.address == known[at].address && constant.bytes == known[at].bytes; });
+                const auto constant = static_cast<std::uint32_t>(found - pack->constants.begin());
+                const auto device = known[at].empty ? Zero : found->device != 0u ? found->device : Large + constant * 0x10000ull;
+                const std::array<std::uint32_t, 3> words{static_cast<std::uint32_t>(device), static_cast<std::uint32_t>(device >> 32u), static_cast<std::uint32_t>(known[at].bytes)};
+                for (const auto place : setup.layout.stages[stage].known) {
+                    if (place != DrawPacks::NoPlace) std::memcpy(bytes.data() + place + at * 16u, words.data(), sizeof(words));
+                }
+            }
+        }
+        return bytes;
+    };
+    EncodedDraws::Block block;
+    block.commands = (VkCommandBuffer)0x5;
+    block.words = ring.data() + WordsAt;
+    block.wordsAt = WordsAt;
+    block.stride = stride;
+    block.setup = 3;
+    block.pack = 1;
+    block.first = 0;
+    block.count = Count;
+    issued.clear();
+    expander->Draw(block, TakenCalls);
+    std::size_t at = 0;
+    const auto next = [&](char what) -> const Issued* { return at < issued.size() && issued[at].what == what ? &issued[at++] : nullptr; };
+    std::vector<std::byte> lastPush;
+    std::pair<std::uint64_t, std::uint64_t> lastIndex{};
+    std::uint32_t pushed = 0;
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        const auto bytes = bytesOf(index);
+        const auto& entry = pack->draws[index];
+        Expect(std::equal(bytes.begin() + setup.layout.wordsBegin, bytes.end(), ring.begin() + WordsAt + index * stride), "the words of every draw lie in the ring");
+        std::array<std::vector<std::uint32_t>, 2> offsets;
+        for (std::uint32_t slot = 0; slot < setup.layout.blockCount; ++slot) offsets[setup.layout.blocks[slot].set].push_back(WordsAt + index * stride + setup.layout.blocks[slot].at - setup.layout.wordsBegin);
+        for (std::uint32_t set = 0; set < 2u; ++set) {
+            const auto* bound = next('s');
+            Expect(bound != nullptr && bound->handle == (set == 0u ? 0x100u : 0x200u) && bound->values == offsets[set], "every draw reads its own words");
+        }
+        std::vector<std::byte> push(256);
+        std::copy_n(bytes.begin(), setup.layout.pushBytes, push.begin());
+        for (std::uint32_t range = 0; range < 2u; ++range) {
+            if (index != 0u && std::equal(push.begin() + range * 128, push.begin() + (range + 1u) * 128, lastPush.begin() + range * 128)) continue;
+            const auto* made = next('p');
+            Expect(made != nullptr && made->first == range * 128u && std::equal(made->bytes.begin(), made->bytes.end(), push.begin() + range * 128), "changed push data is pushed");
+            ++pushed;
+        }
+        lastPush = push;
+        if (index == 0u) {
+            const auto* bound = next('v');
+            Expect(bound != nullptr && bound->values.size() == 2u && bound->values[1] == bound->values[0] + 12u, "vertex buffers are bound once");
+        }
+        const auto& call = pack->calls[index];
+        if (entry.indexed) {
+            const auto& input = pack->inputs[entry.inputsBegin + entry.vertexCount];
+            const std::pair place{Input + input.span * 0x100ull, input.span * 0x1000ull + input.offset};
+            if (index == 0u || place != lastIndex) {
+                const auto* bound = next('i');
+                Expect(bound != nullptr && bound->handle == place.first && bound->values.front() == place.second && bound->first == VK_INDEX_TYPE_UINT16, "an index buffer is bound when it changes");
+            }
+            lastIndex = place;
+        }
+        const auto* made = next(entry.indexed ? 'x' : 'd');
+        Expect(made != nullptr && made->values == std::vector<std::uint32_t>{300u + index, 1u, call.firstVertex, index}, "every draw is made with its own numbers");
+    }
+    Expect(at == issued.size(), "nothing else is issued");
+    Expect(pushed < 2u * Count, "unchanged push data isn't pushed again");
+    issued.clear();
+    expander->Take(1, pack);
+    expander->Put(1, {}, inputs);
+    block.first = 1;
+    block.count = 1;
+    block.patched = true;
+    expander->Draw(block, TakenCalls);
+    const auto alone = bytesOf(1);
+    const auto known = setup.layout.stages[1].known[0] - setup.layout.wordsBegin;
+    Expect(wordAt(std::span<const std::byte>(ring).subspan(WordsAt), known) == 0u && wordAt(alone, setup.layout.stages[1].known[0]) != 0u, "places of a pack taken anew are forgotten");
+    const auto copied = pack->known[pack->draws[1].copiedBegin];
+    const EncodedDraws::Place moved{copied.constant, 0x5500000000ull};
+    expander->Put(1, std::span(&moved, 1u), {});
+    issued.clear();
+    expander->Draw(block, TakenCalls);
+    const auto found = std::ranges::find(issued, 'p', &Issued::what);
+    Expect(copied.at < 128u && found != issued.end() && wordAt(found->bytes, copied.at + 4u) == 0x55u, "a constant that changed after its copy is read from its new place");
+    Expect(expander->Compared() == 0u, "nothing is compared unasked");
+    EncodedDraws::Drawn drawn;
+    std::copy_n(found->bytes.begin(), found->bytes.size(), drawn.push.begin());
+    drawn.vertexCount = 2;
+    const auto& entry = pack->draws[1];
+    for (std::uint32_t input = 0; input < 3u; ++input) {
+        const auto& held = pack->inputs[entry.inputsBegin + input];
+        const auto buffer = (VkBuffer)(Input + held.span * 0x100ull);
+        const auto offset = held.span * 0x1000ull + held.offset;
+        if (input < 2u) {
+            drawn.vertexBuffers[input] = buffer;
+            drawn.vertexOffsets[input] = offset;
+        } else {
+            drawn.indexBuffer = buffer;
+            drawn.indexOffset = offset;
+            drawn.indexType = VK_INDEX_TYPE_UINT16;
+        }
+    }
+    const auto words = std::span<const std::byte>(ring).subspan(WordsAt, setup.layout.wordBytes);
+    const std::vector<std::byte> copy(words.begin(), words.end());
+    block.compared = true;
+    expander->Expect(drawn, copy);
+    expander->Draw(block, TakenCalls);
+    Expect(expander->Compared() == 1u && expander->Differed() == 0u, "a block equal to the usual way isn't reported");
+    ++drawn.indexOffset;
+    expander->Expect(drawn, copy);
+    expander->Draw(block, TakenCalls);
+    Expect(expander->Compared() == 2u && expander->Differed() == 1u, "a difference is counted");
+}
+
 int main() {
+    testCalls();
+    testBlocks();
     testWordsAndInputs();
     testLeftToRecorder();
     testNewPacks();

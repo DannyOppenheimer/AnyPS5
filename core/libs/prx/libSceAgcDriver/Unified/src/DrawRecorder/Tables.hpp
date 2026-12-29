@@ -12,6 +12,7 @@ constexpr std::uint64_t RingBytes = 128ull << 20u;
 struct PackedDraw {
     const DrawPacks::Pack* pack = nullptr;
     std::uint32_t index = 0;
+    const std::shared_ptr<const DrawPacks::Pack>* owner = nullptr;
 };
 
 constexpr std::uint32_t PoolSets = 2048;

@@ -102,6 +102,9 @@ public:
     }
     VkExtent2D HostSampleLocationGrid() const { return sampleLocationGrid; }
     void PushConstants(VkCommandBuffer commands, VkShaderStageFlags stages, std::span<const std::byte, PipelinePushConstantBytes> bytes) const;
+#if ANYPS5_UNIFIED
+    std::uint32_t PushRanges(VkShaderStageFlags stages, std::span<VkPushConstantRange, 2> out) const;
+#endif
     // Forgets the Vulkan objects without destroying them: for entries of a device that is already gone.
     void Abandon() noexcept;
     void SetStoreMeta(VkDevice device, const std::shared_ptr<BufferPool>& pool, std::uint64_t hash, std::uint64_t touch) noexcept {

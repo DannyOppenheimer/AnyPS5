@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawInputs.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
+#include "prx/libSceAgcDriver/Unified/include/EncodedDraws.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GdsMemory.hpp"

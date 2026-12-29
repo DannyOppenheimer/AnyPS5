@@ -133,6 +133,7 @@ inline std::string DrawRecorder::Line() {
     }
     if (DrawPacks::Chosen() != DrawChain::Mode::Off) {
         std::fprintf(stderr, "%s\n%s\n", DrawPacks::Line(packCounts, packCountsBefore).c_str(), DrawPacks::WriterLine().c_str());
+        if (const auto encoded = EncodedDraws::Line(); !encoded.empty()) std::fprintf(stderr, "%s\n", encoded.c_str());
         packCountsBefore = packCounts;
     }
     if (shortDispatchAllowed()) std::fprintf(stderr, "%s\n", computeLine().c_str());

@@ -45,6 +45,10 @@ std::uint64_t FollowedDraws() {
     return shared().FollowedDraws();
 }
 
+std::uint64_t DrawsLeftToEncoder() {
+    return shared().DrawsLeftToEncoder();
+}
+
 std::uint64_t PassesBegun() {
     return shared().PassesBegun();
 }

@@ -98,7 +98,7 @@ inline bool Runner::drawChained(VulkanDevice& device, const Item& item) {
     std::array<const Item*, Record::MostRunDraws> items{&item};
     const auto count = 1u + (item.pack != nullptr && item.guards.empty() ? waiting.Following(item, std::span(items).subspan(1u), true) : std::size_t{0});
     std::array<Record::RunDraw, Record::MostRunDraws> run;
-    for (std::size_t index = 0; index < count; ++index) run[index] = {&items[index]->resolved, &*items[index]->parameters, items[index]->pack.get(), items[index]->packDraw};
+    for (std::size_t index = 0; index < count; ++index) run[index] = {&items[index]->resolved, &*items[index]->parameters, items[index]->pack.get(), items[index]->packDraw, &items[index]->pack};
     const auto prefetches = [&waiting](std::size_t index) {
         if (!Touches::Enabled()) return;
         Touches::Upcoming upcoming;

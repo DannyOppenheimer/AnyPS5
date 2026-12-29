@@ -508,6 +508,7 @@ void Writer::Close() {
     add(shared.full, std::exchange(refusedCopies, 0u));
     pack.reset();
     state.reset();
+    called.reset();
 }
 
 std::uint32_t Writer::spanFor(std::uint64_t first, std::uint64_t last) {
@@ -749,6 +750,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     }
     auto& entry = pack->draws[draws];
     entry = {};
+    pack->calls[draws] = {};
     pack->readBits[draws] = {};
     pagesFrom = pages;
     addInputs(entry);
@@ -784,8 +786,27 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     return {pack, draws - 1u};
 }
 
+void Writer::NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters) {
+    if (pack == nullptr || reference.pack.get() != pack.get()) return;
+    const auto before = std::exchange(called, draw);
+    const auto last = std::exchange(calledAt, reference.index);
+    const auto& facts = draw->operation.structure;
+    const auto& entry = pack->draws[reference.index];
+    auto& call = pack->calls[reference.index];
+    call = {parameters.indexCount, parameters.instanceCount, parameters.firstVertex, parameters.firstInstance, parameters.indexed ? parameters.indexSize : 0u, facts.position, facts.run, facts.Present() ? facts.key : reinterpret_cast<std::uintptr_t>(draw->lanePlan.get())};
+    if (draw->state == nullptr || draw->state->stages.mesh.has_value() || draw->state->stages.tessellation.has_value() || draw->aheadPipeline.Get() == nullptr) return;
+    call.plain = !parameters.indirect.has_value() && entry.writesBegin == entry.writesEnd && entry.writtenBegin == entry.writtenEnd;
+    if (!call.plain || before == nullptr || last + 1u != reference.index || !pack->calls[last].plain) return;
+    const auto& first = pack->draws[last];
+    call.follows = first.step == entry.step && first.layout == entry.layout && first.decodes == entry.decodes && DrawChain::DiffersInData(*before, *draw);
+}
+
 Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
     return Chosen() == DrawChain::Mode::Off ? Reference{} : threadWriter().Add(draw, parameters);
+}
+
+void NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters) {
+    if (reference && draw != nullptr) threadWriter().NoteCall(reference, draw, parameters);
 }
 
 bool TakesDispatch(const Resolve::ResolvedDraw& dispatch) {
@@ -867,8 +888,8 @@ std::string WriterLine() {
 
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
-    char text[512];
-    std::snprintf(text, sizeof(text), "[recode-draw-pack] %llu draws from packs with %llu checks, %llu of them split, %llu packs checked draw by draw, %llu packs older than a release by the CPU, %llu changed pages of constants, %llu draws from before a change of the memory map, %llu of another layout, %llu left to the usual checks; constants placed by the recorder %llu, used again %llu", of(&Counts::packed), of(&Counts::checks), of(&Counts::split), of(&Counts::alone), of(&Counts::stale), of(&Counts::changed), of(&Counts::remapped), of(&Counts::unusable), of(&Counts::left), of(&Counts::placed), of(&Counts::repeated));
+    char text[640];
+    std::snprintf(text, sizeof(text), "[recode-draw-pack] %llu draws from packs with %llu checks, %llu of them split, %llu packs checked draw by draw, %llu packs older than a release by the CPU, %llu changed pages of constants, %llu draws from before a change of the memory map, %llu of another layout, %llu left to the usual checks; constants placed by the recorder %llu, used again %llu; left to the encoder thread %llu draws in %llu blocks", of(&Counts::packed), of(&Counts::checks), of(&Counts::split), of(&Counts::alone), of(&Counts::stale), of(&Counts::changed), of(&Counts::remapped), of(&Counts::unusable), of(&Counts::left), of(&Counts::placed), of(&Counts::repeated), of(&Counts::blockDraws), of(&Counts::blocks));
     std::string line = text;
     bool any = false;
     for (std::size_t index = 1; index < now.misses.size(); ++index) {

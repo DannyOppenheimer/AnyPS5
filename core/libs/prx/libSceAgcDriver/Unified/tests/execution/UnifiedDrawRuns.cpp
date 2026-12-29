@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/EncodedDraws.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -40,6 +41,7 @@
 namespace {
 
 using AgcDriver::Graphics::Require;
+namespace EncodedDraws = AgcDriver::Unified::EncodedDraws;
 namespace Loop = AgcDriver::Unified::Loop;
 namespace Record = AgcDriver::Unified::Record;
 
@@ -227,11 +229,17 @@ int main() {
             std::printf("round %u: every pixel right, %llu of %u draws recorded in a block behind another\n", round, static_cast<unsigned long long>(behind[round]), Draws);
             followed += behind[round];
         }
+        const auto left = Record::DrawsLeftToEncoder();
+        const auto checks = EncodedDraws::Checked();
         AgcDriverShutdown_nid_postfix();
         if (followed == 0u) {
             std::puts("no draw was recorded in a block behind another");
             return 1;
         }
+        std::printf("%llu draws were left to the encoder thread, %llu compared, %llu differed\n", static_cast<unsigned long long>(left), static_cast<unsigned long long>(checks.compared), static_cast<unsigned long long>(checks.differed));
+        const auto mode = EncodedDraws::Chosen();
+        Require((left != 0u) == (mode != EncodedDraws::Mode::Off), "the encoder thread got the wrong share of the draws");
+        Require(checks.differed == 0u && (mode != EncodedDraws::Mode::Compare || checks.compared == left), "draws written by the encoder thread differ from the usual way");
         std::puts("unified draw run tests passed");
         return 0;
     } catch (const std::exception& error) {

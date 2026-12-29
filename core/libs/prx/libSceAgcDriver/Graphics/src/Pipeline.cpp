@@ -1868,6 +1868,20 @@ void Pipeline::PushConstants(VkCommandBuffer commands, VkShaderStageFlags stages
     context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, layout, stages, 0, PipelinePushSlotBytes, bytes.data());
 }
 
+#if ANYPS5_UNIFIED
+std::uint32_t Pipeline::PushRanges(VkShaderStageFlags stages, std::span<VkPushConstantRange, 2> out) const {
+    if (stages == 0) return 0;
+    if (!dynamicRendering) {
+        out[0] = {stages, 0, PipelinePushSlotBytes};
+        return 1;
+    }
+    std::uint32_t count = 0;
+    if ((stages & ~VK_SHADER_STAGE_FRAGMENT_BIT) != 0u) out[count++] = {pushStagesOf(context), 0, PipelinePushSlotBytes};
+    if ((stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u) out[count++] = {VK_SHADER_STAGE_FRAGMENT_BIT, PipelinePushSlotBytes, PipelinePushSlotBytes};
+    return count;
+}
+#endif
+
 namespace {
 
 class KeyWriter {

@@ -108,6 +108,7 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool MeshFits(const Graphics::State& state, const Pm4::DrawParameters& parameters);
 void CollectReadPages(Resolve::ResolvedDraw& draw);
 [[nodiscard]] Miss SameKeyedShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);
+[[nodiscard]] bool DiffersInData(const Resolve::ResolvedDraw& last, const Resolve::ResolvedDraw& next);
 
 struct Served {
     std::uint64_t device = 0;

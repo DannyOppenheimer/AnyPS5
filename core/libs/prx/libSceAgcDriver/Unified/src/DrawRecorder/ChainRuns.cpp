@@ -87,8 +87,9 @@ inline bool DrawRecorder::endsRun(Follow& follow, RunEnd why, DrawChain::Miss mi
     return false;
 }
 
-inline bool DrawRecorder::followDraw(Hand& hand, const Context& context, Graphics::Recorder& recorder, const RunDraw& item, Follow& follow) {
+inline bool DrawRecorder::followDraw(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::span<const RunDraw> rest, Follow& follow) {
     using DrawChain::Miss;
+    const auto& item = rest.front();
     const auto& draw = **item.draw;
     const auto& entry = item.pack->draws[item.packDraw];
     if (entry.step != follow.step && (recorder.PassHoldsWrites() || passDepth.read != 0u)) return endsRun(follow, RunEnd::Step);
@@ -109,16 +110,17 @@ inline bool DrawRecorder::followDraw(Hand& hand, const Context& context, Graphic
     if (opens && !openInRun(hand, context, item, shape)) return endsRun(follow, RunEnd::Items, runMiss == Miss::None ? shape : runMiss);
     if (!opens && !hand.chain->prepared) return endsRun(follow, RunEnd::Unprepared);
     if (!opens && !shareDepth(passStepOf(draw), hand.chain->samplesDepth, follow.written != 0u)) return endsRun(follow, RunEnd::DepthTurn);
-    if (followOnSetup(hand, context, recorder, item, opens, otherState, follow)) return true;
+    if (followOnSetup(hand, context, recorder, rest, opens, otherState, follow)) return true;
     if (opens) closeDirect(hand, base);
     return false;
 }
 
-inline bool DrawRecorder::followOnSetup(Hand& hand, const Context& context, Graphics::Recorder& recorder, const RunDraw& item, bool opens, bool otherState, Follow& follow) {
+inline bool DrawRecorder::followOnSetup(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::span<const RunDraw> rest, bool opens, bool otherState, Follow& follow) {
     using DrawChain::Miss;
+    const auto& item = rest.front();
     const auto& draw = **item.draw;
     const auto& parameters = *item.parameters;
-    const PackedDraw source{item.pack, item.packDraw};
+    const PackedDraw source{item.pack, item.packDraw, item.owner};
     if (chainReadsUnnamed(hand) && wakeFor(draw)) return endsRun(follow, RunEnd::Sleeping);
     openChainRanges(hand, draw, recorder);
     hand.packReader = &draw;
@@ -127,12 +129,16 @@ inline bool DrawRecorder::followOnSetup(Hand& hand, const Context& context, Grap
     if (!notePackWrites(hand, *source.pack, *packed)) return endsRun(follow, RunEnd::Writes);
     if (opens && verifyDirect(hand, recorder) != Miss::None) return endsRun(follow, RunEnd::Images);
     if (verifyUnnamed(hand, recorder) != Miss::None) return endsRun(follow, RunEnd::UnnamedReads);
-    auto& next = hand.chain->Next();
-    next.arguments = VK_NULL_HANDLE;
-    next.argumentOffset = 0;
-    next.argumentCopy = 0;
-    next.mesh.reset();
-    if (buildPacked(hand, context, *source.pack, *packed, parameters, next, recorder.CompletedThrough()) != Miss::None) return endsRun(follow, RunEnd::Data);
+    std::optional<EncodedDraws::Block> block;
+    if (const auto count = encodedDraws(hand, rest); count != 0u) block = placeBlock(hand, item, count, recorder.CompletedThrough());
+    if (!block.has_value()) {
+        auto& next = hand.chain->Next();
+        next.arguments = VK_NULL_HANDLE;
+        next.argumentOffset = 0;
+        next.argumentCopy = 0;
+        next.mesh.reset();
+        if (buildPacked(hand, context, *source.pack, *packed, parameters, next, recorder.CompletedThrough()) != Miss::None) return endsRun(follow, RunEnd::Data);
+    }
     if (!continueFollowed(hand, recorder, draw, follow)) return endsRun(follow, RunEnd::Pass);
     follow.emitted = true;
     if (opens) {
@@ -140,17 +146,23 @@ inline bool DrawRecorder::followOnSetup(Hand& hand, const Context& context, Grap
         ++chainCounts.direct;
         ++chainCounts.openedInRuns;
     }
-    emitChain(hand, context, recorder, follow.commands, draw, parameters);
+    follow.taken = block.has_value() ? block->count : 1u;
+    if (block.has_value()) sendBlock(hand, context, recorder, follow.commands, rest.first(follow.taken), *block);
+    else emitChain(hand, context, recorder, follow.commands, draw, parameters);
     keepOwners(hand, recorder, draw);
     followPlan(draw);
+    for (std::uint32_t at = 1; at < follow.taken; ++at) {
+        const auto& call = item.pack->calls[item.packDraw + at];
+        RecordPlans::SharedRuns().Follow(draw.operation.queue, call.run, call.position, call.key);
+    }
     if (otherState) {
         if (follow.repeats != 0u) noteExtent(*follow.last, follow.repeats);
         follow.repeats = 0u;
         follow.state = draw.state.get();
     }
-    ++follow.repeats;
-    follow.last = &draw;
-    follow.writers[follow.written] = &draw;
+    follow.repeats += follow.taken;
+    follow.last = rest[follow.taken - 1u].draw->get();
+    follow.writers[follow.written] = follow.last;
     if (const auto notes = Events::ThreadNotes(); notes != follow.notes) {
         takeNotes(follow.notes);
         follow.notes = notes;
@@ -198,10 +210,12 @@ inline std::size_t DrawRecorder::followRun(Hand& hand, const Context& context, s
     std::size_t done = 0;
     std::string reason;
     try {
-        for (; done < run.size(); ++done) {
+        while (done < run.size()) {
             prefetches(done + ahead);
             follow.emitted = false;
-            if (!followDraw(hand, context, recorder, run[done], follow)) break;
+            if (!followDraw(hand, context, recorder, run.subspan(done), follow)) break;
+            for (std::uint32_t at = 1; at < follow.taken; ++at) prefetches(done + at + ahead);
+            done += follow.taken;
         }
     } catch (const std::exception& error) {
         reason = std::string("draw of a run failed: ") + error.what();

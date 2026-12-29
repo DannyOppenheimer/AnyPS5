@@ -313,6 +313,9 @@ inline bool DrawRecorder::prepareChain(Hand& hand, const Context& context) {
         const auto& place = hand.chain->packed.stages[stage];
         hand.chain->packs = hand.chain->slots[stage].empty() || (place.slots != DrawPacks::NoPlace && hand.chain->slots[stage].size() * sizeof(std::uint32_t) <= place.slotBytes);
     }
+    const auto& stages = opener.state->stages;
+    hand.chain->encodes = hand.chain->packs && !hand.chain->meshWindow && !stages.mesh.has_value() && !stages.tessellation.has_value();
+    hand.chain->encoded = false;
     hand.chain->prepared = true;
     return true;
 }

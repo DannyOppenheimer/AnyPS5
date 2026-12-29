@@ -284,15 +284,21 @@ inline std::uint64_t DrawRecorder::FollowedDraws() {
     return chainCounts.followed;
 }
 
+inline std::uint64_t DrawRecorder::DrawsLeftToEncoder() {
+    std::lock_guard lock(mutex);
+    return packCounts.blockDraws;
+}
+
 inline std::size_t DrawRecorder::RecordChainedRun(const Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches) {
     const auto& first = run.front();
     const bool follows = first.pack != nullptr && followsRuns();
+    encoding = encodesDraws();
     if (follows && !first.parameters->indirect.has_value()) {
         std::lock_guard lock(mutex);
         const bool stoppedHere = std::exchange(runStopped, nullptr) == first.draw->get();
         if (const auto done = stoppedHere ? std::size_t{0} : followRun(main, context, first.pack->draws[first.packDraw].step, run, 0u, prefetches); done != 0u) return done;
     }
-    if (!RecordChained(context, *first.draw, *first.parameters, {first.pack, first.packDraw})) return 0u;
+    if (!RecordChained(context, *first.draw, *first.parameters, {first.pack, first.packDraw, first.owner})) return 0u;
     if (run.size() < 2u || !follows) return 1u;
     std::lock_guard lock(mutex);
     return 1u + followRun(main, context, first.pack->draws[first.packDraw].step, run.subspan(1u), 1u, prefetches);

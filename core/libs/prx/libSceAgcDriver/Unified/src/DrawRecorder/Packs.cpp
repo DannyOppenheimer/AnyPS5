@@ -40,9 +40,11 @@ inline void DrawRecorder::verifyPackPart(Hand& hand, const Context& context, Gra
     }
 }
 
-inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index) {
+inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source) {
     using DrawChain::Level;
     using DrawChain::Miss;
+    const auto& pack = *source.pack;
+    const auto index = source.index;
     auto& use = *hand.packUse;
     const auto ready = pack.ready.load(std::memory_order_acquire);
     const bool steps = hand.computes || recorder.PassHoldsWrites();
@@ -136,6 +138,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
             if (!hand.chainRanges.Holds(read.address, read.bytes, read.level)) use.failedReads[word] |= bits & (~bits + 1u);
         }
     }
+    if (!hand.computes) sendPlaces(hand, context, source);
     hand.chainAsks.clear();
     hand.chainWanted.clear();
     hand.chainWantedPages.Clear();
@@ -194,6 +197,8 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         use.pages = 0;
         use.chunks = 0;
         use.failed = false;
+        use.sent = false;
+        use.unsendable = false;
         use.changed = false;
         use.changedPages = {};
         use.stale = pack.releases != DrawPacks::CpuReleases();
@@ -203,7 +208,7 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         use.askedConstants = {};
         if (use.stale) ++packCounts.stale;
     }
-    if (!use.Asked(source.index)) askPack(hand, context, recorder, pack, source.index);
+    if (!use.Asked(source.index)) askPack(hand, context, recorder, source);
     if (!packFails(hand, pack, source.index)) return &entry;
     ++packCounts.left;
     return nullptr;

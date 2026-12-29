@@ -19,6 +19,7 @@
 #include <new>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -33,6 +34,8 @@ bool enabledMode() {
 constexpr std::size_t RingBytes = std::size_t{16} << 20;
 constexpr std::uint32_t DeferredSubmitLimit = 8u;
 constexpr std::uint32_t WrapKind = 0xffffffffu;
+constexpr std::uint32_t WorkKind = 0xfffffffeu;
+constexpr std::uint64_t PublishBytes = 262144u;
 
 constexpr std::size_t align16(std::size_t value) {
     return (value + 15u) & ~std::size_t{15};
@@ -46,7 +49,7 @@ constexpr std::size_t arrayBytes(std::uint32_t count) {
 struct Header {
     std::uint32_t size;
     std::uint32_t kind;
-    std::uint64_t pad;
+    std::uint64_t work;
 };
 
 constexpr bool fitsInRing(std::size_t payload) {
@@ -117,6 +120,7 @@ struct Ring {
     std::uint64_t pendingHead = 0;
     std::uint32_t batchDepth = 0;
     std::uint64_t reserved = 0;
+    std::uint64_t weight = 0;
     std::mutex wakeMutex;
     std::condition_variable headCv;
     std::condition_variable tailCv;
@@ -139,6 +143,7 @@ std::atomic<std::uint32_t> installs{0};
 VkDevice encoderDevice = VK_NULL_HANDLE;
 VkCommandPool privatePool = VK_NULL_HANDLE;
 std::unordered_set<VkCommandBuffer>* privateBuffers = nullptr;
+DrawCalls directCalls;
 
 bool onOwner() {
     return CurrentThreadIdFast() == ownerThread.load(std::memory_order_relaxed);
@@ -216,10 +221,11 @@ void runRecords(std::uint64_t until) {
     const auto started = TickClock::now();
     std::uint32_t batchCount = 0;
     while (at != until) {
-        const auto* record = queue.data.get() + (at % RingBytes);
+        auto* const record = queue.data.get() + (at % RingBytes);
         Header header;
         std::memcpy(&header, record, sizeof(Header));
-        if (header.kind != WrapKind) replayRecord(header, record + sizeof(Header));
+        if (header.kind == WorkKind) reinterpret_cast<Work>(static_cast<std::uintptr_t>(header.work))(record + sizeof(Header));
+        else if (header.kind != WrapKind) replayRecord(header, record + sizeof(Header));
         at += header.size;
         if (++batchCount >= 64u) {
             batchCount = 0;
@@ -251,6 +257,7 @@ void notifyEncoder(Ring& queue) {
 }
 
 void publishHead(Ring& queue) {
+    queue.weight = 0;
     if (queue.pendingHead == queue.head.load(std::memory_order_relaxed)) return;
     queue.head.store(queue.pendingHead, std::memory_order_seq_cst);
     notifyEncoder(queue);
@@ -339,7 +346,7 @@ void waitForRoom(std::uint64_t seen) {
     Waits::NoteSleep(Waits::Kind::EncoderRoom, sleptAt);
 }
 
-std::byte* reserve(std::size_t payload, std::uint32_t kind) {
+std::byte* reserve(std::size_t payload, std::uint32_t kind, std::uint64_t work = 0u) {
     auto& queue = ring();
     const auto size = sizeof(Header) + align16(payload);
     auto head = queue.pendingHead;
@@ -355,7 +362,7 @@ std::byte* reserve(std::size_t payload, std::uint32_t kind) {
     }
     for (auto tail = queue.tail.load(std::memory_order_acquire); head + size - tail > RingBytes; tail = queue.tail.load(std::memory_order_acquire)) waitForRoom(tail);
     auto* record = queue.data.get() + (head % RingBytes);
-    Header header{static_cast<std::uint32_t>(size), kind, 0};
+    Header header{static_cast<std::uint32_t>(size), kind, work};
     std::memcpy(record, &header, sizeof(Header));
     queue.reserved = size;
     return record + sizeof(Header);
@@ -366,7 +373,7 @@ void commit() {
     queue.pendingHead += queue.reserved;
     countOwn(stats().deferred, 1u);
     countOwn(stats().bytes, queue.reserved);
-    if (queue.batchDepth == 0u || queue.pendingHead - queue.head.load(std::memory_order_relaxed) >= 262144u) publishHead(queue);
+    if (queue.batchDepth == 0u || queue.pendingHead - queue.head.load(std::memory_order_relaxed) + queue.weight >= PublishBytes) publishHead(queue);
 }
 
 template<typename Pfn>
@@ -1373,6 +1380,13 @@ PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, 
     encoderDevice = device;
     if (privateBuffers == nullptr) privateBuffers = new std::unordered_set<VkCommandBuffer>();
     privateBuffers->clear();
+    const auto find = [&](auto& call, const char* name) { call = reinterpret_cast<std::remove_reference_t<decltype(call)>>(inner(device, name)); };
+    find(directCalls.bindDescriptorSets, "vkCmdBindDescriptorSets");
+    find(directCalls.pushConstants, "vkCmdPushConstants");
+    find(directCalls.bindVertexBuffers, "vkCmdBindVertexBuffers");
+    find(directCalls.bindIndexBuffer, "vkCmdBindIndexBuffer");
+    find(directCalls.draw, "vkCmdDraw");
+    find(directCalls.drawIndexed, "vkCmdDrawIndexed");
     if (privatePool == VK_NULL_HANDLE) {
         const auto create = reinterpret_cast<PFN_vkCreateCommandPool>(inner(device, "vkCreateCommandPool"));
         VkCommandPoolCreateInfo info{};
@@ -1388,6 +1402,23 @@ PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, 
 void AttachThisThread() {
     ownerThread.store(CurrentThreadIdFast(), std::memory_order_relaxed);
     startEncoder();
+}
+
+bool OnRecordThread() {
+    return onOwner();
+}
+
+std::byte* BeginWork(Work work, std::size_t bytes) {
+    return reserve(bytes, WorkKind, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(work)));
+}
+
+void EndWork(std::size_t weight) {
+    ring().weight += weight;
+    commit();
+}
+
+const DrawCalls& DirectCalls() {
+    return directCalls;
 }
 
 void BeginBatch() {

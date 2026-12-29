@@ -58,6 +58,22 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL deviceProc(VkDevice, const char* name) 
     return nullptr;
 }
 
+struct Noted {
+    std::uint32_t value = 0;
+    std::size_t before = 0;
+    std::thread::id thread;
+};
+
+std::vector<Noted> noted;
+
+void takeWork(std::byte* payload) {
+    Noted note;
+    std::memcpy(&note.value, payload, sizeof(note.value));
+    note.before = seen.size();
+    note.thread = std::this_thread::get_id();
+    noted.push_back(note);
+}
+
 bool says(const std::string& line, const char* text) {
     return line.find(text) != std::string::npos;
 }
@@ -96,6 +112,19 @@ int main() {
         Expect(first.thread != std::this_thread::get_id() && second.thread == first.thread, "a depth bias is made on the encoder thread");
     }
     Expect(says(CommandEncoder::Line(), "direct on the record thread 0 (most none 0)"), "a depth bias does not stop the record thread");
+    {
+        const VkDepthBiasInfoEXT info{VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, nullptr, 7.0f, 0.0f, 8.0f};
+        Expect(CommandEncoder::OnRecordThread(), "the attached thread is the record thread");
+        for (std::uint32_t value = 1; value <= 300000u; ++value) {
+            if (value == 150000u) setBias(commands, &info);
+            std::memcpy(CommandEncoder::BeginWork(&takeWork, 100u), &value, sizeof(value));
+            CommandEncoder::EndWork(64u);
+        }
+        CommandEncoder::Drain();
+        bool ordered = noted.size() == 300000u && seen.size() == 3u;
+        for (std::size_t index = 0; index < noted.size() && ordered; ++index) ordered = noted[index].value == index + 1u && noted[index].thread == seen.front().thread && noted[index].before == (index + 1u < 150000u ? 2u : 3u);
+        Expect(ordered, "work for the encoder thread keeps its place among the commands");
+    }
     const auto setWidth = reinterpret_cast<PFN_vkCmdSetLineWidth>(encoded(device, "vkCmdSetLineWidth"));
     setWidth(commands, 1.0f);
     setWidth(commands, 2.0f);

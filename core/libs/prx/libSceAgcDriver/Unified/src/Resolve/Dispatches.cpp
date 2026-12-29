@@ -140,6 +140,7 @@ inline bool Resolver::replayHeld(void* resolver, BuiltDrawJob& job) {
     job.passthrough = true;
     job.replayed = true;
     job.item.prepared = Record::PrepareOnBuilder(*job.item.resolved, job.operation.submission);
+    if (job.item.parameters && job.item.offsetRefusal == nullptr) DrawPacks::NoteCall({job.item.pack, job.item.packDraw}, job.item.resolved, *job.item.parameters);
     return true;
 }
 

@@ -85,10 +85,12 @@ struct RunDraw {
     const Pm4::DrawParameters* parameters = nullptr;
     const DrawPacks::Pack* pack = nullptr;
     std::uint32_t packDraw = 0;
+    const std::shared_ptr<const DrawPacks::Pack>* owner = nullptr;
 };
 inline constexpr std::size_t MostRunDraws = 64;
 [[nodiscard]] bool PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission);
 [[nodiscard]] std::uint64_t FollowedDraws();
+[[nodiscard]] std::uint64_t DrawsLeftToEncoder();
 [[nodiscard]] std::uint64_t PassesBegun();
 [[nodiscard]] std::uint64_t PassesStarted();
 [[nodiscard]] std::uint64_t PassesTakenUp();
