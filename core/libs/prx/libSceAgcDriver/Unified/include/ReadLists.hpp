@@ -14,7 +14,7 @@
 
 namespace AgcDriver::Unified::ReadLists {
 
-enum class Mode : std::uint8_t { Off, On, Verify };
+enum class Mode : std::uint8_t { Off, On };
 
 [[nodiscard]] Mode CurrentMode();
 
@@ -333,8 +333,6 @@ enum class Count : std::uint8_t {
     Ineligible,
     Compiles,
     CompileRefused,
-    VerifyCompared,
-    VerifyMismatches,
     Guarded,
     GuardChanged,
     Total,

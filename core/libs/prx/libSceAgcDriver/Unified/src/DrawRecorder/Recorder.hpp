@@ -1662,7 +1662,6 @@ private:
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
         VkFormat format = VK_FORMAT_UNDEFINED;
-        bool operator==(const ColorPromoteKey&) const = default;
     };
     std::vector<std::shared_ptr<Images::Surface>> colorOverlapScratch;
     std::uint64_t colorPromoteCreations = ~std::uint64_t{0};

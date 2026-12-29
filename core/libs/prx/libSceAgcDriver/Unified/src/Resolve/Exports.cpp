@@ -44,56 +44,10 @@ void consumeInput(const Operation& operation, const ResolveInput& input) {
     }
 }
 
-struct ResolveJobs {
-    static constexpr std::size_t Bound = 4096;
-    SrwMutex mutex;
-    SrwCondVar ready;
-    SrwCondVar room;
-    std::deque<std::pair<Operation, ResolveInput>> jobs;
-    bool started = false;
-    std::uint64_t done = 0;
-    std::uint64_t busyNanoseconds = 0;
-    std::size_t deepest = 0;
-    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
-};
-
-ResolveJobs& resolveJobs() {
-    static auto& jobs = *new ResolveJobs();
-    return jobs;
-}
-
-void resolveLoop() {
-    AgcDriver::DriverDetail::NameDriverThread("rc resolve");
-    HostStall::MarkGuestBlockingThread();
-    auto& jobs = resolveJobs();
-    std::unique_lock lock(jobs.mutex);
-    for (;;) {
-        jobs.ready.wait(lock, [&] { return !jobs.jobs.empty(); });
-        auto job = std::move(jobs.jobs.front());
-        jobs.jobs.pop_front();
-        jobs.room.notify_one();
-        lock.unlock();
-        const auto started = std::chrono::steady_clock::now();
-        consumeInput(job.first, job.second);
-        const auto finished = std::chrono::steady_clock::now();
-        lock.lock();
-        jobs.done++;
-        jobs.busyNanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count());
-        if (finished - jobs.reported >= std::chrono::seconds(10)) {
-            std::fprintf(stderr, "[recode-resolve-thread] stage (10 s): %llu operations, busy %.0f ms, deepest queue %zu\n", static_cast<unsigned long long>(jobs.done), static_cast<double>(jobs.busyNanoseconds) / 1e6, jobs.deepest);
-            jobs.reported = finished;
-            jobs.done = 0;
-            jobs.busyNanoseconds = 0;
-            jobs.deepest = 0;
-        }
-    }
-}
-
 }
 
 void Consume(const Operation& operation, const DecodeState& state) {
     consumeInput(operation, viewOf(state, operation));
-    return;
 }
 
 std::string LaneLine() {

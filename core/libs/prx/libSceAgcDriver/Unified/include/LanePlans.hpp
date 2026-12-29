@@ -35,7 +35,6 @@ enum class Miss : std::uint8_t {
     Allocations,
     Check,
     GpuWritten,
-    Poisoned,
     Sync,
     Unplanned,
     TargetOverlap,
@@ -57,23 +56,10 @@ enum class Check : std::uint8_t {
     Count,
 };
 
-enum class Count : std::uint8_t {
-    Learned,
-    Refused,
-    Evicted,
-    Poisoned,
-    TargetsMoved,
-    IndirectLearned,
-    IndirectReplayed,
-    IndirectMissed,
-    Count,
-};
-
 inline constexpr std::size_t PlansPerChoice = 32;
 inline constexpr std::size_t PlansPerKey = 1024;
 inline constexpr std::uint64_t SweepFrames = 16;
 inline constexpr std::uint64_t IdleFrames = 120;
-inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::uint64_t RefusalFrames = 60;
 inline constexpr std::size_t PlanCap = 32768;
 inline constexpr std::uint32_t NoWord = ~0u;
@@ -220,7 +206,6 @@ struct KeyPlans {
 
 struct Found {
     std::shared_ptr<const KeyPlans> held;
-    bool poisoned = false;
     [[nodiscard]] const Plan* Refusal() const { return held != nullptr ? held->refusal.get() : nullptr; }
     [[nodiscard]] std::size_t Count() const { return held != nullptr ? held->Count() : 0u; }
 };
@@ -236,7 +221,6 @@ using Candidates = std::vector<Candidate>;
 void Choose(Plan& plan);
 void Touch(const Plan& plan, std::uint64_t frame);
 void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame);
-void Poison(std::uint64_t key, std::uint64_t frame);
 void EndFrame(std::uint64_t frame);
 void Clear();
 [[nodiscard]] std::size_t PlanCount();
@@ -307,16 +291,6 @@ void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& patter
 void Select(const Found& found, const Live& live, Candidates& out);
 [[nodiscard]] Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check, bool* targetsMoved = nullptr);
 [[nodiscard]] Miss MissOf(ReadLists::Outcome outcome);
-[[nodiscard]] bool CoversReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> held, std::span<const std::pair<std::uint64_t, std::uint64_t>> wanted);
-[[nodiscard]] std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full);
-
-void Note(Miss miss);
-void NoteCheck(Check check);
-void Note(Count count, std::uint64_t amount = 1);
-void NoteRefusal(const char* reason);
-[[nodiscard]] std::uint64_t Counted(Miss miss);
-[[nodiscard]] std::uint64_t Counted(Count count);
-[[nodiscard]] std::string CensusText();
 
 template <typename LockMutex, typename Enqueue, typename Push>
 bool PushInOrder(LockMutex& commit, bool (*pending)(void*), void* context, const Enqueue& enqueue, const Push& push) {
@@ -362,7 +336,8 @@ private:
 template <typename Object, std::size_t Most = 4096u>
 class Recycled {
 public:
-    explicit Recycled(std::size_t most = Most) : most(most) {}
+    Recycled() = default;
+    explicit Recycled(std::size_t most) : most(most) {}
 
     [[nodiscard]] std::shared_ptr<Object> Take() {
         for (std::size_t tried = 0; tried < std::min(MostPassed, kept.size()); ++tried) {
@@ -403,7 +378,7 @@ private:
 
     std::vector<std::shared_ptr<Object>> kept;
     std::size_t next = 0;
-    std::size_t most;
+    std::size_t most = Most;
 };
 
 }

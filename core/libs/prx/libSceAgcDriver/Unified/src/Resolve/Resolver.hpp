@@ -103,13 +103,6 @@ private:
     std::uint64_t storageRecordRefusals = 0;
     std::map<std::string, std::uint64_t> recordRefusalReasons;
 
-    std::uint64_t parallelChecks = 0;
-    std::uint64_t parallelMismatches = 0;
-    std::uint64_t parallelMismatchesReported = 0;
-    std::uint64_t dispatchMismatchesReported = 0;
-    std::map<std::string, std::uint64_t> parallelMismatchKinds;
-    std::chrono::steady_clock::time_point parallelReported = std::chrono::steady_clock::now();
-    void checkBuiltDraw(BuiltDrawJob& job);
     std::shared_ptr<const ResolvedDraw> finishBuiltDispatch(BuiltDrawJob& job, std::vector<Plans::StageLearn>* learned = nullptr);
     std::shared_ptr<const ResolvedDraw> finishBuiltDraw(BuiltDrawJob& job, std::vector<Plans::StageLearn>* learned = nullptr);
 
@@ -136,24 +129,6 @@ private:
     SrwMutex& commitMutexFor(std::uint32_t queue);
     std::shared_ptr<BuiltDrawJob> takeReady(std::uint32_t queue, std::size_t keepLimit, std::shared_ptr<BuiltDrawJob>& waitFor);
 
-    struct LaneWaitTally {
-        std::uint64_t jobs = 0;
-        std::uint64_t waited = 0;
-        std::uint64_t queued = 0;
-        std::uint64_t build = 0;
-        std::uint64_t delay = 0;
-        std::uint64_t parked = 0;
-        std::uint64_t slow = 0;
-        std::array<std::uint64_t, PhaseCount> phases{};
-        std::uint64_t readBack = 0;
-        MemoryCore::FlushCosts flush;
-    };
-    void noteLaneWait(const BuiltDrawJob& job, std::uint64_t codeAddress);
-
-    SrwMutex laneWaitMutex;
-    std::unordered_map<std::uint64_t, LaneWaitTally> laneWaits;
-    LaneWaitTally laneWaitTotals;
-    std::int64_t laneWaitReported = 0;
     void commitJob(std::uint32_t queue, BuiltDrawJob& job);
     void commitReady(std::uint32_t queue);
     void awaitRoom(std::uint32_t queue, std::size_t keepLimit);

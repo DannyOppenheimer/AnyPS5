@@ -54,8 +54,6 @@ namespace {
 
 using Stage = ShaderRecompiler::ShaderStage;
 
-constexpr std::array<const char*, 18> MissPartNames{"buffers", "image addresses in descriptors", "samplers", "image records", "image addresses", "image descriptors", "table bases", "table words", "table pointers and codes", "uniform fill", "srt and user-data sizes", "other image descriptor words", "table counts and flags", "table read ranges", "table ranges", "registered image extents and access", "partial threads", "push offset and pixel state"};
-
 struct CaptureMemoKey {
     const void* artifact = nullptr;
     std::uint64_t codeAddress = 0;
@@ -191,7 +189,6 @@ struct ReadListHit {
     ReadLists::Found found;
 };
 
-std::array<std::uint64_t, MissPartNames.size()> missParts(const ShaderRecompiler::ResourceSnapshot& snapshot);
 void captureBorderColors(const QueueState& queue, ProgramSet& out);
 void reportLargeTemplate(const ShaderRecompiler::ResultTemplate& shape);
 void reportModuleFork(std::uint64_t codeAddress, const ShaderRecompiler::ResultTemplate& shape, const ShaderRecompiler::ResourceSnapshot& snapshot);
@@ -204,7 +201,6 @@ void takeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& st
 std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageKey& key, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, std::span<const ShaderRecompiler::MemoryRegion> memory, const StageProgram& stage, std::uint64_t capturedSerial);
 template <typename Lap>
 bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRequest& request, const DriverDetail::ShaderSnapshot& snapshot, std::size_t codeOffset, std::uint32_t budget, ShaderMemory& shaderMemory, ProgramSet& out, const Lap& lap, StageProgram& stage, std::string& reason);
-const char* readListDifference(const StageProgram& listed, const StageProgram& full);
 
 }
 

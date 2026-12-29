@@ -10,15 +10,12 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
     const auto frame = Plans::Frame();
     const auto patch = state.Patch();
     auto miss = Plans::Miss::NoPlan;
-    auto check = Plans::Check::Count;
     std::shared_ptr<const Plans::Plan> used;
     if (const auto gate = Plans::Gate(operation, patch.size()); gate != Plans::Miss::None) {
         miss = gate;
     } else {
         const auto found = Plans::Lookup(operation.structure.key, frame);
-        if (found.poisoned) {
-            miss = Plans::Miss::Poisoned;
-        } else if (found.Refusal() != nullptr) {
+        if (found.Refusal() != nullptr) {
             miss = Plans::Miss::Unplanned;
         } else {
             attempt.learn = true;
@@ -53,10 +50,8 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                     const auto& plan = *shared.candidates[index].plan;
                     ResolvedDraw out;
                     auto failed = Plans::Check::Count;
-                    bool moved = false;
-                    const auto result = Plans::Replay(*plan, live, out, failed, &moved);
+                    const auto result = Plans::Replay(*plan, live, out, failed);
                     if (result == Plans::Miss::None) {
-                        if (moved) Plans::Note(Plans::Count::TargetsMoved);
                         if (RecordPlans::Enabled()) out.lanePlan = plan;
                         if (!dispatch || DrawPacks::TakesDispatch(out)) DrawChain::CollectReadPages(out);
                         if (packs != nullptr) attempt.packed = DrawPacks::Add(out, *packs);
@@ -70,10 +65,7 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                         miss = Plans::Miss::None;
                         break;
                     }
-                    if (index == 0u) {
-                        miss = result;
-                        check = failed;
-                    }
+                    if (index == 0u) miss = result;
                 }
             }
         }
@@ -91,11 +83,8 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
     } else if (miss == Plans::Miss::GpuOwned) {
         attempt.learn = false;
     }
-    if (miss == Plans::Miss::Check && check != Plans::Check::Count) Plans::NoteCheck(check);
     if (attempt.learn) attempt.patch.assign(patch.begin(), patch.end());
     if (repeated && miss == Plans::Miss::None) return attempt;
-    if (miss != Plans::Miss::GpuWritten && Plans::IsIndirectDraw(operation)) Plans::Note(miss == Plans::Miss::None ? Plans::Count::IndirectReplayed : Plans::Count::IndirectMissed);
-    Plans::Note(miss);
     StageCosts::Note(StageCosts::Stage::Replay, elapsed(started), miss == Plans::Miss::None ? 1u : 0u);
     return attempt;
 }
@@ -161,8 +150,6 @@ inline void Resolver::learnPlan(const BuiltDrawJob& job, const ResolvedDraw& dra
     const auto frame = Plans::Frame();
     const auto key = job.operation.structure.key;
     const auto refuse = [&](const char* reason) {
-        Plans::Note(Plans::Count::Refused);
-        Plans::NoteRefusal(reason);
         auto marker = std::make_shared<Plans::Plan>();
         marker->key = key;
         marker->dispatch = job.dispatch;
@@ -286,8 +273,6 @@ inline void Resolver::learnPlan(const BuiltDrawJob& job, const ResolvedDraw& dra
     plan->layout = draw.layout;
     Plans::Choose(*plan);
     plan->bytes = Plans::EstimateBytes(*plan);
-    Plans::Note(Plans::Count::Learned);
-    if (Plans::IsIndirectDraw(job.operation)) Plans::Note(Plans::Count::IndirectLearned);
     Plans::Store(std::move(plan), frame);
 }
 

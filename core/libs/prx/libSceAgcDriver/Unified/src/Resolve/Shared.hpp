@@ -172,13 +172,9 @@ struct ResolveInput {
     std::shared_ptr<const QueueState> state;
     std::shared_ptr<const DriverDetail::Submission> held;
     const DriverDetail::Submission* submission = nullptr;
-    std::vector<OperationGuard> ownedGuards;
     const std::vector<OperationGuard>* guards = nullptr;
     std::span<const PatchWord> patch;
-    std::vector<PatchWord> ownedPatch;
-    bool patchOwned = false;
     const Pm4::DrawParameters* decodedDraw = nullptr;
-    std::optional<Pm4::DrawParameters> ownedDecodedDraw;
     const Registers* shader = nullptr;
     BankVersions versions;
 
@@ -186,28 +182,13 @@ struct ResolveInput {
     [[nodiscard]] const Registers& Shader() const { return shader != nullptr ? *shader : state->shader; }
     [[nodiscard]] const DriverDetail::Submission* CurrentSubmission() const { return submission; }
     [[nodiscard]] const std::shared_ptr<const DriverDetail::Submission>& Held() const { return held; }
-    [[nodiscard]] const std::vector<OperationGuard>& Guards() const { return guards != nullptr ? *guards : ownedGuards; }
-    [[nodiscard]] std::span<const PatchWord> Patch() const { return patchOwned ? std::span<const PatchWord>(ownedPatch) : patch; }
-    [[nodiscard]] const Pm4::DrawParameters* DecodedDraw() const { return ownedDecodedDraw.has_value() ? &*ownedDecodedDraw : decodedDraw; }
+    [[nodiscard]] const std::vector<OperationGuard>& Guards() const { return *guards; }
+    [[nodiscard]] std::span<const PatchWord> Patch() const { return patch; }
+    [[nodiscard]] const Pm4::DrawParameters* DecodedDraw() const { return decodedDraw; }
 };
 
 bool plansOperation(const Operation& operation) {
     return Plans::Enabled() && (IsDraw(operation.kind) || IsDispatch(operation.kind));
-}
-
-ResolveInput copyOf(const DecodeState& state, const Operation& operation) {
-    ResolveInput input;
-    input.state = std::make_shared<const QueueState>(state.Live());
-    input.held = state.Held();
-    input.submission = state.CurrentSubmission();
-    input.ownedGuards = state.Guards();
-    if (const auto* draw = state.LastDrawParameters(operation.sequence); draw != nullptr) input.ownedDecodedDraw = *draw;
-    if (plansOperation(operation)) {
-        const auto patch = state.Patch(operation);
-        input.ownedPatch.assign(patch.begin(), patch.end());
-        input.patchOwned = true;
-    }
-    return input;
 }
 
 struct PendingWriter {

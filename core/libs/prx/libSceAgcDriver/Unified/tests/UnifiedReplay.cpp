@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
+#include "prx/libSceAgcDriver/Unified/tests/PlanDifference.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
@@ -61,7 +62,6 @@ const char* MissName(Plans::Miss miss) {
         case Plans::Miss::Allocations: return "allocations";
         case Plans::Miss::Check: return "failed check";
         case Plans::Miss::GpuWritten: return "GPU-written";
-        case Plans::Miss::Poisoned: return "poisoned";
         case Plans::Miss::Sync: return "sync";
         case Plans::Miss::Unplanned: return "unplanned";
         case Plans::Miss::TargetOverlap: return "target overlap";
@@ -383,7 +383,7 @@ void testLearnThenHit() {
     Plans::Clear();
     Plans::Store(s.plan, 10u);
     const auto found = HeldPlans(Key, 10u);
-    Expect(found.size() == 1u && found[0] == s.plan && !Plans::Lookup(Key, 10u).poisoned, "learn: a stored plan is found by its key");
+    Expect(found.size() == 1u && found[0] == s.plan, "learn: a stored plan is found by its key");
     Plans::Clear();
 }
 
@@ -797,7 +797,7 @@ void testHeldBatch() {
     Expect(held.Full(2u), "batch: many markers fill it too");
 }
 
-void testPoisonAndDifference() {
+void testDifference() {
     auto scene = MakeScene();
     if (scene == nullptr) return;
     auto& s = *scene;
@@ -824,22 +824,6 @@ void testPoisonAndDifference() {
     Expect(Plans::CoversReads(Reads{{0x1000u, 0x40u}}, Reads{{0x1010u, 0x10u}, {0x3000u, 0u}}), "verify: a wider read covers a narrow one and an empty read needs nothing");
     Expect(!Plans::CoversReads(Reads{{0x1000u, 0x40u}, {0x1048u, 0x10u}}, Reads{{0x1030u, 0x20u}}), "verify: a read across a gap is not covered");
     Expect(!Plans::CoversReads(Reads{}, Reads{{0x1000u, 4u}}), "verify: no reads cover nothing");
-    Plans::Clear();
-    const auto poisonedBefore = Plans::Counted(Plans::Count::Poisoned);
-    Plans::Store(s.plan, 100u);
-    Plans::Poison(Key, 100u);
-    Expect(Plans::Counted(Plans::Count::Poisoned) == poisonedBefore + 1u, "poison: counted");
-    auto found = Plans::Lookup(Key, 100u + Plans::PoisonFrames - 1u);
-    Expect(found.poisoned && found.Count() == 0u, "poison: the key takes the full path for 30 frames");
-    Plans::Store(s.plan, 105u);
-    found = Plans::Lookup(Key, 105u);
-    Expect(found.poisoned && found.Count() == 0u, "poison: no plan is learned while poisoned");
-    found = Plans::Lookup(Key, 100u + Plans::PoisonFrames);
-    Expect(!found.poisoned && found.Count() == 0u, "poison: expires after 30 frames and the key learns again");
-    Plans::Store(s.plan, 131u);
-    found = Plans::Lookup(Key, 131u);
-    Expect(found.Count() == 1u, "poison: a plan is learned after expiry");
-    Plans::Clear();
 }
 
 std::shared_ptr<Plans::Plan> PlanWithList(std::uint64_t key) {
@@ -854,7 +838,6 @@ std::shared_ptr<Plans::Plan> PlanWithList(std::uint64_t key) {
 
 void testEviction() {
     Plans::Clear();
-    const auto evictedBefore = Plans::Counted(Plans::Count::Evicted);
     Plans::Store(PlanWithList(1u), 100u);
     Plans::Store(PlanWithList(2u), 100u);
     Expect(Plans::PlanCount() == 2u && Plans::PlanBytes() > 0u, "evict: two plans held");
@@ -864,7 +847,6 @@ void testEviction() {
     Expect(Plans::PlanCount() == 2u, "evict: plans used in the last frames are kept");
     EndFrames(100u + Plans::IdleFrames + Plans::SweepFrames);
     Expect(HeldPlans(1u, 109u).empty() && HeldPlans(2u, 109u).size() == 1u, "evict: an idle plan is dropped, a used one kept");
-    Expect(Plans::Counted(Plans::Count::Evicted) == evictedBefore + 1u, "evict: counted");
     Plans::Clear();
     Expect(Plans::PlanCount() == 0u && Plans::PlanBytes() == 0u, "evict: clear releases every plan and its bytes");
     std::vector<std::shared_ptr<Plans::Plan>> ways;
@@ -1483,14 +1465,11 @@ void testTargetOverlaps() {
     if (!LearnTargets(s, learned)) return;
     ResolvedDraw out;
     auto check = Plans::Check::Count;
-    const auto overlapsBefore = Plans::Counted(Plans::Miss::TargetOverlap);
     ExpectMiss(ReplayAt(s, {blocks.At(5), learned.depth, learned.stencil, learned.htile}, out, check), Plans::Miss::TargetOverlap, "overlap: a colour target moved onto a sampled image");
     ExpectMiss(ReplayAt(s, {blocks.At(6), learned.depth, learned.stencil, learned.htile}, out, check), Plans::Miss::None, "overlap: a colour target moved next to the sampled image");
     ExpectMiss(ReplayAt(s, {learned.colour, blocks.At(5), learned.stencil, learned.htile}, out, check), Plans::Miss::TargetOverlap, "overlap: a depth target moved onto a sampled image");
     ExpectMiss(ReplayAt(s, {learned.colour, learned.depth, learned.stencil, learned.colour}, out, check), Plans::Miss::TargetOverlap, "overlap: HTILE moved onto the colour target");
     ExpectMiss(ReplayAt(s, {learned.colour, learned.depth, learned.depth, learned.htile}, out, check), Plans::Miss::TargetOverlap, "overlap: stencil moved onto the depth plane");
-    Plans::Note(Plans::Miss::TargetOverlap);
-    Expect(Plans::Counted(Plans::Miss::TargetOverlap) == overlapsBefore + 1u, "overlap: the miss cause is counted");
     const Targets sampled{blocks.At(5), learned.depth, learned.stencil, learned.htile};
     if (!LearnTargets(s, sampled)) return;
     Expect(!s.plan->overlaps.empty(), "overlap: a colour target on a sampled image learns its overlap");
@@ -1790,7 +1769,7 @@ int main() {
     testOrder();
     testRecycledObjects();
     testHeldBatch();
-    testPoisonAndDifference();
+    testDifference();
     testEviction();
     testChoice();
     testMergedUserWords();

@@ -36,17 +36,6 @@ void takeReadListHit(const ReadListHit& hit, StageProgram& stage, std::vector<st
     takeReadList(*hit.list, hit.state, stage, decodeReads);
 }
 
-void verifyReadList(const ReadListHit& hit, const StageProgram& full, std::uint64_t codeAddress) {
-    StageProgram listed;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
-    takeReadListHit(hit, listed, reads);
-    ReadLists::Note(ReadLists::Count::VerifyCompared);
-    if (const auto* difference = readListDifference(listed, full); difference != nullptr) {
-        ReadLists::Note(ReadLists::Count::VerifyMismatches);
-        Downgrades::Note(codeAddress, Downgrades::Kind::ReadListMismatch, hit.state.changed ? 1u : 0u, difference);
-    }
-}
-
 struct PreparedMemoEntry {
     DriverDetail::SharedCode code;
     std::size_t codeOffset = 0;
@@ -202,7 +191,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         }
         if (readMode != ReadLists::Mode::Off) {
             readKey = readListKey(memoKey);
-            if (runReadLists(readKey, request.context.userData, readHit) && readMode == ReadLists::Mode::On) {
+            if (runReadLists(readKey, request.context.userData, readHit)) {
                 takeReadListHit(readHit, stage, out.decodeReads);
                 stage.readList = readHit.state.imageMoved ? ReadLists::CloneWithState(*readHit.list, readHit.state, stage.capture, stage.words) : std::move(readHit.list);
                 outcomeTimer.outcome = 0;
@@ -213,7 +202,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             }
         }
         memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
-        if (readMode != ReadLists::Mode::Verify) {
         std::array<std::shared_ptr<const CaptureMemoBody>, CaptureMemoTable::Ways> bodies;
         {
             std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
@@ -409,7 +397,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             prev = memoKey;
         }
         maybeReportCaptureMemo(table);
-        }
     }
     const bool preparedEarly = prepared.has_value();
     if (!prepared) prepared = DriverDetail::InvocationFor(snapshot, codeOffset, request, false);
@@ -483,10 +470,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         for (const auto& merge : request.context.pixel->targetMerges) stage.targetMerges.push_back(merge.descriptor);
     }
     if (readMode != ReadLists::Mode::Off) {
-        if (readHit.list != nullptr) {
-            verifyReadList(readHit, stage, snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
-            readHit.list.reset();
-        }
         stage.readList = learnReadList(readKey, capture, out.memory, stage, capturedSerial);
     }
     if (!canMemo) {

@@ -388,7 +388,6 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
     }
     constexpr std::size_t MaxTablesPerLineage = 8u;
     const std::uint64_t tableKey = base->id != 0u ? base->id : base->lineage;
-    const TableImages* seedSource = nullptr;
     TableImages* entryPtr = (tableKey != 0u && tableKey == lastTableLineage) ? lastTableEntry : nullptr;
     bool opened = false;
     if (entryPtr == nullptr) {
@@ -437,17 +436,13 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                 }
                 if (const auto predIt = tableImages.find(predKey); predIt != tableImages.end() && !predIt->second.elements.empty()) {
                     const bool unreferenced = tableBaseUnreferenced(predIt->second);
-                    bool keepsVersions = false;
-                    if (!keepsVersions) {
-                        if (tableKey < lastKey) {
-                            totals.tablesReturned++;
-                            lineageKeeps[base->lineage] = TableVersionKeeps;
-                        }
-                        if (const auto keeps = lineageKeeps.find(base->lineage); keeps != lineageKeeps.end()) {
-                            keepsVersions = true;
-                            if (--keeps->second == 0u) lineageKeeps.erase(keeps);
-                        }
+                    if (tableKey < lastKey) {
+                        totals.tablesReturned++;
+                        lineageKeeps[base->lineage] = TableVersionKeeps;
                     }
+                    const auto keeps = lineageKeeps.find(base->lineage);
+                    const bool keepsVersions = keeps != lineageKeeps.end();
+                    if (keepsVersions && --keeps->second == 0u) lineageKeeps.erase(keeps);
                     if (unreferenced || (!keepsVersions && !boundByThisOperation(predIt->second))) {
                         if (!unreferenced) totals.tablesTakenOver++;
                         found = stealEntry(predIt, predKey);
@@ -485,16 +480,6 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
             found->second.holder = ++nextTableHolder;
         }
         entryPtr = &found->second;
-        if (seedSource != nullptr) {
-            entryPtr->depths = seedSource->depths;
-            entryPtr->sharedStamp = seedSource->sharedStamp;
-            entryPtr->imagesStamp = seedSource->imagesStamp;
-            entryPtr->sharedNoted = seedSource->sharedNoted;
-            entryPtr->imagesNoted = seedSource->imagesNoted;
-            entryPtr->comparedStamp = seedSource->comparedStamp;
-            entryPtr->retirements = seedSource->retirements;
-            entryPtr->hasUnowned = seedSource->hasUnowned;
-        }
         entryPtr->lineage = base->lineage;
         addLineageTable(tableGroupKey(entryPtr->lineage, tableKey), tableKey);
         if (base->lineage != 0u) lineageLastId[base->lineage] = tableKey;
@@ -510,7 +495,7 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
         auto& list = recordTables[surface];
         if (list.empty() || list.back() != groupKey) list.push_back(groupKey);
     }
-    const auto& prev = seedSource != nullptr ? *seedSource : entry;
+    const auto& prev = entry;
     entry.lastUse = ++tableImagesClock;
     entry.usedAt = tableNow;
     if (surfaces != nullptr) entry.retirements = retirements;
@@ -527,7 +512,7 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
     const bool fresh = emptyEntry;
     if (fresh && emptyEntry) totals.tableWholeNew++;
     else if (fresh) totals.tableWholeDepth++;
-    const bool rebased = !fresh && (seedSource != nullptr || entry.basePtr != base.get() || (entry.base.expired() ? entry.base.lock() != base : false));
+    const bool rebased = !fresh && (entry.basePtr != base.get() || (entry.base.expired() ? entry.base.lock() != base : false));
     auto& stale = staleScratch;
     auto& stalePositions = stalePositionsScratch;
     stalePositions.clear();
@@ -596,15 +581,15 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
     }
     if (!fresh && (entry.bound == nullptr || entry.retiredScanAll || !entry.retiredPositions.empty())) {
         const auto count = std::min({prev.elements.size(), prev.records.size(), prev.owners.size()});
-        const bool taken = seedSource == nullptr && entry.taken && !entry.retiredScanAll;
+        const bool taken = entry.taken && !entry.retiredScanAll;
         const auto markUnbound = [&](std::size_t position) {
             if (position >= count || prev.records[position] != nullptr || prev.owners[position] != nullptr) return;
             markStale(position);
             totals.tableImageStaleUnbound++;
         };
-        if (seedSource == nullptr && !entry.retiredScanAll && !entry.taken && !entry.retiredPositions.empty()) {
+        if (!entry.retiredScanAll && !entry.taken && !entry.retiredPositions.empty()) {
             for (const auto position : entry.retiredPositions) markUnbound(position);
-        } else if (seedSource == nullptr && entry.unboundKnown && !entry.retiredScanAll) {
+        } else if (entry.unboundKnown && !entry.retiredScanAll) {
             std::erase_if(entry.unbound, [&](std::uint32_t position) {
                 if (position >= count || prev.records[position] != nullptr || prev.owners[position] != nullptr) return true;
                 if (taken && entry.Overwritten(position) != 0u) return false;
@@ -615,13 +600,11 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                 for (const auto position : entry.retiredPositions) markUnbound(position);
             }
         } else {
-            if (seedSource == nullptr) {
-                entry.unbound.clear();
-                for (std::size_t position = 0; position < count; ++position) {
-                    if (entry.records[position] == nullptr && entry.owners[position] == nullptr) entry.unbound.push_back(static_cast<std::uint32_t>(position));
-                }
-                entry.unboundKnown = true;
+            entry.unbound.clear();
+            for (std::size_t position = 0; position < count; ++position) {
+                if (entry.records[position] == nullptr && entry.owners[position] == nullptr) entry.unbound.push_back(static_cast<std::uint32_t>(position));
             }
+            entry.unboundKnown = true;
             for (std::size_t position = 0; position < count; ++position) {
                 if (taken && entry.Overwritten(position) != 0u) continue;
                 markUnbound(position);
@@ -630,11 +613,9 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                 for (const auto position : entry.retiredPositions) markUnbound(position);
             }
         }
-        if (seedSource == nullptr) {
-            entry.retiredPositions.clear();
-            entry.retiredScanAll = false;
-            entry.taken = false;
-        }
+        entry.retiredPositions.clear();
+        entry.retiredScanAll = false;
+        entry.taken = false;
         if (entry.bound == nullptr) anyStale = true;
     }
     auto& touched = touchedScratch;
@@ -743,11 +724,11 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
     const auto retireOwnerBlockAt = [&](std::size_t position) {
         if (auto block = entry.ownerRuns.Take(position)) ownerBlockRetired.owners.push_back(std::move(block));
     };
-    if (rebased && seedSource == nullptr && base->samePositions && base->previous != 0u && base->previous == entry.baseId) {
+    if (rebased && base->samePositions && base->previous != 0u && base->previous == entry.baseId) {
         totals.tableChangesListed++;
         inPlaceRebase = base->changed.size() <= 64u || base->changed.size() * 4u <= base->deferred.size();
         if (inPlaceRebase) changedElementsScratch.assign(base->changed.begin(), base->changed.end());
-    } else if (rebased && seedSource == nullptr) {
+    } else if (rebased) {
         const auto common = std::min(entry.elements.size(), base->deferred.size());
         inPlaceRebase = true;
         changedElementsScratch.clear();
@@ -860,15 +841,14 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
             }
             return ~std::size_t{0};
         };
-        const auto placeholderAt = [&](std::size_t position) { return seedSource == nullptr && entry.Overwritten(position) != 0u; };
+        const auto placeholderAt = [&](std::size_t position) { return entry.Overwritten(position) != 0u; };
         const auto count = base->deferred.size();
         std::size_t positionalMisses = 0;
         const bool follows = rebased;
-        const bool takesPointers = follows && seedSource == nullptr;
         const auto usable = [&](std::size_t at, const Heap::SlotRequest& request) { return at < prev.elements.size() && (!staleInit || !stale[at]) && !placeholderAt(at) && sameRequest(prev.elements[at].request, request); };
         auto& landed = landedPositionsScratch;
         if (follows) previousPositions.assign(count, NoPosition);
-        if (takesPointers) landed.assign(prev.elements.size(), NoPosition);
+        if (follows) landed.assign(prev.elements.size(), NoPosition);
         std::vector<Heap::Span> memory(count);
         Tables::SharedColumn<TableElement> rows;
         Tables::SharedColumn<std::shared_ptr<const void>> owners;
@@ -895,10 +875,10 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                 row.slot = held.slot;
                 memory[position] = prev.index.Memory(prevPos);
                 if (follows) previousPositions[position] = static_cast<std::uint32_t>(prevPos);
-                const bool again = takesPointers && landed[prevPos] != NoPosition;
-                auto owner = again ? owners[landed[prevPos]] : takesPointers ? entry.owners.Extract(prevPos) : prev.owners[prevPos];
-                auto record = again ? records[landed[prevPos]] : takesPointers ? entry.records.Extract(prevPos) : prev.records[prevPos];
-                if (takesPointers && !again) landed[prevPos] = static_cast<std::uint32_t>(position);
+                const bool again = follows && landed[prevPos] != NoPosition;
+                auto owner = again ? owners[landed[prevPos]] : follows ? entry.owners.Extract(prevPos) : prev.owners[prevPos];
+                auto record = again ? records[landed[prevPos]] : follows ? entry.records.Extract(prevPos) : prev.records[prevPos];
+                if (follows && !again) landed[prevPos] = static_cast<std::uint32_t>(position);
                 const auto* surface = record.get();
                 if (owner != nullptr) owners.At(position) = std::move(owner);
                 if (record != nullptr) records.At(position) = std::move(record);
@@ -1172,9 +1152,9 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
     if (entry.reportsStores != prevReportsStores) anyOverrideChanged = true;
     entry.index.Settle();
     const auto ownCount = std::min({entry.index.Size(), entry.records.size(), entry.owners.size()});
-    if (seedSource == nullptr && entry.unboundKnown) {
+    if (entry.unboundKnown) {
         entry.hasUnowned = std::ranges::any_of(entry.unbound, [&](std::uint32_t position) { return position < ownCount && entry.index.Memory(position).bytes != 0u && unboundAt(position); });
-    } else if ((!fresh && !rebased && !entry.hasUnowned) || (seedSource != nullptr && !prev.hasUnowned)) {
+    } else if (!fresh && !rebased && !entry.hasUnowned) {
         for (const auto position : rebind) {
             if (position < ownCount && entry.index.Memory(position).bytes != 0u && entry.records[position] == nullptr && entry.owners[position] == nullptr) {
                 entry.hasUnowned = true;

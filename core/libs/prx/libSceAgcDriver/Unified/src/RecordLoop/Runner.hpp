@@ -31,10 +31,6 @@ public:
         return parked.has_value();
     }
 
-    [[nodiscard]] std::uint64_t WaitedIn() const {
-        return waitedIn;
-    }
-
     [[nodiscard]] bool LockMissed() const {
         return lockMissed;
     }
@@ -54,7 +50,6 @@ public:
     void EndBurst();
 
 private:
-    std::uint64_t waitedIn = 0;
     std::vector<Item> retiredItems;
     void retireItem(Item&& item);
     void finish(const Item& item);

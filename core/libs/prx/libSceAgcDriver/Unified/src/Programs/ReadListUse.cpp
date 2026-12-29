@@ -76,28 +76,6 @@ void takeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& st
     ReadLists::AppendReads(list, state, decodeReads);
 }
 
-const char* readListDifference(const StageProgram& listed, const StageProgram& full) {
-    if (listed.capture == nullptr || full.capture == nullptr) return "capture presence";
-    const auto& a = listed.capture->snapshot;
-    const auto& b = full.capture->snapshot;
-    if (a.buffers != b.buffers) return "buffer descriptors";
-    if (a.knownBuffers != b.knownBuffers) return "known buffers";
-    if (a.images != b.images) return "image descriptors";
-    if (a.samplers != b.samplers) return "sampler descriptors";
-    if (a.flattenedSrt != b.flattenedSrt) return "flattened resource table";
-    if (a.userData != b.userData) return "user data";
-    if (a.registeredImages != b.registeredImages) return "registered images";
-    if (!(a.uniformFill == b.uniformFill)) return "uniform fill";
-    if (a.srtPoison.size() != b.srtPoison.size() || a.nullRootReads != b.nullRootReads) return "poisoned reads";
-    if (!(a.tables == b.tables)) return "image tables";
-    if (listed.result != full.result && (listed.result == nullptr || full.result == nullptr || !(listed.result->spirv.ContentHash() == full.result->spirv.ContentHash()))) return "module";
-    if (listed.words.pushConstants != full.words.pushConstants) return "push constants";
-    if (listed.words.bindings != full.words.bindings) return "binding words";
-    if (listed.words.poisonedSrtReads != full.words.poisonedSrtReads) return "poisoned SRT reads";
-    if (listed.targetMerges != full.targetMerges) return "target merges";
-    return nullptr;
-}
-
 std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageKey& key, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, std::span<const ShaderRecompiler::MemoryRegion> memory, const StageProgram& stage, std::uint64_t capturedSerial) {
     const auto refuse = [&](const char* reason, bool compiled) -> std::shared_ptr<const ReadLists::ReadList> {
         if (compiled) ReadLists::NoteCompileRefused(reason);

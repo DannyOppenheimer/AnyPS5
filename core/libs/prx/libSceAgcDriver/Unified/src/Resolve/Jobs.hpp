@@ -188,14 +188,6 @@ struct BuildTargets {
     bool fixedSlots = false;
 };
 
-struct JobCosts {
-    std::uint64_t waitedQueued = 0;
-    std::uint64_t waitedBuilding = 0;
-    std::uint64_t parked = 0;
-    std::uint64_t readBack = 0;
-    MemoryCore::FlushCosts flush;
-};
-
 struct BuiltDrawJob;
 
 struct JobFacts {
@@ -208,7 +200,6 @@ struct JobFacts {
     std::vector<std::shared_ptr<BuiltDrawJob>> followers;
     std::vector<Plans::StageLearn> learned;
     std::unique_ptr<ProgramSet> programSet;
-    std::unique_ptr<JobCosts> costs;
     std::string reason;
     std::uint64_t buildNanoseconds = 0;
     std::int64_t submittedAt = 0;
@@ -224,7 +215,6 @@ struct BuiltDrawJob : JobFacts {
     Operation& operation = item.operation;
     JobState state;
     std::vector<PatchWord> patch;
-    std::atomic<std::int64_t> startedAt{0};
     std::atomic<bool> done{false};
     SrwMutex doneMutex;
     SrwCondVar doneCv;
@@ -236,7 +226,6 @@ struct BuiltDrawJob : JobFacts {
     void Renew() {
         static_cast<JobFacts&>(*this) = JobFacts{};
         patch.clear();
-        startedAt.store(0, std::memory_order_relaxed);
         done.store(false, std::memory_order_relaxed);
     }
 

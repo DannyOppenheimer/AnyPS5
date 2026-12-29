@@ -28,18 +28,10 @@ namespace AgcDriver::Unified::Resolve::Plans {
 namespace {
 
 constexpr std::size_t Shards = 16;
-constexpr std::size_t Misses = static_cast<std::size_t>(Miss::Count);
-constexpr std::size_t Checks = static_cast<std::size_t>(Check::Count);
-constexpr std::size_t Counts = static_cast<std::size_t>(Count::Count);
-
-struct Entry {
-    std::shared_ptr<const KeyPlans> held;
-    std::uint64_t poisonedUntil = 0;
-};
 
 struct Shard {
     SrwMutex mutex;
-    std::unordered_map<std::uint64_t, Entry> entries;
+    std::unordered_map<std::uint64_t, std::shared_ptr<const KeyPlans>> entries;
 };
 
 struct Table {
@@ -55,20 +47,6 @@ Table& table() {
 
 Shard& shardOf(std::uint64_t key) {
     return table().shards[static_cast<std::size_t>(key ^ (key >> 29u)) & (Shards - 1u)];
-}
-
-struct Counters {
-    std::array<std::atomic<std::uint64_t>, Misses> misses{};
-    std::array<std::atomic<std::uint64_t>, Checks> checks{};
-    std::array<std::atomic<std::uint64_t>, Counts> counts{};
-    std::array<std::atomic<std::uint64_t>, Misses> total{};
-    SrwMutex reasonMutex;
-    std::map<std::string, std::uint64_t> reasons;
-};
-
-Counters& counters() {
-    static auto& shared = *new Counters();
-    return shared;
 }
 
 std::atomic<std::uint64_t>& frames() {
@@ -89,36 +67,30 @@ void release(const Plan* plan) {
     all.bytes.fetch_sub(plan->bytes, std::memory_order_relaxed);
 }
 
-void releaseAll(const Entry& entry) {
-    if (entry.held == nullptr) return;
-    release(entry.held->refusal.get());
-    for (const auto& group : entry.held->groups) {
+void releaseAll(const KeyPlans* held) {
+    if (held == nullptr) return;
+    release(held->refusal.get());
+    for (const auto& group : held->groups) {
         for (const auto& [chosen, plan] : group.plans) release(plan.get());
     }
 }
 
 template <typename Drops>
-std::size_t drop(Entry& entry, const Drops& drops) {
+void drop(std::shared_ptr<const KeyPlans>& entry, const Drops& drops) {
     auto kept = std::make_shared<KeyPlans>();
-    std::size_t dropped = 0;
-    if (const auto& refusal = entry.held->refusal; refusal != nullptr) {
+    if (const auto& refusal = entry->refusal; refusal != nullptr) {
         if (drops(*refusal)) release(refusal.get());
         else kept->refusal = refusal;
     }
-    for (const auto& group : entry.held->groups) {
+    for (const auto& group : entry->groups) {
         PlanGroup left{group.choice, {}};
         for (const auto& held : group.plans) {
-            if (drops(*held.second)) {
-                release(held.second.get());
-                ++dropped;
-            } else {
-                left.plans.push_back(held);
-            }
+            if (drops(*held.second)) release(held.second.get());
+            else left.plans.push_back(held);
         }
         if (!left.plans.empty()) kept->groups.push_back(std::move(left));
     }
-    entry.held = kept->Count() != 0u || kept->refusal != nullptr ? std::move(kept) : nullptr;
-    return dropped;
+    entry = kept->Count() != 0u || kept->refusal != nullptr ? std::move(kept) : nullptr;
 }
 
 bool idle(const Plan& plan, std::uint64_t frame, std::uint64_t frames) {
@@ -138,19 +110,17 @@ void sweep(Shard& shard, std::uint64_t frame, std::uint64_t frames) {
     {
         std::shared_lock lock(shard.mutex);
         for (const auto& [key, entry] : shard.entries) {
-            if (entry.held != nullptr ? anyIdle(*entry.held, frame, frames) : entry.poisonedUntil <= frame) keys.push_back(key);
+            if (anyIdle(*entry, frame, frames)) keys.push_back(key);
         }
     }
     if (keys.empty()) return;
-    std::size_t evicted = 0;
     std::lock_guard lock(shard.mutex);
     for (const auto key : keys) {
         const auto at = shard.entries.find(key);
         if (at == shard.entries.end()) continue;
-        if (at->second.held != nullptr) evicted += drop(at->second, [&](const Plan& plan) { return idle(plan, frame, frames); });
-        if (at->second.held == nullptr && at->second.poisonedUntil <= frame) shard.entries.erase(at);
+        drop(at->second, [&](const Plan& plan) { return idle(plan, frame, frames); });
+        if (at->second == nullptr) shard.entries.erase(at);
     }
-    if (evicted != 0u) Note(Count::Evicted, evicted);
 }
 
 void sweepAll(std::uint64_t frame, std::uint64_t frames) {
@@ -216,88 +186,6 @@ constexpr std::size_t ImageWords = 8;
 bool resized(const std::array<std::uint32_t, ImageWords>& before, const std::array<std::uint32_t, ImageWords>& now) {
     if (((before[1] ^ now[1]) & ReadLists::ImageKeyBits(1u, false)) != 0u) return true;
     return !std::equal(before.begin() + 2, before.end(), now.begin() + 2);
-}
-
-bool sameShaderData(std::span<const std::uint32_t> left, std::span<const std::uint32_t> right, const ShaderRecompiler::IrBindingLayout& layout) {
-    constexpr std::size_t MetadataWords = sizeof(ShaderRecompiler::RuntimeAbi::ResourceMetadata) / sizeof(std::uint32_t);
-    constexpr std::size_t DescriptorAt = offsetof(ShaderRecompiler::RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t);
-    if (left.size() != right.size()) return false;
-    const std::size_t first = layout.ImageMetadataDword();
-    const std::size_t end = first + layout.runtimeImageCount * MetadataWords;
-    for (std::size_t index = 0; index < left.size(); ++index) {
-        if (left[index] == right[index]) continue;
-        const auto member = index >= first && index < end ? (index - first) % MetadataWords : 0u;
-        if (member < DescriptorAt || ((left[index] ^ right[index]) & ReadLists::ImageKeyBits(static_cast<std::uint32_t>(member - DescriptorAt), true)) != 0u) return false;
-    }
-    return true;
-}
-
-bool samePushConstants(const StageProgram& left, const StageProgram& right) {
-    const auto& a = left.words.pushConstants;
-    const auto& b = right.words.pushConstants;
-    if (a == b) return true;
-    if (a.size() != b.size() || a.size() % sizeof(std::uint32_t) != 0u || left.variant == nullptr) return false;
-    std::vector<std::uint32_t> leftWords(a.size() / sizeof(std::uint32_t));
-    std::vector<std::uint32_t> rightWords(leftWords.size());
-    std::memcpy(leftWords.data(), a.data(), a.size());
-    std::memcpy(rightWords.data(), b.data(), b.size());
-    return sameShaderData(leftWords, rightWords, left.variant->info.bindings);
-}
-
-bool sameBindingWords(const StageProgram& left, const StageProgram& right) {
-    const auto& a = left.words.bindings;
-    const auto& b = right.words.bindings;
-    if (a == b) return true;
-    if (a.size() != b.size() || left.variant == nullptr || left.shape == nullptr) return false;
-    for (std::size_t index = 0; index < a.size(); ++index) {
-        if (a[index] == b[index]) continue;
-        if (a[index].first != b[index].first || a[index].first != left.shape->shaderData || !sameShaderData(a[index].second, b[index].second, left.variant->info.bindings)) return false;
-    }
-    return true;
-}
-
-bool sameSnapshot(const ShaderRecompiler::ResourceSnapshot& a, const ShaderRecompiler::ResourceSnapshot& b) {
-    return a.buffers == b.buffers && a.knownBuffers == b.knownBuffers && a.images == b.images && a.samplers == b.samplers && a.flattenedSrt == b.flattenedSrt && a.userData == b.userData;
-}
-
-const char* stageDifference(const ResolvedStage& a, const ResolvedStage& b) {
-    const auto& left = a.program;
-    const auto& right = b.program;
-    if (left.stage != right.stage || left.codeAddress != right.codeAddress) return "program";
-    if (left.pushOffset != right.pushOffset) return "push offset";
-    if (left.result != right.result && (left.result == nullptr || right.result == nullptr || !(left.result->spirv.ContentHash() == right.result->spirv.ContentHash()))) return "module";
-    if (left.variant != right.variant) return "variant";
-    if ((left.capture == nullptr) != (right.capture == nullptr)) return "capture presence";
-    if (left.capture != nullptr && left.capture != right.capture && !sameSnapshot(left.capture->snapshot, right.capture->snapshot)) return "captured resources";
-    if (!samePushConstants(left, right)) return "push constants";
-    if (!sameBindingWords(left, right)) return "binding words";
-    if (left.words.poisonedSrtReads != right.words.poisonedSrtReads) return "poisoned SRT reads";
-    if (left.targetMerges != right.targetMerges) return "target merges";
-    if (left.vertexAttributes.size() != right.vertexAttributes.size()) return "vertex attributes";
-    for (std::size_t index = 0; index < left.vertexAttributes.size(); ++index) {
-        const auto& x = left.vertexAttributes[index];
-        const auto& y = right.vertexAttributes[index];
-        if (x.location != y.location || x.components != y.components || x.fetchIndex != y.fetchIndex || x.formatComponents != y.formatComponents || x.resource.fields != y.resource.fields) return "vertex attributes";
-    }
-    if (a.slots != b.slots) return "slots";
-    if ((a.tableMap == nullptr) != (b.tableMap == nullptr)) return "table map";
-    if (a.owners.size() != b.owners.size()) return "image owners";
-    for (std::size_t index = 0; index < a.owners.size(); ++index) {
-        if (a.owners[index] != b.owners[index]) return "image owners";
-    }
-    if (a.deferredImages.size() != b.deferredImages.size()) return "deferred images";
-    for (std::size_t index = 0; index < a.deferredImages.size(); ++index) {
-        const auto& x = a.deferredImages[index];
-        const auto& y = b.deferredImages[index];
-        if (x.index != y.index || x.request.kind != y.request.kind || x.request.flags != y.request.flags || x.request.words != y.request.words) return "deferred images";
-    }
-    if (a.knownBuffers.size() != b.knownBuffers.size()) return "known buffers";
-    for (std::size_t index = 0; index < a.knownBuffers.size(); ++index) {
-        const auto& x = a.knownBuffers[index];
-        const auto& y = b.knownBuffers[index];
-        if (x.address != y.address || x.bytes != y.bytes || x.written != y.written || x.pointer != y.pointer) return "known buffers";
-    }
-    return nullptr;
 }
 
 constexpr std::size_t ColourSlots = 8;
@@ -527,10 +415,8 @@ Found Lookup(std::uint64_t key, std::uint64_t frame) {
     std::shared_lock lock(shard.mutex);
     const auto at = shard.entries.find(key);
     if (at == shard.entries.end()) return found;
-    found.poisoned = at->second.poisonedUntil > frame;
-    if (found.poisoned || at->second.held == nullptr) return found;
-    if (const auto& refusal = at->second.held->refusal; refusal != nullptr && refusal->until <= frame) return found;
-    found.held = at->second.held;
+    if (const auto& refusal = at->second->refusal; refusal != nullptr && refusal->until <= frame) return found;
+    found.held = at->second;
     return found;
 }
 
@@ -617,28 +503,23 @@ void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
     if (plan == nullptr || plan->key == 0u) return;
     if (plan->refusal == nullptr && overCap()) {
         sweepAll(frame, 1u);
-        if (overCap()) {
-            Note(Count::Refused);
-            NoteRefusal("plan memory cap");
-            return;
-        }
+        if (overCap()) return;
     }
     Touch(*plan, frame);
     auto& shard = shardOf(plan->key);
     std::lock_guard lock(shard.mutex);
     auto& entry = shard.entries[plan->key];
-    if (entry.poisonedUntil > frame) return;
     if (plan->refusal != nullptr) {
-        if (entry.held != nullptr && entry.held->Count() != 0u) return;
-        releaseAll(entry);
+        if (entry != nullptr && entry->Count() != 0u) return;
+        releaseAll(entry.get());
         hold(*plan);
         auto next = std::make_shared<KeyPlans>();
         next->refusal = std::move(plan);
-        entry.held = std::move(next);
+        entry = std::move(next);
         return;
     }
-    if (entry.held != nullptr) {
-        for (const auto& group : entry.held->groups) {
+    if (entry != nullptr) {
+        for (const auto& group : entry->groups) {
             if (!(group.choice == plan->choice)) continue;
             for (auto at = std::lower_bound(group.plans.begin(), group.plans.end(), plan->chosen, byChoice); at != group.plans.end() && at->first == plan->chosen; ++at) {
                 const auto& held = *at->second;
@@ -649,13 +530,12 @@ void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
             }
         }
     }
-    auto next = entry.held != nullptr ? std::make_shared<KeyPlans>(*entry.held) : std::make_shared<KeyPlans>();
+    auto next = entry != nullptr ? std::make_shared<KeyPlans>(*entry) : std::make_shared<KeyPlans>();
     if (next->refusal != nullptr) release(next->refusal.get());
     next->refusal.reset();
     hold(*plan);
     const auto evict = [&](PlanGroup& from, std::size_t index) {
         release(from.plans[index].second.get());
-        Note(Count::Evicted);
         from.plans.erase(from.plans.begin() + static_cast<std::ptrdiff_t>(index));
     };
     if (next->Count() >= PlansPerKey) {
@@ -685,17 +565,7 @@ void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
     if (same <= PlansPerKey) evict(*group, same);
     else if (count >= PlansPerChoice) evict(*group, oldest);
     group->plans.emplace(group->plans.begin() + static_cast<std::ptrdiff_t>(first), plan->chosen, std::move(plan));
-    entry.held = std::move(next);
-}
-
-void Poison(std::uint64_t key, std::uint64_t frame) {
-    auto& shard = shardOf(key);
-    std::lock_guard lock(shard.mutex);
-    auto& entry = shard.entries[key];
-    releaseAll(entry);
-    entry.held.reset();
-    entry.poisonedUntil = frame + PoisonFrames;
-    Note(Count::Poisoned);
+    entry = std::move(next);
 }
 
 void EndFrame(std::uint64_t frame) {
@@ -706,7 +576,7 @@ void EndFrame(std::uint64_t frame) {
 void Clear() {
     for (auto& shard : table().shards) {
         std::lock_guard lock(shard.mutex);
-        for (const auto& [key, entry] : shard.entries) releaseAll(entry);
+        for (const auto& [key, entry] : shard.entries) releaseAll(entry.get());
         shard.entries.clear();
     }
 }
@@ -1103,120 +973,6 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
 } catch (const std::exception&) {
     check = Check::Threw;
     return Miss::Check;
-}
-
-bool CoversReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> held, std::span<const std::pair<std::uint64_t, std::uint64_t>> wanted) {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
-    spans.reserve(held.size());
-    for (const auto& [address, bytes] : held) {
-        if (bytes != 0u) spans.emplace_back(address, address + bytes);
-    }
-    std::ranges::sort(spans);
-    std::size_t kept = 0;
-    for (const auto& span : spans) {
-        if (kept != 0u && span.first <= spans[kept - 1u].second) spans[kept - 1u].second = std::max(spans[kept - 1u].second, span.second);
-        else spans[kept++] = span;
-    }
-    spans.resize(kept);
-    return std::ranges::all_of(wanted, [&](const auto& read) {
-        if (read.second == 0u) return true;
-        const auto after = std::ranges::upper_bound(spans, read.first, {}, &std::pair<std::uint64_t, std::uint64_t>::first);
-        return after != spans.begin() && read.first + read.second <= std::prev(after)->second;
-    });
-}
-
-std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full) {
-    if (replayed.stages.size() != full.stages.size()) return "stage count";
-    for (std::size_t index = 0; index < replayed.stages.size(); ++index) {
-        if (const auto* what = stageDifference(replayed.stages[index], full.stages[index]); what != nullptr) return "stage " + std::to_string(index) + " " + what;
-    }
-    if (replayed.complete != full.complete) return "completeness";
-    if (replayed.layout.split != full.layout.split || replayed.layout.keys != full.layout.keys || replayed.layout.bindings.size() != full.layout.bindings.size()) return "binding layout";
-    if ((replayed.state == nullptr) != (full.state == nullptr)) return "state presence";
-    if (replayed.state != nullptr && replayed.state != full.state) {
-        const auto& left = *replayed.state;
-        const auto& right = *full.state;
-        if (left.colors != right.colors) return "colour targets";
-        if (left.hasColorTarget != right.hasColorTarget || (left.hasColorTarget && !(left.color == right.color))) return "first colour target";
-        if (left.depth != right.depth) return "depth target";
-        if (left.renderExtent.width != right.renderExtent.width || left.renderExtent.height != right.renderExtent.height || left.renderLayers != right.renderLayers) return "render extent";
-        if (left.samples != right.samples || left.depthTest != right.depthTest || left.depthWrite != right.depthWrite || left.stencilTest != right.stencilTest || left.blends.size() != right.blends.size()) return "target state";
-        if (left.scissor.offset.x != right.scissor.offset.x || left.scissor.offset.y != right.scissor.offset.y || left.scissor.extent.width != right.scissor.extent.width || left.scissor.extent.height != right.scissor.extent.height) return "scissor";
-    }
-    if (!CoversReads(replayed.decodeReads, full.decodeReads)) return "decode reads";
-    if (replayed.targetBegin != full.targetBegin || replayed.targetEnd != full.targetEnd) return "target range";
-    if (replayed.imageBegin != full.imageBegin) return "image range";
-    if (replayed.uses.size() != full.uses.size()) return "use count";
-    for (std::size_t index = 0; index < replayed.uses.size(); ++index) {
-        if (replayed.uses[index] == full.uses[index]) continue;
-        const bool target = index >= full.targetBegin && index < full.targetEnd;
-        return std::string(target ? "target use " : index >= full.imageBegin ? "image use " : "buffer use ") + std::to_string(index);
-    }
-    return {};
-}
-
-void Note(Miss miss) {
-    auto& all = counters();
-    all.misses[static_cast<std::size_t>(miss)].fetch_add(1, std::memory_order_relaxed);
-    all.total[static_cast<std::size_t>(miss)].fetch_add(1, std::memory_order_relaxed);
-}
-
-void NoteCheck(Check check) {
-    counters().checks[static_cast<std::size_t>(check)].fetch_add(1, std::memory_order_relaxed);
-}
-
-void Note(Count count, std::uint64_t amount) {
-    counters().counts[static_cast<std::size_t>(count)].fetch_add(amount, std::memory_order_relaxed);
-}
-
-void NoteRefusal(const char* reason) {
-    auto& all = counters();
-    std::lock_guard lock(all.reasonMutex);
-    if (all.reasons.size() < 32u || all.reasons.contains(reason)) all.reasons[reason]++;
-}
-
-std::uint64_t Counted(Miss miss) {
-    return counters().total[static_cast<std::size_t>(miss)].load(std::memory_order_relaxed);
-}
-
-std::uint64_t Counted(Count count) {
-    return counters().counts[static_cast<std::size_t>(count)].load(std::memory_order_relaxed);
-}
-
-std::string CensusText() {
-    if (!Enabled()) return {};
-    auto& all = counters();
-    std::array<std::uint64_t, Misses> misses{};
-    std::array<std::uint64_t, Checks> checks{};
-    std::array<std::uint64_t, Counts> counts{};
-    std::uint64_t attempts = 0;
-    for (std::size_t index = 0; index < Misses; ++index) {
-        misses[index] = all.misses[index].exchange(0, std::memory_order_relaxed);
-        if (index != static_cast<std::size_t>(Miss::Sync)) attempts += misses[index];
-    }
-    for (std::size_t index = 0; index < Checks; ++index) checks[index] = all.checks[index].exchange(0, std::memory_order_relaxed);
-    for (std::size_t index = 0; index < Counts; ++index) counts[index] = all.counts[index].exchange(0, std::memory_order_relaxed);
-    const auto at = [&](Miss miss) { return static_cast<unsigned long long>(misses[static_cast<std::size_t>(miss)]); };
-    const auto checked = [&](Check value) { return static_cast<unsigned long long>(checks[static_cast<std::size_t>(value)]); };
-    const auto counted = [&](Count value) { return static_cast<unsigned long long>(counts[static_cast<std::size_t>(value)]); };
-    const auto hits = misses[static_cast<std::size_t>(Miss::None)];
-    char text[1536];
-    std::snprintf(text, sizeof(text), "; plans: %llu draws and dispatches, %llu replayed (%.1f %%, %llu with moved targets); misses: no plan %llu, read list key changed %llu, image moved %llu, GPU-owned %llu, unreadable %llu, unsafe %llu, short user data %llu, allocations %llu, failed check %llu (patch %llu, target bits %llu, target memory %llu, program %llu, user data %llu, vertex %llu, partial threads %llu, images %llu, owners %llu, slots %llu, threw %llu), target overlap %llu, GPU-written %llu, poisoned %llu, unplanned %llu; sync %llu; learned %llu, refused %llu, evicted %llu, poisoned %llu, held %zu (%.1f MiB)",
-        static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(hits), attempts == 0u ? 0.0 : 100.0 * static_cast<double>(hits) / static_cast<double>(attempts), counted(Count::TargetsMoved), at(Miss::NoPlan), at(Miss::KeyChanged), at(Miss::ImageMoved), at(Miss::GpuOwned), at(Miss::Unreadable), at(Miss::Unsafe), at(Miss::ShortUserData), at(Miss::Allocations), at(Miss::Check),
-        checked(Check::Patch), checked(Check::TargetBits), checked(Check::TargetMemory), checked(Check::Program), checked(Check::UserData), checked(Check::Vertex), checked(Check::PartialThreads), checked(Check::Images), checked(Check::Owners), checked(Check::Slots), checked(Check::Threw), at(Miss::TargetOverlap), at(Miss::GpuWritten), at(Miss::Poisoned), at(Miss::Unplanned), at(Miss::Sync),
-        counted(Count::Learned), counted(Count::Refused), counted(Count::Evicted), counted(Count::Poisoned), PlanCount(), static_cast<double>(PlanBytes()) / 1048576.0);
-    std::string line = text;
-    std::snprintf(text, sizeof(text), "; indirect draws planned %llu, replayed %llu, missed %llu", counted(Count::IndirectLearned), counted(Count::IndirectReplayed), counted(Count::IndirectMissed));
-    line += text;
-    std::vector<std::pair<std::uint64_t, std::string>> reasons;
-    {
-        std::lock_guard lock(all.reasonMutex);
-        for (const auto& [reason, count] : all.reasons) reasons.emplace_back(count, reason);
-        all.reasons.clear();
-    }
-    std::sort(reasons.begin(), reasons.end(), std::greater<>());
-    for (std::size_t index = 0; index < reasons.size() && index < 4u; ++index) line += (index == 0u ? "; refusals: " : ", ") + reasons[index].second + " " + std::to_string(reasons[index].first);
-    return line;
 }
 
 }

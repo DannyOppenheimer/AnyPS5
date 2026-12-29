@@ -26,8 +26,8 @@ public:
                 worker();
             }).detach();
         }
-        if (job->renew) urgent.push_front(std::move(job));
-        else (job->operation.queue != 0u ? urgent : queue).push_back(std::move(job));
+        if (job->renew) queue.push_front(std::move(job));
+        else queue.push_back(std::move(job));
         const bool wakes = noteWaiting();
         lock.unlock();
         if (wakes) cv.notify_one();
@@ -37,12 +37,9 @@ private:
     static constexpr std::size_t MostWatching = 2;
     static constexpr std::int64_t WatchNanoseconds = 50000;
 
-    [[nodiscard]] bool idle() const { return queue.empty() && urgent.empty(); }
-
     [[nodiscard]] bool noteWaiting() {
-        const auto count = queue.size() + urgent.size();
-        waiting.store(count, std::memory_order_release);
-        return sleeping != 0u && count > watching;
+        waiting.store(queue.size(), std::memory_order_release);
+        return sleeping != 0u && queue.size() > watching;
     }
 
     [[nodiscard]] bool watch() const {
@@ -58,7 +55,7 @@ private:
 
     std::shared_ptr<BuiltDrawJob> take() {
         std::unique_lock lock(mutex);
-        while (idle()) {
+        while (queue.empty()) {
             if (watching < MostWatching && Waits::Enabled()) {
                 ++watching;
                 lock.unlock();
@@ -67,14 +64,13 @@ private:
                 --watching;
                 if (found) continue;
             }
-            if (!idle()) break;
+            if (!queue.empty()) break;
             ++sleeping;
-            cv.wait(lock, [&] { return !idle(); });
+            cv.wait(lock, [&] { return !queue.empty(); });
             --sleeping;
         }
-        auto& from = urgent.empty() ? queue : urgent;
-        auto job = std::move(from.front());
-        from.pop_front();
+        auto job = std::move(queue.front());
+        queue.pop_front();
         const bool wakes = noteWaiting();
         lock.unlock();
         if (wakes) cv.notify_one();
@@ -157,7 +153,6 @@ private:
     SrwMutex mutex;
     SrwCondVar cv;
     std::deque<std::shared_ptr<BuiltDrawJob>> queue;
-    std::deque<std::shared_ptr<BuiltDrawJob>> urgent;
     alignas(64) std::atomic<std::size_t> waiting{0};
     std::size_t watching = 0;
     std::size_t sleeping = 0;

@@ -115,8 +115,6 @@ inline std::optional<Graphics::DepthExpandPass> Resolver::depthExpandOf(const Qu
 
 inline Loop::Item Resolver::loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state) {
     Loop::Ensure(operation.queue);
-    if (operation.kind == OpKind::Flip) {
-    }
     Loop::Item item{operation, std::move(resolved), state.Held(), std::nullopt, {}, {}, state.Guards(), state.Live().sampleDumpBlocks};
     const auto* submission = state.CurrentSubmission();
     if (submission == nullptr || operation.packetOffset >= submission->commands.size()) return item;

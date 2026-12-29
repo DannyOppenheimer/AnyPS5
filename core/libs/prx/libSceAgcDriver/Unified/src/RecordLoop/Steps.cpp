@@ -155,7 +155,6 @@ inline void Runner::Step(Item&& item, bool inPlace) {
         if (parkNext) {
             parkNext = false;
             parked = std::move(item);
-            if (parked->operation.kind == OpKind::Wait) waitedIn = parked->operation.submission;
             if (!parkedForPipeline && parked->operation.kind == OpKind::RenderingWait) QueueFor(queue).HoldAhead(true);
             if (parkedForPipeline) {
                 setPipelineHostStall(true);

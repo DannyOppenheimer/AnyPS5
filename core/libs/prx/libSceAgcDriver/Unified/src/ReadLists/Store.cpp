@@ -282,8 +282,6 @@ std::string CensusLine(std::uint64_t frame) {
     std::string ineligible;
     std::string refused;
     std::uint64_t frames = 0;
-    std::uint64_t mismatchesTotal = 0;
-    std::uint64_t comparedTotal = 0;
     {
         std::lock_guard lock(held.mutex);
         for (std::size_t index = 0; index < spent.size(); ++index) {
@@ -291,8 +289,6 @@ std::string CensusLine(std::uint64_t frame) {
             spent[index] = now - held.reported[index];
             held.reported[index] = now;
         }
-        mismatchesTotal = held.reported[static_cast<std::size_t>(Count::VerifyMismatches)];
-        comparedTotal = held.reported[static_cast<std::size_t>(Count::VerifyCompared)];
         const auto runNanoseconds = held.runNanoseconds.load(std::memory_order_relaxed);
         nanoseconds = runNanoseconds - held.reportedNanoseconds;
         held.reportedNanoseconds = runNanoseconds;
@@ -306,9 +302,9 @@ std::string CensusLine(std::uint64_t frame) {
     const auto at = [&](Count count) { return static_cast<double>(spent[static_cast<std::size_t>(count)]) / per; };
     const auto stages = spent[static_cast<std::size_t>(Count::Stages)];
     char text[1280];
-    std::snprintf(text, sizeof(text), "[recode-read-lists] %s, a frame over %llu frames: stages %.0f, hits %.0f (new addresses %.0f); misses: no list %.0f, key word changed %.0f (guard changed %.0f), image address moved %.0f, GPU-owned read %.0f, unreadable %.0f, allocations moved %.0f, ineligible %.0f; compiles %.0f (guarded %.0f), refused %.0f; list %.2f us a stage, %.2f ms a frame; verify compared %llu, mismatches %llu (since start); ineligible:%s; refused:%s\n",
-                  CurrentMode() == Mode::Verify ? "verify" : "on", static_cast<unsigned long long>(frames), at(Count::Stages), at(Count::Hits), at(Count::PatchedHits), at(Count::NoList), at(Count::KeyChanged), at(Count::GuardChanged), at(Count::ImageMoved), at(Count::GpuOwned), at(Count::Unreadable), at(Count::Allocations), at(Count::Ineligible), at(Count::Compiles), at(Count::Guarded), at(Count::CompileRefused),
-                  stages == 0u ? 0.0 : static_cast<double>(nanoseconds) / static_cast<double>(stages) / 1000.0, static_cast<double>(nanoseconds) / per / 1.0e6, static_cast<unsigned long long>(comparedTotal), static_cast<unsigned long long>(mismatchesTotal), ineligible.c_str(), refused.c_str());
+    std::snprintf(text, sizeof(text), "[recode-read-lists] a frame over %llu frames: stages %.0f, hits %.0f (new addresses %.0f); misses: no list %.0f, key word changed %.0f (guard changed %.0f), image address moved %.0f, GPU-owned read %.0f, unreadable %.0f, allocations moved %.0f, ineligible %.0f; compiles %.0f (guarded %.0f), refused %.0f; list %.2f us a stage, %.2f ms a frame; ineligible:%s; refused:%s\n",
+                  static_cast<unsigned long long>(frames), at(Count::Stages), at(Count::Hits), at(Count::PatchedHits), at(Count::NoList), at(Count::KeyChanged), at(Count::GuardChanged), at(Count::ImageMoved), at(Count::GpuOwned), at(Count::Unreadable), at(Count::Allocations), at(Count::Ineligible), at(Count::Compiles), at(Count::Guarded), at(Count::CompileRefused),
+                  stages == 0u ? 0.0 : static_cast<double>(nanoseconds) / static_cast<double>(stages) / 1000.0, static_cast<double>(nanoseconds) / per / 1.0e6, ineligible.c_str(), refused.c_str());
     return text;
 }
 

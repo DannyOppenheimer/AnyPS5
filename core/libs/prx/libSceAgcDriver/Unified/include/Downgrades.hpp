@@ -36,7 +36,6 @@ enum class Kind : std::uint32_t {
     MetadataClearRefused,
     HtileClearRefused,
     ExistingPacket,
-    ReadListMismatch,
     GpuImageRefused,
     GpuImageUnbound,
     GpuImageTableFull,

@@ -139,7 +139,6 @@ std::string_view KindName(Kind kind) {
         case Kind::MetadataClearRefused: return "metadata-clear-refused";
         case Kind::HtileClearRefused: return "htile-clear-refused";
         case Kind::ExistingPacket: return "existing-packet";
-        case Kind::ReadListMismatch: return "read-list-mismatch";
         case Kind::GpuImageRefused: return "gpu-image-refused";
         case Kind::GpuImageUnbound: return "gpu-image-unbound";
         case Kind::GpuImageTableFull: return "gpu-image-table-full";
@@ -162,8 +161,7 @@ Severity SeverityOf(Kind kind) {
         case Kind::DepthSeedRefused:
         case Kind::IndirectCountRefused:
         case Kind::MetadataClearRefused:
-        case Kind::HtileClearRefused:
-        case Kind::ReadListMismatch: return Severity::Severe;
+        case Kind::HtileClearRefused: return Severity::Severe;
         case Kind::ExistingPacket: return Severity::Fallback;
         case Kind::GpuImageRefused:
         case Kind::GpuImageTableFull:
