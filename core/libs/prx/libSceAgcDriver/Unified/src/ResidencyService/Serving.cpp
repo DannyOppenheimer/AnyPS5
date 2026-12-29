@@ -181,8 +181,17 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPages(std::uint64_t address
     return missing;
 }
 
-void ResidencyService::clearMappedCache() const {
-    for (auto& slot : mappedChunkCache) slot.store(0, std::memory_order_relaxed);
+void ResidencyService::renewMappedPagesLocked() const {
+    const auto curUnbinds = Residency::Unbinds();
+    const auto curDetaches = detaches.load(std::memory_order_acquire);
+    if (curUnbinds == mappedCacheUnbinds.load(std::memory_order_relaxed) && curDetaches == mappedCacheDetaches.load(std::memory_order_relaxed)) return;
+    mappedPages.Clear();
+    mappedCacheUnbinds.store(curUnbinds, std::memory_order_release);
+    mappedCacheDetaches.store(curDetaches, std::memory_order_release);
+}
+
+bool ResidencyService::learnMappedLocked(std::uint64_t chunk) const {
+    return mappedPages.Learn(chunk, [&](std::uint64_t address, std::uint64_t size) { return ledger->HeldPrefix(address, size); });
 }
 
 std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
@@ -191,43 +200,26 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std
     const auto unbinds = Residency::Unbinds();
     const auto detachGen = detaches.load(std::memory_order_acquire);
     if (unbinds == mappedCacheUnbinds.load(std::memory_order_acquire) && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
-        bool allHit = true;
-        for (const auto& [address, size] : ranges) {
-            if (address == 0 || size == 0) continue;
-            for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
-                const auto slot = (page / ChunkBytes) & (mappedChunkCache.size() - 1u);
-                if (mappedChunkCache[slot].load(std::memory_order_acquire) != (page | 1u)) {
-                    allHit = false;
-                    break;
-                }
-            }
-            if (!allHit) break;
-        }
+        const bool allHit = std::ranges::all_of(ranges, [&](const auto& range) {
+            const auto [address, size] = range;
+            if (address == 0 || size == 0) return true;
+            const auto first = address & ~(ChunkBytes - 1);
+            return mappedPages.Holds(first, ((address + size + ChunkBytes - 1) & ~(ChunkBytes - 1)) - first);
+        });
         if (allHit && !bindBlocked.load(std::memory_order_acquire)) return missing;
     }
     std::lock_guard lock(mutex);
     if (ledger == nullptr) return missing;
-    const auto curUnbinds = Residency::Unbinds();
-    const auto curDetaches = detaches.load(std::memory_order_acquire);
-    if (curUnbinds != mappedCacheUnbinds.load(std::memory_order_relaxed) || curDetaches != mappedCacheDetaches.load(std::memory_order_relaxed)) {
-        clearMappedCache();
-        mappedCacheUnbinds.store(curUnbinds, std::memory_order_release);
-        mappedCacheDetaches.store(curDetaches, std::memory_order_release);
-    }
+    renewMappedPagesLocked();
     for (const auto& [address, size] : ranges) {
         if (address == 0 || size == 0) continue;
         for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
-            const auto slot = (page / ChunkBytes) & (mappedChunkCache.size() - 1u);
             if (bindBlocked.load(std::memory_order_acquire)) {
                 if (std::ranges::find(missing, page) == missing.end()) missing.push_back(page);
                 continue;
             }
-            if (mappedChunkCache[slot].load(std::memory_order_relaxed) == (page | 1u)) continue;
-            if (ledger->Translate(page, ChunkBytes)) {
-                mappedChunkCache[slot].store(page | 1u, std::memory_order_release);
-            } else if (std::ranges::find(missing, page) == missing.end()) {
-                missing.push_back(page);
-            }
+            if (mappedPages.HoldsWhole(page) || (ledger->Translate(page, ChunkBytes) && learnMappedLocked(page))) continue;
+            if (std::ranges::find(missing, page) == missing.end()) missing.push_back(page);
         }
     }
     return missing;

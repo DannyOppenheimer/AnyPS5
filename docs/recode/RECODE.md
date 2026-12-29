@@ -1656,6 +1656,11 @@ Optimisations have broken these before, so:
   Stray, switched inside one run, (a) to (e): 0.48 ms a frame less (error 0.10), GPU 0.09 ms more (error 0.03). Counter: `[recode-upload-scatter]`, pages with a mask. Tests: `testManyChangesOfAPageGoAsOne` (`UnifiedResidency.cpp`, 400 random rounds, every byte), the masked cases of `agc_driver_unified_upload_scatter`,
   `testCpuWritesFindTheirPlanes` (`RecodeImageRoundTrip.cpp`).
 
+- **I127. The addresses of mapped memory are known without the lock, down to single spans.** No picture fault behind it. The cache in front of the residency lock had 65,536 shared places and knew only whole pieces of 64 KiB. In Stray 11 % of the questions met a foreign entry or lay in a page that is mapped in part (the 1,000 occlusion results
+  of a frame), and the record thread waited for the thread that uploads memory: 0.8 ms a frame, 1.65 while more was collected.
+  Rule: `MappedPages` is a table over the whole mirror window, one bit for each page, made in leaves of 64 MiB; spans inside a page that is mapped only in part are kept one by one. Everything in it is forgotten when memory is unbound (`Residency::Unbinds`) or the device changes. It never says "not mapped": that still takes the lock. Questions with the lock: 1,100 to 55 a frame.
+  Test: `testMappedPagesKnowPartsOfAChunk` (`UnifiedResidency.cpp`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

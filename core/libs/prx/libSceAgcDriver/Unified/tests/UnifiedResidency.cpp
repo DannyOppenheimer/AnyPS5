@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidentUploads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MappedPages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/UploadScatter.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <vector>
 #include <map>
+#include <memory>
 #include <set>
 #include <utility>
 
@@ -1170,6 +1172,54 @@ namespace {
 
 using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 
+void testMappedPagesKnowPartsOfAChunk() {
+    constexpr std::uint64_t Base = 0x2000000000ull;
+    constexpr std::uint64_t Count = 64u * MappedPages::PagesEach;
+    MappedPages cache;
+    Expect(!cache.Holds(Base, 4u), "a cache without a window holds nothing");
+    cache.Open(0u, Base + 32u * ChunkBytes);
+    std::mt19937 random(31u);
+    std::vector<bool> held(Count);
+    const auto heldPrefix = [&](std::uint64_t address, std::uint64_t size) {
+        const auto end = address + size;
+        auto at = address;
+        while (at < end && held[(at - Base) / PageBytes]) at = std::min(end, (at / PageBytes + 1u) * PageBytes);
+        return at - address;
+    };
+    const auto allHeld = [&](std::uint64_t address, std::uint64_t size) { return heldPrefix(address, size) == size; };
+    Expect(!cache.Holds(Base, 4u) && !cache.HoldsWhole(Base), "an empty cache holds nothing");
+    std::uint32_t found = 0;
+    std::uint32_t partial = 0;
+    for (std::uint32_t round = 0; round < 200u; ++round) {
+        for (std::uint64_t at = 0; at < Count;) {
+            const auto run = std::min<std::uint64_t>(Count - at, 1u + random() % 40u);
+            const bool mapped = random() % 3u != 0u;
+            for (const auto end = at + run; at < end; ++at) held[at] = mapped;
+        }
+        cache.Clear();
+        for (std::uint32_t look = 0; look < 200u; ++look) {
+            const auto address = Base + random() % (Count * PageBytes - 1u);
+            const auto size = std::min<std::uint64_t>(1u + random() % (look % 4u == 0u ? 5u * ChunkBytes : 3u * PageBytes), Base + Count * PageBytes - address);
+            const bool known = cache.Holds(address, size);
+            Expect(!known || allHeld(address, size), "nothing is taken for mapped that is not");
+            for (auto chunk = address & ~(ChunkBytes - 1u); chunk < address + size; chunk += ChunkBytes) {
+                Expect(cache.Learn(chunk, heldPrefix) == allHeld(chunk, ChunkBytes) && cache.HoldsWhole(chunk) == allHeld(chunk, ChunkBytes), "a piece counts as whole only if every page is mapped");
+                partial += !cache.HoldsWhole(chunk) && cache.Holds(address, 1u) ? 1u : 0u;
+            }
+            Expect(cache.Holds(address, size) == allHeld(address, size), "after one look every mapped page is found");
+            found += known ? 1u : 0u;
+        }
+    }
+    Expect(found > 1000u && partial > 1000u, "mapped memory is found again, also in pieces that are mapped in part");
+    cache.Clear();
+    cache.LearnSpan(Base + 0x140u, 64u);
+    Expect(cache.Holds(Base + 0x140u, 64u) && !cache.Holds(Base + 0x140u, 68u) && !cache.Holds(Base + 0x144u, 60u) && !cache.Holds(Base + 0x180u, 64u), "a span inside a page is found as it was noted, and nothing beside it");
+    cache.LearnSpan(Base + 0x201u, 64u);
+    Expect(!cache.Holds(Base + 0x201u, 64u) && !cache.Holds(Base + 0x200u, 64u), "uneven spans are not noted");
+    cache.Clear();
+    Expect(!cache.Holds(Base + 0x140u, 64u), "and forgotten with the rest");
+}
+
 void testPendingFilterNeverMissesAnOverlap() {
     PendingFilter filter;
     std::mt19937_64 random(7);
@@ -1265,6 +1315,7 @@ void testPendingFilterKeepsARangeWhileOthersCome() {
 }
 
 int main() {
+    testMappedPagesKnowPartsOfAChunk();
     testPendingFilterNeverMissesAnOverlap();
     testPendingFilterFollowsUploads();
     testPendingFilterKeepsARangeWhileOthersCome();

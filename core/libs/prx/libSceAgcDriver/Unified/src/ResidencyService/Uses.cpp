@@ -60,15 +60,7 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
         const auto detachGen = detaches.load(std::memory_order_acquire);
         const auto device = windowDevice.load(std::memory_order_acquire);
         if (device != 0u && unbinds == mappedCacheUnbinds.load(std::memory_order_acquire) && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
-            bool allHit = true;
-            for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
-                const auto slot = (page / ChunkBytes) & (mappedChunkCache.size() - 1u);
-                if (mappedChunkCache[slot].load(std::memory_order_acquire) != (page | 1u)) {
-                    allHit = false;
-                    break;
-                }
-            }
-            if (allHit && Residency::Unbinds() == unbinds && !bindBlocked.load(std::memory_order_acquire)) {
+            if (mappedPages.Holds(address, size) && Residency::Unbinds() == unbinds && !bindBlocked.load(std::memory_order_acquire)) {
                 NoteUse(address, size);
                 return {device + (address - windowStart), size};
             }
@@ -81,19 +73,12 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
     if (held == 0u) return {0u, 0u};
     const auto mirror = ledger->MirrorAddress(address);
     if (held == size && mirror != 0u) {
-        const auto curUnbinds = Residency::Unbinds();
-        const auto curDetaches = detaches.load(std::memory_order_acquire);
-        if (curUnbinds != mappedCacheUnbinds.load(std::memory_order_relaxed) || curDetaches != mappedCacheDetaches.load(std::memory_order_relaxed)) {
-            clearMappedCache();
-            mappedCacheUnbinds.store(curUnbinds, std::memory_order_release);
-            mappedCacheDetaches.store(curDetaches, std::memory_order_release);
-        }
+        renewMappedPagesLocked();
         windowDevice.store(mirror - (address - windowStart), std::memory_order_release);
-        for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
-            const auto slot = (page / ChunkBytes) & (mappedChunkCache.size() - 1u);
-            if (mappedChunkCache[slot].load(std::memory_order_relaxed) == (page | 1u)) continue;
-            if (ledger->Translate(page, ChunkBytes)) mappedChunkCache[slot].store(page | 1u, std::memory_order_release);
+        for (auto chunk = address & ~(ChunkBytes - 1); chunk < address + size; chunk += ChunkBytes) {
+            if (!mappedPages.HoldsWhole(chunk)) static_cast<void>(learnMappedLocked(chunk));
         }
+        if (!mappedPages.Holds(address, size)) mappedPages.LearnSpan(address, size);
     }
     return {mirror, held};
 }

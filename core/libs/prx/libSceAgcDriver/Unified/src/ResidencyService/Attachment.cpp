@@ -70,7 +70,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     for (const auto& [address, size] : queued) ledger->Add(address, size);
     queued.clear();
     queued.shrink_to_fit();
-    clearMappedCache();
+    mappedPages.Open(MirrorGuestBase(), MirrorWindow());
     MemoryCore::Get().SetStagedHashes(true);
     uploads->TrackBusy(MemoryCore::Get());
     uploads->TrackPending(pendingFilter);
@@ -85,7 +85,7 @@ void ResidencyService::Detach() {
     if (ledger != nullptr) {
         for (const auto& span : ledger->Covering(MirrorGuestBase(), MirrorWindow())) queued.emplace_back(span.address, span.size);
     }
-    clearMappedCache();
+    mappedPages.Clear();
     MemoryCore::Get().SetStagedHashes(false);
     uploads.reset();
     ledger.reset();

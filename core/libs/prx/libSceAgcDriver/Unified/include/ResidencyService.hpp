@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MappedPages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidentUploads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/UploadScatter.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanResidency.hpp"
@@ -212,8 +213,9 @@ private:
     UploadByteSlab takenBytesScratch;
     std::vector<MaskedUpload> takenMasksScratch;
     UploadByteSlab takenMaskBytesScratch;
-    void clearMappedCache() const;
-    mutable std::array<std::atomic<std::uint64_t>, 65536> mappedChunkCache{};
+    void renewMappedPagesLocked() const;
+    bool learnMappedLocked(std::uint64_t chunk) const;
+    mutable MappedPages mappedPages;
     mutable std::atomic<std::uint64_t> mappedCacheUnbinds{0};
     mutable std::atomic<std::uint64_t> mappedCacheDetaches{0};
     mutable std::atomic<std::uint64_t> windowDevice{0};
