@@ -167,6 +167,7 @@ void ResidencyService::Detach() {
     takenMasksScratch.clear();
     takenMaskBytesScratch.Clear(0);
     context.reset();
+    windowHandle.store(0, std::memory_order_release);
     windowDevice.store(0, std::memory_order_release);
     detaches.fetch_add(1, std::memory_order_relaxed);
     preparesOffRecordMutex.store(false, std::memory_order_release);

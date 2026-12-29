@@ -1674,6 +1674,7 @@ Optimisations have broken these before, so:
 - **I127. The addresses of mapped memory are known without the lock, down to single spans.** No picture fault behind it. The cache in front of the residency lock had 65,536 shared places and knew only whole pieces of 64 KiB. In Stray 11 % of the questions met a foreign entry or lay in a page that is mapped in part (the 1,000 occlusion results
   of a frame), and the record thread waited for the thread that uploads memory: 0.8 ms a frame, 1.65 while more was collected.
   Rule: `MappedPages` is a table over the whole mirror window, one bit for each page, made in leaves of 64 MiB; spans inside a page that is mapped only in part are kept one by one. Everything in it is forgotten when memory is unbound (`Residency::Unbinds`) or the device changes. It never says "not mapped": that still takes the lock. Questions with the lock: 1,100 to 55 a frame.
+  A whole span (`Translate`: buffer, offset, address) comes from the same table; in the cabin of 007 that lock took 0.3 ms a frame. The buffer of the window is read after the address and counts only while no device was replaced in between (`detaches`). Not timed on its own.
   Test: `testMappedPagesKnowPartsOfAChunk` (`UnifiedResidency.cpp`).
 
 - **I128. A collection asks nothing twice.** No picture fault behind it. In Stray the recorder waits 4 to 5 ms a frame for memory collections (2.6 a frame, 9 to 10 ms in sum), and the frame loses about half of what they take.

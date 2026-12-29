@@ -40,10 +40,41 @@ std::vector<GuestSpan> ResidencyService::UseSpans(std::uint64_t idleFrames, bool
 
 std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std::uint64_t size) const {
     if (!Attached()) return std::nullopt;
+    const auto detachGen = detaches.load(std::memory_order_acquire);
+    if (const auto device = knownAddress(address, size); device != 0u) {
+        const auto handle = windowHandle.load(std::memory_order_acquire);
+        if (handle != 0u && detaches.load(std::memory_order_acquire) == detachGen) return DeviceSpan{handle, address - MirrorGuestBase(), device, size};
+    }
     NoteUse(address, size);
-    std::shared_lock lock(mutex);
+    std::lock_guard lock(mutex);
     if (ledger == nullptr || bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
-    return ledger->Translate(address, size);
+    const auto span = ledger->Translate(address, size);
+    if (span && span->address != 0u && address >= MirrorGuestBase() && address + size <= MirrorWindowEnd() && span->offset == address - MirrorGuestBase()) {
+        learnSpanLocked(address, size, span->address);
+        windowHandle.store(span->handle, std::memory_order_release);
+    }
+    return span;
+}
+
+std::uint64_t ResidencyService::knownAddress(std::uint64_t address, std::uint64_t size) const {
+    const auto windowStart = MirrorGuestBase();
+    if (size == 0u || address < windowStart || address + size > MirrorWindowEnd() || bindBlocked.load(std::memory_order_acquire)) return 0u;
+    const auto unbinds = Residency::Unbinds();
+    const auto detachGen = detaches.load(std::memory_order_acquire);
+    const auto device = windowDevice.load(std::memory_order_acquire);
+    if (device == 0u || unbinds != mappedPages.LearnedAt() || detachGen != mappedCacheDetaches.load(std::memory_order_acquire) || !mappedPages.Holds(address, size)) return 0u;
+    if (Residency::Unbinds() != unbinds || bindBlocked.load(std::memory_order_acquire)) return 0u;
+    NoteUse(address, size);
+    return device + (address - windowStart);
+}
+
+void ResidencyService::learnSpanLocked(std::uint64_t address, std::uint64_t size, std::uint64_t device) const {
+    renewMappedPagesLocked();
+    windowDevice.store(device - (address - MirrorGuestBase()), std::memory_order_release);
+    for (auto chunk = address & ~(ChunkBytes - 1); chunk < address + size; chunk += ChunkBytes) {
+        if (!mappedPages.HoldsWhole(chunk)) static_cast<void>(learnMappedLocked(chunk));
+    }
+    if (!mappedPages.Holds(address, size)) mappedPages.LearnSpan(address, size);
 }
 
 std::uint64_t ResidencyService::TranslateMapped(std::uint64_t address, std::uint64_t size) const {
@@ -55,31 +86,14 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
     if (!Attached() || size == 0) return {0u, 0u};
     const auto windowStart = MirrorGuestBase();
     if (address < windowStart || address + size > MirrorWindowEnd()) return {0u, 0u};
-    if (!bindBlocked.load(std::memory_order_acquire)) {
-        const auto unbinds = Residency::Unbinds();
-        const auto detachGen = detaches.load(std::memory_order_acquire);
-        const auto device = windowDevice.load(std::memory_order_acquire);
-        if (device != 0u && unbinds == mappedPages.LearnedAt() && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
-            if (mappedPages.Holds(address, size) && Residency::Unbinds() == unbinds && !bindBlocked.load(std::memory_order_acquire)) {
-                NoteUse(address, size);
-                return {device + (address - windowStart), size};
-            }
-        }
-    }
+    if (const auto device = knownAddress(address, size); device != 0u) return {device, size};
     std::lock_guard lock(mutex);
     if (bindBlocked.load(std::memory_order_acquire)) return {0u, 0u};
     NoteUse(address, size);
     const auto held = ledger->HeldPrefix(address, size);
     if (held == 0u) return {0u, 0u};
     const auto mirror = ledger->MirrorAddress(address);
-    if (held == size && mirror != 0u) {
-        renewMappedPagesLocked();
-        windowDevice.store(mirror - (address - windowStart), std::memory_order_release);
-        for (auto chunk = address & ~(ChunkBytes - 1); chunk < address + size; chunk += ChunkBytes) {
-            if (!mappedPages.HoldsWhole(chunk)) static_cast<void>(learnMappedLocked(chunk));
-        }
-        if (!mappedPages.Holds(address, size)) mappedPages.LearnSpan(address, size);
-    }
+    if (held == size && mirror != 0u) learnSpanLocked(address, size, mirror);
     return {mirror, held};
 }
 

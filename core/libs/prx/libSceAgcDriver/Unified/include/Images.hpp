@@ -501,7 +501,7 @@ private:
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
         std::uint64_t prefixMaxEnd = 0;
-        std::shared_ptr<Surface> surface;
+        const std::shared_ptr<Surface>* surface = nullptr;
     };
     struct SpanBloomFilter {
         enum class Verdict : std::uint8_t { Unknown, Empty, Hit };

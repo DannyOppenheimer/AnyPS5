@@ -85,7 +85,7 @@ void SurfaceTable::rebuildStaleFlatLocked() const {
     for (const auto& [addr, surface] : stale) {
         const auto sEnd = addr <= std::numeric_limits<std::uint64_t>::max() - surface->key.bytes ? addr + surface->key.bytes : std::numeric_limits<std::uint64_t>::max();
         maxEnd = std::max(maxEnd, sEnd);
-        staleFlat.push_back({addr, sEnd, maxEnd, surface});
+        staleFlat.push_back({addr, sEnd, maxEnd, &surface});
     }
     staleFlatDirty = false;
     staleFilter.PublishLocked(staleFlat);
@@ -99,7 +99,7 @@ void SurfaceTable::rebuildNewerFlatLocked() const {
         if (surface == nullptr || !surface->seeded || surface->retired || !surface->gpuNewer) continue;
         const auto sBegin = surface->key.address;
         const auto sEnd = sBegin <= std::numeric_limits<std::uint64_t>::max() - surface->key.bytes ? sBegin + surface->key.bytes : std::numeric_limits<std::uint64_t>::max();
-        newerFlat.push_back({sBegin, sEnd, 0u, surface});
+        newerFlat.push_back({sBegin, sEnd, 0u, &surface});
     }
     std::sort(newerFlat.begin(), newerFlat.end(), [](const StaleSpan& a, const StaleSpan& b) { return a.begin < b.begin; });
     std::uint64_t maxEnd = 0u;
@@ -129,7 +129,7 @@ std::vector<std::shared_ptr<Surface>> SurfaceTable::StaleOverlappingIn(std::span
             ? staleFlat.begin()
             : std::upper_bound(staleFlat.begin(), staleFlat.end(), address, [](std::uint64_t value, const StaleSpan& span) { return value < span.prefixMaxEnd; });
         for (; it != staleFlat.end() && it->begin < end; ++it) {
-            if (it->end > address && std::ranges::none_of(found, [&](const auto& held) { return held.get() == it->surface.get(); })) found.push_back(it->surface);
+            if (it->end > address && std::ranges::none_of(found, [&](const auto& held) { return held == *it->surface; })) found.push_back(*it->surface);
         }
     }
     return found;
@@ -155,8 +155,8 @@ std::vector<std::shared_ptr<Surface>> SurfaceTable::GpuNewerOverlappingIn(std::s
             ? newerFlat.begin()
             : std::upper_bound(newerFlat.begin(), newerFlat.end(), address, [](std::uint64_t value, const StaleSpan& span) { return value < span.prefixMaxEnd; });
         while (it != newerFlat.end() && it->begin < end) {
-            if (it->end > address && it->surface->seeded && !it->surface->retired && it->surface->gpuNewer) {
-                if (!multiRange || std::ranges::find(found, it->surface) == found.end()) found.push_back(it->surface);
+            if (const auto& surface = *it->surface; it->end > address && surface->seeded && !surface->retired && surface->gpuNewer) {
+                if (!multiRange || std::ranges::find(found, surface) == found.end()) found.push_back(surface);
             }
             ++it;
         }
@@ -207,7 +207,7 @@ bool SurfaceTable::HasGpuNewerOverlapping(std::span<const std::pair<std::uint64_
             ? newerFlat.begin()
             : std::upper_bound(newerFlat.begin(), newerFlat.end(), address, [](std::uint64_t value, const StaleSpan& span) { return value < span.prefixMaxEnd; });
         for (; it != newerFlat.end() && it->begin < end; ++it) {
-            if (it->end > address && it->surface->seeded && !it->surface->retired && it->surface->gpuNewer) return true;
+            if (const auto& surface = *it->surface; it->end > address && surface->seeded && !surface->retired && surface->gpuNewer) return true;
         }
     }
     return false;

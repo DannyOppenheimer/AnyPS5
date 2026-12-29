@@ -213,11 +213,14 @@ private:
     UploadByteSlab takenBytesScratch;
     std::vector<MaskedUpload> takenMasksScratch;
     UploadByteSlab takenMaskBytesScratch;
+    [[nodiscard]] std::uint64_t knownAddress(std::uint64_t address, std::uint64_t size) const;
+    void learnSpanLocked(std::uint64_t address, std::uint64_t size, std::uint64_t device) const;
     void renewMappedPagesLocked() const;
     bool learnMappedLocked(std::uint64_t chunk) const;
     mutable MappedPages mappedPages;
     mutable std::atomic<std::uint64_t> mappedCacheDetaches{0};
     mutable std::atomic<std::uint64_t> windowDevice{0};
+    mutable std::atomic<std::uint64_t> windowHandle{0};
 };
 
 }
