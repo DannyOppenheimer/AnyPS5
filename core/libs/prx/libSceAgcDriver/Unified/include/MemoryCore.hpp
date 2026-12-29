@@ -293,9 +293,12 @@ public:
     std::vector<DirtyRange> ConsumeDirtyQuick();
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr, std::uint64_t busyFloor = 0u, const ConsumeHooks& hooks = {}, bool* lockTaken = nullptr);
     void FinishConsume(const DeferredConsumeWork& deferred);
-    void BumpConsumeEpoch() {
+    std::uint64_t BumpCheckEpoch() {
         consumeEpoch.fetch_add(1, std::memory_order_release);
-        const auto epoch = busyCheckEpoch.fetch_add(1, std::memory_order_acq_rel) + 1u;
+        return busyCheckEpoch.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    }
+    void BumpConsumeEpoch() {
+        const auto epoch = BumpCheckEpoch();
         for (auto prev = busyFloorEpoch.load(std::memory_order_relaxed); prev < epoch && !busyFloorEpoch.compare_exchange_weak(prev, epoch, std::memory_order_release, std::memory_order_relaxed);) {
         }
     }

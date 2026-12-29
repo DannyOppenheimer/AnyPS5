@@ -87,7 +87,7 @@ bool MemoryCore::Install() {
 void MemoryCore::AdvanceFrame() {
     const auto frame = watchFrame.fetch_add(1, std::memory_order_relaxed) + 1u;
     readableGen.fetch_add(1, std::memory_order_release);
-    BumpConsumeEpoch();
+    static_cast<void>(BumpCheckEpoch());
     pages.AdvanceFrame();
     if ((frame & 7u) == 0u && pages.AnyWatched()) {
         MemoryCoreHold lock(mutex);

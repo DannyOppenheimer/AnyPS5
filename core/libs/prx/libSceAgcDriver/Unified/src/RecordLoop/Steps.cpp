@@ -132,7 +132,7 @@ inline void Runner::Step(Item&& item, bool inPlace) {
     if (safetyDue) {
         lastSubmission = item.operation.submission;
         lastThreadEpochBump = lastWork;
-        raiseCheckFloor();
+        static_cast<void>(MemoryCore::Get().BumpCheckEpoch());
     } else if (newSubmission) {
         lastSubmission = item.operation.submission;
         if (lastThreadEpochBump == TickClock::time_point{}) lastThreadEpochBump = lastWork;
@@ -236,7 +236,7 @@ inline bool Runner::resumeParked() {
         StoryQueueParked_nid_no_patch(queue, false);
         auto item = std::move(*parked);
         parked.reset();
-        raiseCheckFloor();
+        static_cast<void>(MemoryCore::Get().BumpCheckEpoch());
         Step(std::move(item));
         return true;
     }
@@ -343,7 +343,8 @@ inline void Runner::finish(const Item& item) {
     } else {
         burstNeedsFence = true;
     }
-    if (item.operation.kind == OpKind::RenderingWait || item.operation.kind == OpKind::Flip) raiseCheckFloor();
+    if (item.operation.kind == OpKind::RenderingWait) raiseCheckFloor();
+    else if (item.operation.kind == OpKind::Flip) static_cast<void>(MemoryCore::Get().BumpCheckEpoch());
     if (submitRequest().load(std::memory_order_relaxed) != 0u) honourSubmitRequest();
     if (++opsSinceKeep >= 8u || !graphicsOp) {
         opsSinceKeep = 0;

@@ -318,9 +318,8 @@ Optimisations have broken these before, so:
 
 - **I16. A busy page counts as checked only for submissions made before the check.** A draw may skip a
   busy page if the page was checked after the draw's own submission entered `Submit`; it need not be the
-  newest check. A finished wait on a label the game wrote, a pipeline park, a frame end and the 8 ms
-  safety step raise the floor for every submission (`BumpConsumeEpoch`); a new submission raises it only
-  for itself (`NoteSubmissionEpoch`). Any new place where the game can hand data to work already
+  newest check. A finished wait on a label the game wrote and a wait for the display raise the floor for
+  every submission (`BumpConsumeEpoch`, I119); a new submission raises it only for itself (`NoteSubmissionEpoch`). Any new place where the game can hand data to work already
   submitted must call `BumpConsumeEpoch`, or draws read old bytes. Only code that records an operation
   may pass `BusyCheckFloor()` to a consume; everything else uses the current epoch. The helper thread
   `rc ahead` (`RecordAhead`) counts as such code under one condition: it sets
@@ -1597,6 +1596,12 @@ Optimisations have broken these before, so:
   (d) Versions of a table map are no longer made in the order of the game. Each version is complete in itself; the list of changes against its predecessor only saves time.
   (e) A batch goes into one pack, replayed and built draws alike, so the recorder sees fewer and longer blocks.
   Result, 007 cutscene: 32.9 to 26.4 ms a frame, 1 % worst 88 to 44 ms, `rc commit` 30.3 to 6.6 ms. The memo of finished stages is gone: it answered 2 % of the stages. Tests: `agc_driver_image_table*`, `agc_driver_bindless*`, `agc_driver_heap_device_replacement`, `agc_driver_unified_*`.
+
+- **I119. Only a hand-over by the game makes the memory checks of submitted work start over.** I16 lets a draw skip a page the game wrote after the draw's submission. The end of every frame, every recorded flip, a parked pipeline and a step every 8 ms took that
+  away from everything under way: each page written since was taken again by the record thread, uploaded in the middle of a pass, and the draw left its row. None of these four hands anything over: the memory of a submission is collected before its first operation is recorded.
+  Rule: the floor rises with a wait on a label that guest memory answered and with a wait for the display (`raiseCheckFloor`), nothing else. The other four only count the check number on (`BumpCheckEpoch`). A new way for the game to hand data to work already submitted has to raise the floor.
+  What it changes: a game that writes into memory of submitted work without any wait is seen by its next submission, no longer within 8 ms.
+  Stray, switched inside one run: 0.48 ms a frame less (error 0.10), record thread 0.81 ms less (error 0.09); rows of draws ended by their pack fall to about a fifth.
 
 **Checking a change against these rules**
 
