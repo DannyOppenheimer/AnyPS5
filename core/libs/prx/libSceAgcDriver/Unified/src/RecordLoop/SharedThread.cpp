@@ -333,7 +333,7 @@ void ensureShared(std::uint32_t queue) {
     if (!RecordAhead::Enabled()) return;
     std::thread([] {
         AgcDriver::DriverDetail::NameDriverThread("rc ahead");
-        RecordAhead::Run(&Record::PrepareAhead, RecordAhead::Floor{[] { return MemoryCore::Get().BusyFloorEpoch(); }});
+        RecordAhead::Run(&Record::PrepareAhead);
     }).detach();
 }
 

@@ -278,12 +278,11 @@ void RecordQueue::noteTakenLocked(const Item& item) {
 
 void RecordQueue::feedAheadLocked(const Item& item) {
     const auto kind = item.operation.kind;
-    if (kind == OpKind::RenderingWait) ahead->Push({nullptr, counts.pushed, item.operation.submission, true});
-    else if (item.resolved != nullptr && !item.prepared && !item.ReplacesDraw() && (IsDraw(kind) || IsDispatch(kind))) ahead->Push({item.resolved, counts.pushed, item.operation.submission, false});
+    if (item.resolved != nullptr && !item.prepared && !item.ReplacesDraw() && (IsDraw(kind) || IsDispatch(kind))) ahead->Push({item.resolved, counts.pushed, item.operation.submission});
 }
 
-void RecordQueue::HoldAhead(bool hold) {
-    if (ahead != nullptr) ahead->Hold(hold);
+void RecordQueue::RaiseAhead(std::uint64_t floor) {
+    if (ahead != nullptr) ahead->Raise(floor);
 }
 
 void RecordQueue::Expect(std::uint64_t submission) {

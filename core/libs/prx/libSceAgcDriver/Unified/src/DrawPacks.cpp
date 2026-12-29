@@ -63,11 +63,6 @@ bool prefersOwned(const ShaderRecompiler::RecompileResult& result) {
     return std::ranges::any_of(result.bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
 }
 
-std::atomic<std::uint64_t>& cpuReleases() {
-    alignas(64) static std::atomic<std::uint64_t> releases{0};
-    return releases;
-}
-
 struct Tally {
     std::atomic<std::uint64_t> packs{0};
     std::atomic<std::uint64_t> draws{0};
@@ -162,14 +157,6 @@ DrawChain::Mode Chosen() {
 std::uint32_t CompareEvery() {
     static const auto every = DrawChain::CompareEveryOf(std::getenv("APS5_RECODE_DRAW_PACK"));
     return every;
-}
-
-void NoteCpuRelease() {
-    cpuReleases().fetch_add(1u, std::memory_order_acq_rel);
-}
-
-std::uint64_t CpuReleases() {
-    return cpuReleases().load(std::memory_order_acquire);
 }
 
 const Memory& GuestMemoryView() {
@@ -477,7 +464,6 @@ void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations)
     pack = packs().Take();
     pack->arena = facts.generation;
     pack->allocations = allocations;
-    pack->releases = CpuReleases();
     pack->epoch = memory.epoch != nullptr ? memory.epoch() : 0u;
     pack->stamp = memory.changes();
     state = draw.state;

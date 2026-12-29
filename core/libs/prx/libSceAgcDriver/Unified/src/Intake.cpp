@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
+#include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
@@ -189,6 +190,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
     FrameTimeline::NoteSubmitted(submission.serial);
     FrameTimeline::Trace(FrameTimeline::Event::Submitted, submission.serial, submission.queue | (submission.flips.empty() ? 0u : 0x10000u));
     MemoryCore::Get().NoteSubmissionEpoch(submission.serial);
+    Labels::Table().NoteSubmitted(submission.serial);
     if (!recordsDeviceWork(submission)) {
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
         MemoryCore::Get().BumpStateEpoch();

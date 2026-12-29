@@ -109,11 +109,6 @@ void runFlipRelease(const std::function<void()>& release) {
     FrameTimeline::Note(FrameTimeline::Point::Released);
 }
 
-void raiseCheckFloor() {
-    MemoryCore::Get().BumpConsumeEpoch();
-    RecordAhead::FloorRaised();
-}
-
 ReadbackAhead::Fence labelFence(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode) {
     std::uint64_t value = 0;
     if (!bytes.empty()) std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));

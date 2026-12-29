@@ -85,7 +85,7 @@ void Feed::Push(Entry entry) {
         incoming.push_back(std::move(entry));
         anyIncoming.store(true, std::memory_order_release);
     }
-    if (wakeAt.load(std::memory_order_seq_cst) == Never && !held.load(std::memory_order_seq_cst)) wake();
+    if (wakeAt.load(std::memory_order_seq_cst) == Never) wake();
 }
 
 void Feed::NotePopped(std::uint64_t count) noexcept {
@@ -96,9 +96,9 @@ void Feed::NotePopped(std::uint64_t count) noexcept {
     wake();
 }
 
-void Feed::Hold(bool hold) noexcept {
-    const bool was = held.exchange(hold, std::memory_order_seq_cst);
-    if (was && !hold) wake();
+void Feed::Raise(std::uint64_t to) noexcept {
+    floor.store(to, std::memory_order_seq_cst);
+    wake();
 }
 
 bool Feed::stopAt(std::uint64_t count, Stop reason) noexcept {
@@ -122,10 +122,6 @@ std::size_t Feed::Take(std::vector<Entry>& out, std::size_t limit) {
         for (auto& entry : taking) ahead.push_back(std::move(entry));
         taking.clear();
     }
-    if (held.load(std::memory_order_seq_cst)) {
-        stopped = Stop::Held;
-        return 0;
-    }
     if (popped.load(std::memory_order_seq_cst) < resumeAt) return 0;
     if (resumeAt != 0u) wakeAt.store(Never, std::memory_order_seq_cst);
     resumeAt = 0;
@@ -135,12 +131,8 @@ std::size_t Feed::Take(std::vector<Entry>& out, std::size_t limit) {
         auto& front = ahead.front();
         const auto passed = popped.load(std::memory_order_acquire);
         if (front.index < passed) {
-            if (!front.gate) ++late;
+            ++late;
             ahead.pop_front();
-            continue;
-        }
-        if (front.gate) {
-            if (taken != 0u || stopAt(front.index + 1u, Stop::Gate)) break;
             continue;
         }
         if (front.index >= passed + Lead) {
@@ -154,18 +146,17 @@ std::size_t Feed::Take(std::vector<Entry>& out, std::size_t limit) {
     return taken;
 }
 
-std::size_t Feed::TakeKept(std::uint64_t floor, std::vector<Entry>& out) {
+std::size_t Feed::TakeKept(std::vector<Entry>& out) {
     const auto passed = popped.load(std::memory_order_acquire);
     while (!kept.empty() && kept.front().index < passed) kept.pop_front();
-    if (floor == keptFloor) return 0;
-    keptFloor = floor;
+    if (const auto raised = Floor(); std::exchange(keptFloor, raised) == raised) return 0;
     const auto count = kept.size();
     for (auto& entry : kept) out.push_back(std::move(entry));
     kept.clear();
     return count;
 }
 
-void Run(Prepare prepare, Floor floor) {
+void Run(Prepare prepare) {
     std::vector<Feed*> feeds;
     std::vector<Entry> batch;
     std::uint64_t seenAttached = 0;
@@ -186,12 +177,12 @@ void Run(Prepare prepare, Floor floor) {
         bool worked = false;
         for (auto* feed : feeds) {
             batch.clear();
-            if (floor != nullptr && feed->TakeKept(floor(), batch) != 0u) {
+            if (feed->TakeKept(batch) != 0u) {
                 worked = true;
                 for (auto& entry : batch) {
                     if (feed->Popped() > entry.index) continue;
                     counts.again.fetch_add(1u, std::memory_order_relaxed);
-                    const auto prepared = prepare(*entry.work, entry.submission, true);
+                    const auto prepared = prepare(*entry.work, entry.submission, feed->Floor(), true);
                     if (prepared.ranges != 0u) counts.againTaken.fetch_add(1u, std::memory_order_relaxed);
                     if (prepared.busy) feed->Keep(std::move(entry));
                 }
@@ -211,8 +202,8 @@ void Run(Prepare prepare, Floor floor) {
                     continue;
                 }
                 counts.looked.fetch_add(1u, std::memory_order_relaxed);
-                const auto prepared = prepare(*entry.work, entry.submission, false);
-                if (floor != nullptr && prepared.busy) feed->Keep(std::move(entry));
+                const auto prepared = prepare(*entry.work, entry.submission, feed->Floor(), false);
+                if (prepared.busy) feed->Keep(std::move(entry));
                 if (prepared.pipeline) counts.pipelines.fetch_add(1u, std::memory_order_relaxed);
                 if (prepared.ranges == 0u) continue;
                 counts.consumed.fetch_add(1u, std::memory_order_relaxed);
@@ -235,10 +226,6 @@ bool OnBuilders() {
     return prepares;
 }
 
-void FloorRaised() noexcept {
-    if (Enabled()) wake();
-}
-
 Feed* Attach() {
     if (!Enabled()) return nullptr;
     auto& held = shared();
@@ -257,10 +244,9 @@ std::string CensusLine() {
     auto& counts = totals();
     const auto take = [](std::atomic<std::uint64_t>& count) { return static_cast<unsigned long long>(count.exchange(0u, std::memory_order_relaxed)); };
     char text[512];
-    std::snprintf(text, sizeof(text), "[recode-ahead] operations looked at ahead of the record thread %llu, reached too late %llu; memory taken for %llu (%llu ranges), pipelines found for %llu; looked at again %llu, memory taken for %llu of them; stops: lead %llu, wait %llu, held %llu, nothing queued %llu",
+    std::snprintf(text, sizeof(text), "[recode-ahead] operations looked at ahead of the record thread %llu, reached too late %llu; memory taken for %llu (%llu ranges), pipelines found for %llu; looked at again %llu, memory taken for %llu of them; stops: lead %llu, nothing queued %llu",
                   take(counts.looked), take(counts.late), take(counts.consumed), take(counts.ranges), take(counts.pipelines), take(counts.again), take(counts.againTaken),
-                  take(counts.stops[static_cast<std::size_t>(Stop::Lead)]), take(counts.stops[static_cast<std::size_t>(Stop::Gate)]),
-                  take(counts.stops[static_cast<std::size_t>(Stop::Held)]), take(counts.stops[static_cast<std::size_t>(Stop::None)]));
+                  take(counts.stops[static_cast<std::size_t>(Stop::Lead)]), take(counts.stops[static_cast<std::size_t>(Stop::None)]));
     return text;
 }
 

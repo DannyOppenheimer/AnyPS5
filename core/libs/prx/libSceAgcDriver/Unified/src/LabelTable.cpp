@@ -136,6 +136,20 @@ std::optional<Issued> LabelTable::Latest(std::uint64_t address, std::size_t byte
     return Issued{entry.stamp, value, floor};
 }
 
+void LabelTable::NoteSubmitted(std::uint64_t submission) {
+    auto& slot = submitted[submission % SubmittedSlots];
+    slot.submission.store(0u, std::memory_order_release);
+    slot.stamp.store(Serial(), std::memory_order_release);
+    slot.submission.store(submission, std::memory_order_release);
+}
+
+bool LabelTable::StoredSinceSubmitted(std::uint64_t submission, std::uint64_t stamp) const {
+    const auto& slot = submitted[submission % SubmittedSlots];
+    if (submission == 0u || slot.submission.load(std::memory_order_acquire) != submission) return false;
+    const auto before = slot.stamp.load(std::memory_order_acquire);
+    return slot.submission.load(std::memory_order_acquire) == submission && stamp > before;
+}
+
 void LabelTable::Clear() {
     std::lock_guard lock(mutex);
     words.clear();

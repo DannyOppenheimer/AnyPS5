@@ -531,11 +531,8 @@ void testNewPacks() {
     changes = 9;
     checks = 4;
     writer.Close();
-    DrawPacks::NoteCpuRelease();
     joins(false, "a closed pack isn't continued");
-    Expect(last.pack->stamp == 9u && last.pack->releases == DrawPacks::CpuReleases() && last.pack->epoch == 4u, "a pack notes the changes, releases and checks before its copies");
-    DrawPacks::NoteCpuRelease();
-    Expect(last.pack->releases != DrawPacks::CpuReleases(), "a release after the pack's begin is seen");
+    Expect(last.pack->stamp == 9u && last.pack->epoch == 4u, "a pack notes the changes and checks before its copies");
     Expect(last.pack->allocations == GuestAllocations::GuestAllocationsGeneration_nid_postfix(), "a pack notes the memory map its ranges were taken from");
     changes = 5;
     for (std::size_t count = last.index + 1u; count < Pack::Draws; ++count) joins(true, "a pack takes its number of draws");

@@ -31,6 +31,7 @@ using AgcDriver::Graphics::Require;
 
 constexpr std::uint32_t ComputeQueue = 0x20;
 constexpr std::uint32_t GraphicsQueue = 0;
+constexpr std::uint32_t Game = ~std::uint32_t{0};
 constexpr std::uint32_t Words = 64;
 constexpr std::uint32_t Rounds = 16;
 constexpr std::uint32_t Mix = 0x01000193u;
@@ -59,10 +60,14 @@ struct Case {
     bool pointer;
     bool works;
     bool split = false;
+    bool relayed = false;
 };
 
 alignas(256) std::array<std::array<std::uint32_t, 64>, 3> Codes{};
 alignas(64) std::atomic<std::uint32_t> Signal{0};
+alignas(64) std::atomic<std::uint32_t> GameSignal{0};
+alignas(64) std::atomic<std::uint32_t> Relay{0};
+alignas(64) std::atomic<std::uint32_t> Pulse{0};
 alignas(64) std::atomic<std::uint32_t> Finished{0};
 
 struct Header {
@@ -162,6 +167,10 @@ void AppendDispatch(std::vector<std::uint32_t>& commands, const GuestBlock& bloc
     Append(commands, 0x15, {1u, 1u, 1u, 0x41u});
 }
 
+void AppendWait(std::vector<std::uint32_t>& commands, const std::atomic<std::uint32_t>& label, std::uint32_t value) {
+    Append(commands, 0x3c, {0x15u, Low(AddressOf(label)), High(AddressOf(label)), value, 0xffffffffu, 10u});
+}
+
 void AppendStore(std::vector<std::uint32_t>& commands, const std::atomic<std::uint32_t>& label, std::uint32_t value) {
     Append(commands, 0x49, {0x06200504u, 0x20000000u, Low(AddressOf(label)), High(AddressOf(label)), value, 0u, 0u});
 }
@@ -191,37 +200,74 @@ void Await(const std::atomic<std::uint32_t>& label, std::uint32_t value, const s
         const auto output = ResultsAt + round * ResultStride;
         std::vector<std::uint32_t> waiting;
         const auto earlier = constants;
+        const auto earlierInput = input;
         if (test.split) AppendDispatch(waiting, block, test, BeforeAt);
-        Append(waiting, 0x3c, {0x15u, Low(AddressOf(Signal)), High(AddressOf(Signal)), signal, 0xffffffffu, 10u});
+        const auto& awaited = test.relayed ? Relay : test.signals == Game ? GameSignal : Signal;
+        AppendWait(waiting, awaited, signal);
         AppendDispatch(waiting, block, test, output);
         for (std::uint32_t job = 0; test.split && job < Jobs; ++job) AppendDispatch(waiting, block, test, JobsAt + job * ResultStride);
         AppendStore(waiting, Finished, signal);
         Submit(test.waits, waiting);
+        std::vector<std::uint32_t> relaying;
+        if (test.relayed) {
+            AppendWait(relaying, GameSignal, signal);
+            AppendStore(relaying, Relay, signal);
+            Submit(test.waits == GraphicsQueue ? ComputeQueue : GraphicsQueue, relaying);
+        }
         std::this_thread::sleep_for(DecodeTime);
         if (test.changes == Changes::Input || test.changes == Changes::Both) WriteInput(block, input = signal);
         if (test.changes == Changes::Constants || test.changes == Changes::Both) WriteConstants(block, constants = signal);
         if (test.changes == Changes::Table) WriteTable(block, input = signal);
         std::vector<std::uint32_t> signalling;
-        if (test.works) AppendDispatch(signalling, block, test, OtherAt);
-        AppendStore(signalling, Signal, signal);
-        Submit(test.signals, signalling);
+        if (test.signals == Game) {
+            GameSignal.store(signal, std::memory_order_release);
+        } else {
+            if (test.works) AppendDispatch(signalling, block, test, OtherAt);
+            AppendStore(signalling, Signal, signal);
+            Submit(test.signals, signalling);
+        }
         Await(Finished, signal, std::string(test.name) + ", round " + std::to_string(round));
         AgcDriverWaitIdle_nid_postfix();
-        const auto holds = [&](std::size_t at, std::uint32_t with) {
+        const auto holds = [&](std::size_t at, std::uint32_t with, std::uint32_t read) {
             std::array<std::uint32_t, Words> found{};
             AgcDriver::GuestMemory::Read(block.Address(at), std::as_writable_bytes(std::span(found)), 4);
             const auto from = constantsOf(with);
             for (std::uint32_t word = 0; word < Words; ++word) {
-                if (found[word] != ((inputOf(input, word) + from[0]) ^ Mix) + from[1]) return false;
+                if (found[word] != ((inputOf(read, word) + from[0]) ^ Mix) + from[1]) return false;
             }
             return true;
         };
-        bool right = holds(output, constants) && (!test.split || holds(BeforeAt, earlier));
-        for (std::uint32_t job = 0; test.split && job < Jobs; ++job) right = right && holds(JobsAt + job * ResultStride, constants);
+        bool right = holds(output, constants, input) && (!test.split || holds(BeforeAt, earlier, earlierInput));
+        for (std::uint32_t job = 0; test.split && job < Jobs; ++job) right = right && holds(JobsAt + job * ResultStride, constants, input);
         if (!right) ++wrong;
     }
     std::printf("%s: %u of %u rounds read the wrong memory\n", test.name, wrong, Rounds);
     return wrong;
+}
+
+void RunLate(const GuestBlock& block, std::uint32_t& stamp) {
+    const Case test{"a signal the game cleared before the wait was reached", ComputeQueue, GraphicsQueue, Changes::Constants, false, false};
+    const auto lateBefore = AgcDriver::Unified::Loop::Counts().waitsReachedLate;
+    for (std::uint32_t round = 0; round < Rounds; ++round) {
+        const auto signal = ++stamp;
+        Pulse.store(0u, std::memory_order_release);
+        std::vector<std::uint32_t> waiting;
+        AppendWait(waiting, GameSignal, signal);
+        Append(waiting, 0x3c, {0x13u, Low(AddressOf(Pulse)), High(AddressOf(Pulse)), 1u, 0xffffffffu, 10u});
+        AppendDispatch(waiting, block, test, ResultsAt);
+        AppendStore(waiting, Finished, signal);
+        Submit(test.waits, waiting);
+        std::vector<std::uint32_t> signalling;
+        AppendStore(signalling, Pulse, 1u);
+        Submit(test.signals, signalling);
+        Await(Pulse, 1u, "the pulse");
+        Pulse.store(0u, std::memory_order_release);
+        GameSignal.store(signal, std::memory_order_release);
+        Await(Finished, signal, test.name + std::string(", round ") + std::to_string(round));
+    }
+    const auto late = AgcDriver::Unified::Loop::Counts().waitsReachedLate - lateBefore;
+    std::printf("%s: %llu of %u waits passed\n", test.name, static_cast<unsigned long long>(late), Rounds);
+    Require(late == Rounds, "a wait passed for another reason");
 }
 
 }
@@ -245,7 +291,12 @@ int main() {
                  Case{"descriptor in memory, a signal behind work", ComputeQueue, GraphicsQueue, Changes::Table, false, true},
                  Case{"constants, the same ones in front of the wait and in many jobs behind it", ComputeQueue, GraphicsQueue, Changes::Constants, false, false, true},
                  Case{"constants, the same ones on both sides of a wait of queue 0", GraphicsQueue, ComputeQueue, Changes::Constants, true, true, true},
+                 Case{"both, the game signals", ComputeQueue, Game, Changes::Both, false, false, true},
+                 Case{"both, the game signals queue 0", GraphicsQueue, Game, Changes::Both, true, false, false},
+                 Case{"both, the game signals through another queue", ComputeQueue, Game, Changes::Both, false, false, false, true},
+                 Case{"both, the game signals queue 0 through another queue", GraphicsQueue, Game, Changes::Both, true, false, true, true},
              }) wrong += Run(block, test, stamp);
+        RunLate(block, stamp);
         const auto counts = AgcDriver::Unified::Loop::Counts();
         AgcDriverShutdown_nid_postfix();
         std::printf("%llu of %llu waits took over the memory of a later submission\n", static_cast<unsigned long long>(counts.waitsHandedOver), static_cast<unsigned long long>(counts.waits));

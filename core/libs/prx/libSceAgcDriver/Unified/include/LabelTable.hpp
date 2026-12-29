@@ -30,6 +30,8 @@ public:
     void FinishTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t stamp, std::optional<std::uint64_t> value);
     [[nodiscard]] std::optional<Issued> Latest(std::uint64_t address, std::size_t bytes) const;
     [[nodiscard]] std::uint64_t Serial() const { return serial.load(std::memory_order_acquire); }
+    void NoteSubmitted(std::uint64_t submission);
+    [[nodiscard]] bool StoredSinceSubmitted(std::uint64_t submission, std::uint64_t stamp) const;
     void Clear();
 
     static constexpr std::size_t BlockFromBytes = 64;
@@ -56,6 +58,11 @@ private:
         void Drop(std::size_t at);
     };
     static_assert(sizeof(Word) == 64u);
+    struct Submitted {
+        std::atomic<std::uint64_t> submission{0};
+        std::atomic<std::uint64_t> stamp{0};
+    };
+    static constexpr std::size_t SubmittedSlots = 4096;
 
     [[nodiscard]] std::size_t placeOf(std::uint64_t address) const;
     [[nodiscard]] const Word* find(std::uint64_t address) const;
@@ -68,6 +75,7 @@ private:
     std::map<std::uint64_t, Block> blocks;
     std::uint64_t widest = 0;
     std::atomic<std::uint64_t> serial{0};
+    std::array<Submitted, SubmittedSlots> submitted{};
 };
 
 class WaitSources {

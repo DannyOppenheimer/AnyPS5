@@ -114,7 +114,14 @@ private:
     void wait(VulkanDevice& device, const Item& item);
     static std::uint64_t guestValue(const Operation& operation);
     bool probeWait(const Operation& operation, TickClock::time_point started);
-    bool takesOver(const Operation& operation, const Labels::Issued& signal);
+    struct Answer {
+        std::uint64_t floor = 0;
+        std::uint64_t value = 0;
+        char source = 0;
+        bool heldBack = false;
+    };
+    std::optional<Answer> findAnswer(const Operation& operation);
+    bool takeOver(const Operation& operation);
     void captureLoopEvent(const char* what, const Operation& operation, std::uint64_t address, std::uint64_t value, char source) const;
     void noteWait(const auto& operation, char source, std::uint64_t guest, TickClock::time_point started) const;
 
@@ -144,7 +151,7 @@ private:
     std::uint64_t countersSerial = 0;
     std::uint64_t lastSubmission = 0;
     std::uint64_t handedFloor = 0;
-    std::uint64_t heldBackFor = 0;
+    std::optional<Answer> answer;
     const char* stageName = "idle";
     std::uint64_t tracedSubmission = ~std::uint64_t{0};
     const Item* reached = nullptr;

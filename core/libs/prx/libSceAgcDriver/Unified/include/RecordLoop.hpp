@@ -32,6 +32,7 @@ struct LoopCounts {
     std::uint64_t waitsFromOwnStores = 0;
     std::uint64_t countersSent = 0;
     std::uint64_t waitsHandedOver = 0;
+    std::uint64_t waitsReachedLate = 0;
 };
 
 void SetInterruptHook(InterruptHook hook, void* owner);

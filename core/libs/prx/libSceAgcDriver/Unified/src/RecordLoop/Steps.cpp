@@ -157,7 +157,6 @@ inline void Runner::Step(Item&& item, bool inPlace) {
         if (parkNext) {
             parkNext = false;
             parked = std::move(item);
-            if (!parkedForPipeline && parked->operation.kind == OpKind::RenderingWait) QueueFor(queue).HoldAhead(true);
             if (parkedForPipeline) {
                 setPipelineHostStall(true);
                 setPipelineClockPause(true);
@@ -244,7 +243,6 @@ inline bool Runner::resumeParked() {
         if (!renderingReady(*parked)) {
             if (renderingStopped) {
                 parked.reset();
-                QueueFor(queue).HoldAhead(false);
                 return true;
             }
             if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
@@ -264,8 +262,6 @@ inline bool Runner::resumeParked() {
     if (longFrameNanoseconds() != 0u) noteGapWait(*parked);
     auto item = std::move(*parked);
     parked.reset();
-    if (item.operation.kind == OpKind::RenderingWait) raiseCheckFloor();
-    QueueFor(queue).HoldAhead(false);
     stage("finishing an operation");
     finish(item);
     CommandEncoder::Flush();
@@ -343,8 +339,7 @@ inline void Runner::finish(const Item& item) {
     } else {
         burstNeedsFence = true;
     }
-    if (item.operation.kind == OpKind::RenderingWait) raiseCheckFloor();
-    else if (item.operation.kind == OpKind::Flip) static_cast<void>(MemoryCore::Get().BumpCheckEpoch());
+    if (item.operation.kind == OpKind::RenderingWait || item.operation.kind == OpKind::Flip) static_cast<void>(MemoryCore::Get().BumpCheckEpoch());
     if (submitRequest().load(std::memory_order_relaxed) != 0u) honourSubmitRequest();
     if (++opsSinceKeep >= 8u || !graphicsOp) {
         opsSinceKeep = 0;

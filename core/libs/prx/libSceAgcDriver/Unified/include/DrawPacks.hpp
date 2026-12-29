@@ -20,9 +20,6 @@ namespace AgcDriver::Unified::DrawPacks {
 [[nodiscard]] DrawChain::Mode Chosen();
 [[nodiscard]] std::uint32_t CompareEvery();
 
-void NoteCpuRelease();
-[[nodiscard]] std::uint64_t CpuReleases();
-
 inline constexpr std::uint32_t NoPlace = ~std::uint32_t{0};
 inline constexpr std::uint64_t Page = DrawChain::CheckedRanges::Page;
 inline constexpr std::uint64_t CopyLimitBytes = 4096;
@@ -239,7 +236,6 @@ struct Pack {
     std::uint64_t id = 0;
     std::uint64_t arena = 0;
     std::uint64_t stamp = 0;
-    std::uint64_t releases = 0;
     std::uint64_t epoch = 0;
     std::uint64_t allocations = 0;
     std::atomic<std::uint32_t> ready{0};

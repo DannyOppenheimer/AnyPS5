@@ -163,7 +163,7 @@ inline bool DrawRecorder::wakeAhead(const Resolve::ResolvedDraw& work, bool wait
     return true;
 }
 
-inline std::size_t DrawRecorder::ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool& busy, bool waits) {
+inline std::size_t DrawRecorder::ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, std::uint64_t handedFloor, bool& busy, bool waits) {
     struct Scratch {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> dirty;
@@ -178,7 +178,7 @@ inline std::size_t DrawRecorder::ConsumeReadsAhead(const Resolve::ResolvedDraw& 
     collectLargeReads(readsPageTable ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(work.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, work.stages, scratch.reads);
     if (scratch.reads.empty()) return 0;
     DrawChain::SortReads(scratch.reads, readsPageTable ? work.decodeReads.size() : 0u);
-    const MemoryCore::RecordingSubmission recording(submission);
+    const MemoryCore::RecordingSubmission recording(submission, handedFloor);
     auto& core = MemoryCore::Get();
     const auto floor = core.BusyCheckFloor();
     bool skipped = false;

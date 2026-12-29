@@ -20,10 +20,9 @@ struct Entry {
     std::shared_ptr<const Resolve::ResolvedDraw> work;
     std::uint64_t index = 0;
     std::uint64_t submission = 0;
-    bool gate = false;
 };
 
-enum class Stop : std::uint32_t { None, Lead, Gate, Held, Count };
+enum class Stop : std::uint32_t { None, Lead, Count };
 
 class Feed {
 public:
@@ -34,11 +33,12 @@ public:
     void Open() noexcept { open.store(true, std::memory_order_release); }
     void Push(Entry entry);
     void NotePopped(std::uint64_t count) noexcept;
-    void Hold(bool hold) noexcept;
+    void Raise(std::uint64_t to) noexcept;
+    [[nodiscard]] std::uint64_t Floor() const noexcept { return floor.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t Popped() const noexcept { return popped.load(std::memory_order_acquire); }
     std::size_t Take(std::vector<Entry>& out, std::size_t limit);
     void Keep(Entry entry) { kept.push_back(std::move(entry)); }
-    std::size_t TakeKept(std::uint64_t floor, std::vector<Entry>& out);
+    std::size_t TakeKept(std::vector<Entry>& out);
     [[nodiscard]] Stop Stopped() const noexcept { return stopped; }
     [[nodiscard]] std::uint64_t Late() const noexcept { return late; }
 
@@ -51,7 +51,7 @@ private:
     std::atomic<bool> anyIncoming{false};
     alignas(64) std::atomic<std::uint64_t> popped{0};
     std::atomic<std::uint64_t> wakeAt{Never};
-    std::atomic<bool> held{false};
+    std::atomic<std::uint64_t> floor{0};
     alignas(64) std::vector<Entry> taking;
     std::deque<Entry> ahead;
     std::deque<Entry> kept;
@@ -95,13 +95,11 @@ struct Prepared {
     bool busy = false;
 };
 
-using Prepare = Prepared (*)(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool again);
-using Floor = std::uint64_t (*)();
+using Prepare = Prepared (*)(const Resolve::ResolvedDraw& work, std::uint64_t submission, std::uint64_t floor, bool again);
 
 [[nodiscard]] bool Enabled();
 [[nodiscard]] bool OnBuilders();
-void Run(Prepare prepare, Floor floor);
-void FloorRaised() noexcept;
+void Run(Prepare prepare);
 [[nodiscard]] Feed* Attach();
 [[nodiscard]] std::uint64_t WakeSerial() noexcept;
 [[nodiscard]] std::string CensusLine();

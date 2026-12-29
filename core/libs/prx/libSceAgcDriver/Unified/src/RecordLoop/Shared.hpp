@@ -113,6 +113,7 @@ struct Totals {
     std::atomic<std::uint64_t> waitsFromOwnStores{0};
     std::atomic<std::uint64_t> waitsHandedOver{0};
     std::atomic<std::uint64_t> waitsHeldBack{0};
+    std::atomic<std::uint64_t> waitsReachedLate{0};
     std::atomic<std::uint64_t> waitPolls{0};
     std::atomic<std::uint64_t> copies{0};
     std::atomic<std::uint64_t> copiesOnCpu{0};

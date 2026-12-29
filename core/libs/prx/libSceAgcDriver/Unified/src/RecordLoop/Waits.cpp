@@ -66,55 +66,56 @@ inline std::uint64_t Runner::guestValue(const Operation& operation) {
     return readable && MemoryCore::Get().WriterAwaited(operation.address) == 0u ? Pm4::LoadLabel(operation.address, bytes) : 0u;
 }
 
-inline bool Runner::takesOver(const Operation& operation, const Labels::Issued& signal) {
-    if (signal.floor <= std::max(handedFloor, MemoryCore::Get().SubmissionEpochOf(operation.submission))) return true;
-    if (!Intake::CollectedFor(signal.floor)) {
-        if (std::exchange(heldBackFor, signal.floor) != signal.floor) totals().waitsHeldBack.fetch_add(1, std::memory_order_relaxed);
+inline std::optional<Runner::Answer> Runner::findAnswer(const Operation& operation) {
+    const auto bytes = static_cast<std::size_t>(operation.size);
+    const auto compares = [&](std::uint64_t value) { return Pm4::WaitCompares(operation.function, operation.value, operation.mask, value); };
+    if (LabelsPending(operation.address, bytes)) {
+        const auto latest = Labels::Table().Latest(operation.address, bytes);
+        if (!latest || !compares(latest->value)) return std::nullopt;
+        totals().waitsFromTable.fetch_add(1, std::memory_order_relaxed);
+        return Answer{latest->floor, latest->value, 't'};
+    }
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), bytes)) return std::nullopt;
+    if (const auto writer = MemoryCore::Get().WriterAwaited(operation.address); writer != 0u) {
+        RequestSubmit(writer);
+        honourSubmitRequest();
+        return std::nullopt;
+    }
+    const auto latest = Labels::Table().Latest(operation.address, bytes);
+    const auto guest = Pm4::LoadLabel(operation.address, bytes);
+    if (!compares(guest)) {
+        if (latest && compares(latest->value) && Labels::Table().StoredSinceSubmitted(operation.submission, latest->stamp)) {
+            totals().waitsReachedLate.fetch_add(1, std::memory_order_relaxed);
+            return Answer{latest->floor, latest->value, 'l'};
+        }
+        waitSources.Blocked(operation.address, guest, latest);
+        return std::nullopt;
+    }
+    totals().waitsFromGuest.fetch_add(1, std::memory_order_relaxed);
+    if (!waitSources.OwnStore(operation.address, guest, latest)) return Answer{MemoryCore::Get().BumpCheckEpoch(), guest, 'g'};
+    totals().waitsFromOwnStores.fetch_add(1, std::memory_order_relaxed);
+    return Answer{latest->floor, guest, 'o'};
+}
+
+inline bool Runner::takeOver(const Operation& operation) {
+    if (answer->floor <= std::max(handedFloor, MemoryCore::Get().SubmissionEpochOf(operation.submission))) return true;
+    if (!Intake::CollectedFor(answer->floor)) {
+        if (!std::exchange(answer->heldBack, true)) totals().waitsHeldBack.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    handedFloor = signal.floor;
+    handedFloor = answer->floor;
+    QueueFor(queue).RaiseAhead(handedFloor);
     totals().waitsHandedOver.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
 inline bool Runner::probeWait(const Operation& operation, TickClock::time_point started) {
-    const auto compares = [&](std::uint64_t value) { return Pm4::WaitCompares(operation.function, operation.value, operation.mask, value); };
-    const auto readable = [&] { return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size)); };
-    const bool pending = LabelsPending(operation.address, static_cast<std::size_t>(operation.size));
-    if (!pending) {
-        if (!readable()) return false;
-        if (const auto writer = MemoryCore::Get().WriterAwaited(operation.address); writer != 0u) {
-            RequestSubmit(writer);
-            honourSubmitRequest();
-            return false;
-        }
-        const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size));
-        const auto guest = Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size));
-        if (!compares(guest)) {
-            waitSources.Blocked(operation.address, guest, latest);
-            return false;
-        }
-        if (latest && latest->value == guest && !takesOver(operation, *latest)) return false;
-        totals().waitsFromGuest.fetch_add(1, std::memory_order_relaxed);
-        if (waitSources.OwnStore(operation.address, guest, latest)) {
-            totals().waitsFromOwnStores.fetch_add(1, std::memory_order_relaxed);
-            MemoryCore::Get().BumpStateEpoch();
-            noteWait(operation, 'o', guest, started);
-            return true;
-        }
-        DrawPacks::NoteCpuRelease();
-        raiseCheckFloor();
-        RouteMemory::ConsumeNow();
-        noteWait(operation, 'g', guest, started);
-        return true;
-    }
-    if (const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)); latest && compares(latest->value) && takesOver(operation, *latest)) {
-        totals().waitsFromTable.fetch_add(1, std::memory_order_relaxed);
-        MemoryCore::Get().BumpStateEpoch();
-        noteWait(operation, 't', latest->value, started);
-        return true;
-    }
-    return false;
+    if (!answer) answer = findAnswer(operation);
+    if (!answer || !takeOver(operation)) return false;
+    MemoryCore::Get().BumpStateEpoch();
+    noteWait(operation, answer->source, answer->value, started);
+    answer.reset();
+    return true;
 }
 
 inline void Runner::TraceStep(std::int64_t nanoseconds) const {

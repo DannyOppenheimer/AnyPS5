@@ -364,15 +364,13 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         return nullptr;
     }
     if (use.id != pack.id || use.epoch != hand.chainRangesEpoch) {
-        const auto releases = DrawPacks::CpuReleases();
         const auto floor = MemoryCore::RecordingEpoch();
-        use.older = pack.releases != releases || pack.epoch < floor;
-        const bool renewed = use.id == pack.id && use.renews && use.renewedWhole && use.renewedReleases == releases && use.renewedEpoch >= floor;
+        use.older = pack.epoch < floor;
+        const bool renewed = use.id == pack.id && use.renews && use.renewedWhole && use.renewedEpoch >= floor;
         use.renews = use.older && (renewed || source.index == 0u);
         if (use.renews && !renewed) {
             use.renewed = 0;
             use.renewedWhole = true;
-            use.renewedReleases = releases;
             use.renewedEpoch = MemoryCore::Get().BusyCheckEpoch();
         }
         use.alone = use.alone && use.id == pack.id;

@@ -152,7 +152,7 @@ bool RecordDispatch(const Graphics::Context& context, const Resolve::ResolvedDra
 void BreakDispatchChain();
 void PrebuildDraw(const Graphics::Context& context, const Resolve::ResolvedDraw& draw);
 bool RecordDrawPipelinePending(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, bool prioritize = false);
-[[nodiscard]] RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool again);
+[[nodiscard]] RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, std::uint64_t floor, bool again);
 void PrebuildDispatch(const Graphics::Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch);
 void RefuseUnrecorded(std::string_view work, std::uint64_t codeAddress, std::string_view reason);
 [[nodiscard]] std::string RecordLine();

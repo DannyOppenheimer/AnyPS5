@@ -137,6 +137,21 @@ void testASignalCarriesTheFloorOfItsWriter() {
     Expect(floorOf(0x9000, 4) >= 12u, "a signal over a large store carries at least its own floor");
 }
 
+void testStoresAfterASubmission() {
+    LabelTable table;
+    const auto one = bytesOf(1u);
+    const auto before = table.Note(0xa000, std::span(one).first(4));
+    table.NoteSubmitted(12u);
+    Expect(!table.StoredSinceSubmitted(12u, before), "a signal from before the submission does not count for it");
+    const auto after = table.Note(0xa000, std::span(one).first(4));
+    Expect(table.StoredSinceSubmitted(12u, after), "a signal sent after the submission counts for it");
+    table.NoteSubmitted(13u);
+    Expect(!table.StoredSinceSubmitted(13u, after) && table.StoredSinceSubmitted(12u, after), "every submission has its own point in time");
+    Expect(!table.StoredSinceSubmitted(0u, after) && !table.StoredSinceSubmitted(14u, after), "an unknown submission has none");
+    table.NoteSubmitted(12u + 4096u);
+    Expect(!table.StoredSinceSubmitted(12u, after), "a submission whose place was taken has none");
+}
+
 void testWaitOnAFreshStoreNeedsNoCheck() {
     LabelTable table;
     WaitSources sources;
@@ -171,6 +186,7 @@ void testWaitOnAFreshStoreNeedsNoCheck() {
 
 int main() {
     testASignalCarriesTheFloorOfItsWriter();
+    testStoresAfterASubmission();
     testWaitOnAFreshStoreNeedsNoCheck();
     testTimestampOrder();
     testManyLabelsKeepTheirStores();
