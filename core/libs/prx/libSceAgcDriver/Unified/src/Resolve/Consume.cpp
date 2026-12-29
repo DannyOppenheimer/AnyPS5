@@ -8,7 +8,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
     const TableUpdates::Point tablePoint{operation.queue, operation.submission, operation.packetOffset};
     const TableUpdates::PointScope tableScope(tablePoint);
     if (operation.kind == OpKind::SubmissionEnd) TableUpdates::NoteDecoded(operation.queue, operation.submission);
-    else if (operation.kind == OpKind::Copy || operation.kind == OpKind::Fill) TableUpdates::Drop(operation.address, operation.size);
+    else if (operation.kind == OpKind::Copy || operation.kind == OpKind::Fill || operation.kind == OpKind::SampleDump) TableUpdates::Drop(operation.address, operation.size);
     else if (IsDraw(operation.kind) || IsDispatch(operation.kind)) {
         if (operation.queue < tableAwaited.size() && std::exchange(tableAwaited[operation.queue], operation.submission) != operation.submission && !TableUpdates::AwaitEarlier(tablePoint)) tableMissed[operation.queue] = operation.submission;
         if (operation.kind == OpKind::Dispatch) applyTableUpdate(operation, state);
@@ -19,7 +19,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
     watch.kind.store(static_cast<std::uint32_t>(operation.kind), std::memory_order_relaxed);
     std::optional<LaneStage> watched;
     if (!IsDraw(operation.kind)) watched.emplace(operation.queue, "resolving");
-    if (!IsDraw(operation.kind) && operation.kind != OpKind::Marker) sendHeldDraws(operation.queue);
+    if (!IsDraw(operation.kind) && !StaysAmongDraws(operation.kind)) sendHeldDraws(operation.queue);
     if (operation.kind == OpKind::Flip) {
         NoteLaneFlip();
         if (Plans::Enabled()) Plans::NoteFlip();

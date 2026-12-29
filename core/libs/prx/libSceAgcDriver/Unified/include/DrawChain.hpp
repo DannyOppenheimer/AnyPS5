@@ -127,10 +127,15 @@ public:
     static constexpr std::uint64_t SmallPages = 4;
     static constexpr std::size_t Slots = 2048;
     static constexpr std::size_t LargeSpans = 32;
+    static constexpr std::uint64_t SeenPages = 64;
+    static constexpr std::size_t SeenBits = 32768;
+    static constexpr std::size_t WideSpans = 256;
 
     CheckedRanges() : pages(Slots) {}
 
     void Clear();
+    void See(std::uint64_t address, std::uint64_t bytes);
+    [[nodiscard]] bool Seen(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool Holds(std::uint64_t address, std::uint64_t bytes, Level level) const;
     [[nodiscard]] bool Find(std::uint64_t address, std::uint64_t bytes, Served& out) const;
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> Unchecked(std::uint64_t address, std::uint64_t bytes, Level level) const;
@@ -157,7 +162,13 @@ private:
         return slot.stamp == stamp && slot.page == page ? &slot : nullptr;
     }
 
+    [[nodiscard]] static std::size_t seenBitOf(std::uint64_t page) { return static_cast<std::size_t>((page * 0x9e3779b97f4a7c15ull) >> 49u); }
+
     std::vector<Slot> pages;
+    std::array<std::uint64_t, SeenBits / 64u> seen{};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> wide;
+    bool seenPages = false;
+    bool seenAll = false;
     std::array<Large, LargeSpans> large{};
     std::size_t largeCount = 0;
     std::size_t largeNext = 0;
@@ -236,6 +247,8 @@ struct Counts {
     std::uint64_t followed = 0;
     std::uint64_t keptOver = 0;
     std::uint64_t cleared = 0;
+    std::uint64_t storesPassed = 0;
+    std::uint64_t storesStopped = 0;
     std::uint64_t checkedDraws = 0;
     std::uint64_t checkedRanges = 0;
     std::uint64_t readsNamed = 0;

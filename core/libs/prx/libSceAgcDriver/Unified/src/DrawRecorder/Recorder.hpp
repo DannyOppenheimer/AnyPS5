@@ -90,6 +90,8 @@ public:
     bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source);
     [[nodiscard]] std::uint64_t ShortDispatchesRecorded();
     [[nodiscard]] std::uint64_t FollowedDraws();
+    [[nodiscard]] std::uint64_t StoresPassed();
+    [[nodiscard]] bool StorePassesChains(std::uint64_t address, std::uint64_t bytes);
     [[nodiscard]] std::uint64_t DrawsLeftToEncoder();
     [[nodiscard]] std::uint64_t PassesBegun();
     [[nodiscard]] std::uint64_t PassesStarted();

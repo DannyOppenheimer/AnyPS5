@@ -391,6 +391,7 @@ inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& cont
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{wanted.first, wanted.bytes}}};
         const bool ordered = !isGhostly || !pendingGhostsOverlap(span);
         const bool holdsImages = ordered && (isBeside || wanted.vertex) && readsUnsaved(span);
+        hand.chainRanges.See(wanted.first, wanted.bytes);
         if (ordered && !holdsImages) hand.chainRanges.Add(wanted.first, wanted.bytes, wanted.level, wanted.at);
         else if (ordered && wanted.vertex) hand.chainVertices.push_back({wanted.first, wanted.bytes, wanted.at});
         if (wanted.input) recorder.NotePendingRead(wanted.first, static_cast<std::size_t>(wanted.bytes), Graphics::Recorder::ReadKind::DrawInput);

@@ -177,6 +177,30 @@ void testServedPlaces() {
     Expect(ranges.Find(large - 32 * Page, 64 * Page, at) && at == servedAt(large - 32 * Page), "a large range merges towards the front");
 }
 
+void testSeenPlaces() {
+    CheckedRanges ranges;
+    Expect(!ranges.Seen(Base, 248), "nothing is seen at first");
+    ranges.Add(Base + 100, 16, Level::Ordered);
+    Expect(ranges.Seen(Base + Page - 8, 8) && !ranges.Seen(Base + Page, 248), "a checked page is seen whole, the next one is not");
+    ranges.See(Base + 9 * Page, 16);
+    Expect(ranges.Seen(Base + 9 * Page + 64, 248) && !ranges.Holds(Base + 9 * Page, 16, Level::Ordered), "a page that was only looked at is seen, not checked");
+    const auto many = 3u * CheckedRanges::Slots;
+    for (std::uint64_t page = 0; page < many; ++page) ranges.Add(Base + (100 + page) * Page, 8, Level::Ordered);
+    const auto large = Base + 0x100000000ull;
+    const auto spans = 2u * CheckedRanges::LargeSpans;
+    for (std::uint64_t span = 0; span < spans; ++span) ranges.Add(large + span * 0x1000000, 300 * Page, Level::Ordered);
+    bool all = true;
+    for (std::uint64_t page = 0; page < many; ++page) all = all && ranges.Seen(Base + (100 + page) * Page + 64, 8);
+    for (std::uint64_t span = 0; span < spans; ++span) all = all && ranges.Seen(large + span * 0x1000000 + 299 * Page, 8);
+    Expect(all, "a range stays seen after others took its place");
+    ranges.Remove(Base + 100, 16);
+    Expect(ranges.Seen(Base, 8), "a removed range was still read");
+    ranges.Clear();
+    Expect(!ranges.Seen(Base, 64 * Page) && !ranges.Seen(large, 300 * Page), "clearing forgets what was seen");
+    for (std::uint64_t span = 0; span <= CheckedRanges::WideSpans; ++span) ranges.See(large + span * 0x1000000, 300 * Page);
+    Expect(ranges.Seen(Base, 8), "with too many wide ranges everything counts as seen");
+}
+
 void testUnchecked() {
     CheckedRanges ranges;
     const auto large = Base + 0x2000000;
@@ -533,6 +557,7 @@ int main() {
     testMeshDrawsOfTheShortPath();
     testRangeLevels();
     testServedPlaces();
+    testSeenPlaces();
     testUnchecked();
     testRangesAgainstPages();
     testHazardsHoldWrites();

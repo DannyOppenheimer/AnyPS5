@@ -81,6 +81,14 @@ bool ImagesBesideCopy(const Context& context, const Pm4::MemoryCopy& copy) {
     return shared().ImagesBesideCopy(context, copy);
 }
 
+std::uint64_t StoresPassed() {
+    return shared().StoresPassed();
+}
+
+bool StorePassesChains(std::uint64_t address, std::uint64_t bytes) {
+    return shared().StorePassesChains(address, bytes);
+}
+
 void BreakDrawChain() {
     drawChainBreaks().fetch_add(1u, std::memory_order_acq_rel);
 }

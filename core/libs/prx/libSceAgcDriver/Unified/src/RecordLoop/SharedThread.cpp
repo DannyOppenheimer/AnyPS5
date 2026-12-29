@@ -191,9 +191,10 @@ void runSharedThread() {
                 if (Touches::Enabled()) Touches::Prefetch(upcoming);
                 const bool guarded = !item->guards.empty();
                 const bool graphicsOp = IsDraw(item->operation.kind) || IsDispatch(item->operation.kind);
-                const bool simpleLabelStore = item->operation.kind == OpKind::LabelStore && (item->operation.opcode == 0x37u || item->operation.opcode == 0x49u);
-                const bool maySettle = guarded || item->operation.kind == OpKind::Copy || item->operation.kind == OpKind::Fill || (item->operation.kind == OpKind::LabelStore && !simpleLabelStore);
-                const bool keepBatchOp = !guarded && (graphicsOp || (encoderBatch && (item->operation.kind == OpKind::Marker || simpleLabelStore)));
+                const bool storeOp = item->operation.kind == OpKind::LabelStore || item->operation.kind == OpKind::Copy || item->operation.kind == OpKind::Fill;
+                const bool simpleStore = item->operation.kind == OpKind::SampleDump || (storeOp && (item->operation.opcode == 0x37u || item->operation.opcode == 0x49u));
+                const bool maySettle = guarded || (storeOp && !simpleStore);
+                const bool keepBatchOp = !guarded && (graphicsOp || (encoderBatch && (item->operation.kind == OpKind::Marker || simpleStore)));
                 if (keepBatchOp) {
                     if (!token.owns_lock() && !burstLock.owns_lock()) burstLock.lock();
                     if (!encoderBatch) {

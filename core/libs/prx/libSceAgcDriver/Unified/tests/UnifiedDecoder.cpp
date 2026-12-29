@@ -180,6 +180,18 @@ void testTimestampStores() {
     Expect(operations[1].kind == OpKind::Copy && operations[1].address == 0x400003000ull && operations[1].size == 4, "a clock copy lost its destination");
 }
 
+void testCounterDumps() {
+    Stream stream;
+    stream.Add({type3(0x46, 4), 0x139, 0x2000, 0x3});
+    stream.Add({type3(0x46, 4), 0x139, 0x2100, 0x3});
+    DecodeState state(0);
+    const auto operations = decode(stream, state);
+    Expect(operations.size() == 2, "two occlusion dumps give two operations");
+    if (operations.size() != 2) return;
+    Expect(operations[0].kind == OpKind::SampleDump && operations[0].address == 0x300002000ull && operations[0].size == Pm4::SampleDumpBytes, "an occlusion dump is no copy and carries its whole range");
+    Expect(operations[1].address == 0x300002100ull && operations[0].barrierEpoch != operations[1].barrierEpoch, "a dump orders the dispatches around it");
+}
+
 void testWaitsLabelsAndStores() {
     Stream stream;
     stream.Add({type3(0x3c, 7), 0x3, 0x1000, 0x2, 0x7, 0xffffffffu, 0x10});
@@ -475,6 +487,7 @@ int main() {
     testBarrierEpochsSplitDispatches();
     testDrawsOfOneStep();
     testTimestampStores();
+    testCounterDumps();
     testWaitsLabelsAndStores();
     testConditionalRangesArePredicated();
     testFlipsAndIndirectRegisters();

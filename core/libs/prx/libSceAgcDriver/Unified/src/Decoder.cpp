@@ -199,7 +199,7 @@ private:
             case 0x63: case 0x64: case 0x9f: indirectRegisters(packet, opcode); return;
             case 0x46:
                 if (Pm4::SampleDump(packet)) {
-                    store(packet, opcode);
+                    if (packet.size() == 4u) emit(OpKind::SampleDump, Pm4::SampleDumpAddress(packet), Pm4::SampleDumpBytes, 0);
                     return;
                 }
                 if (sealsPassWrites(packet)) emit(OpKind::Marker, 0, 0, 0);

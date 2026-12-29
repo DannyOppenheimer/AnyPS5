@@ -90,6 +90,8 @@ struct RunDraw {
 inline constexpr std::size_t MostRunDraws = 64;
 [[nodiscard]] bool PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission);
 [[nodiscard]] std::uint64_t FollowedDraws();
+[[nodiscard]] std::uint64_t StoresPassed();
+[[nodiscard]] bool StorePassesChains(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] std::uint64_t DrawsLeftToEncoder();
 [[nodiscard]] std::uint64_t PassesBegun();
 [[nodiscard]] std::uint64_t PassesStarted();

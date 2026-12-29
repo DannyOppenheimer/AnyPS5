@@ -571,7 +571,7 @@ void testSharedInputs() {
 }
 
 void testSync() {
-    for (const auto kind : {OpKind::Flip, OpKind::Wait, OpKind::LabelStore, OpKind::Copy, OpKind::Fill, OpKind::SubmissionEnd, OpKind::RenderingWait, OpKind::Marker}) {
+    for (const auto kind : {OpKind::Flip, OpKind::Wait, OpKind::LabelStore, OpKind::Copy, OpKind::Fill, OpKind::SubmissionEnd, OpKind::RenderingWait, OpKind::Marker, OpKind::SampleDump}) {
         Operation operation;
         operation.kind = kind;
         operation.structure.key = Key;

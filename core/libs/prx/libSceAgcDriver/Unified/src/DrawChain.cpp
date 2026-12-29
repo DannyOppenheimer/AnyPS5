@@ -507,6 +507,42 @@ void CheckedRanges::Clear() {
     ++stamp;
     largeCount = 0;
     largeNext = 0;
+    if (seenPages) seen.fill(0u);
+    seenPages = false;
+    seenAll = false;
+    wide.clear();
+}
+
+void CheckedRanges::See(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u || seenAll) return;
+    const auto first = address & ~(Page - 1u);
+    const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
+    if (last - first > SeenPages * Page) {
+        if (std::ranges::any_of(wide, [&](const auto& span) { return span.first <= first && last <= span.second; })) return;
+        if (wide.size() < WideSpans) wide.emplace_back(first, last);
+        else seenAll = true;
+        return;
+    }
+    seenPages = true;
+    for (auto page = first; page < last; page += Page) {
+        const auto bit = seenBitOf(page);
+        seen[bit / 64u] |= std::uint64_t{1} << (bit % 64u);
+    }
+}
+
+bool CheckedRanges::Seen(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0u) return false;
+    if (seenAll) return true;
+    const auto first = address & ~(Page - 1u);
+    const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
+    if (std::ranges::any_of(wide, [&](const auto& span) { return span.first < last && first < span.second; })) return true;
+    if (!seenPages) return false;
+    if (last - first > SeenPages * Page) return true;
+    for (auto page = first; page < last; page += Page) {
+        const auto bit = seenBitOf(page);
+        if ((seen[bit / 64u] >> (bit % 64u) & 1u) != 0u) return true;
+    }
+    return false;
 }
 
 bool CheckedRanges::Holds(std::uint64_t address, std::uint64_t bytes, Level level) const {
@@ -591,6 +627,7 @@ void CheckedRanges::Remove(std::uint64_t address, std::uint64_t bytes) {
 
 void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level, const Served& at) {
     if (bytes == 0u) return;
+    See(address, bytes);
     const auto first = address & ~(Page - 1u);
     const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
     const auto head = address - first;
@@ -634,10 +671,10 @@ std::string MissCostLine(const MissCounts& counts, const MissCounts& countsBefor
 
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
-    char text[900];
+    char text[1024];
     const auto chained = of(&Counts::chained);
     const auto missed = of(&Counts::missedNanoseconds);
-    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu of them in a block behind another, %llu chains opened, %llu by a draw on the short path (%llu with an image table, %llu inside a block, %llu from the pass alone), %llu draws with unnamed reads, %llu taken up again, kept over %llu draws on the normal path, checked memory dropped %llu times, %llu draws checked %llu new ranges, %llu reads asked as %llu pages, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::followed), of(&Counts::opened), of(&Counts::direct), of(&Counts::directTables), of(&Counts::openedInRuns), of(&Counts::fromPass), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::readsNamed), of(&Counts::readsAsked), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
+    std::snprintf(text, sizeof(text), "[recode-draw-chain] %llu draws on a chain (%.2f us each), %llu of them in a block behind another, %llu chains opened, %llu by a draw on the short path (%llu with an image table, %llu inside a block, %llu from the pass alone), %llu draws with unnamed reads, %llu taken up again, kept over %llu draws on the normal path, checked memory dropped %llu times, kept over %llu stores, dropped for %llu, %llu draws checked %llu new ranges, %llu reads asked as %llu pages, %llu consumed, known buffers %llu in place %llu copied (%llu without a check) %llu copied before %llu written by the GPU; tries that failed took %.1f ms", chained, chained == 0u ? 0.0 : static_cast<double>(of(&Counts::nanoseconds)) / 1000.0 / static_cast<double>(chained), of(&Counts::followed), of(&Counts::opened), of(&Counts::direct), of(&Counts::directTables), of(&Counts::openedInRuns), of(&Counts::fromPass), of(&Counts::unnamed), of(&Counts::switched), of(&Counts::keptOver), of(&Counts::cleared), of(&Counts::storesPassed), of(&Counts::storesStopped), of(&Counts::checkedDraws), of(&Counts::checkedRanges), of(&Counts::readsNamed), of(&Counts::readsAsked), of(&Counts::consumed), of(&Counts::knownServed), of(&Counts::knownCopied), of(&Counts::knownPlain), of(&Counts::knownRepeated), of(&Counts::knownMapped), static_cast<double>(missed) / 1e6);
     std::string line = text;
     const auto list = [&](const char* title, const auto& counts, const auto& earlier, const auto& name) {
         bool any = false;

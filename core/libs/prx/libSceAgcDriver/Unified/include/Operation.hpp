@@ -18,6 +18,7 @@ enum class OpKind : std::uint8_t {
     Marker,
     SubmissionEnd,
     RenderingWait,
+    SampleDump,
 };
 
 struct SnapshotIds {
@@ -137,6 +138,10 @@ struct Operation {
 
 [[nodiscard]] constexpr bool IsDispatch(OpKind kind) {
     return kind == OpKind::Dispatch || kind == OpKind::DispatchIndirect;
+}
+
+[[nodiscard]] constexpr bool StaysAmongDraws(OpKind kind) {
+    return kind == OpKind::Marker || kind == OpKind::SampleDump;
 }
 
 }

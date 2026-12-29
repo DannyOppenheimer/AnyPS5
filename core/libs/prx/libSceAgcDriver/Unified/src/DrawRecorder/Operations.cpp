@@ -289,6 +289,21 @@ inline std::uint64_t DrawRecorder::FollowedDraws() {
     return chainCounts.followed;
 }
 
+inline std::uint64_t DrawRecorder::StoresPassed() {
+    std::lock_guard lock(mutex);
+    return chainCounts.storesPassed;
+}
+
+inline bool DrawRecorder::StorePassesChains(std::uint64_t address, std::uint64_t bytes) {
+    std::lock_guard lock(mutex);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
+    const auto* table = Resolve::Surfaces();
+    const auto written = [&](const auto& range) { return range.first < address + bytes && address < range.second; };
+    const bool passes = table != nullptr && !main.chainRanges.Seen(address, bytes) && !table->OccupiedIn(span) && std::ranges::none_of(registeredWrites.ranges, written) && Images::Depths().OverlappingIn(span).empty();
+    ++(passes ? chainCounts.storesPassed : chainCounts.storesStopped);
+    return passes;
+}
+
 inline std::uint64_t DrawRecorder::DrawsLeftToEncoder() {
     std::lock_guard lock(mutex);
     return packCounts.blockDraws;

@@ -41,7 +41,8 @@ inline void Runner::handle(const Item& item) {
         FrameTimeline::Trace(FrameTimeline::Event::RecordBegins, tracedSubmission, queue);
     }
     if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker && !(item.operation.function == 0u && Pm4::PlainRelease(item.words))) {
-        Record::BreakDrawChain();
+        const bool stores = item.operation.kind == OpKind::SampleDump || (item.operation.kind == OpKind::LabelStore && item.operation.function == 0u && item.operation.size != 0u);
+        if (!stores || !Record::StorePassesChains(item.operation.address, item.operation.size)) Record::BreakDrawChain();
         if (!IsDispatch(item.operation.kind)) Record::BreakDispatchChain();
     }
     if (Record::RunNotesPending()) {
@@ -86,6 +87,10 @@ inline void Runner::handle(const Item& item) {
             stage("storing");
             store(*device, item);
             if (item.operation.kind == OpKind::Copy || item.operation.kind == OpKind::Fill) MemoryCore::Get().BumpStateEpoch();
+            return;
+        case OpKind::SampleDump:
+            stage("dumping a counter");
+            store(*device, item);
             return;
         case OpKind::Wait:
             stage("waiting on memory");

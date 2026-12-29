@@ -53,6 +53,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     ++packCounts.checks;
     const auto& to = pack.draws[last];
     for (auto at = use.pages; at < to.pagesEnd && !use.stale; ++at) {
+        hand.chainRanges.See(pack.pages[at].address, pack.pages[at].bytes);
         if (packPageCurrent(recorder, pack.pages[at], pack.stamp)) continue;
         use.changedPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
         use.changed = true;
