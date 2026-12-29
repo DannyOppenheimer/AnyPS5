@@ -58,14 +58,6 @@ bool readable(std::uint64_t address, std::uint64_t bytes) {
 
 }
 
-bool Enabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_TABLE_UPDATES");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return on;
-}
-
 bool Tracks(std::uint64_t address, std::uint64_t bytes) {
     return history().Overlaps(address, bytes);
 }
@@ -137,7 +129,6 @@ std::uint32_t ScatterEntryBytes(const DriverDetail::ShaderRegistry& shaders, std
 }
 
 void NotePushed(const std::shared_ptr<const DriverDetail::Submission>& submission) {
-    if (!Enabled()) return;
     order().NotePushed(submission->queue, submission->serial, [submission]() -> std::optional<std::uint32_t> {
         if (submission->shaders == nullptr) return std::nullopt;
         const CommandView view{
@@ -158,7 +149,7 @@ void NoteApplied(const Point& at) {
 }
 
 void NoteDecoded(std::uint32_t queue, std::uint64_t submission) {
-    if (Enabled()) order().NoteDecoded(queue, submission);
+    order().NoteDecoded(queue, submission);
 }
 
 bool AwaitEarlier(const Point& at) {

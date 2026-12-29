@@ -9,21 +9,16 @@
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
-#include "prx/libSceAgcDriver/Unified/include/ProofVerdict.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
-#include "prx/libSceAgcDriver/Unified/include/RecordVerify.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
-#include "prx/libSceAgcDriver/Unified/include/RecordDraw.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
-#include "prx/libSceAgcDriver/Unified/include/UploadClash.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
-#include "prx/libSceAgcDriver/Unified/include/MetadataWatch.hpp"
 #include <atomic>
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include <chrono>
@@ -58,11 +53,7 @@ std::atomic<bool>& refusedFlag() {
 }
 
 bool DrawScope() {
-    static const bool scoped = [] {
-        const char* value = RouteValue("APS5_RECODE_MEMORY");
-        return value != nullptr && std::strcmp(value, "draws") == 0;
-    }();
-    return scoped;
+    return RouteOn();
 }
 
 Totals& Counts() {
@@ -74,11 +65,6 @@ bool Refused() {
     return refusedFlag().load(std::memory_order_relaxed);
 }
 
-static bool marksDriverStores() {
-    const char* value = RouteValue("APS5_RECODE_STORE_MARKS");
-    return value == nullptr || std::strcmp(value, "0") != 0;
-}
-
 bool Installed() {
     static const bool installed = [] {
         const bool ok = MemoryCore::Get().Install();
@@ -86,7 +72,7 @@ bool Installed() {
             static const GuestMemory::ViewWriteHooks hooks{
                 [] { MemoryCore::Get().BeginViewWrite(); },
                 [] { MemoryCore::Get().EndViewWrite(); },
-                marksDriverStores() ? +[](std::uint64_t address, std::uint64_t bytes) { MemoryCore::Get().NoteStoredBeside(address, bytes); } : nullptr,
+                +[](std::uint64_t address, std::uint64_t bytes) { MemoryCore::Get().NoteStoredBeside(address, bytes); },
             };
             GuestMemory::SetViewWriteHooks(&hooks);
         } else {
@@ -143,13 +129,7 @@ ConsumePublishes::Cover recordingCover() {
     return {submission, submission == 0u ? 0u : MemoryCore::Get().BusyCheckFloor()};
 }
 
-std::size_t consumeSlicePages() {
-    static const std::size_t pages = [] {
-        const char* value = RouteValue("APS5_RECODE_CONSUME_SLICE_PAGES");
-        return value != nullptr && *value != '\0' ? static_cast<std::size_t>(std::strtoull(value, nullptr, 10)) : std::size_t{32};
-    }();
-    return pages;
-}
+constexpr std::size_t ConsumeSlicePages = 32;
 
 std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk) {
     MemoryCore::DeferredConsumeWork deferred;
@@ -174,19 +154,12 @@ std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk) {
             for (const auto& range : ranges) Downgrades::WatchTouch("a CPU-dirty range", range.address, range.size);
             Downgrades::WatchPoll();
         }
-        if (Mirror::WritesEnabled()) {
-            const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
-            UploadClash::CheckUploads(upload);
-            if (Images::DepthRecordsOn()) {
-                for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
-            }
-            if (Downgrades::Watching()) {
-                for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by the consume", range.address, range.size);
-            }
-            ResidencyService::Get().NoteDirtyUnlessWrittenAfter(upload, publish.writtenSeq);
-        } else {
-            ResidencyService::Get().NoteDirty(ranges);
+        const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
+        for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
+        if (Downgrades::Watching()) {
+            for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by the consume", range.address, range.size);
         }
+        ResidencyService::Get().NoteDirtyUnlessWrittenAfter(upload, publish.writtenSeq);
     }
     MemoryCore::Get().FinishConsume(deferred);
     return ranges;
@@ -207,10 +180,8 @@ void consumeMemory(std::size_t pagesPerSlice) {
         if (!walk.slice.more) break;
         MemoryCore::Get().LetWaitersPass();
     }
-    if (Mirror::WritesEnabled()) {
-        MemoryCore::Get().LandAhead();
-        MemoryCore::Get().LandOpened();
-    }
+    MemoryCore::Get().LandAhead();
+    MemoryCore::Get().LandOpened();
     const auto nanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     totals.consumes.fetch_add(1, std::memory_order_relaxed);
     totals.ranges.fetch_add(found, std::memory_order_relaxed);
@@ -224,25 +195,14 @@ void consumeMemory(std::size_t pagesPerSlice) {
 }
 
 bool SleepsUnread() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_SLEEPING_PAGES");
-        return (value == nullptr || std::string_view(value) != "0") && Mirror::WritesEnabled();
-    }();
-    return on;
-}
-
-bool SleepsInCycles() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_SLEEP_CYCLES");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
+    static const bool on = Mirror::WritesEnabled();
     return on;
 }
 
 void WakeFor(std::uint64_t address, std::uint64_t bytes) {
     if (!MemoryCore::Get().Pages().SleepingIn(address, bytes)) return;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
-    static_cast<void>(ConsumeIn(span, true));
+    static_cast<void>(ConsumeIn(span));
 }
 
 void RegisterUses(std::span<const GuestUse> uses) {
@@ -251,8 +211,7 @@ void RegisterUses(std::span<const GuestUse> uses) {
 }
 
 bool Active() {
-    static const bool active = RouteValue("APS5_RECODE_MEMORY") != nullptr;
-    return active;
+    return RouteOn();
 }
 
 void RegisterAccess(GuestRanges reads, GuestRanges writes, bool unknown) {
@@ -262,16 +221,6 @@ void RegisterAccess(GuestRanges reads, GuestRanges writes, bool unknown) {
     if (unknown) totals.unknownAccesses.fetch_add(1, std::memory_order_relaxed);
     for (const auto& [begin, end] : reads) registerRange(begin, end);
     for (const auto& [begin, end] : writes) registerRange(begin, end);
-}
-
-bool RegisterProofRanges(GuestRanges ranges) {
-    if (!DrawScope() || !Installed()) return false;
-    bool registered = true;
-    for (const auto& [begin, end] : ranges) registered = registerRange(begin, end) && registered;
-    auto& totals = Counts();
-    totals.proofObjects.fetch_add(1, std::memory_order_relaxed);
-    if (!registered) totals.proofObjectsOutside.fetch_add(1, std::memory_order_relaxed);
-    return registered;
 }
 
 void RegisterMapping(const GuestAllocations::Mapped& ranges) {
@@ -291,10 +240,6 @@ void RegisterMapping(const GuestAllocations::Mapped& ranges) {
 
 namespace {
 
-bool coreCoversWrites(std::uintptr_t address, std::size_t bytes) {
-    return MemoryCore::Get().Pages().Covers(address, bytes);
-}
-
 struct WriteAudit {
     SrwMutex mutex;
     std::unordered_map<std::uint64_t, std::uint64_t> hashes;
@@ -307,50 +252,6 @@ struct WriteAudit {
 WriteAudit& writeAudit() {
     static auto* audit = new WriteAudit;
     return *audit;
-}
-
-struct AuditForward {
-    void (*written)(void*, std::uintptr_t, std::uintptr_t);
-    void* context;
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>>* runs;
-};
-
-void auditWritten(void* context, std::uintptr_t begin, std::uintptr_t end) {
-    auto* forward = static_cast<AuditForward*>(context);
-    forward->runs->emplace_back(begin, end);
-    forward->written(forward->context, begin, end);
-}
-
-bool coreCollectWrites(std::uintptr_t address, std::size_t bytes, void (*written)(void*, std::uintptr_t, std::uintptr_t), void* context) {
-    static const bool audit = std::getenv("APS5_RECODE_AUDIT_CORE_WRITES") != nullptr;
-    if (!audit) {
-        MemoryCore::Get().CollectWrites(address, bytes, written, context);
-        return true;
-    }
-    auto& state = writeAudit();
-    std::lock_guard lock(state.mutex);
-    state.reported.clear();
-    AuditForward forward{written, context, &state.reported};
-    auto& pages = MemoryCore::Get().Pages();
-    MemoryCore::Get().CollectWrites(address, bytes, auditWritten, &forward);
-    const auto end = address + bytes;
-    for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
-        const auto kind = pages.StateOf(page);
-        if (kind != PageState::CpuClean && kind != PageState::CpuDirty) continue;
-        std::uint64_t hash = 0xcbf29ce484222325ull;
-        const auto* words = reinterpret_cast<const std::uint64_t*>(page);
-        for (std::size_t i = 0; i < PageBytes / sizeof(std::uint64_t); ++i) hash = (hash ^ words[i]) * 0x100000001b3ull;
-        state.pages.fetch_add(1, std::memory_order_relaxed);
-        auto [entry, inserted] = state.hashes.try_emplace(page, hash);
-        if (inserted || entry->second == hash) continue;
-        entry->second = hash;
-        bool seen = false;
-        for (const auto& [from, to] : state.reported) seen = seen || (page >= from && page < to);
-        if (seen) continue;
-        if (state.listed.size() < 8 && std::find(state.listed.begin(), state.listed.end(), page) == state.listed.end()) state.listed.push_back(page);
-        state.misses.fetch_add(1, std::memory_order_relaxed);
-    }
-    return true;
 }
 
 }
@@ -376,26 +277,14 @@ namespace {
 
 void noteDeviceWrite(std::uint64_t address, std::uint64_t bytes, std::uint64_t storedAddress, std::uint64_t storedBytes) {
     const auto cpuBytes = MemoryCore::Get().NoteDriverWrite(address, bytes, storedAddress, storedBytes);
-    if (!cpuBytes.empty() && Mirror::WritesEnabled()) ResidencyService::Get().NoteDirty(cpuBytes);
-    MetadataWatch::CheckWrite(address, bytes, true, 0u);
-    if (Images::DepthRecordsOn() && Images::Depths().NoteHtileWrites(address, bytes) != 0u) {
+    if (!cpuBytes.empty()) ResidencyService::Get().NoteDirty(cpuBytes);
+    if (Images::Depths().NoteHtileWrites(address, bytes) != 0u) {
         static std::atomic<bool> told{false};
         if (!told.exchange(true)) std::fprintf(stderr, "[recode-depth] first driver write over a depth record's HTILE: 0x%llx+0x%llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
     }
 }
 
-void coreNoteWritten(std::uintptr_t address, std::size_t bytes) {
-    constexpr std::uint64_t writeBlockBytes = 65536;
-    const auto first = static_cast<std::uint64_t>(address) & ~(writeBlockBytes - 1);
-    const auto stop = (static_cast<std::uint64_t>(address) + bytes + writeBlockBytes - 1) & ~(writeBlockBytes - 1);
-    noteDeviceWrite(first, stop - first, address, bytes);
-}
-
-const GuestMemory::CoreWriteHooks coreWriteHooks{coreCoversWrites, coreCollectWrites, coreNoteWritten};
-
 std::pair<std::uint64_t, std::uint64_t> allocationAround(std::uint64_t first, std::uint64_t last) {
-    static const bool whole = std::getenv("APS5_RECODE_NO_ALLOCATION_RANGES") == nullptr;
-    if (!whole) return {first, last};
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     bool readable = false;
@@ -414,13 +303,8 @@ std::pair<std::uint64_t, std::uint64_t> allocationAround(std::uint64_t first, st
 }
 
 bool ServesOwned() {
-    static const bool serves = ResidencyService::Enabled() && std::getenv("APS5_RECODE_NO_OWNED_REGIONS") == nullptr;
-    if (!serves || !Installed()) return false;
-    static const bool hooked = [] {
-        if (std::getenv("APS5_RECODE_CORE_WRITES") != nullptr) GuestMemory::SetCoreWriteHooks(&coreWriteHooks);
-        return true;
-    }();
-    return hooked;
+    if (!Installed()) return false;
+    return true;
 }
 
 namespace {
@@ -559,7 +443,7 @@ namespace {
 void takeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
     auto& core = MemoryCore::Get();
     if (core.Pages().NoDirtyIn(spans, 32768u)) return;
-    static_cast<void>(ConsumeIn(spans, true, nullptr, core.BusyCheckFloor()));
+    static_cast<void>(ConsumeIn(spans, nullptr, core.BusyCheckFloor()));
 }
 
 }
@@ -572,7 +456,6 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     const auto last = (address + size + PageBytes - 1) & ~(PageBytes - 1);
     auto& totals = Counts();
     totals.ownedServes.fetch_add(1, std::memory_order_relaxed);
-    static const bool keepsAcrossFrames = std::getenv("APS5_RECODE_OWNED_SERVE_EVERY_FRAME") == nullptr;
     auto& servedMutex = ownedServesMutex;
     auto& served = ownedServes();
     const auto frame = service.Frame();
@@ -597,12 +480,9 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
                 }
             }
             if (covers) {
-                static const bool requeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY") != nullptr;
-                static const bool countsRequeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY_COUNT") != nullptr;
                 const bool genValid = kept.generation >= ownedOverflowGen;
                 bool current = kept.frame == frame && genValid;
-                if (!current && keepsAcrossFrames && genValid && countsRequeries && GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) != kept.committed) totals.ownedRequeryMisses.fetch_add(1, std::memory_order_relaxed);
-                if (!current && keepsAcrossFrames && genValid && (!requeries || GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) == kept.committed)) {
+                if (!current && genValid) {
                     kept.frame = frame;
                     kept.generation = generation;
                     totals.ownedKept.fetch_add(1, std::memory_order_relaxed);
@@ -689,13 +569,10 @@ void ServeFaultPages(std::span<const std::uint64_t> pages) {
     }
 }
 
-
 void LandGpuWrites(GuestRanges ranges, std::span<const std::uint64_t> serials) {
-    static const bool ahead = std::getenv("APS5_RECODE_NO_READBACK_AHEAD") == nullptr;
-    if (!ahead || ranges.empty() || !ServesOwned()) return;
-    static const bool landingsLocked = std::getenv("APS5_RECODE_LANDINGS_LOCKED") != nullptr;
+    if (ranges.empty() || !ServesOwned()) return;
     std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
-    if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread() && (landingsLocked || !ResidencyService::Get().ReadsOffGpuMutex())) recordLock.lock();
+    if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread() && !ResidencyService::Get().ReadsOffGpuMutex()) recordLock.lock();
     const auto pieces = ResidencyService::Get().ReadBack(ranges);
     auto& core = MemoryCore::Get();
     for (const auto& piece : pieces) {
@@ -718,19 +595,15 @@ void NoteDriverStore(std::uint64_t address, std::uint64_t bytes) {
     }
     noteDeviceWrite(address, bytes, address, bytes);
     static_cast<void>(Events::Shared().NoteCpu(address, bytes, "driver stores"));
-    static const bool uploads = std::getenv("APS5_RECODE_DRIVER_STORE_UPLOADS") == nullptr || std::string_view(std::getenv("APS5_RECODE_DRIVER_STORE_UPLOADS")) != "0";
-    if (uploads && Mirror::WritesEnabled()) {
-        const std::array stored{DirtyRange{address, bytes}};
-        if (Downgrades::Watching()) {
-            for (const auto& range : stored) Downgrades::WatchTouch("a driver store queued for upload", range.address, range.size);
-        }
-        ResidencyService::Get().NoteDirty(stored);
+    const std::array stored{DirtyRange{address, bytes}};
+    if (Downgrades::Watching()) {
+        for (const auto& range : stored) Downgrades::WatchTouch("a driver store queued for upload", range.address, range.size);
     }
+    ResidencyService::Get().NoteDirty(stored);
 }
 
 bool ResidentDrawInputs() {
     static const bool resident = [] {
-        if (std::getenv("APS5_RECODE_IMPORTED_INPUTS") != nullptr) return false;
         GuestMemory::SetGpuWriteHook([](std::uint64_t address, std::uint64_t bytes) {
             const std::array written{std::pair{address, address + bytes}};
             NoteGpuWrites(written);
@@ -784,21 +657,20 @@ void NoteGpuWrites(GuestRanges ranges) {
         }
         marked.emplace(begin, end);
         MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
-        static const bool tracks = std::getenv("APS5_RECODE_NO_GPU_WRITE_TRACKING") == nullptr;
-        if (tracks && registerRange(begin, end)) MemoryCore::Get().TrackGpuShared(begin, end - begin);
+        if (registerRange(begin, end)) MemoryCore::Get().TrackGpuShared(begin, end - begin);
     }
 }
 
 void ConsumeNow() {
-    if (Active()) consumeMemory(0u);
+    consumeMemory(0u);
 }
 
 void ConsumeInSlices() {
-    if (Active()) consumeMemory(consumeSlicePages());
+    consumeMemory(ConsumeSlicePages);
 }
 
-static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, std::uint64_t busyFloor, bool* written) {
-    if (!Active() || !Installed() || !Mirror::WritesEnabled()) return 0;
+static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex, std::uint64_t busyFloor, bool* written) {
+    if (!Installed()) return 0;
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
     {
@@ -818,15 +690,12 @@ static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint6
             begin(&publish);
             ranges = MemoryCore::Get().ConsumeDirtyQuick();
         } else {
-            ranges = MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck, vertex, &deferred, busyFloor, ConsumeHooks{&publish, begin});
+            ranges = MemoryCore::Get().ConsumeDirtyIn(spans, vertex, &deferred, busyFloor, ConsumeHooks{&publish, begin});
         }
         if (!ranges.empty()) {
             const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
             if (written != nullptr) *written = !upload.empty();
-            UploadClash::CheckUploads(upload);
-            if (Images::DepthRecordsOn()) {
-                for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
-            }
+            for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
             if (Downgrades::Watching()) {
                 for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by a consume of a draw's reads", range.address, range.size);
             }
@@ -837,19 +706,19 @@ static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint6
     return ranges.size();
 }
 
-std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, std::uint64_t busyFloor) {
-    return consumeIn(spans, skipQuietCheck, vertex, busyFloor, nullptr);
+std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex, std::uint64_t busyFloor) {
+    return consumeIn(spans, vertex, busyFloor, nullptr);
 }
 
 bool TakeCpuWritesIn(std::uint64_t address, std::uint64_t bytes) {
     const std::array span{std::pair{address, bytes}};
     bool written = false;
-    static_cast<void>(consumeIn(span, true, nullptr, MemoryCore::Get().BusyCheckFloor(), &written));
+    static_cast<void>(consumeIn(span, nullptr, MemoryCore::Get().BusyCheckFloor(), &written));
     return written;
 }
 
 void StartGpuContent(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
-    if (!Active() || !Installed()) return;
+    if (!Installed()) return;
     for (const auto& [address, size] : spans) {
         if (size != 0u) registerRange(address, address + size);
     }
@@ -897,18 +766,6 @@ bool UploadsPendingBeside(GuestRanges ranges) {
     if (!ServesOwned()) return false;
     AwaitPublishesOver(ranges);
     return ResidencyService::Get().Pending();
-}
-
-bool UploadsPendingOverlapping(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) {
-    if (!ServesOwned()) return false;
-    AwaitPublishes();
-    return ResidencyService::Get().PendingOverlaps(overlaps);
-}
-
-bool UploadsPendingOverlappingRanges(GuestRanges ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) {
-    if (!ServesOwned()) return false;
-    AwaitPublishes();
-    return ResidencyService::Get().PendingOverlapsRanges(ranges, extra, probes);
 }
 
 bool UploadsPendingNowOverlappingRanges(GuestRanges ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) {

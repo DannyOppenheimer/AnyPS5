@@ -32,14 +32,6 @@ WakeSignal& wakeSignal() {
     return signal;
 }
 
-bool takesAllWaiting() {
-    static const bool all = [] {
-        const char* value = std::getenv("APS5_RECODE_QUEUE_CHUNKS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return all;
-}
-
 }
 
 std::uint64_t WakeSerial() {
@@ -84,12 +76,7 @@ void RecordQueue::takeWaitingLocked() {
         taken = std::deque<Item>{};
         cursor = 0u;
     }
-    if (takesAllWaiting()) {
-        taken.swap(items);
-    } else if (!items.empty()) {
-        taken.push_back(std::move(items.front()));
-        items.pop_front();
-    }
+    taken.swap(items);
     left.store(taken.size(), std::memory_order_relaxed);
     if (taken.empty()) {
         hasFront.store(false, std::memory_order_release);
@@ -160,12 +147,8 @@ std::size_t RecordQueue::Following(const Item& first, std::span<const Item*> out
 }
 
 bool RecordQueue::IndirectWithin(std::size_t count) const {
-    static const bool always = [] {
-        const char* value = std::getenv("APS5_RECODE_INDIRECT_POSITIONS");
-        return value != nullptr && std::string_view(value) == "0";
-    }();
     const auto next = nextIndirect.load(std::memory_order_relaxed);
-    return always || (next != NoSubmission && next < popped.load(std::memory_order_relaxed) + count);
+    return next != NoSubmission && next < popped.load(std::memory_order_relaxed) + count;
 }
 
 void RecordQueue::Skip(std::size_t count) {
@@ -211,7 +194,7 @@ void RecordQueue::noteTakenLocked(const Item& item) {
 
 void RecordQueue::feedAheadLocked(const Item& item) {
     const auto kind = item.operation.kind;
-    if (kind == OpKind::RenderingWait || (kind == OpKind::Wait && !RecordAhead::PassesWaits())) ahead->Push({nullptr, counts.pushed, item.operation.submission, true});
+    if (kind == OpKind::RenderingWait) ahead->Push({nullptr, counts.pushed, item.operation.submission, true});
     else if (item.resolved != nullptr && !item.prepared && !item.ReplacesDraw() && (IsDraw(kind) || IsDispatch(kind))) ahead->Push({item.resolved, counts.pushed, item.operation.submission, false});
 }
 
@@ -384,21 +367,11 @@ RecordQueue& QueueFor(std::uint32_t queue) {
 }
 
 bool OwnsLoop() {
-    static const bool owns = [] {
-        const char* value = std::getenv("APS5_RECODE_OWN_LOOP");
-        if (value != nullptr) return std::string_view(value) != "0";
-        const char* route = RouteValue("APS5_RECODE_DRAW");
-        return route != nullptr && std::string_view(route) == "record";
-    }();
-    return owns;
+    return RouteOn();
 }
 
 bool QueuesFlipsFirst() {
-    static const bool queues = [] {
-        const char* value = std::getenv("APS5_RECODE_QUEUE_FLIPS_FIRST");
-        return value != nullptr ? std::string_view(value) != "0" : OwnsLoop();
-    }();
-    return queues;
+    return RouteOn();
 }
 
 }

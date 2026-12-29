@@ -98,7 +98,6 @@ using Prepare = Prepared (*)(const Resolve::ResolvedDraw& work, std::uint64_t su
 using Floor = std::uint64_t (*)();
 
 [[nodiscard]] bool Enabled();
-[[nodiscard]] bool PassesWaits();
 [[nodiscard]] bool OnBuilders();
 void Run(Prepare prepare, Floor floor);
 void FloorRaised() noexcept;

@@ -117,13 +117,7 @@ SpareDepthImages& spareDepthImages() {
     return *spares;
 }
 
-bool reusesDepthImages() {
-    static const bool reuses = std::getenv("APS5_RECODE_NO_DEPTH_IMAGE_REUSE") == nullptr;
-    return reuses;
-}
-
 std::optional<SpareDepthImage> takeSpareDepthImage(VkDevice device, const DepthKey& key) {
-    if (!reusesDepthImages()) return std::nullopt;
     const auto width = std::max(key.width, 1u);
     const auto height = std::max(key.height, 1u);
     const auto samples = std::max(key.samples, 1u);
@@ -142,7 +136,6 @@ std::optional<SpareDepthImage> takeSpareDepthImage(VkDevice device, const DepthK
 }
 
 bool keepSpareDepthImage(SpareDepthImage spare) {
-    if (!reusesDepthImages()) return false;
     std::optional<SpareDepthImage> evicted;
     {
         auto& shared = spareDepthImages();
@@ -191,7 +184,6 @@ SpareDepthArrays& spareDepthArrays() {
 std::optional<SpareDepthArray> takeSpareDepthArray(VkDevice device, VkFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t layers) {
     auto& shared = spareDepthArrays();
     shared.made.fetch_add(1, std::memory_order_relaxed);
-    if (!reusesDepthImages()) return std::nullopt;
     std::lock_guard lock(shared.mutex);
     for (std::size_t i = shared.spares.size(); i-- > 0;) {
         const auto& spare = shared.spares[i];
@@ -206,7 +198,7 @@ std::optional<SpareDepthArray> takeSpareDepthArray(VkDevice device, VkFormat for
 }
 
 bool keepSpareDepthArray(const SpareDepthArray& spare) {
-    if (!reusesDepthImages() || spare.bytes > SpareArrayBytes / 4u) return false;
+    if (spare.bytes > SpareArrayBytes / 4u) return false;
     const bool crowded = CurrentVideoPressure() != VideoPressure::None;
     std::vector<SpareDepthArray> evicted;
     {
@@ -285,17 +277,9 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
     VkMemoryRequirements requirements{};
     context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
     const auto memoryType = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    static const bool pools = std::getenv("APS5_RECODE_DEPTH_DEDICATED") == nullptr;
     VkResult allocated = VK_SUCCESS;
-    if (pools && PoolsImages()) {
-        pool = PoolFor(context);
-        allocated = pool->Allocate(requirements, memoryType, pooled, DepthPooledLimitBytes);
-    } else {
-        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        allocation.allocationSize = requirements.size;
-        allocation.memoryTypeIndex = memoryType;
-        allocated = context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")(context.device, &allocation, nullptr, &memory);
-    }
+    pool = PoolFor(context);
+    allocated = pool->Allocate(requirements, memoryType, pooled, DepthPooledLimitBytes);
     if (allocated != VK_SUCCESS) {
         context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, image, nullptr);
         image = VK_NULL_HANDLE;
@@ -325,14 +309,6 @@ DepthRecord::~DepthRecord() {
     if (image != VK_NULL_HANDLE) destroyImage(device, image, nullptr);
     if (memory != VK_NULL_HANDLE) freeMemory(device, memory, nullptr);
     if (pool != nullptr) pool->Free(pooled);
-}
-
-bool DepthOptimalLayoutEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_DEPTH_OPTIMAL_LAYOUT");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
 }
 
 namespace {
@@ -398,9 +374,8 @@ void DepthRecord::EnsureLayout(VkCommandBuffer commands, VkImageLayout target) {
 void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::uint8_t clearStencil) {
     pendingClear = false;
     const bool priorUse = initialized || reusedImage;
-    const bool optimal = DepthOptimalLayoutEnabled();
-    const VkImageLayout clearLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-    const VkImageLayout finalLayout = optimal ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageLayout clearLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkImageLayout finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcAccessMask = priorUse ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -415,10 +390,10 @@ void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::ui
     const VkImageSubresourceRange range{aspects, 0u, 1u, 0u, 1u};
     clearImage(commands, image, clearLayout, &value, 1, &range);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = optimal ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) : (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    barrier.dstAccessMask = (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
     barrier.oldLayout = clearLayout;
     barrier.newLayout = finalLayout;
-    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, optimal ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT), 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT), 0, 0, nullptr, 0, nullptr, 1, &barrier);
     currentLayout = finalLayout;
     SetInitialized();
     reusedImage = false;
@@ -428,7 +403,7 @@ void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::ui
 
 void DepthRecord::TransitionForAttachmentClear(VkCommandBuffer commands, VkImageLayout requestedLayout) {
     const bool priorUse = pendingPriorUse || reusedImage;
-    const VkImageLayout targetLayout = requestedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? requestedLayout : (DepthOptimalLayoutEnabled() ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL);
+    const VkImageLayout targetLayout = requestedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? requestedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcAccessMask = priorUse ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
     barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -450,9 +425,8 @@ void DepthRecord::FlushPendingClear(VkCommandBuffer commands) {
     const bool priorUse = pendingPriorUse || reusedImage;
     pendingPriorUse = false;
     reusedImage = false;
-    const bool optimal = DepthOptimalLayoutEnabled();
-    const VkImageLayout clearLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-    const VkImageLayout finalLayout = optimal ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageLayout clearLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkImageLayout finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcAccessMask = priorUse ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -467,10 +441,10 @@ void DepthRecord::FlushPendingClear(VkCommandBuffer commands) {
     const VkImageSubresourceRange range{aspects, 0u, 1u, 0u, 1u};
     clearImage(commands, image, clearLayout, &value, 1, &range);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = optimal ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) : (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    barrier.dstAccessMask = (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
     barrier.oldLayout = clearLayout;
     barrier.newLayout = finalLayout;
-    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, optimal ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT), 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT), 0, 0, nullptr, 0, nullptr, 1, &barrier);
     currentLayout = finalLayout;
 }
 
@@ -595,40 +569,19 @@ bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_
     }
     constexpr VkPipelineStageFlags shaderStages = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     constexpr VkPipelineStageFlags depthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    const bool optimal = DepthOptimalLayoutEnabled();
     std::vector<VkImageLayout> savedLayouts;
-    if (optimal) {
-        savedLayouts.reserve(sources.size());
-        for (const auto& source : sources) {
-            if (source == nullptr) {
-                savedLayouts.push_back(VK_IMAGE_LAYOUT_UNDEFINED);
-                continue;
-            }
-            if (source->PendingClear()) source->FlushPendingClear(commands);
-            savedLayouts.push_back(source->CurrentLayout());
-            source->EnsureLayout(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    savedLayouts.reserve(sources.size());
+    for (const auto& source : sources) {
+        if (source == nullptr) {
+            savedLayouts.push_back(VK_IMAGE_LAYOUT_UNDEFINED);
+            continue;
         }
+        if (source->PendingClear()) source->FlushPendingClear(commands);
+        savedLayouts.push_back(source->CurrentLayout());
+        source->EnsureLayout(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     }
     std::vector<VkImageMemoryBarrier> barriers;
     barriers.reserve(sources.size() + 1u);
-    if (!optimal) {
-        for (const auto& source : sources) {
-            if (source == nullptr) continue;
-            if (source->PendingClear()) source->FlushPendingClear(commands);
-            const VkImageLayout from = source->CurrentLayout();
-            VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            barrier.oldLayout = from;
-            barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            barrier.image = source->Image();
-            barrier.subresourceRange = {source->Aspects(), 0u, 1u, 0u, 1u};
-            barriers.push_back(barrier);
-            if (from != VK_IMAGE_LAYOUT_GENERAL) source->SetLayout(VK_IMAGE_LAYOUT_GENERAL);
-        }
-    }
     VkImageMemoryBarrier target{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     target.srcAccessMask = initialized ? VK_ACCESS_SHADER_READ_BIT : 0u;
     target.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -641,7 +594,7 @@ bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_
     barriers.push_back(target);
     pipelineBarrier(commands, depthStages | shaderStages | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(barriers.size()), barriers.data());
     const VkClearDepthStencilValue clearValue{1.0f, 0u};
-    const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageLayout srcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         const auto* source = layer < sources.size() ? sources[layer].get() : nullptr;
         if (source != nullptr) {
@@ -666,13 +619,11 @@ bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_
         }
     }
     pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, depthStages | shaderStages, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(barriers.size()), barriers.data());
-    if (optimal) {
-        for (std::size_t index = 0; index < sources.size(); ++index) {
-            const auto& source = sources[index];
-            if (source == nullptr) continue;
-            const auto restore = savedLayouts[index] != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayouts[index] : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-            source->EnsureLayout(commands, restore);
-        }
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        const auto& source = sources[index];
+        if (source == nullptr) continue;
+        const auto restore = savedLayouts[index] != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayouts[index] : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        source->EnsureLayout(commands, restore);
     }
     initialized = true;
     return true;
@@ -995,10 +946,6 @@ std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> DepthRe
 std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t bytes, const DepthRecord* keep) {
     if (bytes == 0u) return 0;
     std::lock_guard lock(mutex);
-    static const bool keepsDepth = [] {
-        const char* value = std::getenv("APS5_RECODE_STENCIL_WRITES_KEEP_DEPTH");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
     if (extentsCurrent) {
         thread_local std::vector<std::size_t> orders;
         overlapping(address, bytes, orders);
@@ -1012,7 +959,7 @@ std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t
         const auto& record = at->second;
         const bool hitsDepth = key.address < end && address < key.address + record->PlaneBytes();
         const bool hitsStencil = key.stencilAddress != 0u && key.stencilAddress < end && address < key.stencilAddress + record->StencilBytes();
-        if (keepsDepth && hitsStencil && !hitsDepth && record.get() != keep && record->Initialized() && (record->Aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) {
+        if (hitsStencil && !hitsDepth && record.get() != keep && record->Initialized() && (record->Aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) {
             moved = record->MoveStencil() || moved;
             counts.stencilMoves++;
             ++at;
@@ -1050,16 +997,6 @@ std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t
 
 std::shared_ptr<DepthRecord> DepthRecords::At(std::uint64_t address, bool& stencil) {
     std::lock_guard lock(mutex);
-    static const bool scans = std::getenv("APS5_RECODE_DEPTH_AT_SCAN") != nullptr;
-    if (scans) {
-        for (const auto& [key, record] : records) {
-            if (key.slice == 0u && (key.address == address || (key.stencilAddress != 0u && key.stencilAddress == address))) {
-                stencil = key.address != address;
-                return record->Initialized() && !(stencil && record->StencilMoved()) ? record : nullptr;
-            }
-        }
-        return nullptr;
-    }
     const DepthKey* first = nullptr;
     for (auto at = records.lower_bound(DepthKey{address}); at != records.end() && at->first.address == address; ++at) {
         if (at->first.slice != 0u) continue;
@@ -1187,28 +1124,22 @@ void DepthRecords::indexGatherPlans() const {
 std::vector<PendingGather> DepthRecords::Gathers(std::uint64_t drawingDepth) {
     if (!hasArrays.load(std::memory_order_acquire)) return {};
     std::lock_guard lock(mutex);
-    static const bool plans = [] {
-        const char* value = std::getenv("APS5_RECODE_GATHER_PLANS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    if (plans) {
-        indexGatherPlans();
-        const auto changes = DepthRecord::LayerChanges();
-        if (gathersNothing && gathersNothingChanges == changes && (!gathersNothingButDrawn || gathersNothingDepth == drawingDepth)) return {};
-        bool wanted = false;
-        bool drawnOnly = false;
-        for (const auto& plan : gatherPlans) {
-            if (!plan.array->NeedsGather(std::span<const GatherLayer>(plan.layers))) continue;
-            wanted = drawingDepth < plan.begin || drawingDepth >= plan.end;
-            if (wanted) break;
-            drawnOnly = true;
-        }
-        gathersNothing = !wanted;
-        gathersNothingButDrawn = drawnOnly;
-        gathersNothingDepth = drawingDepth;
-        gathersNothingChanges = changes;
-        if (!wanted) return {};
+    indexGatherPlans();
+    const auto changes = DepthRecord::LayerChanges();
+    if (gathersNothing && gathersNothingChanges == changes && (!gathersNothingButDrawn || gathersNothingDepth == drawingDepth)) return {};
+    bool wanted = false;
+    bool drawnOnly = false;
+    for (const auto& plan : gatherPlans) {
+        if (!plan.array->NeedsGather(std::span<const GatherLayer>(plan.layers))) continue;
+        wanted = drawingDepth < plan.begin || drawingDepth >= plan.end;
+        if (wanted) break;
+        drawnOnly = true;
     }
+    gathersNothing = !wanted;
+    gathersNothingButDrawn = drawnOnly;
+    gathersNothingDepth = drawingDepth;
+    gathersNothingChanges = changes;
+    if (!wanted) return {};
     std::vector<PendingGather> found;
     for (const auto& [shape, array] : arrays) {
         const auto& [address, layers, format, width, height] = shape;
@@ -1336,14 +1267,6 @@ void NoteReadyDepth(const DepthKey& key) {
 DepthRecords& Depths() {
     static auto* depths = new DepthRecords;
     return *depths;
-}
-
-bool DepthRecordsOn() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_DEPTH_RECORDS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return on;
 }
 
 }

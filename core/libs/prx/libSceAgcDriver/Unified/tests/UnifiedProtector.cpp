@@ -1,4 +1,3 @@
-#include "prx/libSceAgcDriver/Unified/include/DrawReadCosts.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
@@ -44,6 +43,11 @@ void Expect(bool condition, const char* what) {
     ++failures;
 }
 
+std::vector<DirtyRange> consumeIn(PageTable& pages, std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, const PageTable::ConsumeCallbacks& callbacks = {}) {
+    std::vector<ProtectionChange> changes;
+    return pages.ConsumeDirtyIn(spans, changes, callbacks);
+}
+
 struct TrackedCall {
     std::uintptr_t address;
     std::size_t bytes;
@@ -59,29 +63,6 @@ bool fakeTracker(std::uintptr_t address, std::size_t bytes, std::uint32_t protec
 }
 
 #ifdef __linux__
-void testDrawReadPostTable() {
-    auto* data = ::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Expect(data != MAP_FAILED, "draw post-table fixture mapped");
-    if (data == MAP_FAILED) return;
-    const auto base = reinterpret_cast<std::uintptr_t>(data);
-    auto& core = MemoryCore::Get();
-    core.Register(base, PageBytes);
-    DrawReadCosts costs;
-    {
-        DrawReadScope scope(costs);
-        const std::array<DrawReadCosts::Range, 1> span{{{base, PageBytes}}};
-        Expect(core.ConsumeDirtyIn(span, true) == std::vector<DirtyRange>{{base, PageBytes}}, "first draw consumes the nonbusy page");
-    }
-    Expect(!core.Pages().HasBusyIn(base, PageBytes) && costs.probeCalls == 0 && costs.digestCalls == 0 &&
-        costs.equal == 0 && costs.changed == 0 && costs.proven == 0 && costs.openHashes == 0,
-        "post-table work must not enter draw callback totals");
-    const auto* growth = std::getenv("APS5_RECODE_GROW_FAULTS");
-    const bool enabled = !growth || std::string_view(growth) != "0";
-    Expect(costs.postHashes == (enabled ? 1u : 0u) && costs.postFailed == 0, "draw probe counts the nonbusy post-table hash separately");
-    core.Unregister(base, PageBytes);
-    ::munmap(data, PageBytes);
-}
-
 void testRepeatedVertexHashes() {
     auto* data = static_cast<unsigned char*>(::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     Expect(data != MAP_FAILED, "vertex hash fixture mapped");
@@ -102,7 +83,7 @@ void testRepeatedVertexHashes() {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base, PageBytes}}};
         const auto consume = [&](bool changed) {
             core.BumpConsumeEpoch();
-            const auto ranges = core.ConsumeDirtyIn(span, true, &cache);
+            const auto ranges = core.ConsumeDirtyIn(span, &cache);
             Expect(changed ? ranges.size() == 1 && ranges.front() == DirtyRange{base, PageBytes} : ranges.empty(),
                 "vertex consume reports exactly the changed input");
         };
@@ -135,7 +116,7 @@ void testRepeatedVertexHashes() {
             Expect(cache.hashed == prior + 1, "failed sample invalidates the prior copy");
             data[PageBytes - 1] = 18;
             core.BumpConsumeEpoch();
-            Expect(!core.ConsumeDirtyIn(span, true).empty(), "uncached consume sees a change");
+            Expect(!core.ConsumeDirtyIn(span).empty(), "uncached consume sees a change");
             data[PageBytes - 1] = 0;
             consume(true);
         } else {
@@ -143,32 +124,21 @@ void testRepeatedVertexHashes() {
         }
         Expect(initial == 1 && cache.reused >= 31, "32 equal vertex reads require only one hash");
         if (restored) {
-            DrawReadCosts costs;
-            const std::array<DrawReadCosts::Range, 2> reads{{{base, 8}, {base + 4, 8}}};
-            const std::array<DrawReadCosts::Range, 3> filtered{{{base + 8, 2}, {base + 2, 4}, {base + 3, 2}}};
-            costs.measure(reads, span, filtered);
-            Expect(costs.decode.bytes == 16 && costs.decode.retained == 8 && costs.known.bytes == PageBytes &&
-                costs.known.retained == 6 && costs.filteredBytes == 6, "draw byte counts preserve both sources and merge filtered overlaps");
-            {
-                DrawReadScope scope(costs);
-                core.BumpConsumeEpoch();
-                Expect(core.ConsumeDirtyIn(span, true).empty(), "draw probe keeps equal page clean");
-                data[0] = 41;
-                core.BumpConsumeEpoch();
-                Expect(core.ConsumeDirtyIn(span, true) == std::vector<DirtyRange>{{base, PageBytes}}, "draw probe reports changed page");
-                Expect(::mprotect(data, PageBytes, PROT_NONE) == 0, "draw probe denies page");
-                core.BumpConsumeEpoch();
-                Expect(core.ConsumeDirtyIn(span, true).empty(), "draw probe preserves unreadable result");
-                Expect(::mprotect(data, PageBytes, PROT_READ | PROT_WRITE) == 0, "draw probe restores page");
-            }
             core.BumpConsumeEpoch();
-            static_cast<void>(core.ConsumeDirtyIn(span, true));
-            Expect(costs.equal == 1 && costs.changed == 1 && costs.unreadable == 1 && costs.repeats == 1 &&
-                costs.proven == 0 && costs.digestCalls == 2 && costs.postHashes == 0, "draw probe distinguishes equal, changed and failed reads only in scope");
+            Expect(core.ConsumeDirtyIn(span).empty(), "a probe keeps an equal page clean");
+            data[0] = 41;
+            core.BumpConsumeEpoch();
+            Expect(core.ConsumeDirtyIn(span) == std::vector<DirtyRange>{{base, PageBytes}}, "a probe reports a changed page");
+            Expect(::mprotect(data, PageBytes, PROT_NONE) == 0, "the page is made unreadable");
+            core.BumpConsumeEpoch();
+            Expect(core.ConsumeDirtyIn(span).empty(), "an unreadable page is not reported");
+            Expect(::mprotect(data, PageBytes, PROT_READ | PROT_WRITE) == 0, "the page is made readable again");
+            core.BumpConsumeEpoch();
+            static_cast<void>(core.ConsumeDirtyIn(span));
             data[0] = 91;
-            Expect(core.ConsumeDirtyIn(span, true).empty(), "same-epoch write is skipped");
+            Expect(core.ConsumeDirtyIn(span).empty(), "same-epoch write is skipped");
             core.BumpConsumeEpoch();
-            Expect(core.ConsumeDirtyIn(span, true) == std::vector<DirtyRange>{{base, PageBytes}}, "bumped epoch detects same-epoch write");
+            Expect(core.ConsumeDirtyIn(span) == std::vector<DirtyRange>{{base, PageBytes}}, "bumped epoch detects same-epoch write");
             data[0] = 0;
             consume(true);
         }
@@ -437,11 +407,11 @@ void testRangedConsumeAnnouncesBeforeItCleans() {
         held.dirty = held.dirty && MemoryCore::Get().Pages().StateOf(held.page) == PageState::CpuDirty;
     }};
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base + PageBytes, PageBytes}}};
-    const auto first = core.ConsumeDirtyIn(span, true, nullptr, nullptr, 0u, hooks);
+    const auto first = core.ConsumeDirtyIn(span, nullptr, nullptr, 0u, hooks);
     Expect(first == std::vector<DirtyRange>{{base + PageBytes, PageBytes}}, "a ranged consume takes the dirty page of its range");
     Expect(seen.calls == 1u && seen.dirty, "it announces itself while the page is still dirty");
     Expect(core.Pages().StateOf(base) == PageState::CpuDirty, "a page beside its range stays dirty");
-    static_cast<void>(core.ConsumeDirtyIn(span, true, nullptr, nullptr, 0u, hooks));
+    static_cast<void>(core.ConsumeDirtyIn(span, nullptr, nullptr, 0u, hooks));
     Expect(seen.calls <= 2u, "each consume announces itself at most once");
     core.Unregister(base, 4 * PageBytes);
     release(base);
@@ -564,21 +534,21 @@ void testGuardedReadRecoversUnderCoreMutexAndPreApplyMapGen() {
     }
     Expect(core.Pages().StateOf(base) == PageState::CpuDirty, "page 0 stays busy and dirty after repeated writes");
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base, PageBytes}}};
-    Expect(core.ConsumeDirtyIn(span, true).empty(), "first ConsumeDirtyIn checks unchanged busy page in current consumeEpoch");
+    Expect(core.ConsumeDirtyIn(span).empty(), "first ConsumeDirtyIn checks unchanged busy page in current consumeEpoch");
     *reinterpret_cast<volatile std::uint32_t*>(base + 32) = 0x11223344u;
-    const auto sameEpochRewrite = core.ConsumeDirtyIn(span, true);
+    const auto sameEpochRewrite = core.ConsumeDirtyIn(span);
     Expect(sameEpochRewrite.empty(), "ConsumeDirtyIn does not rehash busy page mid-submission within same consumeEpoch");
     core.BumpConsumeEpoch();
-    const auto nextEpochRewrite = core.ConsumeDirtyIn(span, true);
+    const auto nextEpochRewrite = core.ConsumeDirtyIn(span);
     Expect(nextEpochRewrite.size() == 1u && nextEpochRewrite[0].address == base && nextEpochRewrite[0].size == PageBytes, "ConsumeDirtyIn detects rewrite to busy page after consumeEpoch advances");
     core.BumpConsumeEpoch();
-    const auto unchangedRewrite = core.ConsumeDirtyIn(span, true);
+    const auto unchangedRewrite = core.ConsumeDirtyIn(span);
     Expect(unchangedRewrite.empty(), "ConsumeDirtyIn reports empty when busy page is unchanged in new consumeEpoch");
     core.BumpConsumeEpoch();
     Expect(VirtualProtect(reinterpret_cast<void*>(base), PageBytes, PAGE_NOACCESS, &previous) != 0, "busy page forced PAGE_NOACCESS without advancing mapGeneration");
     const auto unreadableBefore = core.Counts().unreadableHashes;
     const auto recoveredBeforeConsume = recoveredReads.load();
-    static_cast<void>(core.ConsumeDirtyIn(span, true));
+    static_cast<void>(core.ConsumeDirtyIn(span));
     Expect(core.Counts().unreadableHashes > unreadableBefore && recoveredReads.load() > recoveredBeforeConsume, "ConsumeDirtyIn recovers from a hardware fault under MemoryCore::mutex when readablePageFast is stale");
 
     RemoveVectoredExceptionHandler(handler);
@@ -675,18 +645,18 @@ void testNoFreshDirtyInAndFaultDrainToListed() {
     Expect(!pages.NoFreshDirtyIn(trackedBase, PageBytes), "NoFreshDirtyIn rejects faulted P0");
 
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> r1{{{trackedBase + PageBytes, PageBytes}}};
-    static_cast<void>(pages.ConsumeDirtyIn(r1, changes));
+    static_cast<void>(consumeIn(pages, r1));
     Expect(!pages.HasPendingFaults(), "Sibling ConsumeDirtyIn on P1 drained P0 fault into listed");
     Expect(!pages.NoFreshDirtyIn(trackedBase, PageBytes), "NoFreshDirtyIn STILL rejects P0 after fault drained to listed");
 
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> r0Exact{{{trackedBase, PageBytes}}};
-    static_cast<void>(pages.ConsumeDirtyIn(r0Exact, changes));
+    static_cast<void>(consumeIn(pages, r0Exact));
     Expect(pages.NoFreshDirtyIn(trackedBase, 4u * PageBytes), "NoFreshDirtyIn restored after ConsumeDirtyIn consumes P0");
 
     pages.AdvanceFrame();
     for (std::uint8_t w = 0; w < PageTable::BusyAfterWrites; ++w) {
         Expect(pages.HandleWrite(trackedBase + 2u * PageBytes, changes), "HandleWrite on P2 succeeds");
-        static_cast<void>(pages.ConsumeDirtyIn(std::array<std::pair<std::uint64_t, std::uint64_t>, 1>{{{trackedBase + 2u * PageBytes, PageBytes}}}, changes));
+        static_cast<void>(consumeIn(pages, std::array<std::pair<std::uint64_t, std::uint64_t>, 1>{{{trackedBase + 2u * PageBytes, PageBytes}}}));
     }
     Expect(pages.HasBusyIn(trackedBase, 4u * PageBytes), "HasBusyIn true while P2 is busy");
     Expect(pages.NoFreshDirtyIn(trackedBase, 4u * PageBytes, 262144u, false), "NoFreshDirtyIn allows busy P2 when no fresh dirty pages");
@@ -720,7 +690,7 @@ void testConsumeDirtyInOverlappingUnsortedSpans() {
         {base + 1u * PageBytes, 4u * PageBytes},
         {base + 4u * PageBytes, 2u * PageBytes},
     }};
-    const auto dirty = pages.ConsumeDirtyIn(spans, changes);
+    const auto dirty = consumeIn(pages, spans);
     Expect(dirty.size() == 2u, "ConsumeDirtyIn merges overlapping unsorted spans into two coalesced runs");
     if (dirty.size() == 2u) {
         Expect(dirty[0].address == base && dirty[0].size == 2u * PageBytes, "first coalesced dirty run matches pages 0..1");
@@ -799,8 +769,8 @@ void testHostWriteScopedBusyInvalidation() {
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> spanA{{{pageA, PageBytes}}};
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> spanB{{{pageB, PageBytes}}};
     core.BumpConsumeEpoch();
-    Expect(core.ConsumeDirtyIn(spanA, true).empty(), "initial busy check on page A is unchanged");
-    Expect(core.ConsumeDirtyIn(spanB, true).empty(), "initial busy check on page B is unchanged");
+    Expect(core.ConsumeDirtyIn(spanA).empty(), "initial busy check on page A is unchanged");
+    Expect(core.ConsumeDirtyIn(spanB).empty(), "initial busy check on page B is unchanged");
     const auto epochBefore = core.BusyCheckEpoch();
     Expect(core.Pages().AlreadyCheckedIn(spanA, epochBefore, 262144u) && core.Pages().AlreadyCheckedIn(spanB, epochBefore, 262144u), "both busy pages are marked checked");
     Expect(core.TryPrepareHostWrite(pageC, 64u), "TryPrepareHostWrite on unrelated page C succeeds");
@@ -808,18 +778,18 @@ void testHostWriteScopedBusyInvalidation() {
     Expect(core.BusyCheckEpoch() == epochBefore, "TryPrepareHostWrite on unrelated page preserves BusyCheckEpoch");
     Expect(core.Pages().AlreadyCheckedIn(spanA, epochBefore, 262144u) && core.Pages().AlreadyCheckedIn(spanB, epochBefore, 262144u), "unrelated host write keeps pages A and B checked");
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> spanC{{{pageC, PageBytes}}};
-    static_cast<void>(core.ConsumeDirtyIn(spanC, true));
+    static_cast<void>(core.ConsumeDirtyIn(spanC));
     Expect(core.TryPrepareHostWrite(pageA, 64u), "TryPrepareHostWrite on busy page A succeeds");
     *bytesA = 0x77u;
     Expect(core.BusyCheckEpoch() == epochBefore, "TryPrepareHostWrite on busy page A avoids global BusyCheckEpoch bump");
     Expect(!core.Pages().AlreadyCheckedIn(spanA, epochBefore, 262144u), "busy page A is cleared from busyChecked");
     Expect(core.Pages().AlreadyCheckedIn(spanB, epochBefore, 262144u), "unrelated busy page B stays checked");
-    const auto dirtyA = core.ConsumeDirtyIn(spanA, true);
+    const auto dirtyA = core.ConsumeDirtyIn(spanA);
     Expect(dirtyA.size() == 1u && dirtyA[0].address == pageA && dirtyA[0].size == PageBytes, "ConsumeDirtyIn detects host write to busy page A");
     std::memcpy(stagedA.data(), reinterpret_cast<const void*>(pageA), PageBytes);
     core.StageBusy(pageA, stagedA);
     core.NoteSubmissionEpoch(71u);
-    Expect(core.ConsumeDirtyIn(spanB, true).empty(), "page B is unchanged after submission 71");
+    Expect(core.ConsumeDirtyIn(spanB).empty(), "page B is unchanged after submission 71");
     core.NoteSubmissionEpoch(72u);
     {
         const MemoryCore::RecordingSubmission recording(71u);
@@ -840,7 +810,7 @@ void testHostWriteScopedBusyInvalidation() {
         Expect(!core.Pages().AlreadyCheckedIn(spanB, core.BusyCheckFloor()), "a finished wait makes submission 71 check page B again");
     }
     core.BumpConsumeEpoch();
-    Expect(core.ConsumeDirtyIn(spanA, true).empty() && core.ConsumeDirtyIn(spanB, true).empty(), "re-mark pages A and B checked before StageBusy and ForgetBusy");
+    Expect(core.ConsumeDirtyIn(spanA).empty() && core.ConsumeDirtyIn(spanB).empty(), "re-mark pages A and B checked before StageBusy and ForgetBusy");
     const auto epochMid = core.BusyCheckEpoch();
     Expect(core.Pages().AlreadyCheckedIn(spanA, epochMid, 262144u) && core.Pages().AlreadyCheckedIn(spanB, epochMid, 262144u), "pages A and B checked before partial StageBusy");
     const std::array<std::byte, 64> partialBytes{};
@@ -849,7 +819,7 @@ void testHostWriteScopedBusyInvalidation() {
     Expect(!core.Pages().AlreadyCheckedIn(spanA, epochMid, 262144u), "partial StageBusy clears page A busyChecked");
     Expect(core.Pages().AlreadyCheckedIn(spanB, epochMid, 262144u), "partial StageBusy keeps unrelated page B checked");
     core.StageBusy(pageA, stagedA);
-    Expect(core.ConsumeDirtyIn(spanA, true).empty(), "re-check page A before ForgetBusy");
+    Expect(core.ConsumeDirtyIn(spanA).empty(), "re-check page A before ForgetBusy");
     Expect(core.Pages().AlreadyCheckedIn(spanA, epochMid, 262144u), "page A checked before ForgetBusy");
     core.ForgetBusy(pageA, PageBytes);
     Expect(core.BusyCheckEpoch() == epochMid, "ForgetBusy preserves global BusyCheckEpoch");
@@ -887,17 +857,17 @@ void testWritesAfterASubmissionWaitForTheNext() {
     Expect(!needsCheck(81u) && needsCheck(82u), "only submission 82 needs that write");
     {
         const MemoryCore::RecordingSubmission recording(81u);
-        Expect(core.ConsumeDirtyIn(span, true, nullptr, nullptr, core.BusyCheckFloor()).empty() && core.Pages().StateOf(page) == PageState::CpuDirty, "submission 81 leaves the page to submission 82");
+        Expect(core.ConsumeDirtyIn(span, nullptr, nullptr, core.BusyCheckFloor()).empty() && core.Pages().StateOf(page) == PageState::CpuDirty, "submission 81 leaves the page to submission 82");
     }
     core.BumpConsumeEpoch();
     Expect(needsCheck(81u), "a finished wait makes submission 81 take the write as well");
     core.AdvanceFrame();
-    Expect(core.ConsumeDirtyIn(span, true).size() == 1u && core.Pages().StateOf(page) == PageState::CpuClean, "the write is taken");
+    Expect(core.ConsumeDirtyIn(span).size() == 1u && core.Pages().StateOf(page) == PageState::CpuClean, "the write is taken");
     core.NoteSubmissionEpoch(83u);
     Expect(core.HandleFault(page, true) && !needsCheck(83u), "the game writes the page after submission 83");
     Expect(core.TryPrepareHostWrite(page, 64u) && needsCheck(83u), "a write of the driver in that page has to reach submission 83");
     core.AdvanceFrame();
-    static_cast<void>(core.ConsumeDirtyIn(span, true));
+    static_cast<void>(core.ConsumeDirtyIn(span));
     core.NoteSubmissionEpoch(84u);
     {
         const MemoryCore::RecordingSubmission recording(84u);
@@ -1061,13 +1031,13 @@ void testConsumeDirtyDoesNotPoisonConsumeDirtyIn() {
         core.Protection().Apply(changes);
         *reinterpret_cast<volatile std::uint8_t*>(base + 8u) = static_cast<std::uint8_t>(0x30u + step);
         core.BumpConsumeEpoch();
-        static_cast<void>(core.ConsumeDirtyIn(span, true));
+        static_cast<void>(core.ConsumeDirtyIn(span));
     }
     Expect(core.Pages().HasBusyIn(base, PageBytes), "page became busy before ConsumeDirty");
     core.BumpConsumeEpoch();
     static_cast<void>(core.ConsumeDirty());
     *reinterpret_cast<volatile std::uint8_t*>(base + 8u) = 0xfau;
-    const auto dirty = core.ConsumeDirtyIn(span, true);
+    const auto dirty = core.ConsumeDirtyIn(span);
     Expect(dirty.size() == 1u && dirty.front() == DirtyRange{base, PageBytes}, "ConsumeDirty does not poison same-epoch ConsumeDirtyIn for a modified busy page");
 
     core.Unregister(base, 2u * PageBytes);
@@ -1192,7 +1162,7 @@ void testPageTableFastScansAndConsumeCallbacks() {
         return false;
     };
     changes.clear();
-    static_cast<void>(table.ConsumeDirtyIn(targetSpan, changes, cb));
+    static_cast<void>(consumeIn(table, targetSpan, cb));
     Expect(cbState.writtenCalls == 1u && cbState.lastIndex == 0u && cbState.lastPage == target / PageBytes, "ConsumeCallbacks.written receives matching page and index");
     Expect(!table.NoDirtyIn(targetSpan, 262144u), "NoDirtyIn still sees busy listed page");
     Expect(table.HasBusyIn(base, bytes), "HasBusyIn stays true after unchanged busy consume");
@@ -1239,28 +1209,28 @@ void testBusyChangedInEpochStaysUnchecked() {
     };
 
     changes.clear();
-    const auto first = table.ConsumeDirtyIn(span, changes, cb);
+    const auto first = consumeIn(table, span, cb);
     Expect(first.size() == 1u && first.front() == DirtyRange{page0, PageBytes}, "epoch 10 first pass detects page0 change");
     Expect(state.p0Calls == 1u && state.p1Calls == 1u, "epoch 10 first pass checks both busy pages");
 
     state.page0Changed = false;
     changes.clear();
-    Expect(table.ConsumeDirtyIn(span, changes, cb).empty(), "epoch 10 second pass sees no change");
+    Expect(consumeIn(table, span, cb).empty(), "epoch 10 second pass sees no change");
     Expect(state.p0Calls == 2u && state.p1Calls == 1u, "epoch 10 second pass skips unchanged page1 but rechecks page0");
 
     state.page0Changed = true;
     changes.clear();
-    const auto third = table.ConsumeDirtyIn(span, changes, cb);
+    const auto third = consumeIn(table, span, cb);
     Expect(third.size() == 1u && third.front() == DirtyRange{page0, PageBytes}, "epoch 10 third pass still catches subsequent write to page0");
     Expect(state.p0Calls == 3u && state.p1Calls == 1u, "busyChangedInEpoch keeps mutated page0 unchecked for remainder of epoch");
 
     cb.skipBusyEpoch = 11u;
     state.page0Changed = false;
     changes.clear();
-    Expect(table.ConsumeDirtyIn(span, changes, cb).empty(), "epoch 11 first pass rechecks both pages");
+    Expect(consumeIn(table, span, cb).empty(), "epoch 11 first pass rechecks both pages");
     Expect(state.p0Calls == 4u && state.p1Calls == 2u, "new epoch resets busyChangedInEpoch and busyChecked");
     changes.clear();
-    Expect(table.ConsumeDirtyIn(span, changes, cb).empty(), "epoch 11 second pass skips both unchanged pages");
+    Expect(consumeIn(table, span, cb).empty(), "epoch 11 second pass skips both unchanged pages");
     Expect(state.p0Calls == 4u && state.p1Calls == 2u, "once quiet in new epoch both pages skip cleanly");
 }
 
@@ -1381,54 +1351,25 @@ void testRangedProbes() {
             core.Protection().Apply(changes);
             ++alias[offset];
         }
-        static_cast<void>(core.ConsumeDirtyIn(all, true));
+        static_cast<void>(core.ConsumeDirtyIn(all));
     }
-    const bool control = std::getenv("APS5_TEST_PER_PROBE_PID") != nullptr;
-    const bool trace = std::getenv("APS5_TEST_TRACE_RANGED") != nullptr;
-    auto consume = [&](unsigned checked, unsigned failed, unsigned dirty) {
-        DrawReadCosts frame{};
-        const DrawReadScope scope(frame);
-        if (trace) std::fputs("ranged begin\n", stderr);
+    const auto consume = [&](unsigned dirty) {
         core.BumpConsumeEpoch();
-        const auto ranges = core.ConsumeDirtyIn(all, true);
-        if (trace) std::fputs("ranged end\n", stderr);
-        const auto& c = frame;
-        Expect(c.probeCalls == checked, "one probe for each busy CPU page");
-        Expect(c.unreadable == failed && c.digestCalls == checked - failed, "hash only readable pages");
-        Expect(c.probeWalks == 1 && c.pidCalls == (control ? checked : 1u), "process ID calls per walk");
         unsigned mask = 0;
-        for (const auto& range : ranges) {
+        for (const auto& range : core.ConsumeDirtyIn(all)) {
             for (unsigned i = 0; i < 3; ++i) {
                 const auto address = base + i * PageBytes;
                 if (address >= range.address && address < range.address + range.size) mask |= 1u << i;
             }
         }
         Expect(mask == dirty, "dirty pages match writes");
-        std::printf("ranged hash=%llu dirty=%u probes=%llu failed=%llu pid=%llu\n",
-                    static_cast<unsigned long long>(frame.hashDigest), mask, static_cast<unsigned long long>(c.probeCalls),
-                    static_cast<unsigned long long>(c.unreadable), static_cast<unsigned long long>(c.pidCalls));
-        return frame.hashDigest;
     };
-    {
-        DrawReadCosts outer{};
-        const DrawReadScope scope(outer);
-        Expect(core.ConsumeDirtyIn({}, true).empty(), "empty walk has no dirty ranges");
-        Expect(outer.probeCalls == 0 && outer.pidCalls == 0, "no process ID without probes");
-        consume(3, 0, 0);
-        Expect(outer.probeCalls == 0, "nested probes belong to inner scope");
-        core.BumpConsumeEpoch();
-        Expect(core.ConsumeDirtyIn(all, true).empty(), "outer walk unchanged");
-        Expect(outer.probeCalls == 3 && outer.pidCalls == (control ? 3u : 1u), "outer scope restored with fresh walk");
-    }
-    const auto initial = consume(3, 0, 0);
+    Expect(core.ConsumeDirtyIn({}).empty(), "empty walk has no dirty ranges");
+    consume(0);
     const auto child = fork();
     if (child == 0) {
-        DrawReadCosts frame{};
-        const DrawReadScope scope(frame);
         core.BumpConsumeEpoch();
-        const auto clean = core.ConsumeDirtyIn(all, true).empty();
-        const auto& c = frame;
-        _exit(clean && c.pidCalls == (control ? 3u : 1u) && c.digestCalls == 3 && frame.hashDigest == initial ? 0 : 1);
+        _exit(core.ConsumeDirtyIn(all).empty() ? 0 : 1);
     }
     if (child > 0) {
         int status = 0;
@@ -1436,28 +1377,28 @@ void testRangedProbes() {
         do {
             waited = waitpid(child, &status, 0);
         } while (waited < 0 && errno == EINTR);
-        Expect(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "fresh process ID on first child walk");
+        Expect(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "a child process reads its own pages");
     } else Expect(false, "fork between completed walks");
     ++alias[0];
     ++alias[bytes - 1];
-    const auto changed = consume(3, 0, 5);
-    Expect(changed != initial && consume(3, 0, 0) == changed, "changed endpoints then stable hashes");
+    consume(5);
+    consume(0);
     ++alias[PageBytes];
     auto* middle = memory + PageBytes;
     if (mprotect(middle, PageBytes, PROT_NONE) == 0) {
         ++alias[bytes - 1];
-        consume(3, 1, 4);
+        consume(4);
         Expect(mprotect(middle, PageBytes, PROT_READ | PROT_WRITE) == 0, "restore access for retry");
-        consume(3, 0, 2);
+        consume(2);
     } else Expect(false, "protect middle page");
     if (mmap(middle, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == middle) {
-        consume(3, 0, 2);
+        consume(2);
         ++alias[PageBytes];
-        consume(3, 0, 0);
+        consume(0);
     } else Expect(false, "replace owned middle mapping");
     core.Protection().Apply(core.Pages().MarkGpuOwned(base + PageBytes, PageBytes));
     ++alias[0];
-    consume(2, 0, 1);
+    consume(1);
     core.Unregister(base, bytes);
     munmap(memory, bytes);
     munmap(alias, bytes);
@@ -1487,7 +1428,6 @@ int main() {
     testBusyChangedInEpochStaysUnchecked();
     testRegionFaultIsolationAndDirtyRangesNarrowing();
 #ifdef __linux__
-    testDrawReadPostTable();
     testRepeatedVertexHashes();
 #endif
 #ifdef _WIN32

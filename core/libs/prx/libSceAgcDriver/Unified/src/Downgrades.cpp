@@ -130,24 +130,16 @@ std::string_view KindName(Kind kind) {
         case Kind::UpstreamSampled: return "upstream-sampled";
         case Kind::UpstreamStorage: return "upstream-storage";
         case Kind::TableStorageRejected: return "table-storage-rejected";
-        case Kind::UpstreamTarget: return "upstream-target";
-        case Kind::TemplateMismatch: return "template-mismatch";
         case Kind::KnownShort: return "known-short";
-        case Kind::SampledAhead: return "sampled-ahead";
         case Kind::ViewMismatch: return "view-mismatch";
-        case Kind::ImageResultsDropped: return "image-results-dropped";
         case Kind::SamplerMode: return "sampler-mode";
-        case Kind::UpstreamDepth: return "upstream-depth";
         case Kind::SampledStaleRecord: return "sampled-stale-record";
         case Kind::DepthSeedRefused: return "depth-seed-refused";
         case Kind::IndirectCountRefused: return "indirect-count-refused";
         case Kind::MetadataClearRefused: return "metadata-clear-refused";
         case Kind::HtileClearRefused: return "htile-clear-refused";
         case Kind::ExistingPacket: return "existing-packet";
-        case Kind::StreamDemoted: return "stream-demoted";
         case Kind::ReadListMismatch: return "read-list-mismatch";
-        case Kind::ReplayMismatch: return "replay-mismatch";
-        case Kind::RecordReplayMismatch: return "record-replay-mismatch";
         case Kind::GpuImageRefused: return "gpu-image-refused";
         case Kind::GpuImageUnbound: return "gpu-image-unbound";
         case Kind::GpuImageTableFull: return "gpu-image-table-full";
@@ -163,11 +155,8 @@ Severity SeverityOf(Kind kind) {
         case Kind::KnownRefused:
         case Kind::KnownWriteRefused:
         case Kind::PageFault:
-        case Kind::TemplateMismatch:
         case Kind::KnownShort:
-        case Kind::SampledAhead:
         case Kind::ViewMismatch:
-        case Kind::ImageResultsDropped:
         case Kind::SamplerMode:
         case Kind::SampledStaleRecord:
         case Kind::DepthSeedRefused:
@@ -175,8 +164,6 @@ Severity SeverityOf(Kind kind) {
         case Kind::MetadataClearRefused:
         case Kind::HtileClearRefused:
         case Kind::ReadListMismatch: return Severity::Severe;
-        case Kind::ReplayMismatch:
-        case Kind::RecordReplayMismatch: return Severity::Severe;
         case Kind::ExistingPacket: return Severity::Fallback;
         case Kind::GpuImageRefused:
         case Kind::GpuImageTableFull:
@@ -186,14 +173,11 @@ Severity SeverityOf(Kind kind) {
         case Kind::ExistingPath:
         case Kind::StorageRecordMissing:
         case Kind::UpstreamSampled:
-        case Kind::UpstreamStorage:
-        case Kind::UpstreamTarget:
-        case Kind::UpstreamDepth: return Severity::Fallback;
+        case Kind::UpstreamStorage: return Severity::Fallback;
         case Kind::KnownNull:
         case Kind::TableStorageRejected:
         case Kind::KnownPrefix:
-        case Kind::KnownTail:
-        case Kind::StreamDemoted: return Severity::Warn;
+        case Kind::KnownTail: return Severity::Warn;
         default: return Severity::Info;
     }
 }
@@ -424,73 +408,6 @@ void NoteBuild(std::uint64_t codeAddress, std::uint64_t nanoseconds, std::uint64
     ledger().NoteBuild(ProgramHash(codeAddress), nanoseconds, spirvBytes, module, layout);
 }
 
-namespace {
-
-struct CostRow {
-    std::uint64_t count[2] = {};
-    std::uint64_t nanoseconds[2] = {};
-    std::uint64_t parts[12] = {};
-};
-
-std::uint64_t costSeconds() {
-    static const std::uint64_t seconds = [] {
-        const char* text = std::getenv("APS5_RECODE_PROGRAM_COSTS");
-        return text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
-    }();
-    return seconds;
-}
-
-std::uint64_t costNow() {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
-}
-
-std::uint64_t CostStart() {
-    return costSeconds() != 0 ? costNow() : 0;
-}
-
-void NoteCost(std::uint64_t codeAddress, Cost cost, std::uint64_t started, const std::uint64_t* parts, std::size_t partCount) {
-    if (started == 0) return;
-    static std::mutex costMutex;
-    static std::unordered_map<std::uint64_t, CostRow> rows;
-    static std::uint64_t due = 0;
-    const auto now = costNow();
-    const auto hash = ProgramHash(codeAddress);
-    std::lock_guard lock(costMutex);
-    auto& row = rows[hash];
-    const auto index = static_cast<std::size_t>(cost);
-    row.count[index]++;
-    row.nanoseconds[index] += now - started;
-    for (std::size_t part = 0; part < partCount && part < 12; ++part) row.parts[part] += parts[part];
-    if (due == 0) due = now + costSeconds() * 1000000000ull;
-    if (now < due) return;
-    due = now + costSeconds() * 1000000000ull;
-    std::vector<std::pair<std::uint64_t, CostRow>> sorted(rows.begin(), rows.end());
-    rows.clear();
-    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) { return left.second.nanoseconds[0] + left.second.nanoseconds[1] > right.second.nanoseconds[0] + right.second.nanoseconds[1]; });
-    CostRow total;
-    for (const auto& [program, entry] : sorted) {
-        for (std::size_t at = 0; at < 2; ++at) {
-            total.count[at] += entry.count[at];
-            total.nanoseconds[at] += entry.nanoseconds[at];
-        }
-    }
-    std::fprintf(stderr, "[recode-program-costs] %zu programs in %llu s: resolve %llu operations %.1f ms, record %llu operations %.1f ms\n", sorted.size(), static_cast<unsigned long long>(costSeconds()), static_cast<unsigned long long>(total.count[0]),
-                 static_cast<double>(total.nanoseconds[0]) / 1e6, static_cast<unsigned long long>(total.count[1]), static_cast<double>(total.nanoseconds[1]) / 1e6);
-    for (std::size_t at = 0; at < sorted.size() && at < 24; ++at) {
-        const auto& entry = sorted[at].second;
-        std::fprintf(stderr, "[recode-program-costs] %016llx resolve %llu x %.1f us = %.1f ms, record %llu x %.1f us = %.1f ms\n", static_cast<unsigned long long>(sorted[at].first), static_cast<unsigned long long>(entry.count[0]),
-                     entry.count[0] != 0 ? static_cast<double>(entry.nanoseconds[0]) / 1e3 / static_cast<double>(entry.count[0]) : 0.0, static_cast<double>(entry.nanoseconds[0]) / 1e6, static_cast<unsigned long long>(entry.count[1]),
-                     entry.count[1] != 0 ? static_cast<double>(entry.nanoseconds[1]) / 1e3 / static_cast<double>(entry.count[1]) : 0.0, static_cast<double>(entry.nanoseconds[1]) / 1e6);
-        if (at < 24 && entry.count[1] != 0 && entry.parts[1] != 0) {
-            const auto each = [&](std::size_t part) { return static_cast<double>(entry.parts[part]) / 1e3 / static_cast<double>(entry.count[1]); };
-            std::fprintf(stderr, "[recode-program-costs] %016llx draw us: before the draw %.1f, inputs %.1f, targets and pipeline %.1f, open batch %.1f, input copies and sets %.1f, push and draw inputs %.1f, uploads and stores %.1f, pass access %.1f, start pass %.1f, binds and draw %.1f; passes begun %llu, %llu of them after a read of a target\n",
-                         static_cast<unsigned long long>(sorted[at].first), each(9), each(0), each(1), each(2), each(3), each(4), each(5), each(6), each(7), each(8), static_cast<unsigned long long>(entry.parts[10]), static_cast<unsigned long long>(entry.parts[11]));
-        }
-    }
-}
-
 void NoteGroups(std::uint64_t codeAddress, std::uint64_t groups) {
     if (!Active()) return;
     ledger().NoteGroups(ProgramHash(codeAddress), groups);
@@ -678,11 +595,6 @@ void WatchProgramWrite(std::uint64_t codeAddress, std::uint64_t address, std::ui
     if (!Watching() || bytes == 0u) return;
     const auto hash = ProgramHash(codeAddress);
     if (!ListedHash(watchList(), hash)) return;
-    static const std::uint64_t only = [] {
-        const char* value = std::getenv("APS5_RECODE_WATCH_BYTES");
-        return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
-    }();
-    if (only != 0u && bytes != only) return;
     auto& state = watchState();
     std::lock_guard lock(state.mutex);
     for (const auto& range : state.ranges) {
@@ -691,18 +603,6 @@ void WatchProgramWrite(std::uint64_t codeAddress, std::uint64_t address, std::ui
     if (state.ranges.size() >= WatchedRanges) state.ranges.erase(state.ranges.begin());
     state.ranges.push_back({address, address + bytes, hash});
     std::fprintf(stderr, "[recode-watch] %lld ms: %016llx writes 0x%llx+0x%llx (sampling +0x%llx)\n", watchMs(state), static_cast<unsigned long long>(hash), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(state.offset));
-}
-
-void WatchSampled(std::uint64_t hash, std::uint64_t address, std::uint64_t bytes) {
-    if (!Watching() || bytes == 0u || !ListedHash(watchList(), hash)) return;
-    auto& state = watchState();
-    std::lock_guard lock(state.mutex);
-    for (const auto& range : state.ranges) {
-        if (range.begin == address && range.end == address + bytes) return;
-    }
-    if (state.ranges.size() >= WatchedRanges) state.ranges.erase(state.ranges.begin());
-    state.ranges.push_back({address, address + bytes, hash});
-    std::fprintf(stderr, "[recode-watch] %lld ms: %016llx samples 0x%llx+0x%llx (sampling +0x%llx)\n", watchMs(state), static_cast<unsigned long long>(hash), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(state.offset));
 }
 
 void WatchProgramRead(std::uint64_t codeAddress, std::uint64_t address, std::uint64_t bytes) {
@@ -815,40 +715,9 @@ void NoteGuestWrite(const char* what, std::uint64_t address, std::uint64_t bytes
     log.entries[log.next++ % JournalEntries] = {what, address, address + bytes, std::chrono::steady_clock::now()};
 }
 
-void NoteImageResultsDropped(std::uint64_t address, std::uint64_t bytes) {
-    if (!Active()) return;
-    char text[160];
-    std::snprintf(text, sizeof(text), "image 0x%llx+0x%llx: no recode write to its memory in the journal", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
-    {
-        auto& log = journal();
-        std::lock_guard lock(log.mutex);
-        const auto now = std::chrono::steady_clock::now();
-        for (std::size_t back = 1; back <= JournalEntries && back <= log.next; ++back) {
-            const auto& entry = log.entries[(log.next - back) % JournalEntries];
-            if (entry.what == nullptr || entry.begin >= address + bytes || address >= entry.end) continue;
-            std::snprintf(text, sizeof(text), "image 0x%llx+0x%llx: last recode write to its memory was %s 0x%llx+0x%llx, %lld ms before", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), entry.what, static_cast<unsigned long long>(entry.begin), static_cast<unsigned long long>(entry.end - entry.begin), static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.at).count()));
-            break;
-        }
-    }
-    NoteHashed(0u, Kind::ImageResultsDropped, static_cast<std::uint32_t>(address >> 16u), text);
-}
-
-ExistingPath ExistingPathMode() {
-    static const ExistingPath mode = [] {
-        const char* value = std::getenv("APS5_RECODE_EXISTING_PATH");
-        if (value == nullptr) return ExistingPath::Drop;
-        if (std::strcmp(value, "abort") == 0) return ExistingPath::Abort;
-        if (std::strcmp(value, "drop") == 0 || std::strcmp(value, "log") == 0) return ExistingPath::Drop;
-        return ExistingPath::Drop;
-    }();
-    return mode;
-}
-
 void RefuseExistingPath(std::uint64_t codeAddress, std::string_view work, std::string_view reason) {
-    const auto mode = ExistingPathMode();
     const auto hash = codeAddress != 0u ? ProgramHash(codeAddress) : std::uint64_t{0};
-    const bool carriesOn = mode == ExistingPath::Drop;
-    if (carriesOn) {
+    {
         static std::mutex seenMutex;
         static std::set<std::string> seen;
         char key[160];
@@ -857,11 +726,7 @@ void RefuseExistingPath(std::uint64_t codeAddress, std::string_view work, std::s
         if (!seen.insert(key).second) return;
     }
     std::fprintf(stderr, "[recode-fatal] %.*s of program %016llx (code 0x%llx) cannot be recorded and the recode route has no fallback to the existing path: %.*s\n", static_cast<int>(work.size()), work.data(), static_cast<unsigned long long>(hash), static_cast<unsigned long long>(codeAddress), static_cast<int>(reason.size()), reason.data());
-    if (carriesOn) return;
-    std::fprintf(stderr, "[recode-fatal] stopping; APS5_RECODE_EXISTING_PATH=drop reports every such case once and skips the work\n");
-    if (Active()) Report();
-    std::fflush(stderr);
-    std::_Exit(87);
+    return;
 }
 
 namespace {

@@ -305,7 +305,6 @@ void testDirectStorage() {
     alignas(256) static constexpr std::array<std::uint32_t, 11> readBack64{
         0x7e100280, 0x7e120280, 0x7e140280, 0x7e160280, 0xf0442308, 0x00020a08, 0xbf8c3f70, 0x7e060280, 0xe0741000, 0x80010a03, 0xbf810000,
     };
-    Expect(Images::OwnersEnabled() && Images::OwnsClass("storage"), "image owners enable storage records by default");
     testStorageGate(readBack32, false);
     testStorageGate(readBack64, true);
 }
@@ -324,7 +323,7 @@ void testSettings() {
     const auto all = GpuImages::ParseSettings("1", "all", nullptr);
     Expect(GpuImages::Lowers(all, ShaderStage::Fragment, 0x1234u) && !GpuImages::Lowers(all, ShaderStage::Mesh, 0x1234u), "settings: all lowers graphics but never mesh");
     const auto keyless = GpuImages::ParseSettings("1", nullptr, nullptr, "0");
-    Expect(keyless.enabled && !keyless.keys, "settings: APS5_RECODE_GPU_IMAGE_KEYS=0 does not turn the keys off");
+    Expect(keyless.enabled && !keyless.keys, "settings: 0 does not turn the keys off");
     const auto listed = GpuImages::ParseSettings("1", nullptr, "00000000deadbeef");
     Expect(GpuImages::Lowers(listed, ShaderStage::Compute, 0xdeadbeefu) && !GpuImages::Lowers(listed, ShaderStage::Compute, 0xfeedu), "settings: the program list filters by hash prefix");
     Fixture fixture;
@@ -340,12 +339,7 @@ void testServedCapture(const Fixture& served, const Fixture& cpu) {
     Expect(cpu.capture->snapshot.tables.tables.size() == 1u, "capture: the CPU stage lost its table snapshot");
     Expect(ShaderRecompiler::ResourceMaterializer::BindlessServesTables(served.capture->plan->info, served.capture->plan->stage), "capture: the served plan's tables are not all bindless");
     Expect(ReadLists::Ineligible(served.capture->snapshot) == nullptr, "capture: the served snapshot is ineligible for a read list");
-    const bool tableReadLists = [] {
-        if (std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") != nullptr) return false;
-        const char* value = std::getenv("APS5_RECODE_TABLE_READ_LISTS");
-        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
-    }();
-    Expect((ReadLists::Ineligible(cpu.capture->snapshot) == nullptr) == tableReadLists, "capture: CPU table read list eligibility mismatch");
+    Expect(ReadLists::Ineligible(cpu.capture->snapshot) != nullptr, "capture: a table read on the CPU got a read list");
 }
 
 struct CountedReads {
@@ -366,40 +360,15 @@ ReadLists::ReadStatus CountedRead(void* context, std::uint64_t address, std::uin
 void testReadListEligibility(const Fixture& served, const Fixture& cpu) {
     const char* refusal = nullptr;
     const auto userWords = static_cast<std::uint32_t>(served.capture->snapshot.userData.size());
-    const bool tableReadLists = [] {
-        if (std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") != nullptr) return false;
-        const char* value = std::getenv("APS5_RECODE_TABLE_READ_LISTS");
-        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
-    }();
     const auto refused = ReadLists::ShapeFor(served.capture->plan, userWords, refusal, false);
-    if (tableReadLists) {
-        Expect(refused != nullptr, "read list: without the device table the table-aware shape was not built");
-    } else {
-        Expect(refused == nullptr && refusal != nullptr && std::string_view(refusal) == "image or sampler tables", std::string("read list: without the device table the shape was not refused for tables: ") + (refusal != nullptr ? refusal : "accepted"));
-    }
+    Expect(refused == nullptr && refusal != nullptr && std::string_view(refusal) == "image or sampler tables", std::string("read list: without the device table the shape was not refused for tables: ") + (refusal != nullptr ? refusal : "accepted"));
     refusal = nullptr;
     const auto shape = ReadLists::ShapeFor(served.capture->plan, userWords, refusal, true);
     Expect(shape != nullptr, std::string("read list: the served stage's shape was refused: ") + (refusal != nullptr ? refusal : "?"));
     refusal = nullptr;
     const bool cpuServed = GpuImages::Served(cpu.result.get(), InfoOf(cpu));
     const auto cpuShape = ReadLists::ShapeFor(cpu.capture->plan, static_cast<std::uint32_t>(cpu.capture->snapshot.userData.size()), refusal, cpuServed);
-    if (tableReadLists) {
-        Expect(!cpuServed && cpuShape != nullptr, "read list: a stage with CPU tables did not produce a table-aware shape");
-        if (cpuShape != nullptr) {
-            const auto cpuRegions = Regions(cpu);
-            refusal = nullptr;
-            const auto cpuList = ReadLists::Compile(cpuShape, cpu.capture->snapshot.userData, cpuRegions, &cpu.capture->snapshot, refusal);
-            Expect(cpuList != nullptr && cpuList->tableValidation != nullptr, std::string("read list: CPU table list did not compile: ") + (refusal != nullptr ? refusal : "?"));
-            if (cpuList != nullptr) {
-                CountedReads cpuCounted{Address(cpu.guest.heap.data()), Address(cpu.guest.heap.data()) + sizeof(cpu.guest.heap)};
-                ReadLists::RunState cpuState;
-                const auto cpuOutcome = ReadLists::Run(*cpuList, cpu.capture->snapshot.userData, ReadLists::Reader{&CountedRead, &cpuCounted}, cpuState);
-                Expect(cpuOutcome == ReadLists::Outcome::Hit, "read list: CPU table list missed on unchanged memory");
-            }
-        }
-    } else {
-        Expect(!cpuServed && cpuShape == nullptr, "read list: a stage with CPU tables became eligible");
-    }
+    Expect(!cpuServed && cpuShape == nullptr, "read list: a stage with CPU tables became eligible");
     Expect(GpuImages::Served(served.result.get(), InfoOf(served)), "read list: the lowered stage does not count as served");
     if (shape == nullptr) return;
     const auto regions = Regions(served);
@@ -1114,7 +1083,6 @@ void testOrderedCheck(const Fixture& served) {
     Expect(directory.Check(2u, binder) == 0u && records.calls == calls, "ordered: the frame check rebound keys bound in stream order");
     static_cast<void>(directory.Check(2u, binder, true));
     Expect(records.calls > calls, "ordered: overflow check did not rebind stale ordered keys");
-    Expect(GpuImages::CoalesceEnabled(), "coalesce: expected default on");
 }
 
 void testBindBenchmark(const Fixture& served) {

@@ -896,18 +896,9 @@ bool shadesPerSample(const ShaderRecompiler::RecompileResult& program) {
 }
 
 #if ANYPS5_UNIFIED
-bool heapPipelineLibraryEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_HEAP_PIPELINE_LIBRARY");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
-}
-
 PipelineLibraryPath libraryRefusal(const Context& context, const State& state, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders) {
     using Path = PipelineLibraryPath;
     if (!context.graphicsPipelineLibrary) return Path::Unsupported;
-    if (resources.heap != VK_NULL_HANDLE && !heapPipelineLibraryEnabled()) return Path::Unsupported;
 #else
 PipelineLibraryPath libraryRefusal(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
     using Path = PipelineLibraryPath;
@@ -1249,7 +1240,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const std::array<VkPushConstantRange, 2> slots{{{pushStagesOf(context), 0, PipelinePushSlotBytes}, {VK_SHADER_STAGE_FRAGMENT_BIT, PipelinePushSlotBytes, PipelinePushSlotBytes}}};
         VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
 #if ANYPS5_UNIFIED
-        layoutInfo.flags = pixelLds || meshWindow || (!heapPipelineLibraryEnabled() && heap) || !resources.split ? 0 : VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+        layoutInfo.flags = pixelLds || meshWindow || !resources.split ? 0 : VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
         layoutInfo.setLayoutCount = heap ? 5u : meshWindow ? 4u : pixelLds ? 3u : resources.split ? 2u : 1u;
         heapStages = heap ? 0u : BindlessHeapStages(shaders);
         if (heapStages != 0u) {

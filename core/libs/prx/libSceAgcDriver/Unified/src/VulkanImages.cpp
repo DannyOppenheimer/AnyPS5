@@ -78,14 +78,6 @@ bool hasCompressedSibling(VkFormat format) {
     }
 }
 
-bool blockStores() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_BLOCK_STORES");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
-}
-
 VkFormat blockStorageView(VkFormat format) {
     switch (format) {
         case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
@@ -106,11 +98,6 @@ VkFormat blockStorageView(VkFormat format) {
         case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_R32G32B32A32_UINT;
         default: return VK_FORMAT_UNDEFINED;
     }
-}
-
-bool volumeTargets() {
-    static const bool targets = std::getenv("APS5_RECODE_NO_VOLUME_TARGETS") == nullptr;
-    return targets;
 }
 
 std::optional<VkComponentSwizzle> swizzleOf(std::uint32_t select) {
@@ -188,14 +175,6 @@ VkSampleCountFlagBits sampleCountFlag(std::uint32_t samples) {
 
 }
 
-bool ColorOptimalLayoutEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_COLOR_OPTIMAL_LAYOUT");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
-}
-
 bool CompressedSiblings(std::uint32_t left, std::uint32_t right) {
     if (!Graphics::IsBlockCompressed(left) || !Graphics::IsBlockCompressed(right)) return false;
     const auto leftFormat = Graphics::ResolveTextureFormat(left);
@@ -211,15 +190,15 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     const std::uint32_t samples = std::max(resource.samples, 1u);
     const bool multisampled = samples > 1u;
-    blockStorage = !multisampled && compressed && blockStores() && blockStorageView(format) != VK_FORMAT_UNDEFINED && !volume && !line;
-    const bool optimalNonStorage = ColorOptimalLayoutEnabled() && !allowStorage && !compressed;
+    blockStorage = !multisampled && compressed && blockStorageView(format) != VK_FORMAT_UNDEFINED && !volume && !line;
+    const bool optimalNonStorage = !allowStorage && !compressed;
     storageUsage = multisampled ? false : (compressed ? blockStorage : !optimalNonStorage);
     VkImageFormatListCreateInfo formatList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
     if (multisampled) {
         info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     } else if (optimalNonStorage) {
         const VkFormat sibling = srgbSiblingFormat(format);
-        const VkImageCreateFlags volumeFlag = volume && volumeTargets() ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u;
+        const VkImageCreateFlags volumeFlag = volume ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u;
         if (sibling != VK_FORMAT_UNDEFINED && context.imageFormatList) {
             allowedFormats[0] = format;
             allowedFormats[1] = sibling;
@@ -236,7 +215,7 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
             info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | volumeFlag;
         }
     } else {
-        info.flags = blockStorage ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : compressed ? (hasCompressedSibling(format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | (volume && volumeTargets() ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u);
+        info.flags = blockStorage ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : compressed ? (hasCompressedSibling(format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | (volume ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u);
     }
     info.imageType = volume ? VK_IMAGE_TYPE_3D : line ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D;
     info.format = format;
@@ -245,7 +224,7 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
     info.arrayLayers = volume ? 1u : std::max(this->geometry.imageLayers, 1u);
     info.samples = sampleCountFlag(samples);
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    attachable = !compressed && !line && (!volume || volumeTargets()) && (multisampled || !optimalNonStorage || formatSupportsColorAttachment(context, format));
+    attachable = !compressed && !line && (multisampled || !optimalNonStorage || formatSupportsColorAttachment(context, format));
     info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (storageUsage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u) | (attachable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u) | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -254,15 +233,8 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
     context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
     const auto memoryType = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     VkResult allocated = VK_SUCCESS;
-    if (PoolsImages()) {
-        pool = PoolFor(context);
-        allocated = pool->Allocate(requirements, memoryType, pooled);
-    } else {
-        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        allocation.allocationSize = requirements.size;
-        allocation.memoryTypeIndex = memoryType;
-        allocated = context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")(context.device, &allocation, nullptr, &memory);
-    }
+    pool = PoolFor(context);
+    allocated = pool->Allocate(requirements, memoryType, pooled);
     if (allocated != VK_SUCCESS) {
         context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, image, nullptr);
         image = VK_NULL_HANDLE;
@@ -513,20 +485,6 @@ void VulkanSurface::EnsureGeneral(VkCommandBuffer commands) {
     initialized.store(true, std::memory_order_release);
 }
 
-void CopyImageContent(const Graphics::Context& context, VkCommandBuffer commands, VkImage source, VkImage destination, std::uint32_t width, std::uint32_t height, std::uint32_t levels, std::uint32_t layers, std::uint32_t destinationLayer) {
-    std::vector<VkImageCopy> regions;
-    for (std::uint32_t level = 0; level < levels; ++level) {
-        VkImageCopy region{};
-        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0u, layers};
-        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, destinationLayer, layers};
-        region.extent = {std::max(width >> level, 1u), std::max(height >> level, 1u), 1u};
-        regions.push_back(region);
-    }
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-    context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, source, VK_IMAGE_LAYOUT_GENERAL, destination, VK_IMAGE_LAYOUT_GENERAL, static_cast<std::uint32_t>(regions.size()), regions.data());
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-}
-
 void CopySurfaceContent(const Graphics::Context& context, VkCommandBuffer commands, VulkanSurface& source, VulkanSurface& destination, std::uint32_t levels, std::uint32_t layers, std::uint32_t destinationLayer) {
     source.FlushPendingClear(commands);
     const bool volume = source.Volume() && destination.Volume();
@@ -694,7 +652,7 @@ VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape s
 
 std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) {
     try {
-        return CreateFromResourceWithUsage(key, Graphics::DecodeTextureResource(words), !ColorOptimalLayoutEnabled(), reason);
+        return CreateFromResourceWithUsage(key, Graphics::DecodeTextureResource(words), false, reason);
     } catch (const std::exception& error) {
         reason = std::string("surface: ") + error.what();
         return nullptr;
@@ -730,7 +688,7 @@ std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::CreateFromResourceWithUsage(
             reason = "surface format";
             return nullptr;
         }
-        return std::make_shared<VulkanSurface>(context, resource, std::move(geometry), format, resource.samples <= 1u && (requireStorage || !ColorOptimalLayoutEnabled()));
+        return std::make_shared<VulkanSurface>(context, resource, std::move(geometry), format, resource.samples <= 1u && requireStorage);
     } catch (const std::exception& error) {
         reason = std::string("surface: ") + error.what();
         return nullptr;

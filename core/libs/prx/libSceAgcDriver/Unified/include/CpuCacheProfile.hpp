@@ -53,13 +53,7 @@ struct Profile {
 
 [[nodiscard]] Profile Derive(const ProbeInput& input, bool enabled = true);
 [[nodiscard]] const Profile& Current();
-[[nodiscard]] bool OptEnabled();
-[[nodiscard]] bool CacheLocalityEnabled();
-[[nodiscard]] bool StagePinEnabled();
-[[nodiscard]] bool ReserveCoreEnabled();
 [[nodiscard]] std::optional<CpuTopology::CoreReservation> RecorderCore(const Profile& profile, const std::vector<CpuTopology::CpuSet>& sets);
-[[nodiscard]] bool NtUploadEnabled();
-[[nodiscard]] bool SimdEnabled();
 std::uint64_t PinStageThread(StageThread role, const char* name);
 [[nodiscard]] bool RecordCoreReserved();
 void PinPipelineBuilder(const char* name);

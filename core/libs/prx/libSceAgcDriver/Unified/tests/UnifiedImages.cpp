@@ -1061,9 +1061,9 @@ void testStaleAndNewerBloomFilterInvalidation() {
     static_cast<void>(table.Seed(first));
     static_cast<void>(table.Seed(second));
 
-    const std::array probeFirst{std::pair{0x600000000ull, 0x1000ull}};
-    const std::array probeSecond{std::pair{0x610000000ull, 0x1000ull}};
-    const std::array probeDisjoint{std::pair{0x605000000ull, 0x1000ull}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> probeFirst{{{0x600000000ull, 0x1000ull}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> probeSecond{{{0x610000000ull, 0x1000ull}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> probeDisjoint{{{0x605000000ull, 0x1000ull}}};
 
     Expect(!table.HasStaleOverlapping(probeFirst) && !table.HasGpuNewerOverlapping(probeFirst), "clean surfaces do not trigger stale or newer filters");
     table.MarkGpuWritten(*first);

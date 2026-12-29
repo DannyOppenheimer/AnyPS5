@@ -75,11 +75,7 @@ bool executesWithoutMemory(std::span<const std::uint32_t> packet, std::uint32_t 
 }
 
 bool endsWithoutOrdering(std::span<const std::uint32_t> packet) {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_PLAIN_RELEASES");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    if (!enabled || !Pm4::PlainRelease(packet)) return false;
+    if (!Pm4::PlainRelease(packet)) return false;
     const auto event = packet[1] & 0x3fu;
     return event == 0x28u || event == 0x2fu || event == 0x30u;
 }
@@ -221,7 +217,6 @@ private:
         try {
             Pm4::Execute(packet, state.state);
         } catch (const std::exception&) {
-            ++state.counts.stateErrors;
         }
         markDirty(touchedBanks(packet, opcode));
     }
@@ -331,7 +326,7 @@ private:
         ++state.counts.draws;
         if (current.conditional) ++state.counts.conditionalDraws;
         const auto control = state.state.context.find(0x000u);
-        if (state.resolve && kind == OpKind::Draw && control != state.state.context.end() && (control->second & 4u) != 0 && Loop::OwnsLoop()) {
+        if (state.resolve && kind == OpKind::Draw && control != state.state.context.end() && (control->second & 4u) != 0) {
             const auto copy = depthCopyOf(state.state);
             if (copy && !copy->stencil && copy->source.samples == 1u && copy->source.address != 0 && copy->color.coverageSamples == 1u) {
                 auto replacement = DriverDetail::DepthCopyDraw(state.state, *copy);
@@ -386,7 +381,6 @@ private:
             try {
                 TargetUses(state.state, buffer);
             } catch (const std::exception&) {
-                ++state.counts.useErrors;
             }
         }
         if (buffer.empty()) return;
@@ -397,7 +391,6 @@ private:
     void dispatch(std::span<const std::uint32_t> packet, std::uint32_t opcode) {
         const bool direct = opcode == 0x15;
         if ((direct && packet.size() != 5) || (!direct && packet.size() != 3 && packet.size() != 4)) {
-            ++state.counts.stateErrors;
             return;
         }
         ++state.counts.dispatches;
@@ -407,15 +400,6 @@ private:
             try {
                 address = Pm4::DispatchArgumentAddress(packet, state.state);
             } catch (const std::exception&) {
-                ++state.counts.stateErrors;
-            }
-            static const std::uint32_t traced = [] {
-                const char* value = std::getenv("APS5_RECODE_TRACE_INDIRECT");
-                return value != nullptr ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
-            }();
-            static std::atomic<std::uint32_t> tracedLines{0};
-            if (traced != 0u && tracedLines.fetch_add(1, std::memory_order_relaxed) < traced) {
-                std::fprintf(stderr, "[recode-indirect] queue 0x%x submission %llu: %zu words, header %08x word1 %08x word2 %08x, dispatch base 0x%llx, draw base 0x%llx -> arguments at 0x%llx\n", submission.queue, static_cast<unsigned long long>(submission.serial), packet.size(), packet[0], packet.size() > 1 ? packet[1] : 0u, packet.size() > 2 ? packet[2] : 0u, static_cast<unsigned long long>(state.state.dispatchIndirectBase), static_cast<unsigned long long>(state.state.drawIndirectBase), static_cast<unsigned long long>(address));
             }
         }
         const auto ids = snapshot();
@@ -454,7 +438,6 @@ private:
             ++state.counts.waits;
             emit(OpKind::Wait, fields.address, fields.bytes, fields.reference, {}, fields.mask, static_cast<std::uint8_t>(fields.function));
         } catch (const std::exception&) {
-            ++state.counts.stateErrors;
         }
     }
 
@@ -473,7 +456,6 @@ private:
         const auto bytes = label->Bytes();
         std::uint64_t value = 0;
         std::memcpy(&value, bytes.data(), std::min(bytes.size(), sizeof(value)));
-        ++state.counts.labelStores;
         emit(OpKind::LabelStore, label->address, bytes.size(), value, {}, ~std::uint64_t{0}, flipCarrier);
     }
 
@@ -482,7 +464,6 @@ private:
         try {
             stores = Pm4::DecodeStores(packet);
         } catch (const std::exception&) {
-            ++state.counts.stateErrors;
             return;
         }
         if (stores.empty()) {
@@ -496,7 +477,6 @@ private:
             if (opcode == 0x50) {
                 emit(OpKind::Fill, first.address, first.bytes, value);
             } else {
-                ++state.counts.labelStores;
                 emit(OpKind::LabelStore, first.address, first.bytes, value);
             }
             return;
@@ -516,7 +496,6 @@ private:
         try {
             Pm4::ExecuteIndirectRegisters(packet, *listed, state.state);
         } catch (const std::exception&) {
-            ++state.counts.stateErrors;
         }
         markDirty(touchedBanks(packet, opcode));
     }

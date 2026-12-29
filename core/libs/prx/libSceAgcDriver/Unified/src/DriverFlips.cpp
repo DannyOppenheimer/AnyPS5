@@ -21,7 +21,6 @@ void Driver::hookRouted() {
     static std::once_flag hooked;
     std::call_once(hooked, [this] {
         Unified::Loop::SetInterruptHook([](void* owner, std::uint32_t target, std::uint32_t context) {
-            Unified::Loop::TraceInterrupt(target, context);
             static_cast<Driver*>(owner)->deliverGuestEopInterrupt(target, context);
         }, this);
         Unified::Loop::SetCompletionHook([](void* owner, std::uint64_t serial, std::exception_ptr error) {
@@ -54,7 +53,7 @@ void Driver::attachRouted(const Submission& submission) {
 }
 
 void Driver::submitRouted(const Submission& submission) {
-    if (!Unified::Intake::Takes() || !Unified::Loop::OwnsLoop()) return;
+    if (!Unified::Intake::Takes()) return;
     attachRouted(submission);
     Unified::Intake::Submit(submission);
 }
@@ -63,11 +62,10 @@ bool Driver::enqueueRouted(Submission& submission) {
     if (!Unified::Intake::Takes()) return false;
     const auto existing = workers.find(submission.queue);
     const bool workerBusy = existing != workers.end() && (existing->second.executing || !existing->second.pending.empty());
-    const bool routed = Unified::Record::RecordActive() && Unified::Loop::OwnsLoop() && submission.rewindTail == nullptr && !workerBusy;
+    const bool routed = submission.rewindTail == nullptr && !workerBusy;
     if (routed) hookRouted();
     attachRouted(submission);
     if (!routed) {
-        if (!Unified::Loop::OwnsLoop()) Unified::Intake::Submit(submission);
         return false;
     }
     bool holds = submission.holdsFlip;
@@ -81,17 +79,15 @@ bool Driver::enqueueRouted(Submission& submission) {
 }
 
 bool Driver::takeRouted(const Submission& submission, std::size_t cursor, std::span<const std::uint32_t> packet, bool& holds, bool& working) {
+    if (!Unified::Loop::OwnsLoop()) return false;
     const auto header = packet.front();
     const auto opcode = (header >> 8u) & 0xffu;
-    if (Unified::Loop::OwnsLoop()) {
-        hookRouted();
-        if (submission.flips.contains(cursor)) {
-            handFlipToRecode(submission, cursor, std::exchange(holds, false), std::exchange(working, false));
-            return true;
-        }
-        if (header != RenderingWaitPacketHeader && Unified::Loop::Takes(packet, opcode, submission.queue)) return true;
-        Unified::Loop::TraceKept(packet, opcode, submission.queue, submission.serial, cursor, false);
+    hookRouted();
+    if (submission.flips.contains(cursor)) {
+        handFlipToRecode(submission, cursor, std::exchange(holds, false), std::exchange(working, false));
+        return true;
     }
+    if (header != RenderingWaitPacketHeader && Unified::Loop::Takes(packet, opcode, submission.queue)) return true;
     Unified::Record::NoteExistingPacket(packet, submission.queue);
     return false;
 }
@@ -132,8 +128,6 @@ void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, 
             const auto localDevice = device.Load();
             queued = localDevice != nullptr && localDevice->AfterRecordedWork([this, flip, frame, handle, fence] {
                 Unified::Record::AfterLandings([this, flip, frame, handle, fence] {
-                    static const bool syncAhead = std::getenv("APS5_RECODE_READBACK_AHEAD_SYNC") != nullptr;
-                    if (syncAhead) Unified::ReadbackAhead::BeforeRelease(std::span(&fence, 1));
                     Unified::Releases::Queue([this, flip, frame, handle, fence] {
                         Unified::FrameTimeline::Trace(Unified::FrameTimeline::Event::FlipReady, handle);
                         flip->GpuReady(frame);
@@ -143,8 +137,6 @@ void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, 
                 });
             }, false);
         }
-        static const bool traces = std::getenv("APS5_RECODE_TRACE_FLIPS") != nullptr;
-        if (traces) std::fprintf(stderr, "[recode-flip-hand] queue 0x%x submission %llu flip %zu %s\n", queueId, static_cast<unsigned long long>(serial), cursor, queued ? "queued behind recorded work" : "released at once");
         if (queued) return;
         Unified::Releases::NoteDirect();
         flip->GpuReady(frame);

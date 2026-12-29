@@ -37,14 +37,7 @@ namespace {
 constexpr auto RecordWait = std::chrono::milliseconds(200);
 constexpr auto LoopSubmitPatience = std::chrono::milliseconds(2);
 
-std::chrono::milliseconds ownedWaitLimit() {
-    static const auto limit = [] {
-        const char* value = std::getenv("APS5_RECODE_OWNED_WAIT_MS");
-        const auto parsed = value != nullptr ? std::strtoll(value, nullptr, 10) : 0ll;
-        return std::chrono::milliseconds(parsed > 0 ? parsed : 15000);
-    }();
-    return limit;
-}
+constexpr auto OwnedWaitLimit = std::chrono::milliseconds(15000);
 
 void noteLongWait(std::uint64_t serial, std::chrono::steady_clock::time_point started, bool reached) {
     static std::atomic<std::uint32_t> lines{0};
@@ -125,14 +118,14 @@ public:
         if (held == nullptr) return false;
         if (held->CompletedEpoch() >= serial) return true;
         const auto started = std::chrono::steady_clock::now();
-        const auto deadline = started + ownedWaitLimit();
-        const auto waitNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(ownedWaitLimit()).count());
+        const auto deadline = started + OwnedWaitLimit;
+        const auto waitNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(OwnedWaitLimit).count());
         const auto finish = [&](bool reached) {
             noteLongWait(serial, started, reached);
             return reached;
         };
         auto& gpu = GuestMemory::GpuMutex();
-        if (Loop::OwnsLoop() && !Loop::RecordMutex().HeldByThisThread() && !gpu.HeldByThisThread()) {
+        if (!Loop::RecordMutex().HeldByThisThread() && !gpu.HeldByThisThread()) {
             Loop::RequestSubmit(serial);
             std::uint32_t spins = 0;
             while (held->SubmittedEpoch() < serial && std::chrono::steady_clock::now() < deadline) {
@@ -147,11 +140,10 @@ public:
             return finish(held->WaitRecordedFor(serial, waitNanoseconds));
         }
         while (held->SubmittedEpoch() < serial && std::chrono::steady_clock::now() < deadline) {
-            const bool locked = Loop::OwnsLoop() ? Loop::RecordMutex().try_lock() : gpu.try_lock();
+            const bool locked = Loop::RecordMutex().try_lock();
             if (locked) {
                 if (held->SubmittedEpoch() < serial) held->SubmitRecorded(false);
-                if (Loop::OwnsLoop()) Loop::RecordMutex().unlock();
-                else gpu.unlock();
+                Loop::RecordMutex().unlock();
                 break;
             }
             std::this_thread::sleep_for(std::chrono::microseconds(500));
@@ -387,11 +379,6 @@ void flushLinearTarget(std::uint64_t address, std::size_t bytes) {
     record.published.emplace(it, begin, end);
 }
 
-bool writesBack() {
-    static const bool on = std::getenv("APS5_RECODE_NO_WRITE_BACK") == nullptr;
-    return on;
-}
-
 std::shared_ptr<Graphics::Buffer>& writeBackStaging() {
     static auto& staging = *new std::shared_ptr<Graphics::Buffer>();
     return staging;
@@ -439,13 +426,6 @@ void writeBackBatch(Graphics::Recorder& recorder, const Graphics::Context& conte
         first = last;
     }
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-    static const bool landStagedAfterBatch = [] {
-        const char* value = std::getenv("APS5_RECODE_LAND_STAGED_AFTER_BATCH");
-        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
-    }();
-    if (landStagedAfterBatch && !copiedPages.empty()) {
-        Record::LandAfterBatch(recorder, [pages = std::move(copiedPages), serial] { MemoryCore::Get().LandStagedPages(pages, serial); });
-    }
     static auto lastReport = std::chrono::steady_clock::now();
     if (const auto now = std::chrono::steady_clock::now(); now - lastReport >= std::chrono::seconds(10)) {
         lastReport = now;
@@ -618,7 +598,7 @@ void Attach(const std::shared_ptr<VulkanDevice>& device) {
     if (attached.exchange(device.get(), std::memory_order_acq_rel) == device.get()) return;
     host().Attach(device);
     MemoryCore::Get().SetHost(&host());
-    ResidencyService::Get().SetBatchedBinds(std::getenv("APS5_RECODE_SYNC_BINDS") == nullptr);
+    ResidencyService::Get().SetBatchedBinds(true);
     ResidencyService::Get().SetKeep([](std::uint64_t address, std::uint64_t size) { return MemoryCore::Get().Written().Any(address, size); });
     GuestMemory::SetMirrorFlushHook([](std::uint64_t address, std::size_t bytes) {
         flushLinearTarget(address, bytes);
@@ -631,7 +611,7 @@ void Attach(const std::shared_ptr<VulkanDevice>& device) {
     GuestMemory::SetMirrorUnwrittenReadHook([](void* destination, std::uint64_t address, std::size_t bytes) {
         return MemoryCore::Get().TryReadUnwrittenOwned(address, destination, bytes);
     });
-    if (writesBack()) Graphics::Recorder::SetBatchEndHook(&writeBackBatch);
+    Graphics::Recorder::SetBatchEndHook(&writeBackBatch);
 }
 
 }

@@ -30,11 +30,6 @@ std::atomic<std::uint64_t> pinnedStages{0};
 
 constexpr std::uint32_t ReserveCoreMinimum = 8;
 
-bool envOn(const char* name) {
-    const char* value = std::getenv(name);
-    return value == nullptr || std::strcmp(value, "0") != 0;
-}
-
 const char* isaName(NtCopyIsa isa) {
     switch (isa) {
         case NtCopyIsa::Avx2: return "avx2";
@@ -430,39 +425,9 @@ Profile Derive(const ProbeInput& input, bool enabled) {
     return profile;
 }
 
-bool OptEnabled() {
-    static const bool on = envOn("APS5_RECODE_CPU_CACHE_OPT");
-    return on;
-}
-
-bool CacheLocalityEnabled() {
-    static const bool on = OptEnabled() && envOn("APS5_RECODE_CACHE_LOCALITY");
-    return on;
-}
-
-bool StagePinEnabled() {
-    static const bool on = OptEnabled() && envOn("APS5_RECODE_STAGE_PIN");
-    return on;
-}
-
-bool ReserveCoreEnabled() {
-    static const bool on = StagePinEnabled() && envOn("APS5_RECODE_RESERVE_CORE");
-    return on;
-}
-
-bool NtUploadEnabled() {
-    static const bool on = OptEnabled() && envOn("APS5_RECODE_NT_UPLOAD");
-    return on;
-}
-
-bool SimdEnabled() {
-    static const bool on = OptEnabled() && envOn("APS5_RECODE_SIMD");
-    return on;
-}
-
 const Profile& Current() {
     static const Profile profile = [] {
-        const auto derived = Derive(probeHost(), OptEnabled());
+        const auto derived = Derive(probeHost(), true);
         std::fprintf(stderr,
             "[recode-cpu-cache] opt=%d l1d=%lluKiB l2=%lluKiB l3=%lluMiB(%u domains) line=%uB phys=%u log=%u smt=%d hybrid=%d nt=%s@%zuKiB pin=%d masks=0x%llx/0x%llx/0x%llx prefetch=%u planBudget=%zuMiB\n",
             derived.enabled ? 1 : 0,
@@ -547,7 +512,6 @@ void reserveCore(const Profile& profile, const char* name) {
 #endif
 
 std::uint64_t PinStageThread(StageThread role, const char* name) {
-    if (!StagePinEnabled()) return 0u;
     const auto& profile = Current();
     if (!profile.canPinStages) return 0u;
     const auto index = static_cast<std::size_t>(role);
@@ -556,7 +520,7 @@ std::uint64_t PinStageThread(StageThread role, const char* name) {
 #ifdef __linux__
     if (applied) pinnedStages.fetch_or(applied, std::memory_order_release);
 #elif defined(_WIN32)
-    if (applied != 0u && role == StageThread::Record && ReserveCoreEnabled()) reserveCore(profile, name);
+    if (applied != 0u && role == StageThread::Record) reserveCore(profile, name);
 #endif
     return applied;
 }
@@ -609,10 +573,6 @@ void CopyNonTemporalWith(void* dst, const void* src, std::size_t bytes, NtCopyIs
 
 void CopyNonTemporal(void* dst, const void* src, std::size_t bytes) {
     if (bytes == 0u) return;
-    if (!NtUploadEnabled()) {
-        std::memcpy(dst, src, bytes);
-        return;
-    }
     const auto& profile = Current();
     CopyNonTemporalWith(dst, src, bytes, profile.ntCopyIsa, profile.ntCopyThresholdBytes);
 }
@@ -649,17 +609,17 @@ bool AnyBitSetAndNot64With(const std::uint64_t* bits, const std::uint64_t* maskO
 }
 
 bool AllBytesEqual(const void* data, std::size_t bytes, std::uint8_t value) noexcept {
-    static const bool useAvx2 = SimdEnabled() && Current().hardware.isa.avx2;
+    static const bool useAvx2 = Current().hardware.isa.avx2;
     return AllBytesEqualWith(data, bytes, value, useAvx2);
 }
 
 bool AnyBitSet64(const std::uint64_t* words, std::size_t count) noexcept {
-    static const bool useAvx2 = SimdEnabled() && Current().hardware.isa.avx2;
+    static const bool useAvx2 = Current().hardware.isa.avx2;
     return AnyBitSet64With(words, count, useAvx2);
 }
 
 bool AnyBitSetAndNot64(const std::uint64_t* bits, const std::uint64_t* maskOut, std::size_t count) noexcept {
-    static const bool useAvx2 = SimdEnabled() && Current().hardware.isa.avx2;
+    static const bool useAvx2 = Current().hardware.isa.avx2;
     return AnyBitSetAndNot64With(bits, maskOut, count, useAvx2);
 }
 

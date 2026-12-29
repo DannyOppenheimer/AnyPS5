@@ -571,7 +571,7 @@ void benchmarkHostWrites() {
 
 void testLibcFastPath() {
     if (!GuestArena::GuestArenaFastHostWrites_nid_no_patch()) {
-        std::printf("APS5_RECODE_FAST_HOST_WRITES is off; skipping the guest arena fast path checks\n");
+        std::printf("the core is not built in; skipping the guest arena fast path checks\n");
         return;
     }
     auto& core = MemoryCore::Get();

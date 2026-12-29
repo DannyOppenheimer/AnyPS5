@@ -36,11 +36,6 @@ constexpr BitRange WidthBits{11u, 6u};
 constexpr BitRange BeginBits{17u, 4u};
 constexpr BitRange EndBits{21u, 5u};
 
-bool enabled() {
-    static const bool on = std::getenv("APS5_RECODE_NO_KNOWN_FORMATS") == nullptr;
-    return on;
-}
-
 Code codeOf(SpirvFormatComponentType type, std::uint32_t width) {
     switch (type) {
         case SpirvFormatComponentType::Uint: return width == 32u ? Code::Word : Code::Uint;
@@ -524,7 +519,7 @@ bool Used(const KnownBuffer& known) {
 }
 
 Constants WordsOf(const KnownBuffer& known, const DescriptorValue& descriptor) {
-    if (!enabled() || GcnGuestShaders() || !Used(known) || descriptor.dwordCount != 4u) return {};
+    if (GcnGuestShaders() || !Used(known) || descriptor.dwordCount != 4u) return {};
     if (empty(descriptor)) return emptyConstants();
     const auto& dwords = descriptor.dwords;
     Constants words{};
@@ -557,7 +552,7 @@ Constants WordsOf(const KnownBuffer& known, const DescriptorValue& descriptor) {
 
 void Seen::Settle(const std::vector<KnownBuffer>& known, ResourceSnapshot& snapshot) {
     snapshot.knownFormats.clear();
-    if (!enabled() || GcnGuestShaders() || std::ranges::none_of(known, Used)) return;
+    if (GcnGuestShaders() || std::ranges::none_of(known, Used)) return;
     snapshot.knownFormats.resize(known.size());
     std::lock_guard lock(mutex);
     held.resize(known.size());

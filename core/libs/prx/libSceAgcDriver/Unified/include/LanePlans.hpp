@@ -37,7 +37,6 @@ enum class Miss : std::uint8_t {
     GpuWritten,
     Poisoned,
     Sync,
-    VerifyFrame,
     Unplanned,
     TargetOverlap,
     Count,
@@ -63,8 +62,6 @@ enum class Count : std::uint8_t {
     Refused,
     Evicted,
     Poisoned,
-    VerifyCompared,
-    VerifyMismatches,
     TargetsMoved,
     IndirectLearned,
     IndirectReplayed,
@@ -77,16 +74,12 @@ inline constexpr std::uint64_t IdleFrames = 120;
 inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::uint64_t RefusalFrames = 60;
 inline constexpr std::size_t PlanCap = 32768;
-inline constexpr std::size_t ByteCap = std::size_t{256} << 20u;
 inline constexpr std::uint32_t NoWord = ~0u;
 inline constexpr std::size_t TargetBases = 37;
 inline constexpr std::uint32_t AddressKeyBits = 0xffu;
 
 [[nodiscard]] bool Enabled();
-[[nodiscard]] bool IndirectEnabled();
 [[nodiscard]] bool IsIndirectDraw(const Operation& operation);
-[[nodiscard]] std::uint32_t VerifyEvery();
-[[nodiscard]] bool VerifyFrame(std::uint64_t frame);
 [[nodiscard]] std::uint64_t Frame();
 void NoteFlip();
 
@@ -146,7 +139,6 @@ struct PlanStage {
     std::vector<Heap::DeferredImage> deferredImages;
     StageLearn learn;
     std::shared_ptr<const Tables::Mirror> tableMap;
-    bool cpuTableMap = false;
     bool allDirectImagesDeferred = false;
     std::vector<std::uint16_t> deferredImageIndex;
     std::vector<std::uint16_t> deferredUseIndex;
@@ -262,7 +254,7 @@ struct Live {
 [[nodiscard]] bool IsTargetAddress(std::uint32_t contextOffset);
 void LearnPatch(Plan& plan, std::span<const PatchWord> patch);
 void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& pattern);
-[[nodiscard]] Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans = IndirectEnabled());
+[[nodiscard]] Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans = true);
 [[nodiscard]] Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check, bool* targetsMoved = nullptr);
 [[nodiscard]] Miss MissOf(ReadLists::Outcome outcome);
 [[nodiscard]] bool CoversReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> held, std::span<const std::pair<std::uint64_t, std::uint64_t>> wanted);

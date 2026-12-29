@@ -39,8 +39,6 @@ struct DepthKey {
     return static_cast<std::uint64_t>((width + 1023u) / 1024u) * ((height + 511u) / 512u) * 32768u;
 }
 
-[[nodiscard]] bool DepthOptimalLayoutEnabled();
-
 void NoteReadyDepth(const DepthKey& key);
 
 class DrawnPlanes {
@@ -114,7 +112,6 @@ public:
     [[nodiscard]] VkImageAspectFlags TakeDrawn() { return drawn.Take(aspects); }
     [[nodiscard]] VkImageAspectFlags TakeDrawnIn(VkImageAspectFlags planes) { return drawn.Take(planes & aspects); }
     [[nodiscard]] VkImageAspectFlags UnsavedIn(VkImageAspectFlags planes) { return drawn.KeepUnwritten(planes & aspects, writtenAspects.load(std::memory_order_acquire)); }
-    [[nodiscard]] bool ReusedImage() const { return reusedImage; }
     [[nodiscard]] bool TakeReusedImage() { return std::exchange(reusedImage, false); }
     void SetInitialized() {
         if (std::exchange(initialized, true)) return;
@@ -126,7 +123,6 @@ public:
     void NoteGpuHtileWrite() { htileGpuWritten.store(true, std::memory_order_release); }
     [[nodiscard]] bool TakeGpuHtileWrite() { return htileGpuWritten.exchange(false, std::memory_order_acq_rel); }
     void NotePlaneWrites(VkImageAspectFlags mask) { writtenAspects.fetch_or(mask & aspects, std::memory_order_release); }
-    void NotePlaneWrite() { NotePlaneWrites(aspects); }
     [[nodiscard]] VkImageAspectFlags TakePlaneWrites() {
         stencilMoved.store(false, std::memory_order_release);
         return writtenAspects.exchange(0u, std::memory_order_acq_rel);
@@ -584,7 +580,6 @@ private:
 };
 
 DepthRecords& Depths();
-[[nodiscard]] bool DepthRecordsOn();
 [[nodiscard]] std::uint64_t ReusedDepthImages();
 [[nodiscard]] std::uint64_t DepthArraysMade();
 [[nodiscard]] std::uint64_t ReusedDepthArrays();

@@ -48,11 +48,6 @@ std::vector<Tally> topOf(const std::unordered_map<TKey, Tally>& tallies) {
     return sorted;
 }
 
-bool switchOn(const char* name) {
-    const char* value = std::getenv(name);
-    return value != nullptr && *value != 0 && std::string_view(value) != "0";
-}
-
 std::atomic<int>& readbackState() {
     static std::atomic<int> state{-1};
     return state;
@@ -449,8 +444,7 @@ std::string Line(const Census& census) {
 bool Enabled() {
     auto state = readbackState().load(std::memory_order_acquire);
     if (state < 0) {
-        const char* value = std::getenv("APS5_RECODE_READBACK_AHEAD");
-        state = (value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0) ? 1 : 0;
+        state = 1;
         readbackState().store(state, std::memory_order_release);
     }
     return state == 1;
@@ -459,7 +453,7 @@ bool Enabled() {
 bool CensusOn() {
     auto state = censusState().load(std::memory_order_acquire);
     if (state < 0) {
-        state = switchOn("APS5_RECODE_OWNED_CENSUS") || Enabled() ? 1 : 0;
+        state = Enabled() ? 1 : 0;
         censusState().store(state, std::memory_order_release);
     }
     return state == 1;

@@ -313,15 +313,6 @@ std::uint64_t computeSignature(const ReadList& list, bool includeImageAddresses,
     return signature;
 }
 
-bool tableReadListsEnabled() {
-    static const bool on = [] {
-        if (std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") != nullptr) return false;
-        const char* value = std::getenv("APS5_RECODE_TABLE_READ_LISTS");
-        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
-    }();
-    return on;
-}
-
 void coalesceRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
     if (ranges.empty()) return;
     std::ranges::sort(ranges);
@@ -723,14 +714,6 @@ ReadStatus readGuestWord(void* context, std::uint64_t address, std::uint64_t lea
     return keep();
 }
 
-bool guardedReadLists() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_GUARDED_READ_LISTS");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
-}
-
 bool outputZero(const ShaderRecompiler::ResourceSnapshot& snapshot, const GraphOutput& output) {
     const auto zero = [&](const std::vector<ShaderRecompiler::DescriptorValue>& values) { return output.index < values.size() && output.dword < values[output.index].dwords.size() && values[output.index].dwords[output.dword] == 0u; };
     switch (output.role) {
@@ -938,13 +921,9 @@ const char* walkBlocks(const ReadGraph& graph, Learner& learner, std::vector<std
 
 Mode CurrentMode() {
     static const Mode mode = [] {
-        const char* value = std::getenv("APS5_RECODE_READ_LISTS");
-        const char* replay = std::getenv("APS5_RECODE_REPLAY");
         const char* recordReplay = std::getenv("APS5_RECODE_RECORD_REPLAY");
-        const bool replays = (replay != nullptr && *replay != '\0' && std::strcmp(replay, "0") != 0) || recordReplay == nullptr || *recordReplay == '\0' || std::strcmp(recordReplay, "0") != 0;
-        if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) return replays ? Mode::On : Mode::Off;
-        if (std::strcmp(value, "verify") == 0) return Mode::Verify;
-        return Mode::On;
+        const bool replays = recordReplay == nullptr || *recordReplay == '\0' || std::strcmp(recordReplay, "0") != 0;
+        return replays ? Mode::On : Mode::Off;
     }();
     return mode;
 }
@@ -987,20 +966,8 @@ bool resizesFreely(const ShaderRecompiler::ShaderInfo& info, std::uint32_t index
 
 }
 
-bool TakesSizes() {
-    static const bool takes = [] {
-        const char* value = std::getenv("APS5_RECODE_PLAN_TAKES_SIZES");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    return takes;
-}
-
 bool TakesImageSizes() {
-    static const bool takes = [] {
-        const char* value = std::getenv("APS5_RECODE_PLAN_TAKES_IMAGE_SIZES");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    return takes && imageSizesAllowed.load(std::memory_order_relaxed);
+    return imageSizesAllowed.load(std::memory_order_relaxed);
 }
 
 void AllowImageSizes(bool allowed) {
@@ -1030,8 +997,7 @@ void SetAllBranches(bool enabled) {
 }
 
 bool AllBranches() {
-    static const bool forced = std::getenv("APS5_RECODE_SRT_ALL_BRANCHES") != nullptr;
-    return forced || allBranches.load(std::memory_order_relaxed);
+    return allBranches.load(std::memory_order_relaxed);
 }
 
 std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal) {
@@ -1063,7 +1029,7 @@ std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal) {
             shape->keyMasks[leaf] = use.mask;
         } else if (use.size) {
             shape->kinds[leaf] = LeafKind::Size;
-            shape->keyMasks[leaf] = TakesSizes() ? 0u : ~std::uint32_t{0};
+            shape->keyMasks[leaf] = 0u;
         }
         if (leaf < shape->graph.userWords && shape->kinds[leaf] != LeafKind::Pass) shape->userChecks.push_back(static_cast<std::uint16_t>(leaf));
     }
@@ -1271,7 +1237,6 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
     }
     const auto tableHash = list->tableValidation != nullptr ? list->tableValidation->tableHash : 0u;
     list->signature = computeSignature(*list, true, tableHash);
-    list->shapeSignature = computeSignature(*list, false, tableHash);
     return list;
 }
 
@@ -1426,7 +1391,6 @@ std::shared_ptr<ReadList> CloneWithState(const ReadList& list, const RunState& s
     if (copy->shape != nullptr) {
         const auto tableHash = copy->tableValidation != nullptr ? copy->tableValidation->tableHash : 0u;
         copy->signature = computeSignature(*copy, true, tableHash);
-        copy->shapeSignature = computeSignature(*copy, false, tableHash);
     }
     return copy;
 }
@@ -1476,10 +1440,6 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
         refusal = "incomplete SRT plan";
         return graph;
     }
-    if (!plan.controlFlow.empty() && !guardedReadLists()) {
-        refusal = "control flow";
-        return graph;
-    }
     if (plan.uniformFill.fill.kind != ShaderRecompiler::UniformFillKind::None) {
         refusal = "uniform fill";
         return graph;
@@ -1488,40 +1448,8 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
     const bool tables = std::ranges::any_of(info.images, [](const auto& image) { return image.table != ShaderRecompiler::NoTable; }) || std::ranges::any_of(info.samplers, [](const auto& sampler) { return sampler.table != ShaderRecompiler::NoTable; });
     std::vector<std::uint32_t> tableSources;
     if (tables && (!gpuTables || !ShaderRecompiler::ResourceMaterializer::BindlessServesTables(info, plan.stage))) {
-        if (!tableReadListsEnabled()) {
-            refusal = "image or sampler tables";
-            return graph;
-        }
-        const auto addTableSource = [&](std::uint32_t src) -> bool {
-            if (src >= plan.descriptorSources.size() || plan.descriptorSources[src].tableColumn.has_value()) return false;
-            tableSources.push_back(src);
-            return true;
-        };
-        const auto checkColumn = [&](std::uint32_t sourceIndex) -> bool {
-            if (sourceIndex >= plan.descriptorSources.size() || !plan.descriptorSources[sourceIndex].tableColumn.has_value()) return false;
-            const auto& col = *plan.descriptorSources[sourceIndex].tableColumn;
-            if (col.pointerKeyed) return false;
-            if (!addTableSource(col.heapSource)) return false;
-            if (col.selected && !addTableSource(col.selection)) return false;
-            for (const auto& domain : col.keyDomains) {
-                if (!addTableSource(domain.source)) return false;
-            }
-            return true;
-        };
-        for (const auto& image : info.images) {
-            if (image.table != ShaderRecompiler::NoTable && !checkColumn(image.source)) {
-                refusal = "image or sampler tables";
-                return graph;
-            }
-        }
-        for (const auto& sampler : info.samplers) {
-            if (sampler.table != ShaderRecompiler::NoTable && !checkColumn(sampler.source)) {
-                refusal = "image or sampler tables";
-                return graph;
-            }
-        }
-        std::ranges::sort(tableSources);
-        tableSources.erase(std::unique(tableSources.begin(), tableSources.end()), tableSources.end());
+        refusal = "image or sampler tables";
+        return graph;
     }
     const auto* tape = ShaderRecompiler::Detail::SrtTape::For(plan);
     if (tape == nullptr) {
@@ -1738,10 +1666,7 @@ const char* Ineligible(const ShaderRecompiler::ResourceSnapshot& snapshot) {
     if (snapshot.nullRootReads != 0u) return "null SRT roots";
     if (!snapshot.tables.nested.empty()) return "nested image tables";
     if (!snapshot.tables.tables.empty() || !snapshot.tables.ranges.empty()) {
-        if (!tableReadListsEnabled() || snapshot.tables.tables.empty()) return "image tables";
-        for (const auto& col : snapshot.tables.tables) {
-            if (col.nested || col.fault != 0u || col.pointerKeyed) return "image tables";
-        }
+        return "image tables";
     }
     if (snapshot.uniformFill.kind != ShaderRecompiler::UniformFillKind::None) return "uniform fill";
     if (snapshot.userData.size() > MaxUserWords) return "user data past 64 words";

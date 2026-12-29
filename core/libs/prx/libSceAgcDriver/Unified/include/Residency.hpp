@@ -193,7 +193,6 @@ private:
     std::vector<std::uint32_t> retiredPools;
     std::uint32_t pools = 0;
     std::uint32_t livePools = 0;
-    std::uint64_t poolsReleased = 0;
     std::uint64_t budget = 0;
     std::uint64_t boundBytes = 0;
     std::uint64_t boundCount = 0;

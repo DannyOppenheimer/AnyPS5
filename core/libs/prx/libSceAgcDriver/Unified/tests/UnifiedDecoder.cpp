@@ -4,8 +4,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Replay.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordState.hpp"
-#include "prx/libSceAgcDriver/Unified/include/RecordVerify.hpp"
-#include "prx/libSceAgcDriver/Unified/include/RecordDraw.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/tools/Pm4Analysis.hpp"
@@ -441,36 +439,6 @@ void testRebuiltStateResolvesLikeTheDecoder() {
     Expect(rebuilt && context != nullptr && rebuilt->context.at(0x8e) == 0x7, "the rebuilt state carries the context snapshot");
 }
 
-void testVerifierPairsDecodedAndDriverDraws() {
-    Stream stream;
-    stream.Draw(3);
-    stream.SetContext(0x8e, 0x5);
-    stream.Draw(6);
-    stream.Draw(9);
-    DecodeState state(0);
-    state.SetResolve(true);
-    Recorded sink(state);
-    sink.retire = false;
-    DecodeSubmission(stream.submission, state, sink);
-    Expect(sink.operations.size() == 3 && state.Counts().resolved == 3, "three resolved draws to verify");
-    if (sink.operations.size() != 3) return;
-    Record::Verifier verifier;
-    const auto& first = sink.operations[0];
-    const auto& second = sink.operations[1];
-    const auto& third = sink.operations[2];
-    verifier.NoteDecoded(first, state);
-    verifier.NoteDriverKey(first.key, 0, first.submission, first.packetOffset);
-    verifier.NoteDriverKey(second.key, 0, second.submission, second.packetOffset);
-    verifier.NoteDecoded(second, state);
-    verifier.NoteDecoded(third, state);
-    verifier.NoteDriverKey(third.key ^ 1u, 0, third.submission, third.packetOffset);
-    const auto counts = verifier.Counts();
-    Expect(counts.matched == 2, "equal keys match whichever side arrives first");
-    Expect(counts.mismatched == 1, "a different driver key is a mismatch");
-    Expect(counts.bridgeMismatched == 0 && counts.bridgeMissing == 0, "the rebuilt state gives the decoder's key at every draw");
-    Expect(counts.pending == 0, "every pair met");
-}
-
 void testSuspendResetsTheGraphicsState() {
     const auto run = [](bool suspend) {
         std::mutex seenMutex;
@@ -500,31 +468,6 @@ void testSuspendResetsTheGraphicsState() {
     const auto reset = run(true);
     Expect(kept.size() == 2 && kept[0] && kept[1], "without a suspend the shader write carries into the next submission");
     Expect(reset.size() == 2 && reset[0] && !reset[1], "after a suspend the next queue 0 submission starts from a fresh state, as the driver's does");
-}
-
-void testHandoffGivesEachDrawItsDecodedState() {
-    Stream stream;
-    stream.SetContext(0x8e, 0x3);
-    stream.Draw(3);
-    stream.SetContext(0x8e, 0x9);
-    stream.Draw(6);
-    DecodeState state(0);
-    Recorded sink(state);
-    sink.retire = false;
-    DecodeSubmission(stream.submission, state, sink);
-    if (sink.operations.size() != 2) {
-        Expect(false, "two draws to hand off");
-        return;
-    }
-    Record::Handoff handoff;
-    for (const auto& operation : sink.operations) handoff.Offer(operation, state);
-    const auto second = handoff.Take(0, sink.operations[1].submission, sink.operations[1].packetOffset, std::chrono::milliseconds(0));
-    const auto first = handoff.Take(0, sink.operations[0].submission, sink.operations[0].packetOffset, std::chrono::milliseconds(0));
-    Expect(first != nullptr && first->context.at(0x8e) == 0x3, "the first draw gets the state decoded at it");
-    Expect(second != nullptr && second->context.at(0x8e) == 0x9, "the second draw gets its own state, taken in any order");
-    Expect(handoff.Take(0, sink.operations[0].submission, sink.operations[0].packetOffset, std::chrono::milliseconds(1)) == nullptr, "a state is taken once");
-    const auto counts = handoff.Counts();
-    Expect(counts.offered == 2 && counts.taken == 2 && counts.missed == 1 && counts.pending == 0, "handoff counts");
 }
 
 void testConditionalRangesArePredicated() {
@@ -605,9 +548,7 @@ int main() {
     testResolveFillsDrawParametersAndKeys();
     testUsesReportIndexAndIndirectRanges();
     testRebuiltStateResolvesLikeTheDecoder();
-    testVerifierPairsDecodedAndDriverDraws();
     testSuspendResetsTheGraphicsState();
-    testHandoffGivesEachDrawItsDecodedState();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

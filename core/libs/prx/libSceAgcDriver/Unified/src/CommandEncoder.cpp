@@ -26,33 +26,8 @@ namespace AgcDriver::Unified::CommandEncoder {
 
 namespace {
 
-const char* modeValue() {
-    static const char* const value = RouteValue("APS5_RECODE_ENCODER");
-    return value;
-}
-
 bool enabledMode() {
-    static const bool on = modeValue() != nullptr && *modeValue() != '\0' && std::strcmp(modeValue(), "0") != 0;
-    return on;
-}
-
-bool batchMode() {
-    static const bool on = enabledMode() && std::strcmp(modeValue(), "batch") == 0;
-    return on;
-}
-
-bool syncMode() {
-    static const bool on = enabledMode() && std::strcmp(modeValue(), "sync") == 0;
-    return on;
-}
-
-bool deferSubmits() {
-    static const bool on = [] {
-        if (!enabledMode() || syncMode() || batchMode()) return false;
-        const char* const value = std::getenv("APS5_RECODE_ENCODER_SUBMIT");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return on;
+    return RouteOn();
 }
 
 constexpr std::size_t RingBytes = std::size_t{16} << 20;
@@ -162,7 +137,6 @@ alignas(64) constinit std::atomic<std::uint32_t> ownerThread{0};
 PFN_vkGetDeviceProcAddr innerProc = nullptr;
 std::atomic<std::uint32_t> installs{0};
 VkDevice encoderDevice = VK_NULL_HANDLE;
-std::uint32_t encoderFamily = 0;
 VkCommandPool privatePool = VK_NULL_HANDLE;
 std::unordered_set<VkCommandBuffer>* privateBuffers = nullptr;
 
@@ -339,17 +313,11 @@ void encoderThread() {
 void startEncoder() {
     static std::once_flag started;
     std::call_once(started, [] {
-        if (!syncMode() && !batchMode()) std::thread(encoderThread).detach();
+        std::thread(encoderThread).detach();
     });
 }
 
 void waitForRoom(std::uint64_t seen) {
-    if (batchMode()) {
-        publishHead(ring());
-        std::lock_guard lock(poolMutex());
-        runRecords(ring().head.load(std::memory_order_seq_cst));
-        return;
-    }
     publishHead(ring());
     if (!Waits::Enabled()) {
         std::this_thread::yield();
@@ -398,12 +366,6 @@ void commit() {
     queue.pendingHead += queue.reserved;
     countOwn(stats().deferred, 1u);
     countOwn(stats().bytes, queue.reserved);
-    if (syncMode()) {
-        std::lock_guard lock(poolMutex());
-        queue.head.store(queue.pendingHead, std::memory_order_seq_cst);
-        runRecords(queue.pendingHead);
-        return;
-    }
     if (queue.batchDepth == 0u || queue.pendingHead - queue.head.load(std::memory_order_relaxed) >= 262144u) publishHead(queue);
 }
 
@@ -448,7 +410,7 @@ struct DrainedCall<R (VKAPI_PTR*)(A...)> {
     static R VKAPI_CALL thunk(A... args) {
         countDirect(Kind);
         Drain();
-        if (Locked || deferSubmits()) {
+        {
             std::lock_guard lock(poolMutex());
             return real<Pfn>(Kind)(args...);
         }
@@ -473,7 +435,7 @@ void failDeferred(const char* call, VkResult result) {
 
 VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer commands, const VkCommandBufferBeginInfo* info) {
     const bool own = onOwner();
-    if (own && deferSubmits() && info != nullptr && info->pNext == nullptr && info->pInheritanceInfo == nullptr) {
+    if (own && info != nullptr && info->pNext == nullptr && info->pInheritanceInfo == nullptr) {
         Out out{reserve(32u, K_vkBeginCommandBuffer)};
         out.value(commands);
         out.value(info->flags);
@@ -483,7 +445,7 @@ VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer commands, cons
     countDirect(K_vkBeginCommandBuffer);
     Drain();
     std::lock_guard lock(poolMutex());
-    if (own && !syncMode() && privateBuffers != nullptr && privateBuffers->find(commands) == privateBuffers->end()) stats().foreignBegins.fetch_add(1, std::memory_order_relaxed);
+    if (own && privateBuffers != nullptr && privateBuffers->find(commands) == privateBuffers->end()) stats().foreignBegins.fetch_add(1, std::memory_order_relaxed);
     return real<PFN_vkBeginCommandBuffer>(K_vkBeginCommandBuffer)(commands, info);
 }
 
@@ -498,7 +460,7 @@ void replayBeginCommandBuffer(const std::byte* at) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL resetCommandBuffer(VkCommandBuffer commands, VkCommandBufferResetFlags flags) {
-    if (deferSubmits() && onOwner()) {
+    if (onOwner()) {
         Out out{reserve(32u, K_vkResetCommandBuffer)};
         out.value(commands);
         out.value(flags);
@@ -520,7 +482,7 @@ void replayResetCommandBuffer(const std::byte* at) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL endCommandBuffer(VkCommandBuffer commands) {
-    if (!deferSubmits() || !onOwner()) {
+    if (!onOwner()) {
         countDirect(K_vkEndCommandBuffer);
         Drain();
         std::lock_guard lock(poolMutex());
@@ -551,10 +513,10 @@ bool deferrableSubmits(std::uint32_t count, const VkSubmitInfo* submits) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
-    if (!deferSubmits() || !onOwner() || !deferrableSubmits(count, submits)) {
+    if (!onOwner() || !deferrableSubmits(count, submits)) {
         countDirect(K_vkQueueSubmit);
         Drain();
-        if (deferSubmits()) {
+        {
             std::lock_guard lock(poolMutex());
             return real<PFN_vkQueueSubmit>(K_vkQueueSubmit)(queue, count, submits, fence);
         }
@@ -639,23 +601,19 @@ void replayQueueSubmit(const std::byte* at) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
-    if (!deferSubmits()) return real<PFN_vkQueuePresentKHR>(K_vkQueuePresentKHR)(queue, info);
     Drain();
     std::lock_guard lock(poolMutex());
     return real<PFN_vkQueuePresentKHR>(K_vkQueuePresentKHR)(queue, info);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL waitForFences(VkDevice device, std::uint32_t count, const VkFence* fences, VkBool32 all, std::uint64_t timeout) {
-    if (deferSubmits()) Drain();
+    Drain();
     return real<PFN_vkWaitForFences>(K_vkWaitForFences)(device, count, fences, all, timeout);
 }
 
 template<std::uint32_t Kind>
 VKAPI_ATTR VkResult VKAPI_CALL waitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, std::uint64_t timeout) {
-    if (deferSubmits()) {
-        if (batchMode()) Drain();
-        else if (onOwner()) publishHead(ring());
-    }
+    if (onOwner()) publishHead(ring());
     return real<PFN_vkWaitSemaphores>(Kind)(device, info, timeout);
 }
 
@@ -1194,7 +1152,7 @@ VKAPI_ATTR VkResult VKAPI_CALL allocateCommandBuffers(VkDevice device, const VkC
     Drain();
     std::lock_guard lock(poolMutex());
     const auto allocate = real<PFN_vkAllocateCommandBuffers>(K_vkAllocateCommandBuffers);
-    if (!onOwner() || syncMode() || info == nullptr || privatePool == VK_NULL_HANDLE || device != encoderDevice) return allocate(device, info, buffers);
+    if (!onOwner() || info == nullptr || privatePool == VK_NULL_HANDLE || device != encoderDevice) return allocate(device, info, buffers);
     auto moved = *info;
     moved.commandPool = privatePool;
     const auto result = allocate(device, &moved, buffers);
@@ -1252,7 +1210,7 @@ struct DestroyCall<void (VKAPI_PTR*)(A...)> {
         if (!onOwner()) {
             stats().otherThread.fetch_add(1, std::memory_order_relaxed);
             Drain();
-            if (deferSubmits()) {
+            {
                 std::lock_guard lock(poolMutex());
                 real<Pfn>(Kind)(args...);
                 return;
@@ -1413,10 +1371,9 @@ PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, 
     installs.fetch_add(1u, std::memory_order_acq_rel);
     if (device != encoderDevice) privatePool = VK_NULL_HANDLE;
     encoderDevice = device;
-    encoderFamily = queueFamily;
     if (privateBuffers == nullptr) privateBuffers = new std::unordered_set<VkCommandBuffer>();
     privateBuffers->clear();
-    if (!syncMode() && privatePool == VK_NULL_HANDLE) {
+    if (privatePool == VK_NULL_HANDLE) {
         const auto create = reinterpret_cast<PFN_vkCreateCommandPool>(inner(device, "vkCreateCommandPool"));
         VkCommandPoolCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -1424,29 +1381,28 @@ PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, 
         info.queueFamilyIndex = queueFamily;
         if (create == nullptr || create(device, &info, nullptr, &privatePool) != VK_SUCCESS) privatePool = VK_NULL_HANDLE;
     }
-    std::fprintf(stderr, "[recode-encoder] installed (%s), private pool %s\n", syncMode() ? "sync" : batchMode() ? "batch" : "thread", privatePool != VK_NULL_HANDLE ? "made" : "none");
+    std::fprintf(stderr, "[recode-encoder] installed, private pool %s\n", privatePool != VK_NULL_HANDLE ? "made" : "none");
     return &encoderDeviceProc;
 }
 
 void AttachThisThread() {
-    if (!enabledMode()) return;
     ownerThread.store(CurrentThreadIdFast(), std::memory_order_relaxed);
     startEncoder();
 }
 
 void BeginBatch() {
-    if (!enabledMode() || syncMode() || !onOwner()) return;
+    if (!onOwner()) return;
     ++ring().batchDepth;
 }
 
 void EndBatch() {
-    if (!enabledMode() || syncMode() || !onOwner()) return;
+    if (!onOwner()) return;
     auto& queue = ring();
     if (queue.batchDepth != 0u && --queue.batchDepth == 0u) publishHead(queue);
 }
 
 void Flush() {
-    if (!enabledMode() || syncMode() || !onOwner()) return;
+    if (!onOwner()) return;
     if (ring().batchDepth != 0u) return;
     publishHead(ring());
 }
@@ -1454,9 +1410,7 @@ void Flush() {
 VkResult ResetCompletedDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags, PFN_vkResetDescriptorPool fallback) {
     if (enabledMode()) {
         if (const auto fn = real<PFN_vkResetDescriptorPool>(K_vkResetDescriptorPool); fn != nullptr) {
-            static const bool locks = std::getenv("APS5_RECODE_POOL_RESET_LOCKED") != nullptr;
             std::unique_lock lock(poolMutex(), std::defer_lock);
-            if (locks) lock.lock();
             return fn(device, pool, flags);
         }
     }
@@ -1464,17 +1418,8 @@ VkResult ResetCompletedDescriptorPool(VkDevice device, VkDescriptorPool pool, Vk
 }
 
 void Drain() {
-    if (!enabledMode() || syncMode()) return;
     auto& queue = ring();
     if (onOwner()) publishHead(queue);
-    if (batchMode()) {
-        std::lock_guard lock(poolMutex());
-        const auto until = queue.head.load(std::memory_order_seq_cst);
-        if (queue.tail.load(std::memory_order_seq_cst) >= until) return;
-        stats().drains.fetch_add(1, std::memory_order_relaxed);
-        runRecords(until);
-        return;
-    }
     const auto head = queue.head.load(std::memory_order_seq_cst);
     if (queue.tail.load(std::memory_order_seq_cst) >= head) return;
     stats().drains.fetch_add(1, std::memory_order_relaxed);

@@ -19,7 +19,6 @@
 namespace AgcDriver::Unified::RecordPlans {
 
 inline constexpr std::uint64_t IdleFrames = 120;
-inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::size_t PlanCap = 65536;
 inline constexpr std::size_t SeenKeys = 65536;
 inline constexpr std::uint32_t NewKeysAFrame = 128;
@@ -27,20 +26,15 @@ inline constexpr std::size_t EvictBatch = 16;
 inline constexpr std::size_t EndFrameBatch = 1024;
 inline constexpr std::size_t PrefixCap = 65536;
 inline constexpr std::uint64_t BatchAlignment = 256;
-inline constexpr std::uint64_t BatchLimitBytes = std::uint64_t{8} << 20u;
 inline constexpr std::size_t RunNoteOperations = 64;
-inline constexpr std::uint64_t CopyHashBytes = 4096;
 
 enum class Miss : std::uint8_t {
     None,
     NoLanePlan,
     NoRecordPlan,
-    RunChanged,
     Generation,
     Pipeline,
     Vertex,
-    Poisoned,
-    Verify,
     Ineligible,
     Records,
     RunCheck,
@@ -58,18 +52,9 @@ enum class Count : std::uint8_t {
     Replayed,
     Learned,
     Dropped,
-    Poisoned,
-    VerifyCompared,
-    VerifyMismatches,
     RunsReplayed,
     RunsPartly,
     RunsMissed,
-    Prologues,
-    PrologueRanges,
-    PrologueSpans,
-    PrologueBytes,
-    PrologueServed,
-    PrologueRefused,
     RunOperations,
     RunLength1,
     RunLength4,
@@ -84,47 +69,15 @@ enum class Count : std::uint8_t {
     PassDraws,
     PassInputsChanged,
     RunsMatchedContent,
-    RunsMatchedOrdinal,
     PrefixMisses,
     Count,
 };
 
 [[nodiscard]] bool Enabled();
-[[nodiscard]] bool TapeEnabled();
-[[nodiscard]] bool RunNotesEnabled();
-[[nodiscard]] bool PlansByContentEnabled();
-[[nodiscard]] bool LimitsNewKeys();
 [[nodiscard]] std::uint64_t TapeEpoch();
 void BumpTapeEpoch();
-[[nodiscard]] std::uint32_t VerifyEvery();
-[[nodiscard]] bool VerifyFrame(std::uint64_t frame);
 [[nodiscard]] std::uint64_t Frame();
 void NoteFlip();
-
-enum class Step : std::uint8_t { Pipeline, Layout, Sets, Push, Vertex, Index, Draw, Dispatch, Masked };
-
-struct Command {
-    Step step = Step::Pipeline;
-    std::uint64_t handle = 0;
-    std::uint32_t first = 0;
-    std::uint32_t count = 0;
-
-    bool operator==(const Command&) const = default;
-};
-
-class Sink {
-public:
-    virtual ~Sink() = default;
-    virtual void Emit(const Command& command) = 0;
-};
-
-class Capture final : public Sink {
-public:
-    void Emit(const Command& command) override { commands.push_back(command); }
-    void Clear() { commands.clear(); }
-
-    std::vector<Command> commands;
-};
 
 enum class Input : std::uint8_t { Epoch, Heap, Count };
 
@@ -141,13 +94,6 @@ struct Key {
 
 struct KeyHash {
     std::size_t operator()(const Key& key) const noexcept;
-};
-
-struct StreamRange {
-    std::uint64_t address = 0;
-    std::uint64_t bytes = 0;
-
-    bool operator==(const StreamRange&) const = default;
 };
 
 struct RunStamp {
@@ -167,8 +113,6 @@ struct RunStamp {
 enum class RunCheck : std::uint8_t { None, Diagnostics, Heap, TapeEpoch, Count };
 
 [[nodiscard]] RunCheck CheckRun(const RunStamp& learned, const RunStamp& now);
-[[nodiscard]] bool KnownPathsCurrent(const RunStamp& learned, const RunStamp& now);
-[[nodiscard]] bool RunCut(const RunStamp& opened, const RunStamp& now);
 [[nodiscard]] std::string_view RunCheckName(RunCheck check);
 void NoteRunCheck(RunCheck check);
 [[nodiscard]] std::uint64_t Counted(RunCheck check);
@@ -180,33 +124,13 @@ struct LearnedRecord {
 
 [[nodiscard]] bool RecordsCurrent(std::span<const LearnedRecord> records);
 
-enum class Field : std::uint8_t { Pre, Layout, Pipeline, Sets, Push, Known, Copies, Barrier, Dispatch, Notes, Records, Keep, Slots, Targets, RenderPass, Pass, Vertex, Index, Draw, Count };
+enum class InputKind : std::uint8_t { Vertex, Index };
 
-struct Decision {
-    Field field = Field::Pre;
+struct LearnedInput {
+    InputKind kind = InputKind::Vertex;
     std::uint32_t index = 0;
-    std::uint64_t value = 0;
-
-    bool operator==(const Decision&) const = default;
+    std::uint64_t source = 0;
 };
-
-class Decisions {
-public:
-    void Add(Field field, std::uint32_t index, std::uint64_t value);
-    void Cover(Field field);
-    [[nodiscard]] bool Covers(Field field) const;
-    void Clear();
-    [[nodiscard]] std::size_t Size() const { return items.size(); }
-
-    std::vector<Decision> items;
-    std::uint32_t mask = 0;
-};
-
-[[nodiscard]] std::string_view FieldName(Field field);
-[[nodiscard]] const char* Compare(const Decisions& predicted, const Decisions& actual);
-[[nodiscard]] std::uint64_t BytesValue(std::span<const std::byte> bytes);
-[[nodiscard]] std::uint64_t SpanValue(std::uint64_t address, std::uint64_t bytes);
-[[nodiscard]] std::uint64_t MirrorValue(std::uint64_t guestAddress);
 
 struct TargetFact {
     std::uint32_t format = 0;
@@ -236,9 +160,7 @@ enum class Indirect : std::uint8_t { None, Snapshot, Prepatched, Patched, Mirror
 
 inline constexpr std::size_t IndirectClasses = static_cast<std::size_t>(Indirect::Mesh) + 1u;
 
-[[nodiscard]] bool IndirectTapeEnabled();
-[[nodiscard]] bool PreciseTapeChecksEnabled();
-[[nodiscard]] bool TapesIndirect(Indirect indirect, bool gpuWritten = IndirectTapeEnabled());
+[[nodiscard]] bool TapesIndirect(Indirect indirect);
 [[nodiscard]] std::string_view IndirectName(Indirect indirect);
 
 struct IndirectRules {
@@ -251,7 +173,6 @@ struct IndirectRules {
     bool instanceConstant = false;
 
     bool operator==(const IndirectRules&) const = default;
-    [[nodiscard]] std::uint64_t Value() const;
 };
 
 enum class IndirectCheck : std::uint8_t { Holds, Class, Rules };
@@ -276,7 +197,6 @@ struct PassInputs {
     Indirect indirectClass = Indirect::None;
 
     bool operator==(const PassInputs&) const = default;
-    [[nodiscard]] std::uint64_t Value() const;
 };
 
 struct PassDecision {
@@ -286,12 +206,9 @@ struct PassDecision {
     Indirect indirect = Indirect::None;
 
     bool operator==(const PassDecision&) const = default;
-    [[nodiscard]] std::uint64_t Value() const;
 };
 
-[[nodiscard]] PassDecision DecidePass(const PassInputs& inputs, bool continueIndirect);
-
-[[nodiscard]] bool EmitEnabled();
+[[nodiscard]] PassDecision DecidePass(const PassInputs& inputs);
 
 inline constexpr std::size_t EmitOperands = 96;
 
@@ -342,9 +259,6 @@ public:
     bool Add(Op op, std::span<const Operand> operands);
     [[nodiscard]] bool Empty() const { return commands.empty(); }
     [[nodiscard]] std::size_t Size() const { return commands.size(); }
-    [[nodiscard]] std::uint32_t BatchSlots() const;
-    [[nodiscard]] std::uint32_t PatchSlots() const;
-    [[nodiscard]] bool Uses(Op op) const;
     [[nodiscard]] std::size_t Leading(Op op) const;
     [[nodiscard]] std::span<const Operand> OperandsOf(const Encoded& command) const;
 
@@ -362,56 +276,23 @@ enum class EmitStop : std::uint8_t { None, Empty, Batch, Patch, Sink };
 
 [[nodiscard]] EmitStop EmitList(const CommandList& list, const EmitValues& values, CommandSink& sink, std::size_t first = 0, std::size_t end = ~std::size_t{0});
 
-class IssuedLog final : public CommandSink {
-public:
-    struct Entry {
-        Op op = Op::Pass;
-        std::uint32_t first = 0;
-        std::uint32_t count = 0;
-        std::uint64_t bytes = 0;
-
-        bool operator==(const Entry&) const = default;
-    };
-
-    bool Issue(const Issued& command) override;
-    void Clear();
-
-    std::vector<Entry> entries;
-    std::vector<std::uint64_t> values;
-};
-
-[[nodiscard]] std::string_view OpName(Op op);
-[[nodiscard]] const char* DifferenceIn(const IssuedLog& expected, const IssuedLog& actual);
-
-enum class KnownPath : std::uint8_t { Zero, Copied, Stream, Owned, Mapped, WriteMirror, Refused, Count };
+enum class KnownPath : std::uint8_t { Zero, Copied, Owned, Mapped, WriteMirror, Refused, Count };
 
 struct KnownNow {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     bool written = false;
-    bool stream = false;
     bool noGpuOwned = false;
     bool gpuPending = false;
     std::uint64_t copyLimit = 0;
-    std::uint64_t streamLimit = 0;
 };
 
-enum class KnownReplay : std::uint8_t { Zero, Copy, Stream, Derive };
+enum class KnownReplay : std::uint8_t { Zero, Copy, Derive };
 
 [[nodiscard]] KnownReplay ReplayKnown(KnownPath learned, const KnownNow& now);
-[[nodiscard]] std::string_view KnownPathName(KnownPath path);
-
-struct KnownWord {
-    std::uint32_t dword = 0;
-    std::uint64_t device = 0;
-    std::uint64_t bytes = 0;
-};
-
-void PatchKnownWords(std::span<std::byte> block, std::span<const KnownWord> known);
 
 struct InputNow {
     std::uint64_t bytes = 0;
-    bool stream = false;
     bool noGpuOwned = false;
     bool gpuPending = false;
     bool gpuWritten = false;
@@ -423,18 +304,6 @@ struct InputNow {
 enum class EmitMiss : std::uint8_t { None, NoList, Records, Objects, StaticSet, InputClass, KnownPath, RingFull, Pass, List, Count };
 enum class Piece : std::uint8_t { Known, Input, Images, Indirect, Count };
 
-struct EmitState {
-    bool listLearned = true;
-    bool recordsCurrent = true;
-    bool objectsLive = true;
-    bool staticSetCurrent = true;
-    bool inputClassesHold = true;
-    bool knownPathsHold = true;
-    bool ringSpace = true;
-    bool passInputsHold = true;
-};
-
-[[nodiscard]] EmitMiss CheckEmit(const EmitState& state);
 [[nodiscard]] std::string_view EmitMissName(EmitMiss miss);
 [[nodiscard]] std::string_view PieceName(Piece piece);
 void NoteEmit(Kind kind);
@@ -465,7 +334,6 @@ struct Plan {
     Key key;
     std::weak_ptr<const void> lanePlan;
     bool dispatch = false;
-    std::vector<Command> commands;
     Generations generations{};
     std::shared_ptr<void> pipeline;
     std::weak_ptr<void> drawPipeline;
@@ -478,15 +346,13 @@ struct Plan {
     std::uint64_t pipelineHash = 0;
     std::uint64_t mainLayout = 0;
     std::uint64_t fragmentLayout = 0;
-    std::uint64_t vertexHash = 0;
     std::shared_ptr<const void> masked;
     std::uint64_t learned = 0;
     std::uint64_t used = 0;
     bool taped = false;
     RunStamp stamp;
     std::vector<LearnedRecord> records;
-    Decisions decisions;
-    std::uint32_t fixedKeeps = 0;
+    std::vector<LearnedInput> inputs;
     std::uint64_t keptSerial = ~std::uint64_t{0};
     std::uintptr_t keptHandle = 0;
     PassFacts targets;
@@ -505,9 +371,7 @@ struct Plan {
 
 [[nodiscard]] bool Live(const Plan& plan);
 [[nodiscard]] Miss Check(const Plan& plan, const Generations& now);
-[[nodiscard]] Miss Admit(const Plan* plan, bool dispatch, bool runMatches, bool byContent, const Generations& now);
-[[nodiscard]] const char* Difference(std::span<const Command> learned, std::span<const Command> emitted);
-void Emit(const Plan& plan, Sink& sink);
+[[nodiscard]] Miss Admit(const Plan* plan, bool dispatch, const Generations& now);
 
 class Store {
 public:
@@ -515,25 +379,17 @@ public:
     [[nodiscard]] bool SeenBefore(const Key& key);
     [[nodiscard]] bool TakesKey(const Key& key, std::uint64_t frame);
     [[nodiscard]] Plan* Find(const Key& key, std::uint64_t frame);
-    [[nodiscard]] bool Poisoned(const Key& key, std::uint64_t frame) const;
     Plan& Learn(Plan plan, std::uint64_t frame);
-    void Poison(const Key& key, std::uint64_t frame);
     std::size_t EndFrame(std::uint64_t frame);
     void Clear();
     [[nodiscard]] std::size_t Size() const;
 
 private:
-    struct Entry {
-        std::optional<Plan> plan;
-        std::uint64_t poisonedUntil = 0;
-    };
-
     void evict(std::uint64_t frame);
 
-    std::unordered_map<Key, Entry, KeyHash> entries;
+    std::unordered_map<Key, Plan, KeyHash> entries;
     std::vector<std::uint64_t> seen;
     std::size_t cap = PlanCap;
-    std::size_t live = 0;
     std::size_t evictBucket = 0;
     std::uint64_t newKeysFrame = 0;
     std::uint32_t newKeys = 0;
@@ -549,7 +405,6 @@ public:
         std::uint64_t prefix = 0;
     };
 
-    explicit Runs(bool byContent = PlansByContentEnabled());
     Place Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key);
     void Follow(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key);
     void Outcome(std::uint32_t queue, Miss miss);
@@ -609,8 +464,6 @@ private:
     };
 
     struct Queue {
-        std::vector<std::vector<std::uint64_t>> previous;
-        std::vector<std::vector<std::uint64_t>> current;
         PrefixSet previousPrefixes;
         PrefixSet currentPrefixes;
         std::uint64_t run = ~std::uint64_t{0};
@@ -618,7 +471,6 @@ private:
         std::uint32_t ordinal = 0;
         bool open = false;
         bool broken = false;
-        bool ordinalBroken = false;
         std::uint32_t work = 0;
         std::uint32_t replayed = 0;
         Miss first = Miss::None;
@@ -628,23 +480,12 @@ private:
     [[nodiscard]] Queue& queueFor(std::uint32_t queue);
     [[nodiscard]] bool advance(Queue& state, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key);
 
-    bool byContent = true;
     std::unordered_map<std::uint32_t, Queue> queues;
     Queue* lastQueue = nullptr;
     std::uint32_t lastNumber = 0;
 };
 
 [[nodiscard]] Runs& SharedRuns();
-
-struct Batch {
-    std::vector<StreamRange> spans;
-    std::vector<std::uint64_t> offsets;
-    std::uint64_t bytes = 0;
-    std::size_t ranges = 0;
-};
-
-[[nodiscard]] Batch PlanBatch(std::vector<StreamRange> ranges, std::uint64_t alignment = BatchAlignment);
-[[nodiscard]] std::optional<std::uint64_t> Locate(const Batch& batch, std::uint64_t address, std::uint64_t bytes);
 
 struct NoteRange {
     std::uint64_t begin = 0;
@@ -657,7 +498,6 @@ struct NoteRange {
 
 void MergeNotes(std::vector<NoteRange>& notes);
 [[nodiscard]] bool Overlaps(std::span<const NoteRange> notes, std::uint64_t address, std::uint64_t bytes);
-[[nodiscard]] std::uint64_t NotesValue(std::vector<NoteRange> notes);
 
 class RunNotes {
 public:
@@ -701,41 +541,6 @@ private:
 using GuestRanges = std::span<const std::pair<std::uint64_t, std::uint64_t>>;
 
 [[nodiscard]] bool PreClear(const Images::SurfaceTable& table, const SpanIndex& depth, GuestRanges readers, GuestRanges writers);
-[[nodiscard]] std::uint64_t DispatchValue(bool indirect, const std::array<std::uint32_t, 3>& groups);
-
-struct DispatchPatch {
-    bool preClear = false;
-    std::uint64_t dispatch = 0;
-    bool knownPredicted = false;
-    GuestRanges known;
-    std::uint32_t keeps = 0;
-    std::uint64_t records = 0;
-    std::uint64_t notes = 0;
-};
-
-void PredictDispatch(const Decisions& learned, const DispatchPatch& patch, Decisions& out);
-
-[[nodiscard]] std::uint64_t DrawValue(bool indexed, bool indirect, std::uint32_t indexSize, std::uint32_t count, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance);
-
-struct KnownSpan {
-    std::uint32_t index = 0;
-    std::uint64_t address = 0;
-    std::uint64_t bytes = 0;
-};
-
-struct DrawPatch {
-    bool preClear = false;
-    std::uint64_t draw = 0;
-    bool knownPredicted = false;
-    std::span<const KnownSpan> known;
-    std::uint32_t keeps = 0;
-    std::uint64_t records = 0;
-    std::uint64_t notes = 0;
-    bool renderPassPredicted = false;
-    std::uint64_t renderPass = 0;
-};
-
-void PredictDraw(const Decisions& learned, const DrawPatch& patch, Decisions& out);
 
 struct OperationReads {
     GuestRanges readers;
@@ -823,7 +628,6 @@ void NoteMiss(Miss miss);
 [[nodiscard]] std::uint64_t Counted(Miss miss);
 [[nodiscard]] std::string_view MissName(Miss miss);
 [[nodiscard]] std::string CensusLine();
-void ResetCounts();
 
 }
 

@@ -11,8 +11,6 @@ namespace AgcDriver::Unified::EarlyResolve {
 
 namespace {
 
-constexpr std::uint64_t ForcedEvery = 16;
-
 struct Totals {
     std::atomic<std::uint64_t> early{0};
     std::atomic<std::uint64_t> checked{0};
@@ -24,18 +22,8 @@ Totals& totals() {
     return held;
 }
 
-std::string_view mode() {
-    static const char* value = std::getenv("APS5_RECODE_EARLY_COMPUTE");
-    return value == nullptr ? std::string_view{} : std::string_view(value);
-}
-
-bool forcesRenewals() {
-    static const bool forced = mode() == "renew";
-    return forced;
-}
-
 Follow followed(std::uint64_t address, std::uint64_t bytes) {
-    if (!TableUpdates::Enabled() || !TableUpdates::Tracks(address, bytes)) return Follow::None;
+    if (!TableUpdates::Tracks(address, bytes)) return Follow::None;
     if (TableUpdates::Stamp(address, bytes) != 0u) return Follow::All;
     if (bytes > Witness::MaxBytes) return Follow::Part;
     std::vector<std::byte> content(static_cast<std::size_t>(bytes));
@@ -67,11 +55,6 @@ const char* nameOf(Verdict verdict) {
 
 }
 
-bool Enabled() {
-    static const bool on = mode() != "0";
-    return on;
-}
-
 const Access& GuestAccess() {
     static constexpr Access access{&followed, &copy, &gpuWritten, &TableUpdates::Drops};
     return access;
@@ -83,9 +66,8 @@ TurnKeepers& Keepers() {
 }
 
 Verdict CheckAtRecord(const Witness& witness) {
-    const auto checked = totals().checked.fetch_add(1, std::memory_order_relaxed);
-    const auto verdict = witness.Check(GuestAccess());
-    return verdict == Verdict::Holds && forcesRenewals() && checked % ForcedEvery == 0u ? Verdict::Forced : verdict;
+    totals().checked.fetch_add(1, std::memory_order_relaxed);
+    return witness.Check(GuestAccess());
 }
 
 void NoteEarly() {

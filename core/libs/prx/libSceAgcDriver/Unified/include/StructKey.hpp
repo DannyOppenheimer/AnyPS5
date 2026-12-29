@@ -83,7 +83,6 @@ namespace StructKey {
 
 [[nodiscard]] bool Enabled();
 [[nodiscard]] std::span<const std::uint32_t> TargetAddressRegisters();
-[[nodiscard]] bool KeepsDataWordsOut();
 
 inline constexpr std::uint32_t ClearWordBase = 0x323u;
 inline constexpr std::uint32_t ColourRegisterStride = 0xfu;
@@ -113,8 +112,6 @@ public:
 
     [[nodiscard]] std::span<const PatchWord> Patch(const Operation& operation) const;
     [[nodiscard]] std::uint64_t PreviousRun(std::uint32_t ordinal) const;
-    [[nodiscard]] std::uint64_t LastRunKey() const { return lastRunKey; }
-    [[nodiscard]] const std::array<std::uint64_t, KeyParts>& LastParts() const { return parts; }
     [[nodiscard]] std::uint64_t FramesEnded() const { return framesEnded; }
 
 private:
@@ -173,7 +170,6 @@ private:
     std::uint64_t runHash = 0;
     std::uint32_t runWork = 0;
     std::size_t runStart = 0;
-    std::uint64_t lastRunKey = 0;
     std::uint64_t flipsSeen = 0;
     std::uint64_t framesEnded = 0;
     bool havePrevious = false;

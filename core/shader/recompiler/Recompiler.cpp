@@ -1300,7 +1300,6 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.dispatchThreadLimit = bindings.layout.dispatchThreadLimit;
     result.splitStateLanes = emitted.splitStateLanes;
     result.scratchPoolSlotDwords = emitted.scratchPoolSlotDwords;
-    result.runtimeSpecIds = emitted.runtimeSpecIds;
     result.geometryItemDwords = program.Metadata().tessellationGeometryItemDwords;
     result.vertexOffsetSgpr = program.Info().vertexOffsetSgpr;
     result.instanceOffsetSgpr = program.Info().instanceOffsetSgpr;
@@ -1539,8 +1538,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         }
         cursor += count;
     }
-    static const bool keepsUncalled = std::getenv("APS5_KEEP_UNCALLED_FUNCTIONS") != nullptr;
-    materialized = NormalizeSpirvConstants(keepsUncalled ? compact : DropUncalledFunctions(compact));
+    materialized = NormalizeSpirvConstants(DropUncalledFunctions(compact));
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     consumeSpecializedModuleFault(materialized);
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
@@ -1710,12 +1708,6 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
     module->words = spirv.size();
     module->spirv = spirv.Weaken();
     module->specializationId = constants.empty() ? 0u : nextVariantId();
-    static const bool dumpConstants = std::getenv("APS5_SPEC_DUMP") != nullptr;
-    if (dumpConstants) {
-        std::string line = "[spec-module] " + std::to_string(module->hash.low) + ":";
-        for (const auto& constant : constants) line += " " + std::to_string(constant.id) + "=" + std::to_string(constant.value);
-        std::fprintf(stderr, "%s\n", line.c_str());
-    }
     keepSpecializedWords(spirv);
     return {std::move(module), std::move(spirv)};
 }
@@ -2131,7 +2123,6 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .dispatchThreadLimit = artifact.dispatchThreadLimit,
         .splitStateLanes = artifact.splitStateLanes,
         .scratchPoolSlotDwords = artifact.scratchPoolSlotDwords,
-        .runtimeSpecIds = artifact.runtimeSpecIds,
         .geometryItemDwords = artifact.geometryItemDwords,
         .parameterExports = artifact.parameterExports,
         .fragmentParameters = artifact.fragmentParameters,
@@ -2289,20 +2280,6 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant);
     result.workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
     result.bindings = std::move(bindings.bindings);
-    if (!artifact.runtimeSpecIds.empty()) {
-        const auto data = std::ranges::find_if(result.bindings, [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::ShaderData; });
-        if (data == result.bindings.end()) throw std::runtime_error("run-time specialisation words have no shader data");
-        const auto base = variant.bindings.layout.ShaderDataDwords();
-        const auto count = static_cast<std::uint32_t>(artifact.runtimeSpecIds.size());
-        if (data->guestDescriptor.size() < base + count) data->guestDescriptor.resize(base + count, 0u);
-        for (std::uint32_t index = 0; index < count; ++index) {
-            const auto id = artifact.runtimeSpecIds[index];
-            const auto found = std::ranges::find_if(plan->bindings.specialization, [&](const PipelineSpecializationConstant& constant) { return constant.id == id; });
-            if (found == plan->bindings.specialization.end()) throw std::runtime_error("missing run-time specialisation value " + std::to_string(id));
-            data->guestDescriptor[base + index] = found->value;
-        }
-        result.shaderDataDwords = base + count;
-    }
     static const bool reporting = [] {
         const auto* sink = Diagnostics();
         return sink != nullptr && sink->descriptor != nullptr && (sink->enabled == nullptr || sink->enabled());
@@ -3733,18 +3710,9 @@ std::uint64_t PreparedShaderInvocation::SnapshotKey(const ResourceCapture& captu
     return key;
 }
 
-namespace {
-
-bool templatesKeepImageAddresses() {
-    static const bool keeps = std::getenv("APS5_RECODE_TEMPLATE_IMAGE_ADDRESSES") != nullptr;
-    return keeps;
-}
-
-}
-
 std::uint64_t PreparedShaderInvocation::TemplateSnapshotKey(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
-    std::uint64_t key = snapshotHash(request, *handle->artifact, capture.snapshot, false, templatesKeepImageAddresses(), !request.target.directResources);
+    std::uint64_t key = snapshotHash(request, *handle->artifact, capture.snapshot, false, false, !request.target.directResources);
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;
@@ -3754,7 +3722,7 @@ std::uint64_t PreparedShaderInvocation::TemplateSnapshotKey(const ResourceCaptur
 
 std::uint64_t PreparedShaderInvocation::TemplateKey(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
-    std::uint64_t key = snapshotHash(request, *handle->artifact, capture.snapshot, true, templatesKeepImageAddresses(), !request.target.directResources);
+    std::uint64_t key = snapshotHash(request, *handle->artifact, capture.snapshot, true, false, !request.target.directResources);
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;
@@ -3825,7 +3793,7 @@ const char* TemplateWordsDifference(const ResultTemplate& entry, const TemplateW
         const auto& left = result.bindings[index];
         const auto& right = full.bindings[index];
         if (left.role != right.role || left.binding != right.binding || left.count != right.count) return "binding shape";
-        if (left.role == DescriptorRole::GuestImages && !templatesKeepImageAddresses()) continue;
+        if (left.role == DescriptorRole::GuestImages) continue;
         if (result.directHeap && (left.role == DescriptorRole::ImageTable || left.role == DescriptorRole::ImageStorageTable || left.role == DescriptorRole::SamplerTable || left.role == DescriptorRole::ImageTableMap)) continue;
         const auto refilled = std::ranges::find_if(words.bindings, [&](const auto& pair) { return pair.first == index; });
         const auto& leftWords = refilled != words.bindings.end() ? refilled->second : left.guestDescriptor;

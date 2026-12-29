@@ -32,7 +32,6 @@ struct KnownBufferGuestBase {
 std::vector<KnownBufferGuestBase> CollectKnownBufferGuestBases(const ShaderRecompiler::CompiledShaderInfo& info, const ShaderRecompiler::IrResourcePlan* plan);
 SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases = {});
 SpirvKnownBufferAnalysis ShaderAnalyzeKnownBuffers(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases = {});
-std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases = {});
 std::uint64_t ShaderKnownBufferWriteOnlyMask(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases = {});
 
 }

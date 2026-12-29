@@ -48,12 +48,8 @@ std::uint32_t copyLayers(const Graphics::SurfaceGeometry& geometry) {
 }
 
 std::vector<std::uint8_t> changedLayers(const Surface& surface, const VulkanSurface& vulkan, std::uint32_t layers) {
-    static const bool partial = [] {
-        const char* value = std::getenv("APS5_RECODE_PARTIAL_REFRESH");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
     const auto& geometry = vulkan.Geometry();
-    if (!partial || !surface.refreshing || !vulkan.Initialized() || surface.stamp == 0u || layers < 2u || geometry.thick || geometry.imageDepth > 1u || geometry.layerBytes == 0u) return {};
+    if (!surface.refreshing || !vulkan.Initialized() || surface.stamp == 0u || layers < 2u || geometry.thick || geometry.imageDepth > 1u || geometry.layerBytes == 0u) return {};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     if (!Events::Shared().ChangedRangesSince(surface.key.address, surface.key.bytes, surface.stamp, OwnerOf(surface), ranges)) return {};
     std::vector<std::uint8_t> changed(layers, std::uint8_t{0});
@@ -69,30 +65,9 @@ std::vector<std::uint8_t> changedLayers(const Surface& surface, const VulkanSurf
 
 namespace {
 
-std::uint64_t mirrorQuietFrames() {
-    static const std::uint64_t frames = [] {
-        const char* value = std::getenv("APS5_RECODE_MIRROR_RELEASE_FRAMES");
-        return value != nullptr ? std::strtoull(value, nullptr, 10) : std::uint64_t{30};
-    }();
-    return frames;
-}
+constexpr std::uint64_t MirrorQuietFrames = 30;
 
-std::uint64_t mirrorIdleFrames() {
-    static const std::uint64_t frames = []() -> std::uint64_t {
-        const char* value = std::getenv("APS5_RECODE_MIRROR_IDLE_FRAMES");
-        if (value != nullptr && *value != '\0') return std::strtoull(value, nullptr, 10);
-        return ResidencyService::MirrorAddressing() ? std::uint64_t{0} : std::uint64_t{180};
-    }();
-    return frames;
-}
-
-std::chrono::milliseconds mirrorQuietTime() {
-    static const std::chrono::milliseconds time = [] {
-        const char* value = std::getenv("APS5_RECODE_MIRROR_RELEASE_MS");
-        return std::chrono::milliseconds(value != nullptr ? std::strtoull(value, nullptr, 10) : 2500u);
-    }();
-    return time;
-}
+constexpr auto MirrorQuietTime = std::chrono::milliseconds(2500);
 
 constexpr std::uint64_t MirrorSweepFloorFrames = 8;
 constexpr std::chrono::milliseconds MirrorQuietTimeUnderPressure{500};
@@ -101,25 +76,14 @@ void releaseQuietMirror(const SurfaceTable& table, std::uint64_t frame) {
     using Clock = std::chrono::steady_clock;
     static std::uint64_t swept = 0;
     static Clock::time_point sweptAt{};
-    static std::deque<std::pair<Clock::time_point, std::uint64_t>> sweeps;
-    const auto quietFrames = mirrorQuietFrames();
-    if (quietFrames == 0u || frame < swept + std::min(quietFrames, MirrorSweepFloorFrames)) return;
-    const auto quietTime = mirrorQuietTime();
+    if (frame < swept + std::min(MirrorQuietFrames, MirrorSweepFloorFrames)) return;
     const auto span = frame - swept;
-    if (span < quietFrames && quietTime.count() == 0) return;
     const auto now = Clock::now();
-    const auto sweepTime = CurrentVideoPressure() == VideoPressure::High ? std::min(quietTime, MirrorQuietTimeUnderPressure) : quietTime;
-    if (span < quietFrames && now - sweptAt < sweepTime) return;
+    const auto sweepTime = CurrentVideoPressure() == VideoPressure::High ? std::min(MirrorQuietTime, MirrorQuietTimeUnderPressure) : MirrorQuietTime;
+    if (span < MirrorQuietFrames && now - sweptAt < sweepTime) return;
     swept = frame;
     sweptAt = now;
-    const auto spans = table.SpansForMirror(frame - std::min(span, quietFrames));
-    if (auto idleFrames = mirrorIdleFrames(); idleFrames != 0u) {
-        const auto idleTime = quietTime * static_cast<std::int64_t>(std::max<std::uint64_t>(idleFrames / quietFrames, 1u));
-        sweeps.emplace_back(now, frame);
-        while (sweeps.size() > 1u && now - sweeps[1].first >= idleTime) sweeps.pop_front();
-        if (idleTime.count() != 0 && now - sweeps.front().first >= idleTime) idleFrames = std::clamp(frame - sweeps.front().second, std::min(quietFrames, idleFrames), idleFrames);
-        static_cast<void>(ResidencyService::Get().ReleaseIdle(idleFrames, {}, [](std::uint64_t address, std::uint64_t bytes) { return MemoryCore::Get().Pages().GpuWrittenIn(address, bytes) || !Depths().Overlapping(address, bytes).empty(); }));
-    }
+    const auto spans = table.SpansForMirror(frame - std::min(span, MirrorQuietFrames));
     if (spans.quiet.empty()) return;
     std::vector<GuestSpan> quiet;
     quiet.reserve(spans.quiet.size());
@@ -463,8 +427,6 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                     if (changed.empty() || changed[layer] != 0u) scratchSlots[layer] = usedLayers++;
                 }
                 if (!changed.empty()) {
-                    counts.partialRefreshes++;
-                    counts.partialLayers += usedLayers;
                 }
                 for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
                     const auto& mip = geometry.mips[level];
@@ -516,14 +478,6 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
     recorder.EndGpuTiming(timing);
 }
 
-std::uint64_t DetileScratchLimit() {
-    static const std::uint64_t limit = [] {
-        const char* value = std::getenv("APS5_RECODE_DETILE_SCRATCH_MB");
-        return (value == nullptr || *value == '\0' ? std::uint64_t{64} : std::uint64_t{std::strtoull(value, nullptr, 10)}) << 20u;
-    }();
-    return limit;
-}
-
 bool ScratchReuse::Full(std::uint64_t bytes) const {
     return limit != 0u && busyBytes != 0u && busyBytes + bytes > limit;
 }
@@ -556,7 +510,6 @@ void ScratchReuse::Clear() {
 }
 
 std::shared_ptr<Graphics::DeviceBuffer> SurfaceDetiler::acquireBatchScratch(std::size_t bytes) {
-    if (DetileScratchLimit() == 0u) return acquireScratch(bytes);
     if (const auto slot = batchScratch.Take(bytes)) {
         counts.scratchHits++;
         return batchScratchBuffers[*slot];
@@ -577,7 +530,6 @@ std::shared_ptr<Graphics::DeviceBuffer> SurfaceDetiler::acquireScratch(std::size
         std::erase_if(scratchPool, [&](const Scratch& entry) {
             if (entry.buffer.use_count() != 1 || now - entry.used <= ScratchIdleUses) return false;
             const auto sz = entry.buffer->Size();
-            scratchPoolBytes -= sz;
             freed += sz;
             return true;
         });
@@ -597,40 +549,8 @@ std::shared_ptr<Graphics::DeviceBuffer> SurfaceDetiler::acquireScratch(std::size
     auto created = std::make_shared<Graphics::DeviceBuffer>(context, rounded, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     if (rounded <= 32u * 1024u * 1024u) {
         scratchPool.push_back({created, now});
-        scratchPoolBytes += rounded;
     }
     return created;
-}
-
-void SurfaceDetiler::recordOne(Graphics::Recorder& recorder, VkCommandBuffer commands, SurfaceTable& table, Surface& surface, VulkanSurface& vulkan, VkBuffer buffer, std::uint64_t base, std::uint64_t stamp, std::uint64_t imageStamp) {
-    const auto& resource = vulkan.Resource();
-    const auto& geometry = vulkan.Geometry();
-    const auto elementBytes = Graphics::BytesPerElement(resource.format);
-    const auto layers = copyLayers(geometry);
-    if (!vulkan.SupportsStorage() || vulkan.Compressed() || vulkan.Line() || geometry.thick || geometry.imageDepth > 1u) {
-        std::string reason;
-        if (!recordThroughBuffer(recorder, commands, vulkan, buffer, base, layers, reason)) throw std::runtime_error(reason);
-    } else {
-        const bool initialized = vulkan.Initialized();
-        const bool reused = initialized || vulkan.TakeRecycled();
-        imageBarrier(context, commands, vulkan.Image(), initialized ? vulkan.CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED, reused ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, reused ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u, VK_ACCESS_SHADER_WRITE_BIT);
-        Graphics::DetileWindow window;
-        window.pipeBankXor = resource.pipeBankXor;
-        for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
-            const auto& mip = geometry.mips[level];
-            for (std::uint32_t layer = 0; layer < layers; ++layer) {
-                if (!geometry.HasLayer(level, layer)) continue;
-                detiler->DispatchImage(commands, resource.tileMode, elementBytes, buffer, base + geometry.GuestOffset(layer, mip), vulkan.StorageView(level, layer, elementBytes), mip, false, layer, window);
-                counts.dispatches++;
-            }
-        }
-        imageBarrier(context, commands, vulkan.Image(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-        vulkan.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
-    }
-    vulkan.SetInitialized();
-    table.MarkReady(surface, stamp, imageStamp);
-    counts.surfaces++;
-    counts.bytes += surface.key.bytes;
 }
 
 void SurfaceDetiler::writeBackThroughBuffer(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer destination, std::uint64_t base, std::uint32_t layers) {
@@ -771,11 +691,6 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
     }
     if (vulkan->Compressed()) {
         reason = "block-compressed record";
-        return false;
-    }
-    static const bool volumeWriteBack = std::getenv("APS5_RECODE_NO_VOLUME_WRITEBACK") == nullptr;
-    if (!volumeWriteBack && (vulkan->Geometry().thick || vulkan->Geometry().imageDepth > 1u)) {
-        reason = "thick or volume record";
         return false;
     }
     const auto& key = surface->key;
@@ -926,11 +841,6 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
         reason = "block-compressed record";
         return false;
     }
-    static const bool volumeWriteBack = std::getenv("APS5_RECODE_NO_VOLUME_WRITEBACK") == nullptr;
-    if (!volumeWriteBack && (vulkan->Geometry().thick || vulkan->Geometry().imageDepth > 1u)) {
-        reason = "thick or volume record";
-        return false;
-    }
     RouteMemory::OwnedSpan span;
     if (!RouteMemory::ServeOwned(context, key.address, key.bytes, &span) || span.handle == 0u || key.address < span.origin) {
         reason = "record memory not resident";
@@ -938,11 +848,7 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
     }
     const auto buffer = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle));
     const auto base = key.address - span.origin;
-    static const bool inPlace = [] {
-        const char* value = std::getenv("APS5_RECODE_WRITEBACK_IN_PLACE");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    if (inPlace && vulkan->SupportsStorage() && !vulkan->Line()) {
+    if (vulkan->SupportsStorage() && !vulkan->Line()) {
         auto spans = clamped;
         for (auto& [begin, end] : spans) {
             begin -= recBegin;
@@ -1079,8 +985,7 @@ bool SurfaceDetiler::depthPlanes(const DepthRecord& record, VkImageAspectFlags a
     const bool d32 = key.format == VK_FORMAT_D32_SFLOAT || key.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
     const bool d16 = key.format == VK_FORMAT_D16_UNORM || key.format == VK_FORMAT_D16_UNORM_S8_UINT;
     const bool d24 = key.format == VK_FORMAT_D24_UNORM_S8_UINT || key.format == VK_FORMAT_X8_D24_UNORM_PACK32;
-    static const bool otherFormats = std::getenv("APS5_RECODE_DEPTH_SEED_D32_ONLY") == nullptr;
-    if (!d32 && !(otherFormats && (d16 || d24))) {
+    if (!d32 && !(d16 || d24)) {
         reason = "depth format other than D32, D24 or D16";
         return false;
     }
@@ -1177,11 +1082,10 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
         return false;
     }
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    const bool optimal = DepthOptimalLayoutEnabled();
-    const VkImageLayout copyLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-    const VkImageLayout postLayout = optimal ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageLayout copyLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkImageLayout postLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     const bool priorUse = record->Initialized() || record->TakeReusedImage();
-    if (optimal && record->Initialized()) {
+    if (record->Initialized()) {
         record->EnsureLayout(commands, copyLayout);
     } else {
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -1205,20 +1109,7 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
         copy.imageExtent = {std::max(key.width, 1u), std::max(key.height, 1u), 1u};
         context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, staging->Handle(), record->Image(), copyLayout, 1, &copy);
     }
-    if (optimal) {
-        record->EnsureLayout(commands, postLayout);
-    } else {
-        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.image = record->Image();
-        barrier.subresourceRange = {record->Initialized() ? activeMask : record->Aspects(), 0u, 1u, 0u, 1u};
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-    }
+    record->EnsureLayout(commands, postLayout);
     recorder.EndGpuTiming(timing);
     recorder.Keep(staging);
     recorder.Keep(record);
@@ -1237,24 +1128,9 @@ bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::sha
     const auto commands = depthCommands(recorder, planes);
     const auto timing = recorder.BeginGpuTiming(DetileTimingKey);
     auto staging = acquireScratch(static_cast<std::size_t>(stagingBytes));
-    const bool optimal = DepthOptimalLayoutEnabled();
     const VkImageLayout savedLayout = record->CurrentLayout();
-    const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-    if (optimal) {
-        record->EnsureLayout(commands, srcLayout);
-    } else {
-        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        barrier.oldLayout = savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_GENERAL;
-        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.image = record->Image();
-        barrier.subresourceRange = {activeMask, 0u, 1u, 0u, 1u};
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-        if (savedLayout != VK_IMAGE_LAYOUT_GENERAL) record->SetLayout(VK_IMAGE_LAYOUT_GENERAL);
-    }
+    const VkImageLayout srcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    record->EnsureLayout(commands, srcLayout);
     for (const auto& plane : planes) {
         const auto& mip = plane.geometry.mips.front();
         VkBufferImageCopy copy{};
@@ -1264,9 +1140,7 @@ bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::sha
         copy.imageExtent = {std::max(key.width, 1u), std::max(key.height, 1u), 1u};
         context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, record->Image(), srcLayout, staging->Handle(), 1, &copy);
     }
-    if (optimal) {
-        record->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
-    }
+    record->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     try {
         for (const auto& plane : planes) {
@@ -1276,7 +1150,6 @@ bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::sha
             detiler->Dispatch(commands, Graphics::TextureTileMode::kZ64KBX, plane.elementBytes, staging->Handle(), plane.staged + mip.linearOffset, plane.buffer, plane.base + plane.geometry.GuestOffset(0u, mip), mip, true, 0u, false, window);
             counts.writeBackDispatches++;
             written.emplace_back(plane.address, plane.geometry.guestBytes);
-            counts.depthWriteBackBytes += plane.geometry.guestBytes;
         }
     } catch (const std::exception& error) {
         recorder.EndGpuTiming(timing);

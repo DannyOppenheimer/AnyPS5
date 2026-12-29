@@ -96,25 +96,6 @@ bool rawSintFormat(IrBufferFormat format) {
     }
 }
 
-bool rawBlockStores() {
-    static const bool enabled = std::getenv("APS5_RECODE_BLOCK_STORES") != nullptr;
-    return enabled;
-}
-
-std::uint32_t rawBlockStorageWords(IrBufferFormat format) {
-    if (!rawBlockStores()) return 0u;
-    switch (format) {
-        case IrBufferFormat::Bc1UNorm: case IrBufferFormat::Bc1Srgb: case IrBufferFormat::Bc4UNorm: case IrBufferFormat::Bc4SNorm:
-            return 2u;
-        case IrBufferFormat::Bc2UNorm: case IrBufferFormat::Bc2Srgb: case IrBufferFormat::Bc3UNorm: case IrBufferFormat::Bc3Srgb:
-        case IrBufferFormat::Bc5UNorm: case IrBufferFormat::Bc5SNorm: case IrBufferFormat::Bc6UFloat: case IrBufferFormat::Bc6SFloat:
-        case IrBufferFormat::Bc7UNorm: case IrBufferFormat::Bc7Srgb:
-            return 4u;
-        default:
-            return 0u;
-    }
-}
-
 bool rawFloat16Format(IrBufferFormat format) {
     return format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format16_16_16_16Float;
 }
@@ -508,10 +489,6 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         }
         if (rawFloat16Storage || rawPackedStorage) {
             decoded.numericClass = IrTextureNumericClass::Uint;
-        }
-        if (const auto blockWords = rawBlockStorageWords(format); blockWords != 0u && base.written && !base.read && !base.atomic && !base.packed) {
-            decoded.numericClass = IrTextureNumericClass::Uint;
-            decoded.conversionFormat = blockWords == 4u ? IrBufferFormat::Format32_32_32_32SInt : IrBufferFormat::Format32_32SInt;
         }
         if ((rawSintStorage || rawFloat16Storage || (base.atomic && format == IrBufferFormat::Format32SInt)) && !base.packed) {
             decoded.conversionFormat = format;
@@ -4024,14 +4001,6 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
         const auto& after = tables[table];
         if (before.size != after.size || before.records != after.records || before.keys != after.keys || before.fault != after.fault || before.outside != after.outside || before.nested != after.nested || before.pointerKeyed != after.pointerKeyed || after.nested || after.pointerKeyed) {
             refusal = "table header";
-            return nullptr;
-        }
-        static const bool patchesCodes = [] {
-            const char* value = std::getenv("APS5_RECODE_NO_CODES_PATCH");
-            return value == nullptr || std::strcmp(value, "0") == 0;
-        }();
-        if (!patchesCodes && !(before.codes.Shares(after.codes) || std::ranges::equal(before.codes.Span(), after.codes.Span()))) {
-            refusal = "codes";
             return nullptr;
         }
         if (!before.resourceViews.empty() || !after.resourceViews.empty()) {

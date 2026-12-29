@@ -304,8 +304,6 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.float64DenormPreserve = target.float64DenormPreserve;
     state.depthRangeRemap = target.depthRangeRemap;
     state.registrationModules = target.registrationModules;
-    static const bool runtimeImageSpecs = std::getenv("APS5_RECODE_RUNTIME_IMAGE_SPECS") != nullptr;
-    state.runtimeSpecs = state.program.Metadata().directResources && !target.registrationModules && runtimeImageSpecs;
     state.runtimeImageHeaps = target.registrationModules || (program.Resources().stage == IrShaderStage::Compute && program.Metadata().bindings.runtimeImageCount != 0u);
     state.fragmentDescriptorSet = target.fragmentDescriptorSet;
     state.meshBarycentricPixel = target.meshBarycentricPixel;
@@ -477,12 +475,11 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (info != nullptr) info->keptPastUnreachable.clear();
     if (state.spannedWave) {
         static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
-        static const bool stableKnown = std::getenv("APS5_NO_SPANNED_STABLE_KNOWN") == nullptr;
-        const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable, stableKnown ? state.shaderDataStorageVariable : 0u, stableKnown ? state.bdaPagetableVariable : 0u, stableKnown ? state.tableMapVariable : 0u, stableKnown ? state.bindlessHeaderVariable : 0u};
+        const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable, state.shaderDataStorageVariable, state.bdaPagetableVariable, state.tableMapVariable, state.bindlessHeaderVariable};
         const auto snapshots = snapshotLoads ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
         const std::uint32_t privateVariables[] = {state.faultBufferVariable};
         const auto privates = state.faultBufferVariable != 0u ? std::span<const std::uint32_t>(privateVariables) : std::span<const std::uint32_t>();
-        const auto stable = stableKnown ? std::span<const std::uint32_t>(state.stableLoads) : std::span<const std::uint32_t>();
+        const auto stable = std::span<const std::uint32_t>(state.stableLoads);
         const bool safeUnreachable = target.spannedUnreachableStays || !SpannedUnreachableOutsideSpecializedSwitch(words).has_value();
         if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !safeUnreachable, privates, stable, outlined)) throw SpannedWaveUnsupported(*reason);
         if (target.spannedUnreachableStays) {
@@ -507,7 +504,6 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         info->meshWindowBuffer = state.meshWindowBuffer;
         info->splitStateLanes = state.splitState ? state.laneCount * MeshWindowInvocations(state) : 0u;
         info->scratchPoolSlotDwords = ScratchPoolActive(state) ? ScratchPoolSlotDwords(state) : 0u;
-        info->runtimeSpecIds = state.runtimeSpecIds;
         info->anySubgroupSize = state.spannedAnySubgroup;
     }
     VerifyScratchPoolReturns(state, words);

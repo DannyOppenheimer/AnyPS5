@@ -9,6 +9,5 @@ set_target_properties(agc_unified_sparse_order_tests PROPERTIES CXX_EXTENSIONS O
 foreach(mode prepare release flush dedicated owner)
     add_test(NAME agc_unified_sparse_order_${mode} COMMAND agc_unified_sparse_order_tests ${mode})
     set_tests_properties(agc_unified_sparse_order_${mode} PROPERTIES
-        TIMEOUT 30 ENVIRONMENT "APS5_RECODE_MEMORY=draws"
-        ENVIRONMENT_MODIFICATION "APS5_RECODE_NO_RESIDENCY=unset:")
+        TIMEOUT 30 ENVIRONMENT "APS5_RECODE_MEMORY=draws")
 endforeach()

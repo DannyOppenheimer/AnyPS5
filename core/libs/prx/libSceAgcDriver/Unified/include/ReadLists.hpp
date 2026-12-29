@@ -18,7 +18,6 @@ enum class Mode : std::uint8_t { Off, On, Verify };
 
 [[nodiscard]] Mode CurrentMode();
 
-[[nodiscard]] bool TakesSizes();
 [[nodiscard]] bool TakesImageSizes();
 void AllowImageSizes(bool allowed);
 [[nodiscard]] std::uint32_t ImageKeyBits(std::uint32_t dword, bool resizable);
@@ -222,7 +221,6 @@ struct ReadList {
     std::vector<std::uint32_t> learned;
     std::vector<std::uint32_t> keyMasks;
     std::uint64_t signature = 0;
-    std::uint64_t shapeSignature = 0;
     std::shared_ptr<const ShaderRecompiler::CompiledVariant> variant;
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;

@@ -13,7 +13,6 @@
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
-#include "prx/libSceAgcDriver/Unified/include/ProofVerdict.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -21,15 +20,11 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
-#include "prx/libSceAgcDriver/Unified/include/RecordVerify.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
-#include "prx/libSceAgcDriver/Unified/include/RecordDraw.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
-#include "prx/libSceAgcDriver/Unified/include/UploadClash.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
-#include "prx/libSceAgcDriver/Unified/include/MetadataWatch.hpp"
 #include <atomic>
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include <chrono>
@@ -179,7 +174,7 @@ std::string footprintLine() {
 }
 
 std::string memoryLine() {
-    if (!RouteMemory::Active() || RouteMemory::Refused()) return {};
+    if (RouteMemory::Refused()) return {};
     auto& totals = RouteMemory::Counts();
     const auto core = MemoryCore::Get().Counts();
     const auto table = MemoryCore::Get().Pages().Counts();
@@ -197,32 +192,30 @@ std::string memoryLine() {
         static_cast<unsigned long long>(protect.calls), static_cast<unsigned long long>(protect.bytes >> 20), static_cast<unsigned long long>(protect.splitCalls), static_cast<unsigned long long>(protect.skippedBytes >> 20), static_cast<unsigned long long>(protect.failures));
     if (table.fellAsleep != 0u) {
         const auto frames = std::max<std::uint64_t>(totals.frames.load(std::memory_order_relaxed), 1u);
-        std::fprintf(stderr, "[recode-sleeping] pages %llu asleep now, fell asleep %llu, woken %llu, left alone by a collection %llu (%.0f a frame); operations checked for sleeping reads %llu, NOT WOKEN %llu\n", static_cast<unsigned long long>(MemoryCore::Get().Pages().SleepingCount()), static_cast<unsigned long long>(table.fellAsleep), static_cast<unsigned long long>(table.woken), static_cast<unsigned long long>(table.leftAsleep), static_cast<double>(table.leftAsleep) / static_cast<double>(frames), static_cast<unsigned long long>(totals.sleepChecks.load(std::memory_order_relaxed)), static_cast<unsigned long long>(totals.sleepMisses.load(std::memory_order_relaxed)));
+        std::fprintf(stderr, "[recode-sleeping] pages %llu asleep now, fell asleep %llu, woken %llu, left alone by a collection %llu (%.0f a frame)\n", static_cast<unsigned long long>(MemoryCore::Get().Pages().SleepingCount()), static_cast<unsigned long long>(table.fellAsleep), static_cast<unsigned long long>(table.woken), static_cast<unsigned long long>(table.leftAsleep), static_cast<double>(table.leftAsleep) / static_cast<double>(frames));
     }
     const auto events = Events::Shared().Counts();
     char eventLine[640];
-    std::snprintf(eventLine, sizeof(eventLine), "[recode-events] notes %llu serial %llu; queries %llu, region skips %llu, changed %llu, owner exempt %llu; exact answers from the marks %llu (%llu compared with the list, %llu changes missed, %llu invented), by searching the list %llu; address windows %llu; proof objects %llu, with ranges outside the arena %llu\n", static_cast<unsigned long long>(events.notes), static_cast<unsigned long long>(Events::Shared().Serial()), static_cast<unsigned long long>(events.queries), static_cast<unsigned long long>(events.regionSkips), static_cast<unsigned long long>(events.changed), static_cast<unsigned long long>(events.ownerExempt), static_cast<unsigned long long>(events.knownExactly), static_cast<unsigned long long>(events.compared), static_cast<unsigned long long>(events.missedChanges), static_cast<unsigned long long>(events.inventedChanges), static_cast<unsigned long long>(events.searched), static_cast<unsigned long long>(events.windows), static_cast<unsigned long long>(totals.proofObjects.load(std::memory_order_relaxed)), static_cast<unsigned long long>(totals.proofObjectsOutside.load(std::memory_order_relaxed)));
+    std::snprintf(eventLine, sizeof(eventLine), "[recode-events] notes %llu serial %llu; queries %llu, region skips %llu, changed %llu, owner exempt %llu; exact answers from the marks %llu (%llu compared with the list, %llu changes missed, %llu invented), by searching the list %llu; address windows %llu\n", static_cast<unsigned long long>(events.notes), static_cast<unsigned long long>(Events::Shared().Serial()), static_cast<unsigned long long>(events.queries), static_cast<unsigned long long>(events.regionSkips), static_cast<unsigned long long>(events.changed), static_cast<unsigned long long>(events.ownerExempt), static_cast<unsigned long long>(events.knownExactly), static_cast<unsigned long long>(events.compared), static_cast<unsigned long long>(events.missedChanges), static_cast<unsigned long long>(events.inventedChanges), static_cast<unsigned long long>(events.searched), static_cast<unsigned long long>(events.windows));
     std::string owned;
     if (const auto serves = totals.ownedServes.load(std::memory_order_relaxed); serves != 0) {
         char ownedLine[256];
-        std::snprintf(ownedLine, sizeof(ownedLine), "[recode-owned] serves %llu, walks %llu (%.1f ms), kept from an earlier frame %llu (committed ranges changed under an unchanged allocation generation %llu), upload records %llu (%.1f ms)\n", static_cast<unsigned long long>(serves), static_cast<unsigned long long>(totals.ownedWalks.load(std::memory_order_relaxed)), static_cast<double>(totals.ownedWalkNanoseconds.load(std::memory_order_relaxed)) / 1e6, static_cast<unsigned long long>(totals.ownedKept.load(std::memory_order_relaxed)), static_cast<unsigned long long>(totals.ownedRequeryMisses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(totals.ownedRecords.load(std::memory_order_relaxed)), static_cast<double>(totals.ownedRecordNanoseconds.load(std::memory_order_relaxed)) / 1e6);
+        std::snprintf(ownedLine, sizeof(ownedLine), "[recode-owned] serves %llu, walks %llu (%.1f ms), kept from an earlier frame %llu, upload records %llu (%.1f ms)\n", static_cast<unsigned long long>(serves), static_cast<unsigned long long>(totals.ownedWalks.load(std::memory_order_relaxed)), static_cast<double>(totals.ownedWalkNanoseconds.load(std::memory_order_relaxed)) / 1e6, static_cast<unsigned long long>(totals.ownedKept.load(std::memory_order_relaxed)), static_cast<unsigned long long>(totals.ownedRecords.load(std::memory_order_relaxed)), static_cast<double>(totals.ownedRecordNanoseconds.load(std::memory_order_relaxed)) / 1e6);
         owned = ownedLine;
     }
     owned += RouteMemory::WriteAuditLine();
     owned += "[recode-writes] pages consumed again in a frame they were already consumed in: " + std::to_string(table.sameFrameWrites) + "; first consumes in a frame by how many of the 8 frames before it the page was written in:";
     for (const auto writes : table.writesByHistory) owned += " " + std::to_string(writes);
     owned += "\n";
-    if (Mirror::WritesEnabled()) {
-        const auto written = MemoryCore::Get().Written().Counts();
-        char gpuOwnedLine[768];
-        std::snprintf(gpuOwnedLine, sizeof(gpuOwnedLine), "[recode-gpu-owned] pages owned %llu, open %llu KiB; faults parked %llu, bypassed %llu (landed at once %llu), resolved %llu, opened stale %llu; read-ahead pages %llu, hot pages landed %llu; landed %llu MiB whole, %llu KiB by diff (%llu KiB unchanged); small reads %llu (%llu bytes); flushes %llu, pending at flush %llu KiB; pre-images %llu; outside the second view %llu KiB, GPU-only (never landed) %llu MiB; unreadable pages not hashed %llu; pending %llu pieces %llu KiB\n",
-            static_cast<unsigned long long>(core.ownedPages), static_cast<unsigned long long>(core.openBytes >> 10), static_cast<unsigned long long>(core.faultsParked), static_cast<unsigned long long>(core.faultsBypassed), static_cast<unsigned long long>(core.bypassLanded),static_cast<unsigned long long>(core.faultsResolved), static_cast<unsigned long long>(core.faultsOpenedStale),
-            static_cast<unsigned long long>(core.readAheadPages), static_cast<unsigned long long>(core.hotLandedPages), static_cast<unsigned long long>(core.ownedLandedBytes >> 20), static_cast<unsigned long long>(core.diffLandedBytes >> 10), static_cast<unsigned long long>(core.diffUnchangedBytes >> 10), static_cast<unsigned long long>(core.smallReads), static_cast<unsigned long long>(core.smallReadBytes),
-            static_cast<unsigned long long>(core.flushes), static_cast<unsigned long long>(core.flushPendingBytes >> 10), static_cast<unsigned long long>(core.preImages), static_cast<unsigned long long>(core.unviewedBytes >> 10), static_cast<unsigned long long>(core.gpuOnlyBytes >> 20), static_cast<unsigned long long>(core.unreadableHashes), static_cast<unsigned long long>(written.pieces), static_cast<unsigned long long>(written.bytes >> 10));
-        owned += gpuOwnedLine;
-        owned += "[recode-gpu-owned] landing uploads skipped over later GPU writes: " + std::to_string(Mirror::SkippedUploadBytes() >> 10) + " KiB; CPU faults on records not yet written back: " + std::to_string(core.imageFaults) + " reads, " + std::to_string(core.imageWriteFaults) + " writes; view lookups that waited: " + std::to_string(Mirror::ViewWaits().waited) + " (" + std::to_string(Mirror::ViewWaits().found) + " found, " + std::to_string(Mirror::ViewWaits().microseconds / 1000u) + " ms); writes taken in pieces: " + std::to_string(core.pieceWrites) + ", writes over pages already GPU-owned taken without the lock: " + std::to_string(core.quietOwnedTakes) + ", writes into open pages noted without the lock: " + std::to_string(core.openTakes) + " (compared with the locked way " + std::to_string(core.openTakesCompared) + ", differed " + std::to_string(core.openTakesDiffered) + ")" + ", consumes with no dirty page answered without the lock: " + std::to_string(core.quietConsumes) + ", outside the second view on pages already GPU-owned: " + std::to_string(core.ownedUnviewedBytes >> 10) + " KiB; parked faults waited " + std::to_string(core.parkNanoseconds / 1000000u) + " ms, their landings waited for the GPU " + std::to_string(core.resolveWaits) + " times (" + std::to_string(core.resolveWaitNanoseconds / 1000000u) + " ms) and read " + std::to_string(core.resolveReadPages) + " mirror pages (" + std::to_string(core.resolveReadNanoseconds / 1000000u) + " ms); diff landings: " + std::to_string(core.diffChainedBytes) + " bytes behind an older landing, " + std::to_string(core.diffForeignBytes) + " bytes left unlike the mirror; unchanged faults: " + std::to_string(core.unchangedFaults) + " (" + std::to_string(core.unchangedOpenPromotions) + " opened, " + std::to_string(core.unchangedOpenRevocations) + " revoked); unwritten owned reads: " + std::to_string(core.unwrittenOwnedReads) + "\n";
-    }
-    return std::string(line) + eventLine + ResidencyService::Get().Line() + owned + UploadClash::Line() + MetadataWatch::Line() + frameLine() + footprintLine() + HeapSampler::Report() + FaultSites::Line() + InterfaceHistory::Line();
+    const auto written = MemoryCore::Get().Written().Counts();
+    char gpuOwnedLine[768];
+    std::snprintf(gpuOwnedLine, sizeof(gpuOwnedLine), "[recode-gpu-owned] pages owned %llu, open %llu KiB; faults parked %llu, bypassed %llu (landed at once %llu), resolved %llu, opened stale %llu; read-ahead pages %llu, hot pages landed %llu; landed %llu MiB whole, %llu KiB by diff (%llu KiB unchanged); small reads %llu (%llu bytes); flushes %llu, pending at flush %llu KiB; pre-images %llu; outside the second view %llu KiB, GPU-only (never landed) %llu MiB; unreadable pages not hashed %llu; pending %llu pieces %llu KiB\n",
+        static_cast<unsigned long long>(core.ownedPages), static_cast<unsigned long long>(core.openBytes >> 10), static_cast<unsigned long long>(core.faultsParked), static_cast<unsigned long long>(core.faultsBypassed), static_cast<unsigned long long>(core.bypassLanded),static_cast<unsigned long long>(core.faultsResolved), static_cast<unsigned long long>(core.faultsOpenedStale),
+        static_cast<unsigned long long>(core.readAheadPages), static_cast<unsigned long long>(core.hotLandedPages), static_cast<unsigned long long>(core.ownedLandedBytes >> 20), static_cast<unsigned long long>(core.diffLandedBytes >> 10), static_cast<unsigned long long>(core.diffUnchangedBytes >> 10), static_cast<unsigned long long>(core.smallReads), static_cast<unsigned long long>(core.smallReadBytes),
+        static_cast<unsigned long long>(core.flushes), static_cast<unsigned long long>(core.flushPendingBytes >> 10), static_cast<unsigned long long>(core.preImages), static_cast<unsigned long long>(core.unviewedBytes >> 10), static_cast<unsigned long long>(core.gpuOnlyBytes >> 20), static_cast<unsigned long long>(core.unreadableHashes), static_cast<unsigned long long>(written.pieces), static_cast<unsigned long long>(written.bytes >> 10));
+    owned += gpuOwnedLine;
+    owned += "[recode-gpu-owned] landing uploads skipped over later GPU writes: " + std::to_string(Mirror::SkippedUploadBytes() >> 10) + " KiB; CPU faults on records not yet written back: " + std::to_string(core.imageFaults) + " reads, " + std::to_string(core.imageWriteFaults) + " writes; view lookups that waited: " + std::to_string(Mirror::ViewWaits().waited) + " (" + std::to_string(Mirror::ViewWaits().found) + " found, " + std::to_string(Mirror::ViewWaits().microseconds / 1000u) + " ms); writes taken in pieces: " + std::to_string(core.pieceWrites) + ", writes over pages already GPU-owned taken without the lock: " + std::to_string(core.quietOwnedTakes) + ", writes into open pages noted without the lock: " + std::to_string(core.openTakes) + " (compared with the locked way " + std::to_string(core.openTakesCompared) + ", differed " + std::to_string(core.openTakesDiffered) + ")" + ", consumes with no dirty page answered without the lock: " + std::to_string(core.quietConsumes) + ", outside the second view on pages already GPU-owned: " + std::to_string(core.ownedUnviewedBytes >> 10) + " KiB; parked faults waited " + std::to_string(core.parkNanoseconds / 1000000u) + " ms, their landings waited for the GPU " + std::to_string(core.resolveWaits) + " times (" + std::to_string(core.resolveWaitNanoseconds / 1000000u) + " ms) and read " + std::to_string(core.resolveReadPages) + " mirror pages (" + std::to_string(core.resolveReadNanoseconds / 1000000u) + " ms); diff landings: " + std::to_string(core.diffChainedBytes) + " bytes behind an older landing, " + std::to_string(core.diffForeignBytes) + " bytes left unlike the mirror; unchanged faults: " + std::to_string(core.unchangedFaults) + " (" + std::to_string(core.unchangedOpenPromotions) + " opened, " + std::to_string(core.unchangedOpenRevocations) + " revoked); unwritten owned reads: " + std::to_string(core.unwrittenOwnedReads) + "\n";
+    return std::string(line) + eventLine + ResidencyService::Get().Line() + owned + frameLine() + footprintLine() + HeapSampler::Report() + InterfaceHistory::Line();
 }
 
 }
@@ -236,44 +229,15 @@ void Report() {
         if (now - last < std::chrono::seconds(10)) return;
         last = now;
     }
-    if (Resolve::Active()) std::fputs((Resolve::Line() + "\n").c_str(), stderr);
-    if (Record::RecordActive()) std::fputs((Record::RecordLine() + "\n").c_str(), stderr);
-    if (Resolve::Active()) {
-        const auto pages = ShaderMemory::PageCompares();
-        const auto reuse = ShaderRecompiler::ResourceMaterializer::TableReuse();
-        std::fprintf(stderr, "[recode-table-pages] %llu tables held after comparing only their written pages, %llu changed, %llu words compared, %llu mismatches; %llu tables patched, %llu patches refused\n", static_cast<unsigned long long>(pages.held), static_cast<unsigned long long>(pages.changed), static_cast<unsigned long long>(pages.words), static_cast<unsigned long long>(pages.mismatches), static_cast<unsigned long long>(reuse.patched), static_cast<unsigned long long>(reuse.patchesRefused));
-    }
-    if (Resolve::Active() && TableUpdates::Enabled()) std::fputs((TableUpdates::Line() + "\n").c_str(), stderr);
-    if (Resolve::Active() && EarlyResolve::Enabled()) std::fputs((EarlyResolve::Line() + "\n").c_str(), stderr);
-    if (!Intake::Active()) {
-        const auto memory = memoryLine() + Record::VerifyLine() + Record::HandoffLine() + Proof::VerdictLine();
-        if (!memory.empty()) std::fputs(memory.c_str(), stderr);
-        return;
-    }
-    std::string line = "[recode-shadow]";
-    std::uint64_t draws = 0, conditionalDraws = 0, dispatches = 0, conditionalDispatches = 0;
-    for (const auto& lane : Intake::Lanes().Totals(false)) {
-        draws += lane.counts.draws;
-        conditionalDraws += lane.counts.conditionalDraws;
-        dispatches += lane.counts.dispatches;
-        conditionalDispatches += lane.counts.conditionalDispatches;
-        char part[384];
-        std::snprintf(part, sizeof(part), " q0x%x: %llu subs %llu ops %llu draws %llu dispatches %llu flips %.2f us/op stalls %llu memstate %llu errors %llu resolved %llu resolve errors %llu;", lane.queue, static_cast<unsigned long long>(lane.submissions), static_cast<unsigned long long>(lane.counts.operations), static_cast<unsigned long long>(lane.counts.draws), static_cast<unsigned long long>(lane.counts.dispatches), static_cast<unsigned long long>(lane.counts.flips), lane.NanosecondsPerOperation() / 1000.0, static_cast<unsigned long long>(lane.counts.snapshotStalls), static_cast<unsigned long long>(lane.counts.stateFromMemory), static_cast<unsigned long long>(lane.counts.stateErrors), static_cast<unsigned long long>(lane.counts.resolved), static_cast<unsigned long long>(lane.counts.resolveErrors));
-        line += part;
-    }
-    const auto order = Intake::Lanes().Ordering().Counts();
-    char tail[256];
-    std::snprintf(tail, sizeof(tail), " waits: edges %llu (across queues %llu) released %llu pending %llu (behind another queue's store %llu) superseded %llu always %llu\n", static_cast<unsigned long long>(order.edges), static_cast<unsigned long long>(order.crossEdges), static_cast<unsigned long long>(order.released), static_cast<unsigned long long>(order.pending), static_cast<unsigned long long>(order.crossPending), static_cast<unsigned long long>(order.superseded), static_cast<unsigned long long>(order.alwaysPass));
-    line += tail;
-    const auto driver = PacketCounters::Sum();
-    char compare[256];
-    std::snprintf(compare, sizeof(compare), "[recode-shadow] compare: draws shadow %llu (conditional %llu) driver %llu; dispatches shadow %llu (conditional %llu) driver %llu\n", static_cast<unsigned long long>(draws), static_cast<unsigned long long>(conditionalDraws), static_cast<unsigned long long>(driver.draws), static_cast<unsigned long long>(dispatches), static_cast<unsigned long long>(conditionalDispatches), static_cast<unsigned long long>(driver.dispatches));
-    line += compare;
-    line += memoryLine();
-    line += Record::VerifyLine();
-    line += Record::HandoffLine();
-    line += Proof::VerdictLine();
-    std::fputs(line.c_str(), stderr);
+    std::fputs((Resolve::Line() + "\n").c_str(), stderr);
+    std::fputs((Record::RecordLine() + "\n").c_str(), stderr);
+    const auto pages = ShaderMemory::PageCompares();
+    const auto reuse = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    std::fprintf(stderr, "[recode-table-pages] %llu tables held after comparing only their written pages, %llu changed, %llu words compared, %llu mismatches; %llu tables patched, %llu patches refused\n", static_cast<unsigned long long>(pages.held), static_cast<unsigned long long>(pages.changed), static_cast<unsigned long long>(pages.words), static_cast<unsigned long long>(pages.mismatches), static_cast<unsigned long long>(reuse.patched), static_cast<unsigned long long>(reuse.patchesRefused));
+    std::fputs((TableUpdates::Line() + "\n").c_str(), stderr);
+    std::fputs((EarlyResolve::Line() + "\n").c_str(), stderr);
+    const auto memory = memoryLine();
+    if (!memory.empty()) std::fputs(memory.c_str(), stderr);
 }
 
 }

@@ -3612,8 +3612,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         if (std::string_view(step) == "vkAllocateMemory") {
             state.allocationFailed = true;
             if (!exhausted) state.allocationFailures = 0;
-            static const bool spanFailures = std::getenv("APS5_NO_IMPORT_FAILURE_SPANS") == nullptr;
-            const bool sameSpan = spanFailures && state.allocationFailures != 0 && base <= state.failedSpanEnd && state.failedSpanBegin <= base + bytes;
+            const bool sameSpan = state.allocationFailures != 0 && base <= state.failedSpanEnd && state.failedSpanBegin <= base + bytes;
             if (exhausted) {
                 if (sameSpan) {
                     state.failedSpanBegin = std::min(state.failedSpanBegin, base);

@@ -37,10 +37,7 @@ void List::Add(std::uint64_t address, std::uint64_t bytes, std::uint64_t most) {
 }
 
 bool Enabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_PREFETCH_DRAWS");
-        return (value == nullptr || std::string_view(value) != "0") && CpuCacheProfile::CacheLocalityEnabled() && CpuCacheProfile::Current().prefetchDistance != 0u;
-    }();
+    static const bool enabled = CpuCacheProfile::Current().prefetchDistance != 0u;
     return enabled;
 }
 

@@ -92,7 +92,6 @@ public:
     [[nodiscard]] std::uint64_t BoundWithin(std::vector<GuestSpan> spans) const;
     std::uint64_t ReleaseUnderImages(std::vector<GuestSpan> quiet, std::vector<GuestSpan> excluded);
     void NoteUse(std::uint64_t address, std::uint64_t size) const;
-    std::uint64_t ReleaseIdle(std::uint64_t idleFrames, std::vector<GuestSpan> excluded, const std::function<bool(std::uint64_t, std::uint64_t)>& keeps);
     [[nodiscard]] std::vector<GuestSpan> UseSpans(std::uint64_t idleFrames, bool never) const;
     [[nodiscard]] std::string Line() const;
 

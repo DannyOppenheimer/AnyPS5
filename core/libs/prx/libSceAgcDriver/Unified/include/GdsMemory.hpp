@@ -18,7 +18,6 @@ struct Target {
     VkDeviceSize offset = 0;
 };
 
-[[nodiscard]] bool InVideoMemory();
 [[nodiscard]] bool Touches(std::span<const std::uint32_t> packet);
 [[nodiscard]] std::optional<Target> ForGpu(const Graphics::Context& context, Graphics::Recorder* recorder);
 void ForHost(const Graphics::Context& context, Graphics::Recorder& recorder);

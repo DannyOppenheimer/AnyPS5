@@ -273,67 +273,8 @@ Miss SamePass(const Graphics::State& open, const Graphics::State& next) {
     return same && (writesDepth(open) || !writesDepth(next)) ? Miss::None : Miss::State;
 }
 
-bool DirectOf(const char* value) {
-    return value == nullptr || std::strcmp(value, "0") != 0;
-}
-
-bool Direct() {
-    static const bool direct = DirectOf(std::getenv("APS5_RECODE_CHAIN_DIRECT_OPEN"));
-    return direct;
-}
-
-bool UnnamedReads() {
-    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_UNNAMED_READS"));
-    return allowed;
-}
-
-bool OpensTables() {
-    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_TABLES"));
-    return allowed;
-}
-
-bool OpensWrites() {
-    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_WRITES"));
-    return allowed;
-}
-
-bool ReadsUnderRecords() {
-    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_RECORD_READS"));
-    return allowed;
-}
-
-bool KeepsOverNotes() {
-    static const bool keeps = DirectOf(std::getenv("APS5_RECODE_CHAIN_KEEP_NOTED"));
-    return keeps;
-}
-
-bool ClosesOnlyNoted() {
-    static const bool closes = DirectOf(std::getenv("APS5_RECODE_CHAIN_CLOSE_NOTED"));
-    return closes;
-}
-
-bool KeepsOverTargets() {
-    static const bool keeps = DirectOf(std::getenv("APS5_RECODE_CHAIN_KEEP_OVER_TARGETS"));
-    return keeps;
-}
-
-bool OpensInRuns() {
-    static const bool opens = DirectOf(std::getenv("APS5_RECODE_CHAIN_OPEN_IN_RUNS"));
-    return opens;
-}
-
-bool OpensFromPass() {
-    static const bool opens = DirectOf(std::getenv("APS5_RECODE_CHAIN_FROM_PASS"));
-    return opens;
-}
-
-bool RemembersArrays() {
-    static const bool remembers = DirectOf(std::getenv("APS5_RECODE_ARRAY_MEMO"));
-    return remembers;
-}
-
 Mode ShortDispatches() {
-    static const auto mode = Chosen() == Mode::Off || !AsksPages() ? Mode::Off : ModeOf(std::getenv("APS5_RECODE_SHORT_DISPATCH"));
+    static const auto mode = Chosen() == Mode::Off ? Mode::Off : ModeOf(std::getenv("APS5_RECODE_SHORT_DISPATCH"));
     return mode;
 }
 
@@ -343,38 +284,18 @@ std::uint32_t CompareDispatchEvery() {
 }
 
 bool ShortStores() {
-    static const bool stores = ShortDispatches() != Mode::Off && DirectOf(std::getenv("APS5_RECODE_SHORT_DISPATCH_IMAGES"));
+    static const bool stores = ShortDispatches() != Mode::Off;
     return stores;
 }
 
 bool ShortStarts() {
-    static const bool starts = ShortDispatches() != Mode::Off && DirectOf(std::getenv("APS5_RECODE_SHORT_DISPATCH_STARTS"));
+    static const bool starts = ShortDispatches() != Mode::Off;
     return starts;
-}
-
-bool FindsPipelines() {
-    static const bool finds = DirectOf(std::getenv("APS5_RECODE_CHAIN_FIND_PIPELINE"));
-    return finds;
-}
-
-bool NotesTargetsOnce() {
-    static const bool once = DirectOf(std::getenv("APS5_RECODE_TARGET_NOTES_ONCE"));
-    return once;
-}
-
-bool Tessellates() {
-    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_TESSELLATION"));
-    return allowed;
-}
-
-bool Meshes() {
-    static const bool allowed = DirectOf(std::getenv("APS5_RECODE_CHAIN_MESH"));
-    return allowed;
 }
 
 bool PlainStages(const Graphics::State& state) {
     const auto& stages = state.stages;
-    return (!stages.mesh.has_value() || Meshes()) && !stages.tessellationGeometry.has_value() && state.tessellationCapture == nullptr && (!stages.tessellation.has_value() || Tessellates());
+    return !stages.tessellationGeometry.has_value() && state.tessellationCapture == nullptr;
 }
 
 std::uint32_t MeshInputSize(const ShaderRecompiler::MeshConfiguration& mesh) {
@@ -390,46 +311,6 @@ bool MeshFits(const Graphics::State& state, const Pm4::DrawParameters& parameter
     if (!mesh.has_value()) return true;
     const bool restarts = parameters.indexed && state.primitiveRestart && (mesh->inputPrimitive == 5u || mesh->inputPrimitive == 6u);
     return !parameters.indirect.has_value() && !restarts && parameters.instanceCount != 0u && parameters.indexCount >= MeshInputSize(*mesh);
-}
-
-bool KeepsSetups() {
-    static const bool keeps = DirectOf(std::getenv("APS5_RECODE_CHAIN_KEEP_SETUPS"));
-    return keeps;
-}
-
-bool FollowsWrites() {
-    static const bool follows = DirectOf(std::getenv("APS5_RECODE_FOLLOW_WRITES"));
-    return follows;
-}
-
-bool RunsCrossPacks() {
-    static const bool crosses = DirectOf(std::getenv("APS5_RECODE_RUNS_CROSS_PACKS"));
-    return crosses;
-}
-
-bool RecordsRuns() {
-    static const bool records = DirectOf(std::getenv("APS5_RECODE_DRAW_RUNS"));
-    return records;
-}
-
-bool ReadsBesideRecords() {
-    static const bool reads = DirectOf(std::getenv("APS5_RECODE_CHAIN_BESIDE_RECORDS"));
-    return reads;
-}
-
-bool CopiesInputs() {
-    static const bool copies = DirectOf(std::getenv("APS5_RECODE_CHAIN_COPY_INPUTS"));
-    return copies;
-}
-
-bool CopiesArguments() {
-    static const bool copies = DirectOf(std::getenv("APS5_RECODE_CHAIN_COPY_ARGUMENTS"));
-    return copies;
-}
-
-bool AsksPages() {
-    static const bool pages = DirectOf(std::getenv("APS5_RECODE_CHAIN_READ_PAGES"));
-    return pages;
 }
 
 namespace {
@@ -513,11 +394,6 @@ void CollectReadPages(Resolve::ResolvedDraw& draw) {
     pages.decode = splitPages(decode);
     pages.others = splitPages(rest);
     pages.prepared = true;
-}
-
-bool ReusesCopies() {
-    static const bool reuses = DirectOf(std::getenv("APS5_RECODE_CHAIN_COPY_REUSE"));
-    return reuses;
 }
 
 bool CopiedRanges::Plain(std::uint64_t address, std::uint64_t bytes) const {

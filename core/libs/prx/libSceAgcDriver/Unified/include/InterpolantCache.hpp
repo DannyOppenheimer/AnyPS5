@@ -40,13 +40,7 @@ inline bool switchedOn(const char* name) {
 
 inline bool Enabled() {
     if (const auto forced = Forced().load(std::memory_order_relaxed); forced >= 0) return forced != 0;
-    static const bool on = [] {
-        const char* cache = std::getenv("APS5_RECODE_INTERPOLANT_CACHE");
-        if (cache != nullptr && *cache != '\0') return std::strcmp(cache, "0") != 0;
-        const char* fast = std::getenv("APS5_RECODE_FAST_HOST_WRITES");
-        return fast == nullptr || *fast == '\0' || std::strcmp(fast, "0") != 0;
-    }();
-    return on;
+    return true;
 }
 
 inline void note(Outcome outcome) {

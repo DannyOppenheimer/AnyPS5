@@ -29,23 +29,7 @@ namespace {
 constexpr std::size_t ParkedHeldRecords = 2048;
 constexpr std::size_t RetiredLogEntries = 65536;
 
-bool parksShapes() {
-    static const bool parks = std::getenv("APS5_RECODE_NO_SHAPE_PARKING") == nullptr;
-    return parks;
-}
-
-bool revivesFromWords() {
-    static const bool revives = std::getenv("APS5_RECODE_PARKED_RESOURCES_ONLY") == nullptr;
-    return revives;
-}
-
 std::atomic<MemoryReliefHook> memoryReliefHook{nullptr};
-
-void checkAwake(const Events::ChangeLog& log, const SurfaceKey& key) {
-    static const bool checks = std::getenv("APS5_RECODE_SLEEP_VERIFY") != nullptr;
-    if (!checks || !log.SleepsIn(key.address, key.bytes) || RouteMemory::Counts().sleepMisses.fetch_add(1, std::memory_order_relaxed) >= 32u) return;
-    std::fprintf(stderr, "[recode-sleep-verify] image record 0x%llx+0x%llx is drawn into while memory under it sleeps\n", static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes));
-}
 
 struct LifeWatch {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
@@ -91,40 +75,7 @@ struct LifeEntry {
     std::string detail;
 };
 
-struct LifeRing {
-    std::mutex mutex;
-    std::vector<LifeEntry> entries;
-    std::size_t next = 0;
-};
-
-constexpr std::size_t LifeRingEntries = 262144;
-
-bool ringsLife() {
-    static const bool rings = std::getenv("APS5_RECODE_LIFE_RING") != nullptr;
-    return rings;
-}
-
-LifeRing& lifeRing() {
-    static LifeRing ring;
-    return ring;
-}
-
-void ringLife(const char* event, const Surface& surface, const std::string& detail) {
-    static const auto start = std::chrono::steady_clock::now();
-    auto& ring = lifeRing();
-    std::lock_guard lock(ring.mutex);
-    if (ring.entries.empty()) ring.entries.resize(LifeRingEntries);
-    auto& entry = ring.entries[ring.next++ % LifeRingEntries];
-    entry.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    entry.event = event;
-    entry.key = surface.key;
-    entry.gpuNewer = surface.gpuNewer;
-    entry.writer = surface.lastWriter;
-    entry.detail = detail.substr(0, std::min<std::size_t>(detail.size(), 200u));
-}
-
 void watchLife(const char* event, const Surface& surface, const std::string& detail = {}) {
-    if (ringsLife()) ringLife(event, surface, detail);
     auto& watch = lifeWatch();
     if (watch.ranges.empty()) return;
     const auto& key = surface.key;
@@ -138,7 +89,7 @@ void watchLife(const char* event, const Surface& surface, const std::string& det
 }
 
 bool watchesLife() {
-    return ringsLife() || !lifeWatch().ranges.empty();
+    return !lifeWatch().ranges.empty();
 }
 
 }
@@ -151,23 +102,6 @@ void WatchRecord(const char* event, const Surface& surface, const std::string& d
     watchLife(event, surface, detail);
 }
 
-void PrintLifeOver(std::uint64_t address, std::uint64_t bytes, std::size_t limit) {
-    if (!ringsLife()) return;
-    auto& ring = lifeRing();
-    std::lock_guard lock(ring.mutex);
-    if (ring.entries.empty()) return;
-    std::vector<const LifeEntry*> found;
-    const auto held = std::min(ring.next, LifeRingEntries);
-    for (std::size_t back = 1; back <= held && found.size() < limit; ++back) {
-        const auto& entry = ring.entries[(ring.next - back) % LifeRingEntries];
-        if (entry.key.address < address + bytes && address < entry.key.address + entry.key.bytes) found.push_back(&entry);
-    }
-    for (auto at = found.rbegin(); at != found.rend(); ++at) {
-        const auto& entry = **at;
-        std::fprintf(stderr, "[recode-life-ring] over 0x%llx: %.3f ms %s 0x%llx+0x%llx %ux%u mips %u format %u tile %u gpu-newer %u writer %016llx%s%s\n", static_cast<unsigned long long>(address), entry.milliseconds, entry.event, static_cast<unsigned long long>(entry.key.address), static_cast<unsigned long long>(entry.key.bytes), entry.key.width, entry.key.height, entry.key.mips, entry.key.format, entry.key.tileMode, entry.gpuNewer ? 1u : 0u, static_cast<unsigned long long>(entry.writer), entry.detail.empty() ? "" : ": ", entry.detail.c_str());
-    }
-}
-
 std::optional<ImageKey> KeyOf(std::span<const std::uint32_t, 8> words, std::string& reason) {
     Graphics::GuestTextureResource resource{};
     try {
@@ -175,31 +109,6 @@ std::optional<ImageKey> KeyOf(std::span<const std::uint32_t, 8> words, std::stri
     } catch (const std::exception& error) {
         reason = std::string("image decode: ") + error.what();
         return std::nullopt;
-    }
-    static const auto traced = [] {
-        const char* value = std::getenv("APS5_RECODE_TRACE_IMAGE_WORDS");
-        if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
-        const std::string text(value);
-        const auto dash = text.find('-');
-        if (dash == std::string::npos) return std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
-        return std::pair<std::uint64_t, std::uint64_t>{std::strtoull(text.substr(0, dash).c_str(), nullptr, 16), std::strtoull(text.substr(dash + 1).c_str(), nullptr, 16)};
-    }();
-    if (resource.baseAddress >= traced.first && resource.baseAddress < traced.second) {
-        static std::mutex mutex;
-        static std::vector<std::array<std::uint32_t, 8>> recent;
-        static std::uint32_t lines = 0;
-        std::array<std::uint32_t, 8> copy{};
-        std::ranges::copy(words, copy.begin());
-        std::lock_guard lock(mutex);
-        if (const auto found = std::ranges::find(recent, copy); found != recent.end()) {
-            std::rotate(recent.begin(), found, found + 1);
-        } else if (lines < 20000u) {
-            recent.insert(recent.begin(), copy);
-            if (recent.size() > 64u) recent.pop_back();
-            lines++;
-            const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            std::fprintf(stderr, "[recode-image-words] at %lld us 0x%llx %ux%u mips %u levels %u-%u format %u tile %u xor %u words %08x %08x %08x %08x %08x %08x %08x %08x\n", static_cast<long long>(microseconds), static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.mipCount, resource.baseLevel, resource.lastLevel, resource.format, static_cast<std::uint32_t>(resource.tileMode), resource.pipeBankXor, copy[0], copy[1], copy[2], copy[3], copy[4], copy[5], copy[6], copy[7]);
-        }
     }
     return KeyOf(resource, reason);
 }
@@ -225,23 +134,11 @@ std::optional<ImageKey> KeyOf(const Graphics::GuestTextureResource& resource, st
         reason = "multisampled image";
         return std::nullopt;
     }
-    if (resource.dccAddress != 0u && !MetadataRecords()) {
-        reason = "compressed image metadata";
-        return std::nullopt;
-    }
     ImageKey key;
     key.surface = {resource.baseAddress, bytes, resource.format, static_cast<std::uint32_t>(resource.tileMode), static_cast<std::uint32_t>(resource.dimension), resource.width, resource.height, resource.depthOrLastArray, std::max(resource.mipCount, resource.allocatedMipCount), resource.pipeBankXor, resource.gcnPitch != 0u ? resource.gcnPitch : resource.linearPitch, samples};
     const auto swizzle = static_cast<std::uint32_t>(resource.dstSelX) | static_cast<std::uint32_t>(resource.dstSelY) << 4u | static_cast<std::uint32_t>(resource.dstSelZ) << 8u | static_cast<std::uint32_t>(resource.dstSelW) << 12u | static_cast<std::uint32_t>(resource.bcSwizzle) << 16u;
     key.view = {resource.baseLevel, resource.lastLevel, resource.baseArray, resource.depthOrLastArray, swizzle, resource.format, resource.minLod};
     return key;
-}
-
-bool MetadataRecords() {
-    static const bool records = [] {
-        const char* value = std::getenv("APS5_RECODE_METADATA_RECORDS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return records;
 }
 
 std::size_t SurfaceTable::KeyHash::operator()(const SurfaceKey& key) const {
@@ -282,22 +179,6 @@ std::size_t SurfaceTable::ShapeKeyHash::operator()(const ShapeKey& key) const {
     return static_cast<std::size_t>(hash);
 }
 
-bool OwnersEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_IMAGE_OWNERS");
-        return value == nullptr || (std::string_view(value) != "0" && std::string_view(value) != "off");
-    }();
-    return enabled;
-}
-
-bool OwnsClass(std::string_view name) {
-    if (!OwnersEnabled()) return false;
-    const char* value = std::getenv("APS5_RECODE_IMAGE_OWNERS");
-    if (value == nullptr) return true;
-    const std::string_view text(value);
-    return text == "1" || text == "all" || text.find(name) != std::string_view::npos;
-}
-
 bool SameBacking(const SurfaceKey& left, const SurfaceKey& right) {
     if (left == right) return true;
     if (left.address != right.address || left.bytes != right.bytes || left.tileMode != right.tileMode || left.width != right.width || left.height != right.height || left.mips != right.mips || left.pipeBankXor != right.pipeBankXor || left.pitch != right.pitch || left.samples != right.samples) return false;
@@ -326,11 +207,9 @@ std::shared_ptr<DeviceSurface> SurfaceDevice::CreateFromResource(const SurfaceKe
 std::optional<Found> SurfaceTable::Find(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) {
     return findWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
         const bool needStorage = NeedsStorageShape(key);
-        if (revivesFromWords()) {
-            const auto decoded = Graphics::TryDecodeTextureResource(words);
-            if (decoded.rejection == nullptr) {
-                if (auto revived = takeParked(key, decoded.resource, needStorage)) return revived;
-            }
+        const auto decoded = Graphics::TryDecodeTextureResource(words);
+        if (decoded.rejection == nullptr) {
+            if (auto revived = takeParked(key, decoded.resource, needStorage)) return revived;
         }
         return needStorage ? device.CreateStorage(key, words, why) : device.Create(key, words, why);
     }, reason);
@@ -361,7 +240,6 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
             const auto otherOwner = OwnerOf(*other);
             if (gpuWrites.ChangedSince(key.address, key.bytes, other->imageStamp, otherOwner) || shared.ChangedSince(key.address, key.bytes, other->stamp, otherOwner)) break;
             other->used = ++clock;
-            counts.aliasServed++;
             counts.ready++;
             return Found{other, true};
         }
@@ -637,32 +515,11 @@ void SurfaceTable::MarkReady(Surface& surface, std::uint64_t stamp, std::uint64_
 
 namespace {
 
-std::size_t parkedRecordLimit() {
-    static const std::size_t limit = [] {
-        const char* text = std::getenv("APS5_RECODE_PARKED_RECORDS");
-        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{1024};
-    }();
-    return limit;
-}
-
-std::optional<std::uint64_t> parkedByteLimitOverride() {
-    static const std::optional<std::uint64_t> limit = []() -> std::optional<std::uint64_t> {
-        const char* text = std::getenv("APS5_RECODE_PARKED_MIB");
-        if (text == nullptr) return std::nullopt;
-        return std::strtoull(text, nullptr, 10) << 20u;
-    }();
-    return limit;
-}
-
-bool revivesAcrossAddresses() {
-    static const bool revives = std::getenv("APS5_RECODE_PARKED_SAME_ADDRESS") == nullptr;
-    return revives;
-}
+constexpr std::size_t ParkedRecordLimit = 1024;
 
 }
 
 std::uint64_t SurfaceTable::parkedByteBudget() const {
-    if (const auto overrideLimit = parkedByteLimitOverride(); overrideLimit.has_value()) return *overrideLimit;
     if (budget == 0u) return std::uint64_t{768} << 20u;
     return std::clamp<std::uint64_t>(budget / 8u, std::uint64_t{256} << 20u, std::uint64_t{768} << 20u);
 }
@@ -686,20 +543,12 @@ void SurfaceTable::parkLocked(const SurfaceKey& key, std::shared_ptr<DeviceSurfa
     const auto it = parked.emplace(parked.end(), ParkedEntry{key, std::move(parkedDevice), clock});
     parkedByShape[shapeOf(key)].push_back(it);
     parkedBytes += key.bytes;
-    const auto recordLimit = parkedRecordLimit();
     const auto byteLimit = parkedByteBudget();
-    static const bool countsHeld = std::getenv("APS5_RECODE_PARKED_COUNT_HELD") != nullptr;
-    if (countsHeld) {
-        while (!parked.empty() && (parked.size() > recordLimit || parkedBytes > byteLimit)) {
-            static_cast<void>(eraseParkedLocked(parked.begin()));
-        }
-        return;
-    }
-    if (parked.size() <= recordLimit && parkedBytes <= byteLimit) {
+    if (parked.size() <= ParkedRecordLimit && parkedBytes <= byteLimit) {
         parkedRetiresSinceTrim = 0;
         return;
     }
-    if (recordLimit != 0u && parked.size() <= ParkedHeldRecords && parkedBytes <= byteLimit + (byteLimit >> 2u) && ++parkedRetiresSinceTrim < 16u) return;
+    if (ParkedRecordLimit != 0u && parked.size() <= ParkedHeldRecords && parkedBytes <= byteLimit + (byteLimit >> 2u) && ++parkedRetiresSinceTrim < 16u) return;
     parkedRetiresSinceTrim = 0;
     std::uint64_t freeBytes = 0;
     std::size_t freeRecords = 0;
@@ -708,7 +557,7 @@ void SurfaceTable::parkLocked(const SurfaceKey& key, std::shared_ptr<DeviceSurfa
         freeBytes += entry.key.bytes;
         ++freeRecords;
     }
-    for (auto at = parked.begin(); at != parked.end() && (freeRecords > recordLimit || freeBytes > byteLimit || parked.size() > ParkedHeldRecords);) {
+    for (auto at = parked.begin(); at != parked.end() && (freeRecords > ParkedRecordLimit || freeBytes > byteLimit || parked.size() > ParkedHeldRecords);) {
         const bool isFree = at->device.use_count() == 1;
         if (!isFree && parked.size() <= ParkedHeldRecords) {
             ++at;
@@ -734,7 +583,6 @@ std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, c
         return revived;
     };
     const auto free = [&](const auto& candidate) { return candidate.use_count() == 1; };
-    const bool across = revivesAcrossAddresses();
     auto sameKeyShape = parked.end();
     auto shapeMatch = parked.end();
     for (const auto it : bucket->second) {
@@ -742,7 +590,7 @@ std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, c
         if (it->key == key) {
             if (it->device->Matches(resource)) return take(it);
             if (sameKeyShape == parked.end() && it->device->MatchesShape(resource)) sameKeyShape = it;
-        } else if (across && shapeMatch == parked.end() && it->device->MatchesShape(resource)) {
+        } else if (shapeMatch == parked.end() && it->device->MatchesShape(resource)) {
             shapeMatch = it;
         }
     }
@@ -758,11 +606,6 @@ std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, c
     return nullptr;
 }
 
-bool SurfaceTable::talliesRecreations() {
-    static const bool enabled = std::getenv("APS5_RECODE_RECREATE_REASONS") != nullptr;
-    return enabled;
-}
-
 void SurfaceTable::noteRecreated(const SurfaceKey& key, const std::shared_ptr<DeviceSurface>& created) {
     const auto retiredBefore = recentlyRetired.find(key);
     if (retiredBefore == recentlyRetired.end()) return;
@@ -773,31 +616,15 @@ void SurfaceTable::noteRecreated(const SurfaceKey& key, const std::shared_ptr<De
     }();
     if (sameDevice) counts.recreatedSameDevice++;
     recentlyRetired.erase(retiredBefore);
-    if (!talliesRecreations()) return;
-    if (const auto why = recentlyRetiredWhy.find(key); why != recentlyRetiredWhy.end()) {
-        recreatedWhy[why->second + (sameDevice ? " (same device)" : "") + " " + std::to_string(key.width) + "x" + std::to_string(key.height) + " format " + std::to_string(key.format)]++;
-        recentlyRetiredWhy.erase(why);
-    }
-    const auto now = std::chrono::steady_clock::now();
-    if (now - recreatedReported < std::chrono::seconds(10)) return;
-    recreatedReported = now;
-    std::vector<std::pair<std::uint64_t, std::string>> top;
-    for (const auto& [why, count] : recreatedWhy) top.emplace_back(count, why);
-    std::ranges::sort(top, std::greater<>());
-    std::string line = "[recode-recreated] records made again at a recently retired key, by why it was retired:";
-    for (std::size_t index = 0; index < top.size() && index < 16u; ++index) line += " [" + std::to_string(top[index].first) + "x " + top[index].second + "]";
-    std::fprintf(stderr, "%s\n", line.c_str());
-    recreatedWhy.clear();
+    return;
 }
 
 std::shared_ptr<Surface> SurfaceTable::Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason, bool requireStorage) {
     return createWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
         const bool needStorage = requireStorage || NeedsStorageShape(key);
-        if (revivesFromWords()) {
-            const auto decoded = Graphics::TryDecodeTextureResource(words);
-            if (decoded.rejection == nullptr) {
-                if (auto revived = takeParked(key, decoded.resource, needStorage)) return revived;
-            }
+        const auto decoded = Graphics::TryDecodeTextureResource(words);
+        if (decoded.rejection == nullptr) {
+            if (auto revived = takeParked(key, decoded.resource, needStorage)) return revived;
         }
         return needStorage ? device.CreateStorage(key, words, why) : device.Create(key, words, why);
     }, reason);
@@ -820,8 +647,7 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     }
     lock.unlock();
     auto created = create(reason);
-    static const bool releasesParked = std::getenv("APS5_RECODE_NO_PARKED_RELEASE_ON_OOM") == nullptr;
-    if (created == nullptr && releasesParked && reason.find("result -2") != std::string::npos) {
+    if (created == nullptr && reason.find("result -2") != std::string::npos) {
         if (const auto hook = memoryReliefHook.load(std::memory_order_acquire); hook != nullptr) hook();
         std::vector<std::shared_ptr<DeviceSurface>> released;
         lock.lock();
@@ -875,7 +701,6 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
 }
 
 void SurfaceTable::MarkGpuWritten(Surface& surface) {
-    checkAwake(shared, surface.key);
     std::lock_guard lock(mutex);
     if (!surface.gpuNewer) {
         if (const auto found = surfaces.find(surface.key); found != surfaces.end() && found->second.get() == &surface) {
@@ -1136,8 +961,7 @@ bool SurfaceTable::RefreshIfChanged(const std::shared_ptr<Surface>& surface) {
         surface->stamp = serial;
         return false;
     }
-    static const bool coarse = std::getenv("APS5_RECODE_REFRESH_COARSE") != nullptr;
-    if (!coarse && !shared.ChangedSincePrecise(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) {
+    if (!shared.ChangedSincePrecise(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) {
         surface->stamp = serial;
         return false;
     }
@@ -1568,15 +1392,13 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* w
     RaiseGeneration(*surface);
     if (recentlyRetired.size() >= 8192u) {
         recentlyRetired.clear();
-        recentlyRetiredWhy.clear();
     }
     recentlyRetired[surface->key] = surface->device;
-    if (talliesRecreations()) recentlyRetiredWhy[surface->key] = why != nullptr ? why : "unnamed";
     retiredSurfaces.push_back(surface);
     const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
     retiredLog.emplace_back(serial, surface.get());
     if (retiredLog.size() > RetiredLogEntries) retiredLog.pop_front();
-    if (parksShapes() && surface->device != nullptr) parkLocked(surface->key, surface->device);
+    if (surface->device != nullptr) parkLocked(surface->key, surface->device);
     dropStale(*surface);
     const auto found = surfaces.find(surface->key);
     if (found != surfaces.end() && found->second == surface) {
@@ -1617,13 +1439,6 @@ std::string SurfaceTable::OwnersLine() const {
     std::string line = "image records: " + std::to_string(surfaces.size()) + " holding " + std::to_string(heldBytes >> 20u) + " MiB; images the records refused " + std::to_string(refusedImages);
     for (const auto& [reason, count] : refusals) line += " [" + reason + " " + std::to_string(count) + "]";
     return line;
-}
-
-void SurfaceTable::Requeue(const std::shared_ptr<Surface>& surface) {
-    std::lock_guard lock(mutex);
-    surface->refreshing = false;
-    work.push_back(surface);
-    hasWork.store(true, std::memory_order_release);
 }
 
 TableCounts SurfaceTable::TakeCounts() {

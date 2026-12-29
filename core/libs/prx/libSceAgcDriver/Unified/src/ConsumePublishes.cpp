@@ -92,18 +92,10 @@ Cover& waitedFor(std::uint64_t submission) noexcept {
     return waitedTls.Get()[submission % CoverCount];
 }
 
-bool waitsOnce() {
-    static const bool enabled = [] {
-        const char* value = RouteValue("APS5_RECODE_AWAIT_PUBLISHES_ONCE");
-        return value == nullptr || value[0] != '0';
-    }();
-    return enabled;
-}
-
 }
 
 bool Covered(const Cover& cover) noexcept {
-    if (cover.submission == 0u || !waitsOnce()) return false;
+    if (cover.submission == 0u) return false;
     const auto& waited = waitedFor(cover.submission);
     if (waited.submission != cover.submission || waited.floor != cover.floor) return false;
     covered.fetch_add(1u, std::memory_order_relaxed);
@@ -196,14 +188,6 @@ void Scope::AnnounceSpans(std::span<const std::pair<std::uint64_t, std::uint64_t
     addRanges(slots[slot], runs);
 }
 
-bool ByRange() {
-    static const bool enabled = [] {
-        const char* value = RouteValue("APS5_RECODE_PUBLISH_BY_RANGE");
-        return value == nullptr || value[0] != '0';
-    }();
-    return enabled;
-}
-
 bool InFlight() noexcept {
     return active.load(std::memory_order_acquire) > localDepth.Get();
 }
@@ -214,10 +198,6 @@ void Await() noexcept {
 
 void AwaitOver(GuestRanges ranges) noexcept {
     if (!InFlight()) return;
-    if (!ByRange()) {
-        awaitWhile(nullptr);
-        return;
-    }
     if (!blocks(&ranges)) {
         passed.fetch_add(1u, std::memory_order_relaxed);
         return;

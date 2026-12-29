@@ -42,10 +42,7 @@ bool writeWhole(const std::filesystem::path& file, std::span<const std::byte> by
 }
 
 bool enabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_INTERFACE_HISTORY");
-        return (value == nullptr || std::strcmp(value, "0") != 0) && ShaderRecompiler::ShaderDiskCache::Enabled();
-    }();
+    static const bool on = ShaderRecompiler::ShaderDiskCache::Enabled();
     return on;
 }
 

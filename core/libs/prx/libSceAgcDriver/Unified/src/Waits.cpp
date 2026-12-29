@@ -43,14 +43,6 @@ std::array<std::atomic<std::uint64_t>, TimedCount>& timedCounts() {
 std::atomic<int> forced{-1};
 std::atomic<std::uint32_t> ownCoreThread{0};
 
-bool fromEnvironment() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_BLOCKING_WAITS");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return on;
-}
-
 struct Census {
     std::mutex mutex;
     std::array<Counts, KindCount> seen{};
@@ -75,7 +67,7 @@ constexpr std::array<const char*, TimedCount> TimedNames{"guest label", "parked 
 bool Enabled() {
     const int value = forced.load(std::memory_order_relaxed);
     if (value >= 0) return value != 0;
-    return fromEnvironment();
+    return true;
 }
 
 void SetEnabled(bool enabled) {

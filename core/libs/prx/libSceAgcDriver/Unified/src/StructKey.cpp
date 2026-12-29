@@ -162,15 +162,7 @@ bool Enabled() {
         const auto set = [](const char* value) { return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0; };
         const char* recordReplay = std::getenv("APS5_RECODE_RECORD_REPLAY");
         const bool rrOn = recordReplay == nullptr || *recordReplay == '\0' || std::strcmp(recordReplay, "0") != 0;
-        return rrOn || set(std::getenv("APS5_RECODE_STRUCT_KEY")) || set(std::getenv("APS5_RECODE_REPLAY"));
-    }();
-    return on;
-}
-
-bool KeepsDataWordsOut() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_KEY_DATA_WORDS");
-        return value == nullptr || std::strcmp(value, "0") != 0;
+        return rrOn || set(nullptr) || set(nullptr);
     }();
     return on;
 }
@@ -330,16 +322,14 @@ void StructKeys::contextPart(const QueueState& queue) {
         layout = mix(layout, offset);
         context.words.push_back({PatchFrom(PatchSource::Context, offset), value});
     }
-    if (StructKey::KeepsDataWordsOut()) {
-        for (std::uint32_t slot = 0; slot < StructKey::ColourSlotCount; ++slot) {
-            for (std::uint32_t word = 0; word < 2u; ++word) {
-                const auto offset = StructKey::ClearWordBase + word + slot * StructKey::ColourRegisterStride;
-                if (!registers.contains(offset)) continue;
-                const auto value = registers.at(offset);
-                part ^= contribution(offset, value);
-                layout = mix(layout, offset);
-                context.words.push_back({PatchFrom(PatchSource::Context, offset), value});
-            }
+    for (std::uint32_t slot = 0; slot < StructKey::ColourSlotCount; ++slot) {
+        for (std::uint32_t word = 0; word < 2u; ++word) {
+            const auto offset = StructKey::ClearWordBase + word + slot * StructKey::ColourRegisterStride;
+            if (!registers.contains(offset)) continue;
+            const auto value = registers.at(offset);
+            part ^= contribution(offset, value);
+            layout = mix(layout, offset);
+            context.words.push_back({PatchFrom(PatchSource::Context, offset), value});
         }
     }
     std::uint64_t nonZero = 0;
@@ -520,7 +510,6 @@ void StructKeys::closeRun() {
     currentRuns.push_back(key);
     currentRunStarts.push_back(runStart);
     currentRunSet.Insert(key);
-    lastRunKey = key;
     ++runSerial;
     ++runOrdinal;
     runPosition = 0;

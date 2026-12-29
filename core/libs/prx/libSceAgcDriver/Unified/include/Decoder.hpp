@@ -36,19 +36,16 @@ struct DecodeCounts {
     std::uint64_t draws = 0;
     std::uint64_t dispatches = 0;
     std::uint64_t flips = 0;
-    std::uint64_t labelStores = 0;
     std::uint64_t waits = 0;
     std::uint64_t conditional = 0;
     std::uint64_t conditionalDraws = 0;
     std::uint64_t conditionalDispatches = 0;
     std::uint64_t stateFromMemory = 0;
-    std::uint64_t stateErrors = 0;
     std::uint64_t snapshotStalls = 0;
     std::uint64_t resolved = 0;
     std::uint64_t resolveErrors = 0;
     std::uint64_t truncated = 0;
     std::uint64_t useReports = 0;
-    std::uint64_t useErrors = 0;
     std::uint64_t resets = 0;
 };
 

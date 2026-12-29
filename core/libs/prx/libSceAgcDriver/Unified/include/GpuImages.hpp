@@ -67,7 +67,6 @@ struct Settings {
 
 [[nodiscard]] Settings ParseSettings(const char* enabled, const char* stages, const char* programs, const char* keys = nullptr);
 [[nodiscard]] const Settings& Current();
-[[nodiscard]] bool PrepareOnceEnabled();
 [[nodiscard]] bool Lowers(const Settings& settings, ShaderRecompiler::ShaderStage stage, std::uint64_t programHash);
 void Apply(ShaderRecompiler::RecompileRequest& request, std::uint64_t codeAddress);
 [[nodiscard]] bool Served(const ShaderRecompiler::RecompileResult* result, const ShaderRecompiler::CompiledShaderInfo& compiled);
@@ -290,7 +289,6 @@ public:
     [[nodiscard]] bool TakeClearSeen() { return std::exchange(clearSeen, false); }
     [[nodiscard]] const Counts& Totals() const { return counts; }
     [[nodiscard]] Counts& Mutable() { return counts; }
-    [[nodiscard]] std::uint64_t SpanVersion() const noexcept { return spanVersion; }
     [[nodiscard]] bool OverlapsLive(std::uint64_t begin, std::uint64_t end) const;
     void CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, bool& unbounded) const;
 
@@ -378,7 +376,6 @@ private:
     std::uint64_t compactedFrame = 0;
     bool clearSeen = false;
     std::uint64_t epoch = 1;
-    std::uint64_t spanVersion = 1;
     std::size_t unboundedLiveCount = 0;
     std::unordered_map<std::uint64_t, std::vector<LiveSpanCount>> liveBuckets;
     std::vector<LiveSpanCount> largeLiveSpans;
@@ -421,7 +418,6 @@ public:
     [[nodiscard]] Counts Totals() const;
     [[nodiscard]] std::uint64_t Misses() const { return missesSeen.load(std::memory_order_relaxed); }
     [[nodiscard]] bool Mapped() const { return mapped; }
-    void SetPrepareOnce(bool enabled) { prepareOnce = enabled; }
     [[nodiscard]] bool OverlapsLive(std::uint64_t begin, std::uint64_t end) const;
 
 private:
@@ -475,7 +471,6 @@ private:
     bool republish = true;
     bool prepareOnce = true;
     std::uint64_t preparedFrame = ~std::uint64_t{0};
-    std::uint64_t checkedStamp = ~std::uint64_t{0};
     std::atomic<std::uint64_t> preparedBatch{0};
     std::atomic<std::uint64_t> missesSeen{0};
     std::atomic<std::uint64_t> served{0};
@@ -485,8 +480,6 @@ private:
 
 void Install(DeviceTable* table);
 [[nodiscard]] DeviceTable* Installed();
-[[nodiscard]] bool CoalesceEnabled();
-[[nodiscard]] bool FrameRingEnabled();
 [[nodiscard]] std::string CensusLine(std::uint64_t frame);
 void MaybeReport();
 

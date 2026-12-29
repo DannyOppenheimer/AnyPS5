@@ -58,7 +58,6 @@ private:
     std::atomic<std::size_t> count{0};
 };
 
-[[nodiscard]] bool Enabled();
 [[nodiscard]] const Access& GuestAccess();
 [[nodiscard]] TurnKeepers& Keepers();
 [[nodiscard]] Verdict CheckAtRecord(const Witness& witness);

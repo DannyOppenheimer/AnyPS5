@@ -4669,8 +4669,7 @@ void verifyImageTableKeys() {
         }
         const auto written = static_cast<std::size_t>(std::ranges::count_if(knownInfo, [](const KnownBuffer& info) { return info.written; }));
         std::cout << "known buffers: " << branchedBases.size() << " of " << knownInfo.size() << " bases decide a branch (" << written << " written)\n";
-        if (std::getenv("APS5_RECODE_KNOWN_READ_FALLBACK") != nullptr) require(branchedBases.size() == knownInfo.size(), "known buffers: APS5_RECODE_KNOWN_READ_FALLBACK did not restore the lookup beside every known read");
-        else require(branchedBases.size() == written, "known buffers: a read-only known buffer still carries the page-table lookup the recorder never needs");
+        require(branchedBases.size() == written, "known buffers: a read-only known buffer still carries the page-table lookup the recorder never needs");
     }
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     static_cast<void>(ValidateAndOptimizeSpirv(heapResult.spirv.Words(), heapRequest.target.vulkanVersion, heapRequest.target.spirvVersion));
@@ -8276,7 +8275,7 @@ void verifySamplerLimits() {
         }
     }
     require(samplerRequests == Direct * 2u && pointRequests == Direct && activeImages == 3u, ("heap mode: slot requests hold " + std::to_string(samplerRequests) + " sampler elements (" + std::to_string(pointRequests) + " point) and " + std::to_string(activeImages) + " active images, expected 40 (20) and 3").c_str());
-    std::cout << "heap mode: " << requests.size() << " slot requests: 40 sampler elements, half point filtered, 3 active images and " << statistics.inactiveImages << " inactive\n";
+    std::cout << "heap mode: " << requests.size() << " slot requests: 40 sampler elements, half point filtered, 3 active images\n";
     std::vector<std::uint32_t> slots(requests.size());
     for (std::uint32_t index = 0; index < slots.size(); ++index) slots[index] = 100u + index;
     TemplateWords words;

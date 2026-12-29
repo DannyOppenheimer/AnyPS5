@@ -22,11 +22,6 @@ std::uint32_t limited(std::uint32_t wanted, std::uint32_t limit, std::uint32_t k
     return limit == 0u ? wanted : std::min(wanted, limit / kinds);
 }
 
-std::uint32_t wideSlotsWanted() {
-    const char* value = std::getenv("APS5_RECODE_HEAP_WIDE_SLOTS");
-    return value != nullptr && *value != '\0' ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)) : WideSampledSlots;
-}
-
 VkDescriptorType typeOf(std::uint32_t kind) {
     return kind <= LastSampledKind ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 }
@@ -43,7 +38,7 @@ VulkanHeapDevice::VulkanHeapDevice(const Graphics::Context& context, std::uint64
     sampledSlots = limited(SampledSlots, limits.maxDescriptorSetUpdateAfterBindSampledImages, SampledKinds);
     const auto perStage = limits.maxPerStageDescriptorUpdateAfterBindSampledImages;
     const auto wholeSet = limits.maxDescriptorSetUpdateAfterBindSampledImages;
-    wideSlots = WideSlotsWithin(sampledSlots, wideSlotsWanted(), perStage != 0u && wholeSet != 0u ? std::min(perStage, wholeSet) : std::max(perStage, wholeSet));
+    wideSlots = WideSlotsWithin(sampledSlots, WideSampledSlots, perStage != 0u && wholeSet != 0u ? std::min(perStage, wholeSet) : std::max(perStage, wholeSet));
     samplerSlots = limited(SamplerSlots, limits.maxDescriptorSetUpdateAfterBindSamplers, 1u);
     storageSlots = context.storageImageUpdateAfterBind ? limited(StorageSlots, limits.maxDescriptorSetUpdateAfterBindStorageImages, StorageKinds) : 0u;
     const VkShaderStageFlags stages = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT | (context.meshShader ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : VkShaderStageFlags{0});

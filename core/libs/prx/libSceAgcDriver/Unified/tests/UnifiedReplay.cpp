@@ -63,7 +63,6 @@ const char* MissName(Plans::Miss miss) {
         case Plans::Miss::GpuWritten: return "GPU-written";
         case Plans::Miss::Poisoned: return "poisoned";
         case Plans::Miss::Sync: return "sync";
-        case Plans::Miss::VerifyFrame: return "verify frame";
         case Plans::Miss::Unplanned: return "unplanned";
         case Plans::Miss::TargetOverlap: return "target overlap";
         default: return "?";
@@ -910,7 +909,7 @@ void testComputeCalleeReplacement() {
     const AgcDriver::Graphics::Context context{};
     const auto target = BufferTarget();
     TemplateTable templates(1u << 20u);
-    const ProgramInputs inputs{queue, registry, context, target, false, &templates, false, &target, &target};
+    const ProgramInputs inputs{queue, registry, context, target, false, &templates, &target, &target};
     const auto build = [&](ProgramSet& programs) {
         std::string reason;
         if (!BuildComputeProgram(inputs, {1u, 1u, 1u, 0x8041u}, programs, reason)) {

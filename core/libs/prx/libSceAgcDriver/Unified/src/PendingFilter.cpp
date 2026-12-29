@@ -25,14 +25,6 @@ bool anyWord(std::uint64_t begin, std::uint64_t end, const Visit& visit) {
 
 }
 
-bool PendingFilter::Enabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_PENDING_FILTER");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return enabled;
-}
-
 void PendingFilter::Add(std::uint64_t begin, std::uint64_t end) {
     static_cast<void>(anyWord(begin, end, [&](std::size_t word, std::uint64_t mask) {
         const auto held = words[word].load(std::memory_order_relaxed);

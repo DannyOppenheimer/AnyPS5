@@ -263,7 +263,6 @@ std::uint32_t NanSpeculationFallbacks() {
 }
 
 static bool recodeMemoryRequested() {
-    if (std::getenv("APS5_RECODE_MEMORY") != nullptr) return true;
 #if ANYPS5_UNIFIED
     const char* route = std::getenv("APS5_RECODE_ROUTE");
     return route == nullptr || std::strcmp(route, "0") != 0;
@@ -278,8 +277,7 @@ bool ExactF32Arithmetic() {
         if (text == nullptr || *text == '\0') return !recodeMemoryRequested();
         return std::strcmp(text, "0") == 0;
     }();
-    static const bool probedExact = std::getenv("APS5_PROBE_EXACT_F32") != nullptr;
-    return exact || (probedExact && g_debugProbeActive);
+    return exact;
 }
 
 DebugProbe DebugProbeConfig() {

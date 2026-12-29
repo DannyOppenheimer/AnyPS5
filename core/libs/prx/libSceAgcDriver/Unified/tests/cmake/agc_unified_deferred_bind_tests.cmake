@@ -9,10 +9,5 @@ set_target_properties(agc_unified_deferred_bind_tests PROPERTIES CXX_EXTENSIONS 
 foreach(mode idle success create reject wait lost wait_lost prerequisite fence fence_lost uncertain recover terminal open_idle open_request)
     add_test(NAME agc_unified_deferred_bind_${mode} COMMAND agc_unified_deferred_bind_tests ${mode})
     set_tests_properties(agc_unified_deferred_bind_${mode} PROPERTIES
-        TIMEOUT 30 ENVIRONMENT "APS5_RECODE_MEMORY=draws;APS5_RECODE_ONE_RECORD_THREAD=1;APS5_NO_PROC_TABLE=1"
-        ENVIRONMENT_MODIFICATION "APS5_RECODE_NO_RESIDENCY=unset:")
+        TIMEOUT 30 ENVIRONMENT "APS5_RECODE_MEMORY=draws;APS5_NO_PROC_TABLE=1")
 endforeach()
-add_test(NAME agc_unified_deferred_bind_per_queue COMMAND agc_unified_deferred_bind_tests open_request)
-set_tests_properties(agc_unified_deferred_bind_per_queue PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "APS5_RECODE_MEMORY=draws;APS5_RECODE_ONE_RECORD_THREAD=0;APS5_NO_PROC_TABLE=1"
-    ENVIRONMENT_MODIFICATION "APS5_RECODE_NO_RESIDENCY=unset:")

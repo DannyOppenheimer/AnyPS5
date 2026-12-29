@@ -9,6 +9,5 @@ set_target_properties(agc_unified_staging_hold_tests PROPERTIES CXX_EXTENSIONS O
 foreach(mode recycled distinct burst_recycled burst_distinct)
     add_test(NAME agc_unified_staging_hold_${mode} COMMAND agc_unified_staging_hold_tests ${mode})
     set_tests_properties(agc_unified_staging_hold_${mode} PROPERTIES
-        TIMEOUT 30 ENVIRONMENT "APS5_RECODE_MEMORY=draws"
-        ENVIRONMENT_MODIFICATION "APS5_RECODE_NO_RESIDENCY=unset:")
+        TIMEOUT 30 ENVIRONMENT "APS5_RECODE_MEMORY=draws")
 endforeach()

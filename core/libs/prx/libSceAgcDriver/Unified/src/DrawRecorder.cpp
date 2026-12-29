@@ -8,7 +8,6 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawInputs.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
-#include "prx/libSceAgcDriver/Unified/include/DrawReadCosts.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GdsMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
@@ -44,14 +43,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Unified/include/BuildBudget.hpp"
-#include "prx/libSceAgcDriver/Unified/include/FrozenIndices.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthExpand.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LabelImports.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
-#include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DataRing.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
@@ -59,10 +57,7 @@
 #include "prx/libSceAgcDriver/Unified/include/IndirectArguments.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
-#include "prx/libSceAgcDriver/Unified/include/PipelineList.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
-#include "prx/libSceAgcDriver/Unified/include/UploadClash.hpp"
-#include "prx/libSceAgcDriver/Unified/include/MetadataWatch.hpp"
 #include "prx/libSceAgcDriver/Unified/include/HtileClears.hpp"
 #include "prx/libSceAgcDriver/Unified/include/HostWrites.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MetadataClears.hpp"
@@ -119,17 +114,10 @@ namespace AgcDriver::Unified::Record {
 
 namespace {
 
-std::string HexHash(std::uint64_t hash) {
-    char text[20];
-    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
-    return text;
-}
-
 using Graphics::Context;
 
 constexpr std::uint64_t DrawTimingKey = Graphics::Recorder::DrawTimingFlag;
 constexpr std::uint64_t DispatchTimingKey = 0x7ec0de04;
-constexpr std::uint64_t RefusedIndirectDrawWork = 1ull << 24u;
 constexpr std::uint32_t RefusedIndirectDispatchGroups = 1u << 24u;
 
 bool writesFaultTokens() {
@@ -141,21 +129,13 @@ thread_local std::string knownPaths;
 thread_local std::uint64_t tracedKnownProgram = 0;
 thread_local std::uint64_t tracedKnownSerial = 0;
 
-const char* tracedDrawState() {
-    static const char* const traced = [] {
-        const char* value = std::getenv("APS5_RECODE_TRACE_DRAW_STATE");
-        return value != nullptr && *value != '\0' ? value : nullptr;
-    }();
-    return traced;
-}
-
 bool marksHangs() {
     static const bool marking = std::getenv("APS5_RECODE_HANG_MARKS") != nullptr;
     return marking;
 }
 
 void noteKnownPath(const char* path, std::uint64_t address, std::uint64_t bytes) {
-    if (tracedDrawState() == nullptr && !marksHangs()) return;
+    if (!marksHangs()) return;
     if (tracedKnownProgram != 0u) {
         static std::atomic<std::uint32_t> lines{0};
         if (lines.fetch_add(1, std::memory_order_relaxed) < 1500u) {
@@ -355,10 +335,7 @@ void watchOpenBatches() {
             if (programs.recorder != nullptr) std::fprintf(stderr, "[recode-hang-stamps] batch %llu, end stamps in order:%s\n", static_cast<unsigned long long>(serial), programs.recorder->StampProgress(serial).c_str());
             if (!programs.historyShown) {
                 programs.historyShown = true;
-                static const std::uint64_t window = [] {
-                    const char* value = std::getenv("APS5_RECODE_HANG_HISTORY_BATCHES");
-                    return value != nullptr ? std::strtoull(value, nullptr, 10) : 3ull;
-                }();
+                constexpr std::uint64_t window = 3ull;
                 for (std::size_t index = 0; index < programs.recent.size(); ++index) {
                     const auto& [batchSerial, line] = programs.recent[(programs.recentNext + index) % programs.recent.size()];
                     if (!line.empty() && batchSerial + window >= serial && batchSerial <= serial) std::fprintf(stderr, "[recode-hang-history] %s\n", line.c_str());
@@ -507,7 +484,6 @@ void markHang(const Context& context, Graphics::Recorder& recorder, VkCommandBuf
 void noteFaultToken(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, std::span<const Resolve::ResolvedStage> stages, FaultStage stage, const char* kind, std::uint32_t count, std::uint32_t instances) {
     try {
         if (!writesFaultTokens()) return;
-        constexpr std::uint32_t queue = 0;
         auto& ring = FaultTokenRing::Instance();
         const auto token = ring.Claim();
         FaultTokenEntry entry;
@@ -528,13 +504,13 @@ void noteFaultToken(const Context& context, Graphics::Recorder& recorder, VkComm
         entry.programAddress = address;
         entry.variantId = variant;
         entry.stage = static_cast<std::uint32_t>(stage);
-        entry.queue = queue;
+        entry.queue = 0;
         entry.recorderId = recorder.Id();
         FaultSites::WriteLabel(entry.desc, kind, static_cast<std::uint32_t>(hashes[0]), static_cast<std::uint32_t>(hashes[1]), count, instances);
         recorder.NoteFaultToken(token);
         if (!ring.Publish(token, entry)) return;
-        if (!recorder.RenderPassOpen()) Graphics::WriteCheckpointMarker(context, commands, token, queue);
-        Graphics::WriteNvCheckpointToken(context, commands, token, queue);
+        if (!recorder.RenderPassOpen()) Graphics::WriteCheckpointMarker(context, commands, token, 0);
+        Graphics::WriteNvCheckpointToken(context, commands, token, 0);
     } catch (...) {
     }
 }
@@ -564,22 +540,11 @@ constexpr std::chrono::milliseconds TableRetirementSweepInterval{16};
 
 std::uint64_t tableImagesBudgetBytes() {
     static const std::uint64_t bytes = []() -> std::uint64_t {
-        if (const char* value = std::getenv("APS5_RECODE_TABLE_IMAGES_MB"); value != nullptr && *value != '\0') {
-            return std::strtoull(value, nullptr, 10) << 20u;
-        }
         const auto total = BuildBudget::TotalMemoryBytes();
         if (total == 0u) return std::uint64_t{1024} << 20u;
         return std::clamp<std::uint64_t>(total / 8u, std::uint64_t{512} << 20u, std::uint64_t{6144} << 20u);
     }();
     return bytes;
-}
-
-bool takesTablesOver() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_TABLE_TAKEOVER");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    return on;
 }
 
 enum class TableCheck { Off, On, Compare };
@@ -600,35 +565,9 @@ TableCheck tableTailsPatched() {
     return chosen;
 }
 
-bool followsTableMoves() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_TABLE_FOLLOW");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    return on;
-}
-
-bool tableMapDeltaEnabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_TABLE_MAP_DELTA");
-        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
-    }();
-    return on;
-}
-
 struct MapBuffer {
     std::shared_ptr<Graphics::Buffer> buffer;
     std::uint64_t serial = 0;
-    std::uint64_t lastUse = 0;
-};
-
-struct LineageMap {
-    std::shared_ptr<Graphics::Buffer> buffer;
-    std::vector<std::uint32_t> shadow;
-    std::uint64_t lastMirrorId = 0;
-    std::uint64_t lastSourceId = 0;
-    std::vector<std::uint32_t> lastOverridePositions;
-    std::uint64_t keepSerial = 0;
     std::uint64_t lastUse = 0;
 };
 
@@ -792,9 +731,7 @@ void retireTableBatch(Graphics::Recorder* recorder, TableReaper::RetiredBatch&& 
         delete owned;
         tableReaper().Enqueue(std::move(moved));
     });
-    if (!recorder->KeepWithOutstanding(holder)) {
-        recorder->Keep(std::move(holder));
-    }
+    if (!recorder->KeepWithOutstanding(holder)) recorder->Keep(std::move(holder));
 }
 
 struct FaultBuffer {
@@ -836,7 +773,6 @@ struct BatchedWrites {
     bool inlineInvalidated = false;
 };
 
-bool inlineReadBackEnabled();
 void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedWrites> held);
 
 struct ShapeHandOverKey {
@@ -918,7 +854,6 @@ struct WriteBackAskKeyHash {
 };
 
 struct Totals {
-    std::unique_ptr<DrawReadCosts> drawReads;
     std::uint64_t recorded = 0;
     std::uint64_t refused = 0;
     std::uint64_t existing = 0;
@@ -963,7 +898,6 @@ struct Totals {
     std::uint64_t tableImageRetired = 0;
     std::uint64_t tableImageEntriesDropped = 0;
     std::uint64_t compressedAliases = 0;
-    std::uint64_t surfaceFailures = 0;
     std::uint64_t faultReads = 0;
     std::uint64_t batchMoves = 0;
     std::uint64_t passesBegun = 0;
@@ -1010,15 +944,6 @@ struct Totals {
     std::array<std::uint64_t, 4> dispatchPreSplit{};
     std::unordered_map<std::string, std::uint64_t> sampledCreations;
     std::unordered_map<ShapeHandOverKey, std::uint64_t, ShapeHandOverKeyHash> shapeHandOvers;
-    std::uint64_t shadowsMade = 0;
-    std::uint64_t shadowRecordBytes = 0;
-    std::uint64_t shadowOverlapBytes = 0;
-    std::uint64_t shadowsWhole = 0;
-    std::uint64_t shadowsClobbered = 0;
-    std::uint64_t shadowClobberedBytes = 0;
-    std::array<std::uint64_t, 3> shadowFlushes{};
-    std::array<std::uint64_t, 3> shadowFlushRecordBytes{};
-    std::array<std::uint64_t, 3> shadowFlushLiveBytes{};
     std::uint64_t pendingGhostsDeferred = 0;
     std::uint64_t pendingGhostsDropped = 0;
     std::uint64_t pendingGhostsFlushed = 0;
@@ -1035,13 +960,8 @@ struct Totals {
     std::uint64_t edgeSnapshotBytes = 0;
     std::uint64_t edgeDiffBytes = 0;
     std::uint64_t writtenOverflows = 0;
-    std::uint64_t writtenOnImports = 0;
-    std::uint64_t importSwitches = 0;
-    std::uint64_t writtenSwitches = 0;
     std::uint64_t storageWrites = 0;
     std::uint64_t drawStorageWrites = 0;
-    std::uint64_t switchBytes = 0;
-    std::uint64_t switchRefused = 0;
     std::uint64_t nanoseconds = 0;
     std::uint64_t dispatches = 0;
     std::uint64_t dispatchExisting = 0;
@@ -1072,8 +992,6 @@ struct Totals {
     std::uint64_t knownPrefixes = 0;
     std::uint64_t knownPadded = 0;
     std::uint64_t knownTails = 0;
-    std::uint64_t importExtensions = 0;
-    std::uint64_t knownSwitches = 0;
     std::uint64_t knownSkipped = 0;
     std::uint64_t knownWritten = 0;
     std::uint64_t knownWriteLookups = 0;
@@ -1083,17 +1001,7 @@ struct Totals {
     std::uint64_t readSizesKeptOverWrites = 0;
     std::uint64_t blockTexelViews = 0;
     std::uint64_t readOffsetsKeptOverWrites = 0;
-    std::uint64_t sameBackingSeveral = 0;
-    std::uint64_t newerOverlapping = 0;
-    std::uint64_t wideWritesKept = 0;
-    std::uint64_t floatsZeroed = 0;
     std::uint64_t knownWriteBytes = 0;
-    std::uint64_t copyBacks = 0;
-    std::uint64_t copyBackBytes = 0;
-    std::uint64_t copyBackCovered = 0;
-    std::uint64_t importsReturned = 0;
-    std::uint64_t residencyRefreshes = 0;
-    std::uint64_t refreshKeptPages = 0;
     std::uint64_t recordWrites = 0;
     std::uint64_t recordTargetDraws = 0;
     std::uint64_t recordSampled = 0;
@@ -1114,7 +1022,6 @@ struct Totals {
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
     std::unordered_map<WriteBackAskKey, std::pair<std::uint64_t, std::uint64_t>, WriteBackAskKeyHash> writeBacksByAsk;
-    std::uint64_t writeBackRefusals = 0;
     std::uint64_t shapesHandedOver = 0;
     std::uint64_t shapesReplaced = 0;
     std::uint64_t shapesKeptForLayers = 0;
@@ -1164,7 +1071,6 @@ struct Totals {
     std::uint64_t readerWriteBackRefusals = 0;
     std::uint64_t readerStale = 0;
     std::uint64_t writerHandOvers = 0;
-    std::uint64_t recordRangesNoted = 0;
     std::uint64_t sampledRecordsCreated = 0;
     std::uint64_t zeroedChains = 0;
     std::uint64_t recordTargetRefusals = 0;
@@ -1182,72 +1088,26 @@ struct Totals {
     std::uint64_t knownGpuWritten = 0;
     std::uint64_t knownPendingOverlays = 0;
     std::uint64_t knownPendingPieces = 0;
-    std::uint64_t knownPendingFromGuest = 0;
-    std::uint64_t knownPendingCopyRefused = 0;
     std::uint64_t inputsWritten = 0;
     std::uint64_t inputsCopied = 0;
-    std::uint64_t inputsFrozen = 0;
-    std::uint64_t frozenFullPages = 0;
-    std::uint64_t frozenSelectedPages = 0;
-    std::uint64_t inputsRestored = 0;
     std::uint64_t inputsMirrored = 0;
     std::uint64_t storageRecordsSeeded = 0;
-    std::uint64_t poisonedRecords = 0;
     std::uint64_t inputsAliased = 0;
     std::uint64_t inputsMerged = 0;
     std::map<std::string, std::uint64_t> reasons;
     std::map<std::string, std::uint64_t> dropSources;
     std::map<std::string, std::uint64_t> overwrittenDropSources;
     std::map<std::string, std::uint64_t> foreignOverlaps;
-    std::uint64_t foreignOverlapLines = 0;
 };
 
 std::uint64_t elapsed(TickClock::time_point from) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(TickClock::now() - from).count());
 }
 
-bool drawReadCostsEnabled() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("APS5_RECODE_DRAW_READ_COSTS");
-        return value && std::string_view(value) == "1";
-    }();
-    return enabled;
-}
-
 bool splitTimersEnabled() {
     static const bool enabled = std::getenv("APS5_RECODE_SPLIT_TIMERS") != nullptr;
     return enabled;
 }
-
-bool mergesPasses() {
-    static const bool merges = std::getenv("APS5_RECODE_NO_PASS_MERGE") == nullptr;
-    return merges;
-}
-
-bool memoizesTargets() {
-    static const bool memoizes = std::getenv("APS5_RECODE_NO_TARGET_MEMO") == nullptr;
-    return memoizes;
-}
-
-struct TargetMemo {
-    bool valid = false;
-    std::uint64_t recorder = 0;
-    std::uint64_t generation = 0;
-    std::uint64_t epoch = 0;
-    std::uint64_t proof = 0;
-    std::uint64_t pending = 0;
-    std::uint64_t depthSerial = 0;
-    std::uint64_t depthReleased = 0;
-    std::vector<Graphics::ColorTarget> colors;
-    std::vector<std::weak_ptr<Graphics::StorageTexture>> residents;
-    std::vector<std::uint64_t> versions;
-    std::vector<VkImageView> views;
-    std::optional<Graphics::DepthTarget> depth;
-    bool depthWrite = false;
-    bool stencilTest = false;
-    bool stencilWritten = false;
-    VkImageView depthView = VK_NULL_HANDLE;
-};
 
 struct RecordTargetMemo {
     bool valid = false;
@@ -1291,11 +1151,6 @@ std::uint64_t crossPassTargetFingerprint(const Graphics::State& state) {
     return hash;
 }
 
-bool servesFaultPages() {
-    static const bool serves = std::getenv("APS5_RECODE_NO_FAULT_SERVE") == nullptr;
-    return serves;
-}
-
 bool overlapsDispatches() {
     static const bool overlaps = [] {
         const char* value = std::getenv("APS5_RECODE_NO_DISPATCH_OVERLAP");
@@ -1310,14 +1165,6 @@ bool overlapsWithinEpoch() {
         return value == nullptr || std::strcmp(value, "0") != 0;
     }();
     return overlaps;
-}
-
-bool checksArgumentsAhead() {
-    static const bool ahead = [] {
-        const char* value = std::getenv("APS5_RECODE_ARGUMENT_CHECKS_AHEAD");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    return ahead;
 }
 
 constexpr std::uint32_t DispatchRunKey = 1u;
@@ -1352,12 +1199,6 @@ void mergeRunAccesses(std::vector<Graphics::Recorder::RunAccess>& accesses) {
     accesses.resize(out);
 }
 
-bool servesKnownPrefixes() {
-    static const bool serves = std::getenv("APS5_RECODE_NO_KNOWN_PREFIX") == nullptr;
-    return serves;
-}
-
-
 std::mutex shapeNoteMutex;
 std::set<std::string> shapeNotePairs;
 
@@ -1368,122 +1209,6 @@ bool firstShapePair(const Images::SurfaceKey& asked, const Images::SurfaceKey& h
     if (shapeNotePairs.size() >= 64u) return false;
     return shapeNotePairs.insert(pair).second;
 }
-
-const std::uint64_t OutputProbeLimitBytes = [] {
-    const char* value = std::getenv("APS5_RECODE_PROBE_LIMIT_MIB");
-    return (value != nullptr && *value != '\0' ? std::max<std::uint64_t>(std::strtoull(value, nullptr, 10), 1u) : 4ull) << 20u;
-}();
-constexpr std::uint32_t OutputProbePrints = 6;
-
-bool probesOutput(std::uint64_t codeAddress) {
-    static const char* list = std::getenv("APS5_RECODE_PROBE_OUTPUT");
-    return list != nullptr && *list != '\0' && Downgrades::Active() && Downgrades::ListedHash(list, Downgrades::ProgramHash(codeAddress));
-}
-
-bool probesInputs() {
-    static const bool inputs = [] {
-        const char* value = std::getenv("APS5_RECODE_PROBE_INPUTS");
-        return value != nullptr && *value != '\0' && *value != '0';
-    }();
-    return inputs;
-}
-
-bool outputProbeDue(std::uint64_t codeAddress) {
-    static std::mutex mutex;
-    static std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::uint32_t>> seen;
-    static const auto started = TickClock::now();
-    static const std::uint64_t after = [] {
-        const char* value = std::getenv("APS5_RECODE_PROBE_AFTER");
-        return value != nullptr ? static_cast<std::uint64_t>(std::max(std::atoi(value), 0)) : std::uint64_t{80};
-    }();
-    if (static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(TickClock::now() - started).count()) < after) return false;
-    static const std::uint32_t prints = [] {
-        const char* value = std::getenv("APS5_RECODE_PROBE_PRINTS");
-        return value != nullptr ? static_cast<std::uint32_t>(std::max(std::atoi(value), 1)) : OutputProbePrints;
-    }();
-    std::lock_guard lock(mutex);
-    auto& entry = seen[codeAddress];
-    if (entry.second >= prints) return false;
-    ++entry.second;
-    return true;
-}
-
-void printOutput(std::uint64_t codeAddress, const char* route, std::uint64_t address, std::span<const std::byte> bytes) {
-    std::uint64_t nonZero = 0;
-    std::uint64_t sum = 0;
-    std::uint32_t orAll = 0;
-    std::array<std::uint64_t, 16> bits{};
-    const auto words = bytes.size() / sizeof(std::uint32_t);
-    for (std::size_t index = 0; index < words; ++index) {
-        std::uint32_t word = 0;
-        std::memcpy(&word, bytes.data() + index * sizeof(word), sizeof(word));
-        if (word == 0u) continue;
-        ++nonZero;
-        sum += word;
-        orAll |= word;
-        for (std::uint32_t bit = 0; bit < bits.size(); ++bit) bits[bit] += (word >> bit) & 1u;
-    }
-    std::string line;
-    char text[160];
-    std::snprintf(text, sizeof(text), "[recode-output] %016llx %s 0x%llx+0x%llx: %llu of %llu words non-zero, sum 0x%llx, or 0x%08x, bits", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), route, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes.size()), static_cast<unsigned long long>(nonZero), static_cast<unsigned long long>(words), static_cast<unsigned long long>(sum), orAll);
-    line = text;
-    for (const auto count : bits) line += " " + std::to_string(count);
-    if (probesInputs()) {
-        line += ", first";
-        for (std::size_t index = 0; index < std::min<std::size_t>(words, 8u); ++index) {
-            std::uint32_t word = 0;
-            std::memcpy(&word, bytes.data() + index * sizeof(word), sizeof(word));
-            std::snprintf(text, sizeof(text), " %08x", word);
-            line += text;
-        }
-        static const std::uint64_t sampled = [] {
-            const char* value = std::getenv("APS5_RECODE_PROBE_OFFSET");
-            return value != nullptr ? std::strtoull(value, nullptr, 16) : ~0ull;
-        }();
-        if (sampled != ~0ull && sampled + 8u * sizeof(std::uint32_t) <= bytes.size()) {
-            std::snprintf(text, sizeof(text), ", at +%llx", static_cast<unsigned long long>(sampled));
-            line += text;
-            for (std::size_t index = 0; index < 8u; ++index) {
-                std::uint32_t word = 0;
-                std::memcpy(&word, bytes.data() + sampled + index * sizeof(word), sizeof(word));
-                std::snprintf(text, sizeof(text), " %08x", word);
-                line += text;
-            }
-        }
-        line += ", non-zero";
-        std::uint32_t shown = 0;
-        for (std::size_t index = 0; index < words && shown < 8u; ++index) {
-            std::uint32_t word = 0;
-            std::memcpy(&word, bytes.data() + index * sizeof(word), sizeof(word));
-            if (word == 0u) continue;
-            std::snprintf(text, sizeof(text), " +%zx:%08x", index * sizeof(word), word);
-            line += text;
-            ++shown;
-        }
-    }
-    std::fprintf(stderr, "%s\n", line.c_str());
-    static const std::uint64_t dumpBytes = [] {
-        const char* value = std::getenv("APS5_RECODE_PROBE_DUMP_BYTES");
-        return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
-    }();
-    if (static const char* folder = std::getenv("APS5_RECODE_PROBE_DUMP"); folder != nullptr && *folder != '\0' && (dumpBytes == 0u || bytes.size() == dumpBytes)) {
-        static std::atomic<std::uint32_t> dumps{0};
-        static const std::uint32_t dumpCount = [] {
-            const char* value = std::getenv("APS5_RECODE_PROBE_DUMP_COUNT");
-            return value != nullptr ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)) : 60u;
-        }();
-        if (const auto number = dumps.fetch_add(1, std::memory_order_relaxed); number < dumpCount) {
-            char name[512];
-            std::snprintf(name, sizeof(name), "%s/%04u-%016llx-%s-%llx.bin", folder, number, static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), route, static_cast<unsigned long long>(address));
-            if (auto* file = std::fopen(name, "wb"); file != nullptr) {
-                std::fwrite(bytes.data(), 1, bytes.size(), file);
-                std::fclose(file);
-            }
-        }
-    }
-}
-std::atomic<std::uint64_t> recordedFills{0};
-std::atomic<std::uint64_t> recordedCopies{0};
 
 std::atomic<std::uint64_t> flipsFromNewRecords{0};
 std::atomic<std::uint64_t> flipsFromOldRecords{0};
@@ -1501,30 +1226,8 @@ std::atomic<std::uint64_t> storesRewrittenByCpu{0};std::atomic<std::uint64_t> st
 std::atomic<std::uint64_t> storeLandingNanoseconds{0};
 std::atomic<std::uint64_t> storeLandingMaxNanoseconds{0};
 
-bool minOneInstance() {
-    static const bool forced = std::getenv("APS5_RECODE_INDIRECT_MIN_ONE_INSTANCE") != nullptr;
-    return forced;
-}
-
-bool indirectCountGuardEnabled() {
-    static const bool enabled = [] {
-        if (std::getenv("APS5_RECODE_NO_INDIRECT_COUNT_GUARD") != nullptr) return false;
-        const char* value = std::getenv("APS5_RECODE_INDIRECT_COUNT_GUARD");
-        return value != nullptr && *value != '\0' && *value != '0';
-    }();
-    return enabled;
-}
-
-bool argumentCensusOn() {
-    static const bool on = std::getenv("APS5_RECODE_ARGUMENT_CENSUS") != nullptr;
-    return on;
-}
-
 struct ArgumentTally {
     std::uint64_t draws = 0;
-    std::uint64_t noCount = 0;
-    std::uint64_t noElements = 0;
-    std::uint64_t noInstances = 0;
     std::uint64_t elements = 0;
 };
 
@@ -1559,41 +1262,7 @@ void printExistingPackets() {
 std::mutex argumentCensusMutex;
 std::map<std::uint64_t, ArgumentTally> argumentCensus;
 
-void noteArgumentCensus(std::uint64_t codeAddress, std::uint32_t elements, std::uint32_t instances, std::uint32_t count) {
-    std::lock_guard lock(argumentCensusMutex);
-    auto& tally = argumentCensus[codeAddress];
-    tally.draws++;
-    if (count == 0u) tally.noCount++;
-    else if (elements == 0u) tally.noElements++;
-    else if (instances == 0u) tally.noInstances++;
-    else tally.elements += static_cast<std::uint64_t>(elements) * instances;
-}
-
-void printArgumentCensus() {
-    if (!argumentCensusOn()) return;
-    std::lock_guard lock(argumentCensusMutex);
-    for (const auto& [code, tally] : argumentCensus) std::fprintf(stderr, "[recode-argument-census] %016llx indirect draws %llu: no count %llu, no elements %llu, no instances %llu, drawn elements x instances %llu\n", static_cast<unsigned long long>(Downgrades::ProgramHash(code)), static_cast<unsigned long long>(tally.draws), static_cast<unsigned long long>(tally.noCount), static_cast<unsigned long long>(tally.noElements), static_cast<unsigned long long>(tally.noInstances), static_cast<unsigned long long>(tally.elements));
-    argumentCensus.clear();
-}
 std::atomic<std::uint64_t> flipsPresentedFromRecords{0};
-std::atomic<std::uint64_t> presentCatchUpTimeouts{0};
-
-bool tracesFlips() {
-    static const bool traces = std::getenv("APS5_RECODE_TRACE_FLIPS") != nullptr;
-    return traces;
-}
-
-struct FlipTrace {
-    std::mutex mutex;
-    std::set<std::uint64_t> displays;
-    std::map<std::uint64_t, std::pair<const void*, std::string>> drawn;
-    std::uint32_t lines = 0;
-};
-
-FlipTrace& flipTrace() {
-    static FlipTrace trace;
-    return trace;
-}
 
 // Frame story: one written range of a draw or dispatch, with up to four images it samples.
 void storyWrite(StoryWriter kind, const Resolve::ResolvedDraw& work, std::uint64_t address, std::uint64_t bytes, bool counts) {
@@ -1604,35 +1273,6 @@ void storyWrite(StoryWriter kind, const Resolve::ResolvedDraw& work, std::uint64
     }
     const auto program = work.stages.empty() ? 0 : work.stages.back().program.codeAddress;
     StoryWrite_nid_no_patch(kind, address, bytes, program, sources, count, counts);
-}
-
-void noteFlipTraceDraw(const void* record, std::uint64_t address, std::uint64_t program, std::uint32_t queue, std::uint64_t submission) {
-    if (!tracesFlips()) return;
-    auto& trace = flipTrace();
-    std::lock_guard lock(trace.mutex);
-    if (!trace.displays.contains(address)) return;
-    auto& [last, programs] = trace.drawn[address];
-    if (last != record) {
-        char text[48];
-        std::snprintf(text, sizeof(text), " [record %p]", record);
-        programs += text;
-        last = record;
-    }
-    char text[48];
-    std::snprintf(text, sizeof(text), " %08llx@%x/%llu", static_cast<unsigned long long>(program >> 32u), queue, static_cast<unsigned long long>(submission));
-    if (programs.size() < 600u) programs += text;
-}
-
-void noteFlipTracePresent(const void* record, std::uint64_t address) {
-    if (!tracesFlips()) return;
-    auto& trace = flipTrace();
-    std::lock_guard lock(trace.mutex);
-    trace.displays.insert(address);
-    auto& [last, programs] = trace.drawn[address];
-    static const auto started = TickClock::now();
-    if (trace.lines++ < 3000u) std::fprintf(stderr, "[recode-flip-trace] %.3f s 0x%llx record %p%s drew:%s\n", static_cast<double>(elapsed(started)) / 1e9, static_cast<unsigned long long>(address), record, last != nullptr && last != record ? " (other record than the draws)" : "", programs.empty() ? " nothing" : programs.c_str());
-    programs.clear();
-    last = record;
 }
 
 struct BatchLandings {
@@ -1651,11 +1291,7 @@ BatchLandings& batchLandings() {
 }
 
 bool landsInCompletions() {
-    static const bool lands = [] {
-        const char* value = std::getenv("APS5_RECODE_BATCH_LANDINGS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return lands && Mirror::WritesEnabled() && ResidencyService::Get().ReadsOffGpuMutex();
+    return ResidencyService::Get().ReadsOffGpuMutex();
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> buildLandingRanges(const std::vector<KnownWrite>& writes, const MemoryCore::AheadPages& ahead) {
@@ -1743,66 +1379,6 @@ void landInCompletion(const std::vector<KnownWrite>& writes) {
     landInCompletionWith(writes, ahead, ranges);
 }
 
-bool ownsImages() {
-    return Images::OwnersEnabled();
-}
-
-bool ownsTargets() {
-    static const bool owns = Images::OwnsClass("targets");
-    return owns;
-}
-
-bool ownsStorage() {
-    static const bool owns = Images::OwnsClass("storage");
-    return owns;
-}
-
-bool recordsTargets() {
-    static const bool records = std::getenv("APS5_RECODE_TARGET_RECORDS") != nullptr || ownsImages();
-    return records;
-}
-
-bool bindsGds() {
-    static const bool binds = std::getenv("APS5_RECODE_NO_GDS") == nullptr;
-    return binds;
-}
-
-bool marksWriteBacks() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_WRITE_BACK_MARKS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return enabled;
-}
-
-bool notesRecordRanges() {
-    static const bool notes = std::getenv("APS5_RECODE_NOTE_RECORD_RANGES") != nullptr;
-    return notes;
-}
-
-bool depthHandOverForWriters() {
-    static const bool hands = std::getenv("APS5_RECODE_NO_DEPTH_WRITER_HANDOVER") == nullptr;
-    return hands;
-}
-
-bool handsOverForWriters() {
-    static const bool hands = std::getenv("APS5_RECODE_WRITER_HANDOVER") == nullptr || std::string_view(std::getenv("APS5_RECODE_WRITER_HANDOVER")) != "0";
-    return hands;
-}
-
-bool knownCopyMemoEnabled() {
-    static const bool on = std::getenv("APS5_RECODE_NO_KNOWN_COPY_MEMO") == nullptr;
-    return on;
-}
-
-bool fastDigestEnabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_FAST_DIGEST");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return on;
-}
-
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("sse4.2")))
 std::pair<std::uint64_t, std::uint64_t> digestKnownBytesCrc32(const void* data, std::size_t size) {
@@ -1847,7 +1423,7 @@ std::pair<std::uint64_t, std::uint64_t> digestKnownBytesCrc32(const void* data, 
 std::pair<std::uint64_t, std::uint64_t> digestKnownBytes(const void* data, std::size_t size) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     static const bool hasCrc32 = __builtin_cpu_supports("sse4.2");
-    if (fastDigestEnabled() && hasCrc32) return digestKnownBytesCrc32(data, size);
+    if (hasCrc32) return digestKnownBytesCrc32(data, size);
 #endif
     const auto* ptr = static_cast<const std::byte*>(data);
     std::uint64_t h0 = 0x9e3779b97f4a7c15ull ^ size;
@@ -1902,8 +1478,8 @@ const RecordDumpRequest& recordDumpRequest() {
         if (end != nullptr && *end == ':') parsed.seconds = std::strtoll(end + 1, nullptr, 10);
         parsed.directory = directory;
         parsed.trace = std::getenv("APS5_RECODE_DUMP_DRAWS") != nullptr;
-        if (const char* program = std::getenv("APS5_RECODE_DUMP_PROGRAM")) parsed.program = program;
-        if (const char* every = std::getenv("APS5_RECODE_DUMP_EVERY")) parsed.every = std::max<std::uint32_t>(static_cast<std::uint32_t>(std::strtoul(every, nullptr, 10)), 1u);
+        if (const char* program = nullptr) parsed.program = program;
+        if (const char* every = nullptr) parsed.every = std::max<std::uint32_t>(static_cast<std::uint32_t>(std::strtoul(every, nullptr, 10)), 1u);
         return parsed;
     }();
     return request;
@@ -1975,30 +1551,6 @@ std::vector<std::string> takeCaptureEvents() {
     return std::exchange(events.lines, {});
 }
 
-const std::string& targetTraceList() {
-    static const std::string list = [] {
-        const char* value = std::getenv("APS5_RECODE_TRACE_TARGETS");
-        return std::string(value == nullptr ? "" : value);
-    }();
-    return list;
-}
-
-std::atomic<std::uint32_t> targetTraceLines{0};
-
-std::uint64_t targetTraceAddress() {
-    static const std::uint64_t address = [] {
-        const char* value = std::getenv("APS5_RECODE_TRACE_TARGET_ADDRESS");
-        return value == nullptr ? std::uint64_t{0} : static_cast<std::uint64_t>(std::strtoull(value, nullptr, 16));
-    }();
-    return address;
-}
-
-bool targetDetailOn() {
-    static const bool on = std::getenv("APS5_RECODE_TRACE_TARGET_DETAIL") != nullptr;
-    return on;
-}
-
-std::atomic<std::uint32_t> targetDetailLines{0};
 std::atomic<std::uint32_t> meshTraceLines{0};
 std::atomic<std::uint32_t> layeredTraceLines{0};
 std::atomic<std::uint32_t> inputRefusalLines{0};
@@ -2021,50 +1573,6 @@ bool meshWordsFit(std::span<const Resolve::ResolvedStage> stages) {
         const auto bytes = stage.program.result->pushConstants.size();
         return bytes != 0u && stage.program.pushOffset < Graphics::PipelinePushSlotBytes && stage.program.pushOffset + bytes > ShaderRecompiler::MeshDrawPushOffsetBytes;
     });
-}
-
-bool meshDrawsSkipped() {
-    static const bool skipped = std::getenv("APS5_RECODE_MESH_SKIP_DRAW") != nullptr;
-    return skipped;
-}
-
-std::uint64_t sourcesOfProgram() {
-    static const std::uint64_t program = [] {
-        const char* value = std::getenv("APS5_RECODE_TRACE_SOURCES_OF");
-        return value == nullptr ? std::uint64_t{0} : static_cast<std::uint64_t>(std::strtoull(value, nullptr, 16));
-    }();
-    return program;
-}
-
-std::mutex sourcesMutex;
-std::vector<std::pair<std::uint64_t, std::uint64_t>> sourceRecords;
-std::atomic<std::uint32_t> sourceTargetLines{0};
-
-void noteSampledSource(std::uint64_t program, std::uint64_t record, std::uint64_t bytes) {
-    if (sourcesOfProgram() == 0 || program != sourcesOfProgram()) return;
-    std::lock_guard lock(sourcesMutex);
-    if (std::ranges::find(sourceRecords, std::pair{record, bytes}) == sourceRecords.end() && sourceRecords.size() < 64u) {
-        sourceRecords.emplace_back(record, bytes);
-        std::fprintf(stderr, "[recode-source] program %016llx samples record 0x%llx+0x%llx\n", static_cast<unsigned long long>(program), static_cast<unsigned long long>(record), static_cast<unsigned long long>(bytes));
-        if (bytes >= 0x100000u) Downgrades::WatchSampled(program, record, bytes);
-    }
-}
-
-bool sourceTarget(std::uint64_t record, std::uint64_t bytes) {
-    if (sourcesOfProgram() == 0) return false;
-    std::lock_guard lock(sourcesMutex);
-    return std::ranges::any_of(sourceRecords, [&](const auto& source) { return record < source.first + source.second && source.first < record + bytes; }) && sourceTargetLines.fetch_add(1, std::memory_order_relaxed) < 4000u;
-}
-
-bool traceTargetRecord(std::uint64_t address, std::uint64_t bytes) {
-    if (sourcesOfProgram() != 0) return sourceTarget(address, bytes);
-    const auto wanted = targetTraceAddress();
-    if (wanted == 0) return targetTraceLines.fetch_add(1, std::memory_order_relaxed) < (targetTraceList() == "all" ? 20000u : 400u);
-    return wanted >= address && wanted < address + bytes;
-}
-
-bool tracedProgram(std::uint64_t hash) {
-    return targetTraceList() == "all" || Downgrades::ListedHash(targetTraceList(), hash);
 }
 
 const std::vector<std::pair<std::uint32_t, std::uint32_t>>& censusSizes() {
@@ -2105,18 +1613,6 @@ const std::string& censusWriters() {
     return list;
 }
 
-void traceQueue(const char* kind, std::uint64_t codeAddress, std::uint32_t queue, std::uint64_t submission) {
-    static const bool on = std::getenv("APS5_RECODE_TRACE_QUEUES") != nullptr;
-    if (!on || codeAddress == 0u) return;
-    static std::mutex mutex;
-    static std::vector<std::pair<std::uint64_t, std::uint32_t>> seen;
-    const auto hash = Downgrades::ProgramHash(codeAddress);
-    std::lock_guard lock(mutex);
-    if (std::ranges::find(seen, std::pair{hash, queue}) != seen.end()) return;
-    seen.emplace_back(hash, queue);
-    std::fprintf(stderr, "[recode-queue] %s %016llx on queue %u (submission %llu)%c", kind, static_cast<unsigned long long>(hash), queue, static_cast<unsigned long long>(submission), 10);
-}
-
 std::uint32_t censusCrop() {
     static const std::uint32_t crop = [] {
         const char* value = std::getenv("APS5_RECODE_NAN_CENSUS_CROP");
@@ -2136,11 +1632,6 @@ const NanCensus& nanCensus() {
         return parsed;
     }();
     return census;
-}
-
-bool memoizesSampled() {
-    static const bool memoizes = std::getenv("APS5_RECODE_NO_SAMPLED_MEMO") == nullptr;
-    return memoizes;
 }
 
 struct SampledMemoKey {
@@ -2202,155 +1693,8 @@ struct SampledHoist {
 
 constexpr std::size_t SampledMemosKept = 65536;
 
-bool refreshesRecords() {
-    static const bool refreshes = [] {
-        const char* value = std::getenv("APS5_RECODE_RECORD_REFRESH");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return refreshes;
-}
-
-bool refreshesLayerReads() {
-    static const bool refreshes = [] {
-        const char* value = std::getenv("APS5_RECODE_LAYER_READ_REFRESH");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return refreshes;
-}
-
-bool presentsRecords() {
-    static const bool presents = [] {
-        const char* value = std::getenv("APS5_RECODE_PRESENT_RECORDS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return presents;
-}
-
-bool seedsStorageRecords() {
-    static const bool seeds = [] {
-        const char* value = std::getenv("APS5_RECODE_SEED_STORAGE");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return seeds;
-}
-
-bool clearsTransientWrites() {
-    static const bool clears = std::getenv("APS5_RECODE_SEED_TRANSIENT") == nullptr;
-    return clears;
-}
-
-bool handsOverThroughMemory() {
-    static const bool through = std::getenv("APS5_RECODE_HANDOVERS_THROUGH_MEMORY") != nullptr;
-    return through;
-}
-
-bool zeroesNewChains() {
-    static const bool zeroes = std::getenv("APS5_RECODE_ZERO_NEW_CHAINS") != nullptr;
-    return zeroes;
-}
-
-std::optional<VkClearColorValue> poisonValue() {
-    static const auto value = []() -> std::optional<VkClearColorValue> {
-        const char* text = std::getenv("APS5_RECODE_POISON_NEW");
-        if (text == nullptr) return std::nullopt;
-        const std::string_view name(text);
-        std::uint32_t word = 0;
-        if (name == "nan") word = 0x7fc00000u;
-        else if (name == "big") word = 0x47000000u;
-        else if (name == "one") word = 0x3f800000u;
-        else if (name != "zero") return std::nullopt;
-        VkClearColorValue clear{};
-        for (auto& channel : clear.uint32) channel = word;
-        return clear;
-    }();
-    return value;
-}
-
-bool writesBackDepth() {
-    static const bool writes = [] {
-        const char* value = std::getenv("APS5_RECODE_DEPTH_WRITE_BACK");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return writes;
-}
-
-bool seedsDepth() {
-    static const bool seeds = [] {
-        const char* value = std::getenv("APS5_RECODE_DEPTH_SEED");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return seeds;
-}
-
-std::uint64_t dumpsSampledWanted() {
-    static const std::uint64_t wanted = [] {
-        const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_BY");
-        return value == nullptr || std::getenv("APS5_RECODE_DUMP_DIR") == nullptr ? std::uint64_t{0} : static_cast<std::uint64_t>(std::strtoull(value, nullptr, 16));
-    }();
-    return wanted;
-}
-
-bool dumpsSampledEnabled() {
-    return dumpsSampledWanted() != 0u;
-}
-
-bool dumpsSampled(std::uint64_t program) {
-    const auto wanted = dumpsSampledWanted();
-    return wanted != 0u && program == wanted;
-}
-
-bool gathersDepthArrays() {
-    static const bool gathers = std::getenv("APS5_RECODE_DEPTH_ARRAY_LAYER0") == nullptr;
-    return gathers;
-}
-
-bool zeroesAllNewTargets() {
-    static const bool all = [] {
-        const char* value = std::getenv("APS5_RECODE_ZERO_NEW_CHAINS");
-        return value != nullptr && std::string_view(value) == "all";
-    }();
-    return all;
-}
-
 bool dumpsRecords() {
     return recordDumpRequest().width != 0u;
-}
-
-bool recordsMipChains() {
-    static const bool records = [] {
-        const char* value = std::getenv("APS5_RECODE_MIP_CHAIN_RECORDS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return records;
-}
-
-std::uint32_t mipChainMinWidth() {
-    static const std::uint32_t width = [] {
-        const char* value = std::getenv("APS5_RECODE_MIP_CHAIN_RECORDS");
-        if (value == nullptr || std::string_view(value).rfind("min:", 0) != 0) return 0u;
-        return static_cast<std::uint32_t>(std::strtoul(value + 4, nullptr, 10));
-    }();
-    return width;
-}
-
-bool countsSamples() {
-    static const bool counts = std::getenv("APS5_RECODE_NO_SAMPLE_COUNTS") == nullptr;
-    return counts;
-}
-
-bool recordsLayeredTargets() {
-    static const bool records = std::getenv("APS5_RECODE_NO_LAYERED_TARGETS") == nullptr;
-    return records;
-}
-
-bool recordsMipTailTargets() {
-    static const bool records = std::getenv("APS5_RECODE_NO_MIP_TAIL_TARGETS") == nullptr;
-    return records;
-}
-
-bool marksDispatchWrites() {
-    static const bool marks = std::getenv("APS5_RECODE_NO_DISPATCH_WRITTEN_PAGES") == nullptr;
-    return marks;
 }
 
 std::atomic<bool>& drawChainOpen() {
@@ -2373,61 +1717,35 @@ std::atomic<bool>& pendingRunNotes() {
     return pending;
 }
 
-bool buildsPipelinesAhead() {
-    static const bool ahead = std::getenv("APS5_RECODE_ASYNC_COMPUTE_PIPELINES") != nullptr;
-    return ahead;
-}
+enum class InputSource : std::uint8_t { Refused, Written, Mirrored, Aliased };
 
-bool recordsIndirectDispatches() {
-    static const bool records = std::getenv("APS5_RECODE_NO_INDIRECT_DISPATCHES") == nullptr;
-    return records;
-}
+constexpr std::uint64_t SleepScanBytes = 64ull << 10u;
 
-bool refusesGpuWrittenCopies() {
-    static const bool refuses = std::getenv("APS5_RECODE_COPY_GPU_WRITTEN_KNOWN") == nullptr;
-    return refuses;
-}
-
-enum class InputSource : std::uint8_t { Refused, Written, Mirrored, Aliased, Frozen };
-
-bool mirrorMode() {
-    return Mirror::WritesEnabled();
+std::array<RecordPlans::Operand, 3> indexOperandsOf(std::span<std::uint64_t> patch, std::uint16_t first, const DrawInput& input, std::uint32_t size) {
+    const auto type = size == 2u ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    const std::array<std::uint64_t, 3> values{reinterpret_cast<std::uintptr_t>(input.buffer), input.offset, static_cast<std::uint64_t>(type)};
+    std::array<RecordPlans::Operand, 3> operands;
+    for (std::uint16_t i = 0; i < values.size(); ++i) {
+        const auto at = static_cast<std::uint16_t>(first + i);
+        patch[at] = values[i];
+        operands[i] = {RecordPlans::Source::Patched, at, values[i]};
+    }
+    return operands;
 }
 
 bool mirrorPart(const char* part) {
-    static const char* const chosen = std::getenv("APS5_RECODE_MIRROR_PARTS");
-    static const char* const parts = chosen != nullptr ? chosen : "writes,args";
-    return mirrorMode() && std::strstr(parts, part) != nullptr;
-}
-
-bool argumentsFromMirror() {
-    static const bool fromMirror = std::getenv("APS5_RECODE_ARGS_SNAPSHOT") == nullptr;
-    return fromMirror;
+    static const char* const parts = "writes,args";
+    return std::strstr(parts, part) != nullptr;
 }
 
 bool gpuPending(std::uint64_t address, std::uint64_t bytes) {
-    return mirrorMode() && MemoryCore::Get().Written().Any(address, bytes);
+    return MemoryCore::Get().Written().Any(address, bytes);
 }
 
 std::optional<DrawInput> mirrorInput(std::uint64_t address, std::uint64_t bytes) {
-    static const std::uint64_t margin = [] {
-        const char* value = std::getenv("APS5_RECODE_MIRROR_INPUTS_MARGIN");
-        return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
-    }();
-    if (margin != 0u) static_cast<void>(ResidencyService::Get().MirrorSpan(address, bytes + margin));
     const auto span = ResidencyService::Get().MirrorSpan(address, bytes);
     if (!span) return std::nullopt;
     return DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle)), static_cast<VkDeviceSize>(span->offset)};
-}
-
-bool streamServes() {
-    static const bool serves = StreamMemory::Enabled();
-    return serves;
-}
-
-bool copiesInputs() {
-    static const bool copies = std::getenv("APS5_RECODE_NO_INPUT_COPIES") == nullptr;
-    return copies;
 }
 
 std::atomic<std::uint64_t>& inputConsumes() {
@@ -2435,14 +1753,9 @@ std::atomic<std::uint64_t>& inputConsumes() {
     return count;
 }
 
-std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source, std::uint64_t submission = 0u, bool vertex = false, FrozenIndices::Window* window = nullptr) {
+std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source, bool vertex = false) {
     source = InputSource::Refused;
-    if (!mirrorMode()) return std::nullopt;
     auto& pages = MemoryCore::Get().Pages();
-    static const std::uint64_t margin = [] {
-        const char* value = std::getenv("APS5_RECODE_MIRROR_INPUTS_MARGIN");
-        return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
-    }();
     struct DrawInputCacheEntry {
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
@@ -2461,17 +1774,15 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     std::uint64_t allocGen = 0;
     std::size_t cacheSlot = 0;
     bool cacheHit = false;
-    if (margin == 0u) {
-        const auto& residency = ResidencyService::Get();
-        removals = residency.Removals();
-        frame = residency.Frame();
-        allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-        cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (cache.size() - 1u);
-        const auto& entry = cache[cacheSlot];
-        if (entry.buffer != VK_NULL_HANDLE && entry.device == context.device && entry.address == address && entry.bytes == bytes && entry.removals == removals && entry.frame == frame && entry.allocGen == allocGen) {
-            input = DrawInput{entry.buffer, entry.offset};
-            cacheHit = true;
-        }
+    const auto& residency = ResidencyService::Get();
+    removals = residency.Removals();
+    frame = residency.Frame();
+    allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (cache.size() - 1u);
+    const auto& entry = cache[cacheSlot];
+    if (entry.buffer != VK_NULL_HANDLE && entry.device == context.device && entry.address == address && entry.bytes == bytes && entry.removals == removals && entry.frame == frame && entry.allocGen == allocGen) {
+        input = DrawInput{entry.buffer, entry.offset};
+        cacheHit = true;
     }
     if (!cacheHit) {
         if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes))) {
@@ -2480,7 +1791,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         }
         RouteMemory::OwnedSpan span;
         const bool served = RouteMemory::ServeOwned(context, address, bytes, &span);
-        if (margin == 0u && served && span.handle != 0u && address >= span.origin) {
+        if (served && span.handle != 0u && address >= span.origin) {
             input = DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle)), static_cast<VkDeviceSize>(address - span.origin)};
             cache[cacheSlot] = {address, bytes, removals, frame, allocGen, context.device, input->buffer, input->offset};
         } else {
@@ -2488,24 +1799,12 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         }
     }
     if (!input) return std::nullopt;
-    if (streamServes() && pages.StreamIn(address, bytes)) {
-        if (bytes <= StreamMemory::CopyLimitBytes && copiesInputs()) {
-            source = InputSource::Written;
-            return input;
-        }
-        StreamMemory::Demote(address, bytes, StreamReason::LargeCopy);
-    }
-    static const bool consumes = std::getenv("APS5_RECODE_NO_INPUT_CONSUME") == nullptr;
-    static const bool globalConsume = std::getenv("APS5_RECODE_INPUT_CONSUME") != nullptr && std::string_view(std::getenv("APS5_RECODE_INPUT_CONSUME")) == "global";
-    static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
-    const bool quiet = quietFirst && pages.QuietIn(address, bytes);
-    static const bool copiesSmall = std::getenv("APS5_RECODE_MIRROR_INPUTS_COPY_SMALL") != nullptr;
-    if (quiet && !copiesSmall) {
+    const bool quiet = pages.QuietIn(address, bytes);
+    if (quiet) {
         source = InputSource::Mirrored;
         return input;
     }
-    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-    if (!quiet && quietFirst && !copiesSmall && !rehashEveryDraw && (!copiesInputs() || bytes > DrawInputs::InputCopyLimitBytes)) {
+    if (!quiet && bytes > DrawInputs::InputCopyLimitBytes) {
         auto& core = MemoryCore::Get();
         const auto busyFloor = core.BusyCheckFloor();
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{address, bytes}}};
@@ -2517,30 +1816,26 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     const bool liveGpu = (!quiet && !pages.NoGpuOwnedIn(address, bytes)) || gpuPending(address, bytes) ||
         (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)));
     const bool gpu = liveGpu || pages.GpuWrittenIn(address, bytes);
-    if (consumes && gpu && !liveGpu && !quiet) {
+    if (gpu && !liveGpu && !quiet) {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> dirtySpan{{{address, bytes}}};
         if (!pages.NoDirtyIn(dirtySpan, 32768u)) {
-            static_cast<void>(RouteMemory::ConsumeIn(dirtySpan, true, nullptr, MemoryCore::Get().BusyCheckFloor()));
+            static_cast<void>(RouteMemory::ConsumeIn(dirtySpan, nullptr, MemoryCore::Get().BusyCheckFloor()));
         }
     }
-    const bool dirty = consumes && !gpu && !quiet && (quietFirst || !pages.CleanIn(address, bytes));
-    if (consumes && !gpu && (copiesSmall || dirty) && copiesInputs() && bytes <= DrawInputs::InputCopyLimitBytes && !globalConsume) {
+    const bool dirty = !gpu && !quiet;
+    if (!gpu && dirty && bytes <= DrawInputs::InputCopyLimitBytes) {
         source = InputSource::Written;
         return input;
     }
     if (dirty) {
-        if (globalConsume) {
-            RouteMemory::ConsumeNow();
-            inputConsumes().fetch_add(1, std::memory_order_relaxed);
-        } else {
-            const std::array range{window ? window->Select() : FrozenIndices::Range{address, bytes}};
+        const std::array range{std::pair<std::uint64_t, std::uint64_t>{address, bytes}};
             VertexPageHashes* hashes = nullptr;
 #ifdef __linux__
             static const bool reuse = [] {
                 const auto* value = std::getenv("APS5_RECODE_VERTEX_HASH_REUSE");
-                return value && std::string_view(value) == "1";
+                return value != nullptr && std::string_view(value) == "1";
             }();
-            if (reuse && vertex && margin == 0u && context.recorder && address <= UINT64_MAX - bytes &&
+            if (reuse && vertex && context.recorder && address <= UINT64_MAX - bytes &&
                 !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes))) {
                 static thread_local VertexPageHashes cache;
                 cache.generation = {GuestAllocations::GuestAllocationsMapGeneration_nid_postfix(), allocGen, removals};
@@ -2549,9 +1844,8 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
 #else
             static_cast<void>(vertex);
 #endif
-            static_cast<void>(RouteMemory::ConsumeIn(range, true, hashes, MemoryCore::Get().BusyCheckFloor()));
+            static_cast<void>(RouteMemory::ConsumeIn(range, hashes, MemoryCore::Get().BusyCheckFloor()));
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
-        }
     }
     source = InputSource::Mirrored;
     return input;
@@ -2563,21 +1857,8 @@ struct InputRange {
     std::size_t merged = 0;
 };
 
-bool mergesInputs() {
-    static const bool merges = std::getenv("APS5_RECODE_NO_INPUT_MERGE") == nullptr;
-    return merges;
-}
-
 void mergeInputsInto(std::vector<InputRange>& ranges, std::vector<std::pair<std::uint64_t, std::uint64_t>>& unions) {
     unions.clear();
-    if (!mergesInputs()) {
-        unions.reserve(ranges.size());
-        for (auto& range : ranges) {
-            range.merged = unions.size();
-            unions.emplace_back(range.begin, range.end);
-        }
-        return;
-    }
     std::array<std::size_t, 32> orderStack;
     std::span<std::size_t> order;
     if (ranges.size() <= orderStack.size()) {
@@ -2600,7 +1881,6 @@ void mergeInputsInto(std::vector<InputRange>& ranges, std::vector<std::pair<std:
 
 void countInput(Totals& totals, InputSource source) {
     switch (source) {
-        case InputSource::Frozen: ++totals.inputsFrozen; break;
         case InputSource::Written: ++totals.inputsWritten; break;
         case InputSource::Mirrored: ++totals.inputsMirrored; break;
         case InputSource::Aliased: ++totals.inputsAliased; break;
@@ -2609,18 +1889,7 @@ void countInput(Totals& totals, InputSource source) {
 }
 
 constexpr std::uint64_t LargeKnownBytes = 16ull << 20u;
-constexpr std::uint64_t KnownWriteLimitBytes = 1ull << 20u;
 constexpr std::size_t ExtentsShown = 3;
-std::uint32_t coldSmallWrites() {
-    static const std::uint32_t limit = [] {
-        const char* value = std::getenv("APS5_RECODE_DIRECT_SMALL_WRITES");
-        if (value == nullptr) return 4u;
-        if (std::string_view(value) == "all") return 0xffffffffu;
-        return static_cast<std::uint32_t>(std::max(std::atoi(value), 0));
-    }();
-    return limit;
-}
-constexpr std::uint32_t PagesPerChunk = static_cast<std::uint32_t>(ChunkBytes / PageBytes);
 
 bool writesStencil(const Graphics::State& state) {
     const auto keeps = [](const VkStencilOpState& face) {
@@ -2653,62 +1922,6 @@ std::optional<Graphics::State> maskedOutputs(const Graphics::State& state, std::
         masked->blends[index].colorWriteMask = 0;
     }
     return masked;
-}
-
-bool frozenIndicesEnabled() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("APS5_RECODE_FROZEN_INDICES");
-        return value && std::string_view(value) == "1";
-    }();
-    return enabled;
-}
-
-bool freezeIndices(FrozenIndices& frozen, std::vector<std::byte>& scratch, Graphics::Recorder& recorder,
-                   const Pm4::DrawParameters& parameters, std::span<const GuestUse> uses, const Graphics::VertexInputLayout& layout,
-                   std::span<const ShaderRecompiler::VertexAttribute> attributes, std::span<const InputRange> ranges,
-                   std::span<const FrozenIndices::Range> unions) {
-    const auto address = parameters.indexAddress;
-    const auto size = parameters.indexSize;
-    const auto bytes = std::uint64_t{parameters.indexCount} * size;
-    if (!parameters.indexed || parameters.indirect || parameters.instanceCount != 1 || parameters.firstInstance ||
-        (size != 2 && size != 4) || !bytes || bytes > FrozenIndices::Limit || !address || address % size || address > UINTPTR_MAX - bytes ||
-        !mirrorMode() || !copiesInputs() || !RouteMemory::ServesOwned() || attributes.size() > FrozenIndices::MaxAttributes ||
-        ranges.size() != attributes.size() || layout.bindings.size() != attributes.size() || layout.attributes.size() != attributes.size()) return false;
-    auto& pages = MemoryCore::Get().Pages();
-    const auto uncertain = [&](std::uint64_t begin, std::uint64_t length) {
-        for (const auto& use : uses) {
-            if (use.write && use.size && (use.address > UINT64_MAX - use.size || (use.address < begin + length && begin < use.address + use.size))) return true;
-        }
-        return DirectMemoryAliased_nid_postfix(begin, length) || !pages.NoGpuOwnedIn(begin, length) || pages.GpuWrittenIn(begin, length) ||
-               gpuPending(begin, length) || Graphics::Recorder::SnapshotWriteOverlaps(begin, length) ||
-               recorder.GuestWritesPendingIn(begin & ~std::uint64_t{3}, length + (begin & 3u)) || recorder.QueuedKeyStoreOverlaps(begin, length) ||
-               recorder.CompletionLabelIn(begin, length) || recorder.PendingLeaseSerial(begin, length) != 0;
-    };
-    const auto mapping = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
-    if (uncertain(address, bytes) || !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), bytes) ||
-        !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes, false)) return false;
-    if (!FrozenIndices::CpuPages(pages, address, bytes)) return false;
-    const std::array indexRange{FrozenIndices::Range{address, bytes}};
-    if (auto* table = Resolve::Surfaces(); table && table->HasGpuNewerOverlapping(indexRange)) return false;
-    if (Images::DepthRecordsOn() && Images::Depths().Overlaps(address, bytes, true)) return false;
-    if (auto* table = GpuImages::Installed(); table && table->OverlapsLive(address, address + bytes)) return false;
-    for (const auto& [begin, end] : unions) {
-        if (!begin || end <= begin || uncertain(begin, end - begin)) return false;
-    }
-    std::array<FrozenIndices::Fetch, FrozenIndices::MaxAttributes> fetches;
-    for (std::size_t i = 0; i < attributes.size(); ++i) {
-        const auto& attr = attributes[i];
-        const auto& binding = layout.bindings[i];
-        const auto& input = layout.attributes[i];
-        const auto format = Graphics::DecodeVertexFormat(attr);
-        if (Graphics::NullVertexDescriptor(attr) || Graphics::VertexFetchUsesZeroBuffer(attr) || attr.fetchIndex ||
-            binding.binding != i || binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX || input.binding != i ||
-            input.location != attr.location || input.offset || input.format != format.format || binding.stride != ((attr.resource.fields[1] >> 16u) & 0x3fffu)) return false;
-        fetches[i] = {ranges[i].begin, ranges[i].end, binding.stride, format.bytes, ranges[i].merged};
-    }
-    return frozen.Prepare(scratch, address, parameters.indexCount, size, static_cast<std::int32_t>(parameters.firstVertex),
-                          std::span(fetches).first(attributes.size()), unions) &&
-           mapping == GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
 }
 
 bool supportedSampleCount(std::uint32_t samples) {
@@ -2746,8 +1959,7 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
         return false;
     }
     const auto& state = *draw.state;
-    static const bool recordsTessellation = std::getenv("APS5_RECODE_NO_TESSELLATION") == nullptr;
-    if ((state.stages.tessellation && (!recordsTessellation || state.stages.tessellationGeometry || state.stages.mesh)) || state.tessellationCapture != nullptr) {
+    if ((state.stages.tessellation && (state.stages.tessellationGeometry || state.stages.mesh)) || state.tessellationCapture != nullptr) {
         reason = state.stages.tessellationGeometry || state.tessellationCapture != nullptr ? "tessellation with geometry" : "tessellation";
         return false;
     }
@@ -2781,11 +1993,7 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
             reason = "multisampled color target";
             return false;
         }
-        if (color.mipTail && !recordsMipTailTargets()) {
-            reason = "color target in a mip tail";
-            return false;
-        }
-        if (color.layers == 0u || (color.layers != 1u && !recordsLayeredTargets())) {
+        if (color.layers == 0u) {
             reason = color.layers == 0u ? "colour target without layers" : "layered color target";
             return false;
         }
@@ -2799,7 +2007,7 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
             reason = "buffer array binding";
             return false;
         }
-        if (binding.source == Bindings::Source::Guest || (binding.source == Bindings::Source::Gds && !bindsGds())) {
+        if (binding.source == Bindings::Source::Guest) {
             reason = binding.source == Bindings::Source::Gds ? "GDS buffer binding" : "guest buffer binding";
             return false;
         }
@@ -3045,7 +2253,6 @@ struct PipelineJob {
     std::uint32_t heapSampledSlots = 0;
     std::uint32_t heapSamplerSlots = 0;
     std::uint32_t heapStorageSlots = 0;
-    bool listed = false;
     bool merged = false;
 };
 
@@ -3060,7 +2267,7 @@ bool dispatchPrecheck(const Resolve::ResolvedDraw& dispatch, std::string& reason
         reason = "placeholder images";
         return false;
     }
-    if (dispatch.operation.dispatch.indirect && (dispatch.operation.dispatch.indirectAddress == 0u || !recordsIndirectDispatches())) {
+    if (dispatch.operation.dispatch.indirect && dispatch.operation.dispatch.indirectAddress == 0u) {
         reason = "indirect dispatch";
         return false;
     }
@@ -3078,7 +2285,7 @@ bool dispatchPrecheck(const Resolve::ResolvedDraw& dispatch, std::string& reason
             reason = "buffer array binding";
             return false;
         }
-        if (binding.source == Bindings::Source::Guest || (binding.source == Bindings::Source::Gds && !bindsGds())) {
+        if (binding.source == Bindings::Source::Guest) {
             reason = binding.source == Bindings::Source::Gds ? "GDS buffer binding" : "guest buffer binding";
             return false;
         }
@@ -3371,15 +2578,12 @@ public:
         sets.mainKey = mainKey;
         sets.fragmentKey = fragmentKey;
         sets.heap = heap->Layout();
-        const auto started = TickClock::now();
         if (deferred) {
             const bool pending = queueDrawPipelineBuild(context, attachedOwner.load(std::memory_order_acquire), draw, vertexInput, sets, shaders, prioritize);
-            drawPrebuildNanoseconds.fetch_add(elapsed(started), std::memory_order_relaxed);
             if (pending && prioritize) drawPipelinesParked.fetch_add(1, std::memory_order_relaxed);
             return pending;
         }
         static_cast<void>(Graphics::CachedPipeline(context, *draw.state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL));
-        drawPrebuildNanoseconds.fetch_add(elapsed(started), std::memory_order_relaxed);
         return false;
     }
 
@@ -3427,14 +2631,14 @@ public:
 
     static void wakeAhead(const Resolve::ResolvedDraw& work) {
         const auto& pages = MemoryCore::Get().Pages();
-        if (!RouteMemory::SleepsInCycles() || !pages.AnySleeping()) return;
+        if (!pages.AnySleeping()) return;
         static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> sleepersTls;
         auto& sleepers = sleepersTls.Get();
         sleepers.clear();
         for (const auto& use : work.uses) {
             if (use.size != 0u && pages.SleepingIn(use.address, use.size) && !copiedIfChanged(work, use)) sleepers.emplace_back(use.address, use.size);
         }
-        if (!sleepers.empty()) static_cast<void>(RouteMemory::ConsumeIn(sleepers, true));
+        if (!sleepers.empty()) static_cast<void>(RouteMemory::ConsumeIn(sleepers));
     }
 
     static std::size_t ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool& busy) {
@@ -3458,7 +2662,7 @@ public:
         core.Pages().DirtyRangesIn(scratch.reads, true, scratch.dirty, scratch.quiet, scratch.locked, floor, &busy);
         if (scratch.dirty.empty()) return 0;
         busy = true;
-        return RouteMemory::ConsumeIn(scratch.dirty, true, nullptr, floor);
+        return RouteMemory::ConsumeIn(scratch.dirty, nullptr, floor);
     }
 
     bool FindPipelineAhead(const Context& context, const Resolve::ResolvedDraw& draw) {
@@ -3543,14 +2747,13 @@ public:
     }
 
     bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
-        if (!indirectPrepatchEnabled() || context.recorder == nullptr || !parameters.indirect || draw.state == nullptr || draw.state->stages.mesh.has_value()) return false;
+        if (context.recorder == nullptr || !parameters.indirect || draw.state == nullptr || draw.state->stages.mesh.has_value()) return false;
         const auto& args = *parameters.indirect;
         const auto rangeBytes = args.RangeBytes();
         if (args.countIndirect || rangeBytes == 0u || !PatchableArguments(args)) return false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
-        const bool drawsAnyCount = !indirectCountGuardEnabled();
-        if (!(rewritten || minOneInstance() || !drawsAnyCount)) return false;
+        if (!rewritten) return false;
         if (!prepatchPagesSafe(args.arguments, rangeBytes)) return false;
         if (context.recorder->QueuedStoreOverlaps(args.arguments, static_cast<std::size_t>(rangeBytes)) || context.recorder->QueuedKeyStoreOverlaps(args.arguments, static_cast<std::size_t>(rangeBytes))) return false;
         if (auto* table = Resolve::Surfaces(); table != nullptr && !table->StaleOverlapping(args.arguments, rangeBytes).empty()) return false;
@@ -3566,7 +2769,7 @@ public:
     }
 
     void PrepatchIndirectArguments(const Context& context, std::span<const IndirectPrepatchItem> items) {
-        if (!indirectPrepatchEnabled() || context.recorder == nullptr || items.empty()) return;
+        if (context.recorder == nullptr || items.empty()) return;
         std::lock_guard lock(mutex);
         std::string attachReason;
         if (!attach(context, attachReason) || ring == nullptr || !space.has_value() || ringAddress == 0u) return;
@@ -3585,7 +2788,6 @@ public:
         }
         bool anyPatched = false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
-        const bool drawsAnyCount = !indirectCountGuardEnabled();
         auto& gpuBatch = gpuBatchScratch;
         gpuBatch.clear();
         auto* surfaceTable = Resolve::Surfaces();
@@ -3595,7 +2797,7 @@ public:
             const auto bytes = static_cast<std::size_t>(args.RangeBytes());
             if (bytes == 0u || args.countIndirect || !PatchableArguments(args)) continue;
             const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
-            if (!(rewritten || minOneInstance() || !drawsAnyCount)) continue;
+            if (!rewritten) continue;
             if (!prepatchPagesSafe(args.arguments, bytes)) continue;
             if (recorder->QueuedStoreOverlaps(args.arguments, bytes) || recorder->QueuedKeyStoreOverlaps(args.arguments, bytes)) continue;
             if (surfaceTable != nullptr && !surfaceTable->StaleOverlapping(args.arguments, bytes).empty()) continue;
@@ -3608,24 +2810,18 @@ public:
             if (!mirrorPart("args")) continue;
             const auto argumentInput = mirrorInput(args.arguments, bytes);
             if (!argumentInput) continue;
-            const bool needsGpuPatch = (rewritten || minOneInstance() || !drawsAnyCount) && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
+            const bool needsGpuPatch = rewritten && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
             const auto mirrored = needsGpuPatch ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
             const VkDeviceAddress sourceDevice = mirrored.has_value() && mirrored->handle == reinterpret_cast<std::uintptr_t>(argumentInput->buffer) && mirrored->offset == argumentInput->offset ? mirrored->address : 0u;
             if (!(rewritten || sourceDevice != 0u)) continue;
             const auto placed = space->Allocate(bytes, serial, completed);
             if (!placed.has_value()) break;
-            const std::uint32_t maxWork = drawsAnyCount ? 0xffffffffu : static_cast<std::uint32_t>(RefusedIndirectDrawWork);
-            const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, maxWork, args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, (args.instanceRule == Rule::Constant ? 1u : 0u) | (minOneInstance() ? 2u : 0u), args.InstanceDwordOffset() / 4u, args.instanceConstant};
+            const std::uint32_t maxWork = 0xffffffffu;
+            const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, maxWork, args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, (args.instanceRule == Rule::Constant ? 1u : 0u) | 0u, args.InstanceDwordOffset() / 4u, args.instanceConstant};
             if (sourceDevice != 0u) {
                 gpuBatch.push_back({sourceDevice, ringAddress + *placed, rules, 0u, 0u});
             } else {
                 PatchIndirectArguments(context, commands, args, argumentInput->buffer, argumentInput->offset, ring->Handle(), *placed);
-                if (minOneInstance()) {
-                    const std::uint32_t one = 1u;
-                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-                    for (std::uint32_t record = 0; record < args.count; ++record) context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, ring->Handle(), *placed + static_cast<VkDeviceSize>(record) * args.stride + 4u, 4, &one);
-                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-                }
             }
             recorder->NotePendingRead(args.arguments, bytes, Graphics::Recorder::ReadKind::Indirect);
             prepatchedArguments.insert_or_assign(key, PrepatchedArgument{*placed, bytes, serial});
@@ -3644,10 +2840,9 @@ public:
                 dispatchedBatch = recorder->RecordDrawArgumentsBatch(commands, ringAddress + *batchPlaced, static_cast<std::uint32_t>(gpuBatch.size()), false);
             }
             if (dispatchedBatch) {
-                if (indirectCountGuardEnabled()) totals.checkedArguments += gpuBatch.size();
             } else {
                 for (const auto& entry : gpuBatch) {
-                    if (recorder->RecordDrawArguments(commands, entry.source, entry.arguments, entry.rules, false) && indirectCountGuardEnabled()) totals.checkedArguments++;
+                    static_cast<void>(recorder->RecordDrawArguments(commands, entry.source, entry.arguments, entry.rules, false));
                 }
             }
         }
@@ -3656,7 +2851,7 @@ public:
 
     bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source) {
         std::lock_guard lock(mutex);
-        if (offer->aheadPipeline.Get() == nullptr && DrawChain::FindsPipelines()) static_cast<void>(findPipeline(context, *offer));
+        if (offer->aheadPipeline.Get() == nullptr) static_cast<void>(findPipeline(context, *offer));
         const auto& draw = *offer;
         const auto started = TickClock::now();
         bool emitted = false;
@@ -3672,7 +2867,7 @@ public:
         leaveBase(main);
         const auto spent = elapsed(started);
         if (!emitted) {
-            if (Events::ThreadNotes() != notes && miss != DrawChain::Miss::None) takeNotes(draw, notes);
+            if (Events::ThreadNotes() != notes && miss != DrawChain::Miss::None) takeNotes(notes);
             chainTried = spent;
             chainCounts.missedNanoseconds += spent;
             if (miss != DrawChain::Miss::None) ++chainCounts.misses[static_cast<std::size_t>(miss)];
@@ -3706,7 +2901,7 @@ public:
     std::size_t RecordChainedRun(const Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches) {
         const auto& first = run.front();
         const bool follows = first.pack != nullptr && followsRuns();
-        if (follows && DrawChain::OpensInRuns() && !first.parameters->indirect.has_value()) {
+        if (follows && !first.parameters->indirect.has_value()) {
             std::lock_guard lock(mutex);
             const bool stoppedHere = std::exchange(runStopped, nullptr) == first.draw->get();
             if (const auto done = stoppedHere ? std::size_t{0} : followRun(main, context, first.pack->draws[first.packDraw].step, run, 0u, prefetches); done != 0u) return done;
@@ -3835,7 +3030,7 @@ public:
             return false;
         }
         drainSurfaces(context, *context.recorder);
-        if (Images::MetadataClearsOn() && metadataClears == nullptr) metadataClears = std::make_unique<Images::MetadataClears>(context);
+        if (metadataClears == nullptr) metadataClears = std::make_unique<Images::MetadataClears>(context);
         auto* table = Resolve::Surfaces();
         if (pass.mode == Graphics::ColorMetadataPass::Mode::Resolve) {
             if (!pass.source.has_value() || pass.targets.empty()) {
@@ -3860,23 +3055,18 @@ public:
             const auto srcKey = Images::KeyOf(srcResource, reason);
             if (!srcKey.has_value()) return false;
             std::shared_ptr<Images::Surface> srcRecord;
-            if (ownsImages() && ownsTargets()) {
-                std::uint32_t containingLayer = 0;
-                Absorbed absorbed;
-                bool replaced = false;
-                askOrigin = "resolve-source";
-                srcRecord = ownedRecord(context, *table, srcKey->surface, reason, &containingLayer, &absorbed, &replaced);
-                if (srcRecord == nullptr && reason.empty()) {
-                    auto adopted = table->CreateResource(srcKey->surface, srcResource, reason, false);
-                    if (adopted != nullptr) {
-                        startCleared(context, *context.recorder, *table, *adopted, false);
-                        srcRecord = table->Seed(adopted);
-                        absorbLayers(context, *table, srcRecord, absorbed);
-                    }
+            std::uint32_t containingLayer = 0;
+            Absorbed absorbed;
+            bool replaced = false;
+            askOrigin = "resolve-source";
+            srcRecord = ownedRecord(context, *table, srcKey->surface, &containingLayer, &absorbed, &replaced);
+            if (srcRecord == nullptr && reason.empty()) {
+                auto adopted = table->CreateResource(srcKey->surface, srcResource, reason, false);
+                if (adopted != nullptr) {
+                    startCleared(context, *context.recorder, *table, *adopted, false);
+                    srcRecord = table->Seed(adopted);
+                    absorbLayers(context, *table, srcRecord, absorbed);
                 }
-            } else {
-                const auto found = table->FindFromResource(srcKey->surface, srcResource, reason);
-                if (found.has_value()) srcRecord = found->surface;
             }
             if (srcRecord == nullptr) return false;
             applyMetadataClear(context, srcRecord, 0u, Images::MetadataAccess::Target);
@@ -3982,11 +3172,6 @@ public:
             return false;
         }
         if (!attach(context, reason)) return false;
-        if (!Images::DepthRecordsOn() || !seedsDepth() || !writesBackDepth() || !Mirror::WritesEnabled() ||
-            !ownsImages() || !handsOverForWriters() || (pass.source.htileAddress && !Images::HtileClearsOn())) {
-            reason = "depth records or their write-backs are off";
-            return false;
-        }
         if (pass.source.firstSlice != 0u || pass.source.lastSlice != 0u || pass.source.address == 0u ||
             (pass.destination == 0u && pass.stencilDestination == 0u)) {
             reason = "depth expand requires one unlayered source and a destination";
@@ -4030,7 +3215,7 @@ public:
         if (pass.stencilDestination != 0u) planes.push_back({key.stencilAddress, pass.stencilDestination, source->StencilBytes()});
         for (std::size_t index = 0; index < planes.size(); ++index) {
             auto& plane = planes[index];
-            if (plane.from == 0u || plane.bytes == 0u || wideWrite(plane.bytes) || conflict(plane.to, plane.bytes) ||
+            if (plane.from == 0u || plane.bytes == 0u || conflict(plane.to, plane.bytes) ||
                 Images::Depths().Overlaps(plane.to, plane.bytes, true) ||
                 (index != 0u && overlap(plane.to, plane.bytes, planes[0].to, planes[0].bytes))) {
                 reason = "missing, oversized or overlapping depth expand plane";
@@ -4077,7 +3262,7 @@ public:
             if (reason.empty()) reason = "cannot prepare the source depth plane";
             return false;
         }
-        if (Images::DepthOptimalLayoutEnabled()) noteDepthInAttachmentLayout(source);
+        noteDepthInAttachmentLayout(source);
         source->MarkDrawn();
         writeBackDepthRecords(context, {source}, key.address, source->PlaneBytes());
         if (source->Drawn() || !source->CanExpand() || source->HasPendingUpdates()) {
@@ -4128,7 +3313,6 @@ public:
         std::string reason;
         if (excludedStages(dispatch, reason) || !dispatchPrecheck(dispatch, reason)) return false;
         const auto key = pipelineKey(dispatch);
-        startListReplay(context, owner);
         std::lock_guard pipelineLock(pipelineMutex);
         if (computePipelines.contains(key) || failedPipelines.contains(key)) return false;
         if (!queuePipeline(context, owner, dispatch, key, reason)) return false;
@@ -4159,17 +3343,6 @@ public:
         std::unique_lock lock(mutex);
         const bool excluded = excludedStages(dispatch, reason);
         if (!excluded && dispatchPrecheck(dispatch, reason) && pipelineReady(context, owner, dispatch, lock, reason)) return true;
-        if (excluded && !dispatch.stages.empty() && context.recorder != nullptr && probesOutput(dispatch.stages.front().program.codeAddress) && outputProbeDue(dispatch.stages.front().program.codeAddress)) {
-            const auto codeAddress = dispatch.stages.front().program.codeAddress;
-            for (std::size_t index = 0; index < dispatch.uses.size() && index < dispatch.imageBegin; ++index) {
-                const auto& use = dispatch.uses[index];
-                if (!use.write || use.size == 0u || use.size > OutputProbeLimitBytes) continue;
-                context.recorder->OnComplete([codeAddress, address = use.address, size = use.size] {
-                    if (!GuestMemory::Accessible(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(size), false)) return;
-                    printOutput(codeAddress, "existing-path", address, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(size)));
-                });
-            }
-        }
         noteStages(dispatch, Downgrades::Kind::ExistingPath, reason);
         if (!excluded) Downgrades::RefuseExistingPath(dispatch.stages.empty() ? 0u : dispatch.stages.front().program.codeAddress, "dispatch", reason);
         totals.dispatchExisting++;
@@ -4265,99 +3438,6 @@ public:
         return false;
     }
 
-    void probeOutputs(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, const Resolve::ResolvedDraw& dispatch, std::uint64_t codeAddress, bool inputs = false) {
-        auto& residency = ResidencyService::Get();
-        const auto copy = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
-        if (!inputs) std::fprintf(stderr, "[recode-output-at] %016llx submission %llu\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), static_cast<unsigned long long>(dispatch.operation.submission));
-        const auto written = [&](const auto& read) {
-            for (std::size_t index = 0; index < dispatch.uses.size() && index < dispatch.imageBegin; ++index) {
-                const auto& use = dispatch.uses[index];
-                if (use.write && use.address < read.address + read.size && read.address < use.address + use.size) return true;
-            }
-            return false;
-        };
-        for (std::size_t index = 0; index < dispatch.uses.size() && index < dispatch.imageBegin; ++index) {
-            const auto& use = dispatch.uses[index];
-            if (use.write == inputs || use.size == 0u || use.size > OutputProbeLimitBytes) continue;
-            if (inputs && written(use)) continue;
-            static const bool windows = std::getenv("APS5_RECODE_PROBE_WINDOW") != nullptr;
-            for (std::uint64_t base = use.address - 32u; windows && inputs && use.size <= 8u && base <= use.address; base += 32u) {
-                const auto span = residency.Translate(base, 32u);
-                if (!span || span->handle == 0u) continue;
-                auto window = std::make_shared<Graphics::Buffer>(context, 32u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-                const VkBufferCopy windowRegion{span->offset, 0, 32u};
-                copy(commands, reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle)), window->Handle(), 1, &windowRegion);
-                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT);
-                recorder.Keep(window);
-                recorder.OnComplete([window, codeAddress, base] { printOutput(codeAddress, "window-mirror", base, window->Bytes()); });
-                if (GuestMemory::Accessible(reinterpret_cast<const std::byte*>(base), 32u, false)) printOutput(codeAddress, "window-guest", base, std::span(reinterpret_cast<const std::byte*>(base), 32u));
-            }
-            VkBuffer source = VK_NULL_HANDLE;
-            VkDeviceSize offset = 0;
-            const char* where = inputs ? "residency-input" : "residency";
-            if (const auto span = residency.Translate(use.address, use.size)) {
-                source = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle));
-                offset = span->offset;
-            }
-            if (source == VK_NULL_HANDLE) continue;
-            auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(use.size), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            const VkBufferCopy region{offset, 0, use.size};
-            copy(commands, source, buffer->Handle(), 1, &region);
-            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT);
-            recorder.Keep(buffer);
-            recorder.OnComplete([buffer, codeAddress, address = use.address, where] { printOutput(codeAddress, where, address, buffer->Bytes()); });
-        }
-    }
-
-    void probeArguments(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t address, VkBuffer used, VkDeviceSize usedOffset, std::uint64_t codeAddress) {
-        constexpr VkDeviceSize bytes = 3u * sizeof(std::uint32_t);
-        auto& residency = ResidencyService::Get();
-        const auto copy = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
-        const auto read = [&](VkBuffer source, VkDeviceSize offset, const char* where) {
-            auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            const VkBufferCopy region{offset, 0, bytes};
-            copy(commands, source, buffer->Handle(), 1, &region);
-            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT);
-            recorder.Keep(buffer);
-            recorder.OnComplete([buffer, codeAddress, address, where] { printOutput(codeAddress, where, address, buffer->Bytes()); });
-        };
-        read(used, usedOffset, ring != nullptr && used == ring->Handle() ? "arguments-used-snapshot" : "arguments-used-residency");
-        if (const auto span = residency.Translate(address, bytes)) read(reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle)), span->offset, "arguments-in-residency");
-    }
-
-    void traceSmallReads(const Resolve::ResolvedDraw& work) {
-        static const char* listed = std::getenv("APS5_RECODE_TRACE_READS");
-        if (listed == nullptr || work.stages.empty()) return;
-        const auto hash = Downgrades::ProgramHash(work.stages.back().program.codeAddress);
-        if (!Downgrades::ListedHash(listed, hash)) return;
-        static std::atomic<std::uint32_t> lines{0};
-        if (lines.fetch_add(1, std::memory_order_relaxed) >= 20000u) return;
-        std::string line;
-        char text[160];
-        std::snprintf(text, sizeof(text), "[recode-reads] %.3f s %016llx:", static_cast<double>(elapsed(processStart())) / 1e9, static_cast<unsigned long long>(hash));
-        line += text;
-        for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
-            const auto& use = work.uses[index];
-            if (use.write || use.size == 0u || use.size > 64u) continue;
-            std::snprintf(text, sizeof(text), " 0x%llx:", static_cast<unsigned long long>(use.address));
-            line += text;
-            if (!Protector::Readable(use.address) || !Protector::Readable(use.address + use.size - 1u)) {
-                line += " unreadable";
-                continue;
-            }
-            for (std::uint64_t at = 0; at + 8u <= use.size; at += 8u) {
-                std::uint64_t value = 0;
-                std::memcpy(&value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(use.address + at)), sizeof(value));
-                std::snprintf(text, sizeof(text), " %llx", static_cast<unsigned long long>(value));
-                line += text;
-            }
-        }
-        std::fprintf(stderr, "%s\n", line.c_str());
-    }
-
     struct CensusWatched {
         std::mutex mutex;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
@@ -4392,29 +3472,12 @@ public:
     }
 
     void traceWriters(const Resolve::ResolvedDraw& work, const char* what) {
-        static const std::vector<std::pair<std::uint64_t, std::uint64_t>> watched = [] {
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> parsed;
-            const char* value = std::getenv("APS5_RECODE_TRACE_WRITERS");
-            for (const char* at = value; at != nullptr && *at != '\0';) {
-                char* end = nullptr;
-                const auto address = std::strtoull(at, &end, 16);
-                if (end == at) break;
-                std::uint64_t bytes = 1;
-                if (*end == ':') {
-                    const char* size = end + 1;
-                    bytes = std::max<std::uint64_t>(std::strtoull(size, &end, 16), 1u);
-                }
-                parsed.emplace_back(address, bytes);
-                at = *end == ',' ? end + 1 : end;
-            }
-            return parsed;
-        }();
         auto& found = censusWatched();
-        if ((watched.empty() && !found.any.load(std::memory_order_acquire)) || work.stages.empty()) return;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges = watched;
-        if (found.any.load(std::memory_order_acquire)) {
+        if (!found.any.load(std::memory_order_acquire) || work.stages.empty()) return;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        {
             std::lock_guard lock(found.mutex);
-            ranges.insert(ranges.end(), found.ranges.begin(), found.ranges.end());
+            ranges = found.ranges;
         }
         const auto program = Downgrades::ProgramHash(work.stages.back().program.codeAddress);
         for (std::size_t index = 0; index < work.uses.size(); ++index) {
@@ -4430,8 +3493,6 @@ public:
     }
 
     void noteUses(const Resolve::ResolvedDraw& work, const char* what) {
-        traceSmallReads(work);
-        traceSourceWrites(work);
         traceWriters(work, what);
         if (!Downgrades::Active() || work.stages.empty()) return;
         const auto code = work.stages.back().program.codeAddress;
@@ -4467,20 +3528,10 @@ public:
         std::fprintf(stderr, "%s\n", line.c_str());
     }
 
-    const std::array<std::uint64_t, 9>& RecordSplits() const {
-        return totals.recordSplit;
-    }
-
-    std::pair<std::uint64_t, std::uint64_t> PassCounts() const {
-        return {totals.passesBegun, totals.passFeedback};
-    }
-
     std::string Line() {
         std::lock_guard lock(mutex);
-        printArgumentCensus();
         printExistingPackets();
         std::fprintf(stderr, "%s\n", StageCosts::Line(ResidencyService::Get().Frame()).c_str());
-        if (const auto census = StreamMemory::CensusLine(); !census.empty()) std::fputs(census.c_str(), stderr);
         if (auto replay = StructKey::CensusLine(); !replay.empty()) {
             while (!replay.empty() && replay.back() == '\n') replay.pop_back();
             replay += Resolve::Plans::CensusText();
@@ -4514,16 +3565,7 @@ public:
             for (const auto& [key, count] : totals.shapeHandOvers) top.emplace_back(count, &key);
             std::ranges::sort(top, [](const auto& a, const auto& b) { return a.first > b.first; });
             std::string line = "[recode-shape-handovers] records retired for another shape, most repeated:";
-            if (shadowsGhosts()) {
-                const auto mib = [](std::uint64_t bytes) { return static_cast<double>(bytes) / 1048576.0; };
-                std::fprintf(stderr, "[recode-ghost-shadow] partial buffer-write hand-overs %llu (%.0f MiB of records, %.0f MiB under the writers, %llu wholly covered); later wholly overwritten %llu (%.0f MiB); flushed by a buffer read %llu (%.0f MiB of records, %.0f MiB live), by a record seeded from memory %llu (%.0f, %.0f live), by age %llu (%.0f, %.0f live); held %zu, peak %zu (%.0f MiB)\n",
-                             static_cast<unsigned long long>(totals.shadowsMade), mib(totals.shadowRecordBytes), mib(totals.shadowOverlapBytes), static_cast<unsigned long long>(totals.shadowsWhole), static_cast<unsigned long long>(totals.shadowsClobbered), mib(totals.shadowClobberedBytes),
-                             static_cast<unsigned long long>(totals.shadowFlushes[0]), mib(totals.shadowFlushRecordBytes[0]), mib(totals.shadowFlushLiveBytes[0]), static_cast<unsigned long long>(totals.shadowFlushes[1]), mib(totals.shadowFlushRecordBytes[1]), mib(totals.shadowFlushLiveBytes[1]),
-                             static_cast<unsigned long long>(totals.shadowFlushes[2]), mib(totals.shadowFlushRecordBytes[2]), mib(totals.shadowFlushLiveBytes[2]), shadowGhosts.size(), shadowPeak, mib(shadowPeakBytes));
-                shadowPeak = shadowGhosts.size();
-                shadowPeakBytes = 0;
-            }
-            if (pendingGhostsEnabled() && (totals.pendingGhostsDeferred != 0u || !pendingGhosts.empty())) {
+            if (totals.pendingGhostsDeferred != 0u || !pendingGhosts.empty()) {
                 const auto mib = [](std::uint64_t bytes) { return static_cast<double>(bytes) / 1048576.0; };
                 std::fprintf(stderr, "[recode-ghosts] deferred %llu, dropped %llu (%.1f MiB saved), flushed %llu (%.1f MiB: unattributed %llu/%.1f, reader %llu/%.1f, writer %llu/%.1f, seed %llu/%.1f, cap %llu/%.1f, age %llu/%.1f, other %llu/%.1f), rest kept %llu (%.1f MiB), held %zu (%.1f MiB)",
                              static_cast<unsigned long long>(totals.pendingGhostsDeferred), static_cast<unsigned long long>(totals.pendingGhostsDropped), mib(totals.pendingGhostsSavedBytes),
@@ -4565,17 +3607,6 @@ public:
         }
         std::fprintf(stderr, "[recode-record-split] ms: write-backs for readers %.1f, hand-overs for writers %.1f, deferred images %.1f; inputs %.1f, targets and pipeline %.1f, open batch %.1f, input copies and sets %.1f, push and draw inputs %.1f, uploads and stores %.1f, pass access %.1f, start pass %.1f, binds and draw %.1f\n", totals.preSplit[0] / 1e6, totals.preSplit[1] / 1e6, totals.preSplit[2] / 1e6, totals.recordSplit[0] / 1e6, totals.recordSplit[1] / 1e6, totals.recordSplit[2] / 1e6, totals.recordSplit[3] / 1e6, totals.recordSplit[4] / 1e6, totals.recordSplit[5] / 1e6, totals.recordSplit[6] / 1e6, totals.recordSplit[7] / 1e6, totals.recordSplit[8] / 1e6);
         std::fprintf(stderr, "[recode-dispatch-split] ms: pre %.1f, deferred %.1f, sets and known %.1f, decode and uploads %.1f, dispatch %.1f, post %.1f\n", totals.dispatchSplit[0] / 1e6, totals.dispatchSplit[1] / 1e6, totals.dispatchSplit[2] / 1e6, totals.dispatchSplit[3] / 1e6, totals.dispatchSplit[4] / 1e6, totals.dispatchSplit[5] / 1e6);
-        if (totals.drawReads) {
-            const auto& c = *totals.drawReads;
-            const auto n = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
-            const auto pages = c.equal + c.changed + c.proven + c.openHashes;
-            std::fprintf(stderr, "[recode-draw-reads] draws=%llu totalMs=%.3f unmappedMs=%.3f serveMs=%.3f collectMs=%.3f filterMs=%.3f consumeMs=%.3f pendingMs=%.3f uploadMs=%.3f accountingMs=%.3f overlapMs=%.3f lockMs=%.3f tableMs=%.3f prepareMs=%.3f rehashMs=%.3f openMs=%.3f probeMs=%.3f digestMs=%.3f"
-                " decode=%llu decodeBytes=%llu decodeKept=%llu known=%llu knownBytes=%llu knownKept=%llu unique=%llu filtered=%llu filteredBytes=%llu chunks=%llu missing=%llu maxMissing=%llu consumes=%llu returnedRanges=%llu pending=%llu overlaps=%llu probes=%llu hits=%llu"
-                " batchPages=%llu hashedPages=%llu hashedBytes=%llu repeatMin=%llu equal=%llu changed=%llu proven=%llu unreadable=%llu openHashes=%llu openFailed=%llu probeCalls=%llu pidCalls=%llu probeWalks=%llu digestCalls=%llu postMs=%.3f postHashes=%llu postFailed=%llu\n",
-                n(c.draws), totals.decodeReadNanoseconds / 1e6, c.unmappedNs / 1e6, c.serveNs / 1e6, c.collectNs / 1e6, c.filterNs / 1e6, c.consumeNs / 1e6, c.pendingNs / 1e6, totals.uploadNanoseconds / 1e6, c.accountingNs / 1e6, c.overlapNs / 1e6, c.lockNs / 1e6, c.tableNs / 1e6, c.prepareNs / 1e6, c.hashNs / 1e6, c.openNs / 1e6, c.probeNs / 1e6, c.digestNs / 1e6,
-                n(c.decode.ranges), n(c.decode.bytes), n(c.decode.retained), n(c.known.ranges), n(c.known.bytes), n(c.known.retained), n(c.uniqueRanges), n(c.filteredRanges), n(c.filteredBytes), n(c.chunks), n(c.missing), n(c.maxMissing), n(c.consumes), n(c.changedRanges), n(c.pending), n(c.overlaps), n(c.probes), n(c.hits),
-                n(c.batchQueries), n(pages), n(pages * PageBytes), n(c.repeats), n(c.equal), n(c.changed), n(c.proven), n(c.unreadable), n(c.openHashes), n(c.openFailed), n(c.probeCalls), n(c.pidCalls), n(c.probeWalks), n(c.digestCalls), c.postNs / 1e6, n(c.postHashes), n(c.postFailed));
-        }
         std::fprintf(stderr, "[recode-hot-split] ms: unmapped %.1f, dirtyCheck %.1f, consumeIn %.1f, uploads %.1f; dispCopy %.1f, dispTable %.1f, storage %.1f, sampled %.1f\n", totals.hotSplit[0] / 1e6, totals.hotSplit[1] / 1e6, totals.hotSplit[2] / 1e6, totals.hotSplit[3] / 1e6, totals.hotSplit[4] / 1e6, totals.hotSplit[5] / 1e6, totals.hotSplit[6] / 1e6, totals.hotSplit[7] / 1e6);
         std::fprintf(stderr, "[recode-detail-split] ms: table(retire %.1f, changed %.1f, rebind %.1f, build %.1f); known(sets %.1f, serve %.1f, copy %.1f, args %.1f)\n", totals.tableSplit[0] / 1e6, totals.tableSplit[1] / 1e6, totals.tableSplit[2] / 1e6, totals.tableSplit[3] / 1e6, totals.knownSplit[0] / 1e6, totals.knownSplit[1] / 1e6, totals.knownSplit[2] / 1e6, totals.knownSplit[3] / 1e6);
         std::fprintf(stderr, "[recode-sub-split] ms: serve(write %.1f, pages %.1f, owned %.1f, mapped %.1f); rebind(setup %.1f, hit %.1f, miss %.1f, storage %.1f); dpre(guard %.1f, tape %.1f, wb %.1f, ho %.1f)\n", totals.serveSub[0] / 1e6, totals.serveSub[1] / 1e6, totals.serveSub[2] / 1e6, totals.serveSub[3] / 1e6, totals.rebindSub[0] / 1e6, totals.rebindSub[1] / 1e6, totals.rebindSub[2] / 1e6, totals.rebindSub[3] / 1e6, totals.dispatchPreSplit[0] / 1e6, totals.dispatchPreSplit[1] / 1e6, totals.dispatchPreSplit[2] / 1e6, totals.dispatchPreSplit[3] / 1e6);
@@ -4603,13 +3634,8 @@ public:
         line += "; decode reads " + std::to_string(totals.quietDecodeReads) + " clean without the page table's lock, " + std::to_string(totals.lockedDecodeReads) + " checked under it";
         line += "; draw store flushes " + std::to_string(totals.storeFlushNanoseconds / 1000000u) + " ms, decode reads and uploads " + std::to_string(totals.decodeReadNanoseconds / 1000000u) + " ms, compare flushes " + std::to_string(totals.compareFlushNanoseconds / 1000000u) + " ms";
         line += "; residency updates landed " + std::to_string(totals.residencyLands) +"; known-write landings joined to their batch's " + std::to_string(totals.landingsJoined);
-        line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownPendingOverlays) + " over unlanded GPU writes with " + std::to_string(totals.knownPendingPieces) + " pieces from the mirror, " + std::to_string(totals.knownPendingFromGuest) + " over unlanded GPU writes taken whole from guest memory (" + std::to_string(totals.knownPendingCopyRefused) + " of those refused: not committed or GPU-owned pages), " + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix, " + std::to_string(totals.knownPadded) + " shorter than the reads at fixed positions and copied with zeros behind them, " + std::to_string(totals.knownTails) + " of those not copied (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.knownWriteNotesSkipped) + " repeat notes skipped, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
+        line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownPendingOverlays) + " over unlanded GPU writes with " + std::to_string(totals.knownPendingPieces) + " pieces from the mirror, " + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix, " + std::to_string(totals.knownPadded) + " shorter than the reads at fixed positions and copied with zeros behind them, " + std::to_string(totals.knownTails) + " of those not copied, " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.knownWriteNotesSkipped) + " repeat notes skipped";
         line += "; draw inputs " + std::to_string(totals.inputsWritten) + " after CPU writes (" + std::to_string(totals.inputsCopied) + " copied into the ring), " + std::to_string(totals.inputsMirrored) + " read from the mirror, " + std::to_string(totals.inputsAliased) + " aliased, " + std::to_string(totals.inputsMerged) + " served with an overlapping input";
-        if (frozenIndicesEnabled()) {
-            line += "; frozen index draws " + std::to_string(totals.inputsFrozen) + ", vertex pages requested " +
-                    std::to_string(totals.frozenSelectedPages) + " of " + std::to_string(totals.frozenFullPages) +
-                    ", full vertex rechecks " + std::to_string(totals.inputsRestored);
-        }
         std::snprintf(text, sizeof(text), "; draw phases surfaces %.1f ms, targets %.1f ms (colour %.1f, depth %.1f, drain %.1f), pipelines %.1f ms, owned uploads %.1f ms", static_cast<double>(totals.surfaceNanoseconds) / 1e6, static_cast<double>(totals.targetNanoseconds) / 1e6, static_cast<double>(totals.targetColorNanoseconds) / 1e6, static_cast<double>(totals.targetDepthNanoseconds) / 1e6, static_cast<double>(totals.targetDrainNanoseconds) / 1e6,static_cast<double>(totals.graphicsPipelineNanoseconds) / 1e6, static_cast<double>(totals.uploadNanoseconds) / 1e6);
         line += text;
         std::snprintf(text, sizeof(text), "; dispatches %llu recorded (%llu indirect, %llu storage images written, %llu overlapped with the one before, %llu after other commands, %llu in conflict with the run), %llu to the existing path, %.1f us per dispatch; compute pipelines %zu held, %llu queued (%llu ahead of recording), %llu built in %.1f ms, %zu building, %zu failed", static_cast<unsigned long long>(totals.dispatches), static_cast<unsigned long long>(totals.indirectDispatches), static_cast<unsigned long long>(totals.storageWrites), static_cast<unsigned long long>(totals.dispatchesOverlapped), static_cast<unsigned long long>(totals.dispatchesAfterOther), static_cast<unsigned long long>(totals.dispatchesInConflict), static_cast<unsigned long long>(totals.dispatchExisting), totals.dispatches == 0 ? 0.0 : static_cast<double>(totals.dispatchNanoseconds) / 1000.0 / static_cast<double>(totals.dispatches), pipelineCounts.held, static_cast<unsigned long long>(pipelinesQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pipelinesPrebuilt.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pipelineCounts.built), static_cast<double>(pipelineCounts.nanoseconds) / 1e6, pipelineCounts.building, pipelineCounts.failed);
@@ -4618,14 +3644,14 @@ public:
             std::snprintf(text, sizeof(text), "; overlap within a barrier epoch: %llu clash with an image or an argument, %llu kept apart (%llu for reads and %llu for writes at unknown addresses), %llu argument checks recorded ahead, %llu used", static_cast<unsigned long long>(totals.dispatchesClashing), static_cast<unsigned long long>(totals.dispatchesApart), static_cast<unsigned long long>(totals.dispatchesApartReads), static_cast<unsigned long long>(totals.dispatchesApartStores), static_cast<unsigned long long>(totals.argumentChecksAhead), static_cast<unsigned long long>(totals.argumentChecksReused));
             line += text;
         }
-        line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list; helper merges " + std::to_string(helperMergesAtOnce.load(std::memory_order_relaxed)) + " at once, " + std::to_string(helperMergesBuilt.load(std::memory_order_relaxed)) + " built behind, " + std::to_string(helperMergesSkipped.load(std::memory_order_relaxed)) + " skipped, " + std::to_string(helperMergesRefused.load(std::memory_order_relaxed)) + " refused, " + std::to_string(helperMerges.Waiting()) + " waiting";
+        line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, helper merges " + std::to_string(helperMergesAtOnce.load(std::memory_order_relaxed)) + " at once, " + std::to_string(helperMergesBuilt.load(std::memory_order_relaxed)) + " built behind, " + std::to_string(helperMergesSkipped.load(std::memory_order_relaxed)) + " skipped, " + std::to_string(helperMergesRefused.load(std::memory_order_relaxed)) + " refused, " + std::to_string(helperMerges.Waiting()) + " waiting";
         std::snprintf(text, sizeof(text), "; table maps %llu hits, %llu uploads (%.1f MiB), %llu retired, %zu held (%.1f MiB); table images %llu reused, %llu bound (%llu whole), %llu elements bound, %llu checked for a refresh, %llu depth kept, %llu retired, %zu held, %llu rebased (%llu elements kept, %llu changed), elements stale %llu touched and %llu unbound; compressed records beside another format %llu; consumes for CPU-written mirror inputs %llu",static_cast<unsigned long long>(totals.mapHits), static_cast<unsigned long long>(totals.mapUploads), static_cast<double>(totals.mapUploadBytes) / 1048576.0, static_cast<unsigned long long>(totals.mapRetired), maps.size(), static_cast<double>(mapBytes) / 1048576.0, static_cast<unsigned long long>(totals.tableImageHits), static_cast<unsigned long long>(totals.tableImageBuilds), static_cast<unsigned long long>(totals.tableImageWhole), static_cast<unsigned long long>(totals.tableImageBinds), static_cast<unsigned long long>(totals.tableImageRefreshes), static_cast<unsigned long long>(totals.tableImageDepthKept), static_cast<unsigned long long>(totals.tableImageRetired), tableImages.size(), static_cast<unsigned long long>(totals.tableImageRebased), static_cast<unsigned long long>(totals.tableImageRebasedKept), static_cast<unsigned long long>(totals.tableImageRebasedChanged), static_cast<unsigned long long>(totals.tableImageStaleTouched), static_cast<unsigned long long>(totals.tableImageStaleUnbound), static_cast<unsigned long long>(totals.compressedAliases), static_cast<unsigned long long>(inputConsumes().load(std::memory_order_relaxed)));
         line += text;
         line += "; table maps written ahead " + std::to_string(totals.mapsPrepared) + " (large ones copied when recorded " + std::to_string(totals.mapsCopiedLarge) + "), tables given up unused while slots or video memory are short " + std::to_string(totals.tablesDroppedUnused) + ", taken over while still referenced " + std::to_string(totals.tablesTakenOver) + ", changed back to an older version " + std::to_string(totals.tablesReturned) + ", followed the version they were built from " + std::to_string(totals.tablesFromPrevious) + ", changes listed by the mirror " + std::to_string(totals.tableChangesListed) + ", chains opened from another " + std::to_string(totals.tableLineagesOpened) + ", moved whole " + std::to_string(totals.tableFullRebases) + ", owner runs built " + std::to_string(totals.tableOwnerRunsBuilt) + " of " + std::to_string(totals.tableOwnerRunsHeld);
         line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; tessellated draws " + std::to_string(totals.tessellationDraws) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
         line += "; table image entries dropped for retired records " + std::to_string(totals.tableImageEntriesDropped);
         line += "; memory changes read for tables " + std::to_string(tableChanges.Counts().notes) + ", over a table's image " + std::to_string(tableChanges.Counts().kept) + " in " + std::to_string(tableChanges.Ranges()) + " places (" + std::to_string(tableChanges.Counts().evicted) + " places dropped, " + std::to_string(tableChanges.Counts().lost) + " changes lost), whole tables checked " + std::to_string(totals.tableChangesWhole) + ", images asked for a refresh " + std::to_string(totals.tableImageRefreshesAsked) + ", compared " + std::to_string(totals.tableChangesCompared) + " (" + std::to_string(totals.tableChangesMissed) + " missed, " + std::to_string(totals.tableChangesTooFar) + " too far back to compare); map tails patched " + std::to_string(totals.tableTailsPatched) + " (" + std::to_string(totals.tableTailsDiffering) + " differing)";
-        line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; surfaces promoted to storage/mutable " + std::to_string(totals.surfacesPromoted) + " (metadata " + std::to_string(totals.surfacesPromotedBy[0]) + ", feedback " + std::to_string(totals.surfacesPromotedBy[1]) + ", target format " + std::to_string(totals.surfacesPromotedBy[2]) + ", storage " + std::to_string(totals.surfacesPromotedBy[3]) + ", sampled format " + std::to_string(totals.surfacesPromotedBy[4]) + ", display " + std::to_string(totals.surfacesPromotedBy[5]) + "); records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ", memory changes skipped for them " + std::to_string(totals.tableOverwrittenSkipped) + ", woken by a record made at their address " + std::to_string(totals.tableOverwrittenWoken) + ", kept across tables " + std::to_string(totals.overwrittenShapesKept) + ", dropped from that memory " + std::to_string(totals.overwrittenShapesDropped) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
+        line += "; surfaces promoted to storage/mutable " + std::to_string(totals.surfacesPromoted) + " (metadata " + std::to_string(totals.surfacesPromotedBy[0]) + ", feedback " + std::to_string(totals.surfacesPromotedBy[1]) + ", target format " + std::to_string(totals.surfacesPromotedBy[2]) + ", storage " + std::to_string(totals.surfacesPromotedBy[3]) + ", sampled format " + std::to_string(totals.surfacesPromotedBy[4]) + ", display " + std::to_string(totals.surfacesPromotedBy[5]) + "); records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ", memory changes skipped for them " + std::to_string(totals.tableOverwrittenSkipped) + ", woken by a record made at their address " + std::to_string(totals.tableOverwrittenWoken) + ", kept across tables " + std::to_string(totals.overwrittenShapesKept) + ", dropped from that memory " + std::to_string(totals.overwrittenShapesDropped) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains);
         if (metadataClears != nullptr) {
             const auto metadata = metadataClears->TakeCounts();
             line += "; metadata clears: DCC writes " + std::to_string(metadata.pendingDcc) + ", CMASK writes " + std::to_string(metadata.pendingCmask) + ", left to the next target " + std::to_string(totals.staleMetadataClears) + ", applied to records " + std::to_string(totals.metadataClears) + " (DCC " + std::to_string(metadata.dccApplied) + " optimal " + std::to_string(metadata.dccOptimalApplied) + ", CMASK " + std::to_string(metadata.cmaskApplied) + " optimal " + std::to_string(metadata.cmaskOptimalApplied) + "), refused " + std::to_string(metadata.refused) + ", DCC checks that found keys that disagree (not applied) " + std::to_string(metadata.dccMixed) + ", metadata set to expanded after a check " + std::to_string(metadata.expanded) + ", pending from writes before the target was seen " + std::to_string(metadata.earlyWrites) + ", metadata moved by a shader's descriptor " + std::to_string(metadata.movedPlaces) + " (clears found there " + std::to_string(metadata.movedPlaceClears) + ", on pictures never drawn to " + std::to_string(metadata.foundPlaces) + ")";
@@ -4651,9 +3677,9 @@ public:
             for (const auto& [kind, count] : totals.foreignOverlaps) line += " " + kind + " " + std::to_string(count) + ",";
             line.pop_back();
         }
-        line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write, " + std::to_string(totals.readSizesKeptOverWrites) + " GPU-written records kept beside a read of another size, " + std::to_string(totals.blockTexelViews) + " handed over between block-compressed and texel views, " + std::to_string(totals.readOffsetsKeptOverWrites) + " beside a read at another base address)" + "; widebuffer writes that kept their images " + std::to_string(totals.wideWritesKept) + "; float records zeroed instead of filled from memory " + std::to_string(totals.floatsZeroed) + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
-        line += "; records handed to another shape " + std::to_string(totals.shapesHandedOver) + " (" + std::to_string(totals.writeBacks) + " written back into the mirror, " + std::to_string(totals.writeBackBytes >> 20u) + " MiB, " + writeBacksByAskText() + ", " + std::to_string(totals.writeBackRefusals) + " refused, " + std::to_string(totals.staleShapes) + " not written back: memory changed since their GPU write, " + std::to_string(totals.writeBacksUnserved) + " retired unwritten: the write-back was refused); draws with a recode depth record " + std::to_string(totals.depthRecordDraws) + " (" + std::to_string(Images::Depths().Size()) + " records, " + std::to_string(Images::Depths().Counts().cleared) + " started from their clear value, " + std::to_string(Images::Depths().Counts().refused) + " refused, " + std::to_string(Images::Depths().Counts().superseded) + " superseded by a record over their memory, " + std::to_string(Images::Depths().Counts().retired) + " retired by colour or storage writes, " + std::to_string(Images::Depths().Counts().stencilMoves) + " storage writes of only their stencil, " + std::to_string(Images::ReusedDepthImages()) + " built on a reused image, " + std::to_string(Images::Depths().Counts().htileWrites) + " driver writes over HTILE, " + std::to_string(totals.depthRecordsSampled) + " sampled reads of them (" + std::to_string(totals.depthArraysSampled) + " as layer arrays, " + std::to_string(totals.depthArrayGathers) + " array gathers, " + std::to_string(Images::DepthArraysMade()) + " arrays made, " + std::to_string(Images::ReusedDepthArrays()) + " of them on a reused image, " + std::to_string(totals.depthLayersSampled) + " of a later layer), " + std::to_string(totals.depthBufferReads) + " buffer reads of their memory, " + std::to_string(totals.depthWriteBacks) + " depth write-backs into the mirror for them, " + std::to_string(totals.depthWriteBackRefusals) + " refused, " + std::to_string(totals.depthPlanesReplaced) + " drawn planes not saved over newer memory; " + std::to_string(totals.depthSeeds) + " started from memory (" + std::to_string(totals.depthSeedRefusals) + " refused), HTILE writes re-cleared " + std::to_string(totals.depthHtileClears) + ", HTILE writes without a clear " + std::to_string(totals.depthHtileOther) + "; CPU writes over their planes " + std::to_string(Images::Depths().Counts().cpuPlaneWrites) + ", seeded again from memory " + std::to_string(totals.depthReseeds) + ", seeded from a superseded record " + std::to_string(totals.depthSupersedeSeeds) + "; GPU writes over HTILE " + std::to_string(Images::Depths().Counts().gpuHtileWrites) +", checked for a clear on the GPU " + std::to_string(totals.depthGpuHtileClears) + " (" + std::to_string(totals.depthGpuHtileRefusals) + " refused), HTILE set to expanded after a clear " + std::to_string(totals.depthHtileExpanded) + " (" + std::to_string(totals.depthHtileExpandRefusals) + " refused)); targets and sampled views served as layers of a containing record " + std::to_string(totals.layerTargets) + ", records copied in as layers of a new record " + std::to_string(totals.layersAbsorbed) + " (" + std::to_string(totals.layersAbsorbedOverChanges) + " over a change note); CPU-content records detiled again after their memory changed " + std::to_string(totals.recordsRefreshed);
-        line += "; flips from a GPU-written record " + std::to_string(flipsFromNewRecords.load(std::memory_order_relaxed)) + ", over a record not GPU-written " + std::to_string(flipsFromOldRecords.load(std::memory_order_relaxed)) + ", with no record " + std::to_string(flipsWithoutRecords.load(std::memory_order_relaxed)) + ", presented straight from the record " + std::to_string(flipsPresentedFromRecords.load(std::memory_order_relaxed)) + " (" + std::to_string(presentCatchUpTimeouts.load(std::memory_order_relaxed)) + " before the record loop caught up)";
+        line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write, " + std::to_string(totals.readSizesKeptOverWrites) + " GPU-written records kept beside a read of another size, " + std::to_string(totals.blockTexelViews) + " handed over between block-compressed and texel views, " + std::to_string(totals.readOffsetsKeptOverWrites) + " beside a read at another base address)";
+        line += "; records handed to another shape " + std::to_string(totals.shapesHandedOver) + " (" + std::to_string(totals.writeBacks) + " written back into the mirror, " + std::to_string(totals.writeBackBytes >> 20u) + " MiB, " + writeBacksByAskText() + ", " + std::to_string(totals.staleShapes) + " not written back: memory changed since their GPU write, " + std::to_string(totals.writeBacksUnserved) + " retired unwritten: the write-back was refused); draws with a recode depth record " + std::to_string(totals.depthRecordDraws) + " (" + std::to_string(Images::Depths().Size()) + " records, " + std::to_string(Images::Depths().Counts().cleared) + " started from their clear value, " + std::to_string(Images::Depths().Counts().refused) + " refused, " + std::to_string(Images::Depths().Counts().superseded) + " superseded by a record over their memory, " + std::to_string(Images::Depths().Counts().retired) + " retired by colour or storage writes, " + std::to_string(Images::Depths().Counts().stencilMoves) + " storage writes of only their stencil, " + std::to_string(Images::ReusedDepthImages()) + " built on a reused image, " + std::to_string(Images::Depths().Counts().htileWrites) + " driver writes over HTILE, " + std::to_string(totals.depthRecordsSampled) + " sampled reads of them (" + std::to_string(totals.depthArraysSampled) + " as layer arrays, " + std::to_string(totals.depthArrayGathers) + " array gathers, " + std::to_string(Images::DepthArraysMade()) + " arrays made, " + std::to_string(Images::ReusedDepthArrays()) + " of them on a reused image, " + std::to_string(totals.depthLayersSampled) + " of a later layer), " + std::to_string(totals.depthBufferReads) + " buffer reads of their memory, " + std::to_string(totals.depthWriteBacks) + " depth write-backs into the mirror for them, " + std::to_string(totals.depthWriteBackRefusals) + " refused, " + std::to_string(totals.depthPlanesReplaced) + " drawn planes not saved over newer memory; " + std::to_string(totals.depthSeeds) + " started from memory (" + std::to_string(totals.depthSeedRefusals) + " refused), HTILE writes re-cleared " + std::to_string(totals.depthHtileClears) + ", HTILE writes without a clear " + std::to_string(totals.depthHtileOther) + "; CPU writes over their planes " + std::to_string(Images::Depths().Counts().cpuPlaneWrites) + ", seeded again from memory " + std::to_string(totals.depthReseeds) + ", seeded from a superseded record " + std::to_string(totals.depthSupersedeSeeds) + "; GPU writes over HTILE " + std::to_string(Images::Depths().Counts().gpuHtileWrites) +", checked for a clear on the GPU " + std::to_string(totals.depthGpuHtileClears) + " (" + std::to_string(totals.depthGpuHtileRefusals) + " refused), HTILE set to expanded after a clear " + std::to_string(totals.depthHtileExpanded) + " (" + std::to_string(totals.depthHtileExpandRefusals) + " refused)); targets and sampled views served as layers of a containing record " + std::to_string(totals.layerTargets) + ", records copied in as layers of a new record " + std::to_string(totals.layersAbsorbed) + " (" + std::to_string(totals.layersAbsorbedOverChanges) + " over a change note); CPU-content records detiled again after their memory changed " + std::to_string(totals.recordsRefreshed);
+        line += "; flips from a GPU-written record " + std::to_string(flipsFromNewRecords.load(std::memory_order_relaxed)) + ", over a record not GPU-written " + std::to_string(flipsFromOldRecords.load(std::memory_order_relaxed)) + ", with no record " + std::to_string(flipsWithoutRecords.load(std::memory_order_relaxed)) + ", presented straight from the record " + std::to_string(flipsPresentedFromRecords.load(std::memory_order_relaxed));
         {
             auto& landings = batchLandings();
             line += "; landings after their batch " + std::to_string(landings.scheduled.load(std::memory_order_relaxed)) + " scheduled, " + std::to_string(landings.ran.load(std::memory_order_relaxed)) + " ran (" + std::to_string(landings.landedBytes.load(std::memory_order_relaxed) >> 10u) + " KiB), " + std::to_string(landings.pending.load(std::memory_order_relaxed)) + " pending, " + std::to_string(landings.retried.load(std::memory_order_relaxed)) + " retried later";
@@ -4661,20 +3687,13 @@ public:
         line += "; storage writes to recode surfaces " + std::to_string(totals.recordWrites) + "; draws into recode surface targets " + std::to_string(totals.recordTargetDraws) + " (" + std::to_string(totals.recordTargetRefusals) + " targets refused";
         for (const auto& [why, count] : recordTargetReasons) line += " [" + why + " " + std::to_string(count) + "]";
         line += ")";
-        if (ownsImages()) {
-            if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo), storage binds from the storage memo " + std::to_string(totals.storageMemoHits) + " (misses: no entry " + std::to_string(totals.storageMemoMisses[0]) + ", record gone " + std::to_string(totals.storageMemoMisses[1]) + ", retired " + std::to_string(totals.storageMemoMisses[2]) + ", unseeded " + std::to_string(totals.storageMemoMisses[3]) + ", no device " + std::to_string(totals.storageMemoMisses[4]) + ", retired after a metadata clear " + std::to_string(totals.storageMemoMisses[5]) + ", slot refused " + std::to_string(totals.storageMemoMisses[6]) + "; not stored " + std::to_string(totals.storageMemoMisses[7]) + ", memo cleared when full " + std::to_string(totals.storageMemoMisses[8]) + ")" + " (miss path ms: key " + std::to_string(totals.storageSplit[0] / 1000000u) + ", owned record " + std::to_string(totals.storageSplit[1] / 1000000u) + ", create and seed " + std::to_string(totals.storageSplit[2] / 1000000u) + ", slot " + std::to_string(totals.storageSplit[3] / 1000000u) + ", memo " + std::to_string(totals.storageSplit[4] / 1000000u) + "; owned record ms/calls: overlap lookup " + std::to_string(totals.ownedSplit[0] / 1000000u) + " for " + std::to_string(totals.ownedCounts[0]) + " overlaps, same record " + std::to_string(totals.ownedSplit[1] / 1000000u) + "/" + std::to_string(totals.ownedCounts[1]) + ", layer " + std::to_string(totals.ownedSplit[2] / 1000000u) + "/" + std::to_string(totals.ownedCounts[2]) + ", replaced " + std::to_string(totals.ownedSplit[3] / 1000000u) + "/" + std::to_string(totals.ownedCounts[3]) + ", hand-over refused " + std::to_string(totals.ownedSplit[4] / 1000000u) + "/" + std::to_string(totals.ownedCounts[4]) + ", none or handed over " + std::to_string(totals.ownedSplit[5] / 1000000u) + "/" + std::to_string(totals.ownedCounts[5]) + ")";
-        }
-        line += "; fill and copy kernels recorded " + std::to_string(recordedFills.load(std::memory_order_relaxed)) + " and " + std::to_string(recordedCopies.load(std::memory_order_relaxed));
+        if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo), storage binds from the storage memo " + std::to_string(totals.storageMemoHits) + " (misses: no entry " + std::to_string(totals.storageMemoMisses[0]) + ", record gone " + std::to_string(totals.storageMemoMisses[1]) + ", retired " + std::to_string(totals.storageMemoMisses[2]) + ", unseeded " + std::to_string(totals.storageMemoMisses[3]) + ", no device " + std::to_string(totals.storageMemoMisses[4]) + ", retired after a metadata clear " + std::to_string(totals.storageMemoMisses[5]) + ", slot refused " + std::to_string(totals.storageMemoMisses[6]) + "; not stored " + std::to_string(totals.storageMemoMisses[7]) + ", memo cleared when full " + std::to_string(totals.storageMemoMisses[8]) + ")" + " (miss path ms: key " + std::to_string(totals.storageSplit[0] / 1000000u) + ", owned record " + std::to_string(totals.storageSplit[1] / 1000000u) + ", create and seed " + std::to_string(totals.storageSplit[2] / 1000000u) + ", slot " + std::to_string(totals.storageSplit[3] / 1000000u) + ", memo " + std::to_string(totals.storageSplit[4] / 1000000u) + "; owned record ms/calls: overlap lookup " + std::to_string(totals.ownedSplit[0] / 1000000u) + " for " + std::to_string(totals.ownedCounts[0]) + " overlaps, same record " + std::to_string(totals.ownedSplit[1] / 1000000u) + "/" + std::to_string(totals.ownedCounts[1]) + ", layer " + std::to_string(totals.ownedSplit[2] / 1000000u) + "/" + std::to_string(totals.ownedCounts[2]) + ", replaced " + std::to_string(totals.ownedSplit[3] / 1000000u) + "/" + std::to_string(totals.ownedCounts[3]) + ", hand-over refused " + std::to_string(totals.ownedSplit[4] / 1000000u) + "/" + std::to_string(totals.ownedCounts[4]) + ", none or handed over " + std::to_string(totals.ownedSplit[5] / 1000000u) + "/" + std::to_string(totals.ownedCounts[5]) + ")";
         line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms), parked on the shared record thread until built " + std::to_string(totals.pipelinesParked) + " times, draw pipeline checks that found a build pending " + std::to_string(drawPipelinesParked.load(std::memory_order_relaxed)) + "; indirect index ranges clamped to committed memory " + std::to_string(totals.indexRangesClamped);
         std::snprintf(text, sizeof(text), "; fault buffers %zu in flight, %llu read: %llu faults (%llu unmapped), %llu fault pages served, %llu written ranges (%llu pieces landed late), %llu written overflows", faults.size(), static_cast<unsigned long long>(totals.faultReads), static_cast<unsigned long long>(totals.faults), static_cast<unsigned long long>(totals.unmappedFaults), static_cast<unsigned long long>(totals.faultPages), static_cast<unsigned long long>(totals.writtenRanges), static_cast<unsigned long long>(totals.writtenLate), static_cast<unsigned long long>(totals.writtenOverflows));
         line += text;
-        if (Mirror::WritesEnabled()) {
-            std::snprintf(text, sizeof(text), "; mirror writes %.1f MiB, pages left GPU-owned %.1f MiB, edges landed whole %.1f MiB, edges snapshot %.1f MiB and landed by diff %.1f MiB, indirect arguments from the mirror %llu", static_cast<double>(totals.mirrorWriteBytes) / 1048576.0, static_cast<double>(totals.ownedBytes) / 1048576.0, static_cast<double>(totals.openLandedBytes) / 1048576.0, static_cast<double>(totals.edgeSnapshotBytes) / 1048576.0, static_cast<double>(totals.edgeDiffBytes) / 1048576.0, static_cast<unsigned long long>(totals.mirrorArguments));
-            line += text;
-        }
-        std::snprintf(text, sizeof(text), "; indirect draw arguments copied on the GPU for a constant rule or a count check %llu (%llu with the check); mesh draws %llu (%llu empty); depth records written back before a buffer writer %llu; draw record split: lock wait %.1f ms, body %.1f ms, landings %.1f ms", static_cast<unsigned long long>(totals.patchedArguments), static_cast<unsigned long long>(totals.checkedArguments), static_cast<unsigned long long>(totals.meshDraws), static_cast<unsigned long long>(totals.meshEmpty), static_cast<unsigned long long>(totals.depthWriterHandOvers), static_cast<double>(totals.drawLockNanoseconds) / 1e6, static_cast<double>(totals.drawBodyNanoseconds) / 1e6, static_cast<double>(totals.drawLandingNanoseconds) / 1e6);
+        std::snprintf(text, sizeof(text), "; mirror writes %.1f MiB, pages left GPU-owned %.1f MiB, edges landed whole %.1f MiB, edges snapshot %.1f MiB and landed by diff %.1f MiB, indirect arguments from the mirror %llu", static_cast<double>(totals.mirrorWriteBytes) / 1048576.0, static_cast<double>(totals.ownedBytes) / 1048576.0, static_cast<double>(totals.openLandedBytes) / 1048576.0, static_cast<double>(totals.edgeSnapshotBytes) / 1048576.0, static_cast<double>(totals.edgeDiffBytes) / 1048576.0, static_cast<unsigned long long>(totals.mirrorArguments));
         line += text;
-        std::snprintf(text, sizeof(text), "; GPU-written chunks %llu switched to their import from the written bitmap (%.1f MiB copied over), %llu from other GPU writes, %llu refused, %llu written pieces already on an import", static_cast<unsigned long long>(totals.importSwitches), static_cast<double>(totals.switchBytes) / 1048576.0, static_cast<unsigned long long>(totals.writtenSwitches), static_cast<unsigned long long>(totals.switchRefused), static_cast<unsigned long long>(totals.writtenOnImports));
+        std::snprintf(text, sizeof(text), "; indirect draw arguments copied on the GPU for a constant rule or a count check %llu (%llu with the check); mesh draws %llu (%llu empty); depth records written back before a buffer writer %llu; draw record split: lock wait %.1f ms, body %.1f ms, landings %.1f ms", static_cast<unsigned long long>(totals.patchedArguments), static_cast<unsigned long long>(totals.checkedArguments), static_cast<unsigned long long>(totals.meshDraws), static_cast<unsigned long long>(totals.meshEmpty), static_cast<unsigned long long>(totals.depthWriterHandOvers), static_cast<double>(totals.drawLockNanoseconds) / 1e6, static_cast<double>(totals.drawBodyNanoseconds) / 1e6, static_cast<double>(totals.drawLandingNanoseconds) / 1e6);
         line += text;
         for (const auto& [reasonCode, count] : faultReasons) line += "; fault reason " + std::to_string(reasonCode) + " " + std::to_string(count);
         faultReasons.clear();
@@ -4732,34 +3751,32 @@ public:
         if (device != context.device) return 0u;
         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
         written += flushAllPendingGhosts(context, recorder, 6u);
-        if (auto* table = Resolve::Surfaces(); table != nullptr && ownsImages()) {
+        if (auto* table = Resolve::Surfaces(); table != nullptr) {
             for (const auto& record : table->StaleOverlapping(MirrorGuestBase(), MirrorWindow())) {
                 const std::array range{std::pair{record->key.address, record->key.bytes}};
-                static_cast<void>(RouteMemory::ConsumeIn(range, true));
+                static_cast<void>(RouteMemory::ConsumeIn(range));
                 if (record->retired || table->ChangedSinceWrite(*record)) continue;
                 std::string reason;
                 if (!surfaceDetiler->WriteBack(recorder, record, reason)) continue;
-                noteWrittenBack(recorder, record->key.address, record->key.bytes, false, "flush write-backs");
+                noteWrittenBack(record->key.address, record->key.bytes, false, "flush write-backs");
                 landWritten(record->key.address, record->key.bytes, recorder.OpenBatchSerial());
                 table->MarkWrittenBack(*record);
                 ++written;
             }
         }
-        if (Images::DepthRecordsOn()) {
-            for (const auto& record : Images::Depths().Overlapping(MirrorGuestBase(), MirrorWindow())) {
-                static_cast<void>(RouteMemory::ConsumeIn(planeRangesOf(*record), true));
-                const auto overwritten = record->TakePlaneWrites();
-                const auto unsaved = record->Initialized() ? record->TakeDrawn() & ~overwritten : VkImageAspectFlags{0};
-                if (unsaved == 0u) continue;
-                std::vector<std::pair<std::uint64_t, std::uint64_t>> planes;
-                std::string reason;
-                if (!surfaceDetiler->WriteBackDepth(recorder, record, planes, reason, unsaved)) continue;
-                for (const auto& [begin, size] : planes) {
-                    noteWrittenBack(recorder, begin, size, false, "depth flush write-backs");
-                    landWritten(begin, size, recorder.OpenBatchSerial());
-                }
-                ++written;
+        for (const auto& record : Images::Depths().Overlapping(MirrorGuestBase(), MirrorWindow())) {
+            static_cast<void>(RouteMemory::ConsumeIn(planeRangesOf(*record)));
+            const auto overwritten = record->TakePlaneWrites();
+            const auto unsaved = record->Initialized() ? record->TakeDrawn() & ~overwritten : VkImageAspectFlags{0};
+            if (unsaved == 0u) continue;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> planes;
+            std::string reason;
+            if (!surfaceDetiler->WriteBackDepth(recorder, record, planes, reason, unsaved)) continue;
+            for (const auto& [begin, size] : planes) {
+                noteWrittenBack(begin, size, false, "depth flush write-backs");
+                landWritten(begin, size, recorder.OpenBatchSerial());
             }
+            ++written;
         }
         return written;
     }
@@ -4772,9 +3789,6 @@ public:
     void Detach(const Context& context) {
         const VkDevice replaced = context.device;
         std::lock_guard aheadLock(aheadMutex);
-        listReplayStops.store(true, std::memory_order_release);
-        while (listReplaying.load(std::memory_order_acquire)) std::this_thread::yield();
-        listReplayStops.store(false, std::memory_order_release);
         {
             auto& builds = drawPipelineBuilds();
             std::unique_lock buildLock(builds.mutex);
@@ -4806,7 +3820,6 @@ public:
         cmdCopyBufferFn = nullptr;
         attachedDevice.store(VK_NULL_HANDLE, std::memory_order_release);
         attachedOwner.store(nullptr, std::memory_order_release);
-        listReplayStarted.store(false, std::memory_order_release);
         ring.reset();
         workgroupMemory.reset();
         ringAddress = 0;
@@ -4882,20 +3895,13 @@ public:
         tableMapStaticEpoch = 1;
         mapRetireEpoch = 0;
         maps.clear();
-        lineageMaps.clear();
         retiredMaps.clear();
         Tables::Uploads::Get().Detach();
         DrawPacks::Arena::Get().Detach();
         packArena = 0;
         for (auto& held : main.packUses) held.id = 0;
         mapUploadScratch.clear();
-        deltaRunsScratch.clear();
-        deltaWordsScratch.clear();
-        keptMirrorTableRecorder = 0;
-        keptMirrorTableSerial = 0;
         keptMirrorTable.reset();
-        keptTableMapRecorder = 0;
-        keptTableMapSerial = 0;
         keptTableMap = nullptr;
         lastMapId = 0;
         lastMapHandle = VK_NULL_HANDLE;
@@ -4945,7 +3951,6 @@ public:
         landing.clear();
         landingSerials.clear();
         pendingDiffs.clear();
-        targetMemo = {};
         recordTargetMemo = {};
         lastNotedPassGen = 0;
         lastNotedDepthRecord = nullptr;
@@ -4971,7 +3976,6 @@ public:
         RecordPlans::BumpTapeEpoch();
         tapeRun = {};
         planned = {};
-        runStream = {};
         RecordPlans::Shared().Clear();
         std::fprintf(stderr, "[recode-record] detached from the replaced device; the next recorded work attaches to the new one\n");
     }
@@ -4983,7 +3987,7 @@ private:
             reason = "a second device";
             return false;
         }
-        if (ResidencyService::MirrorAddressing() && !ResidencyService::Get().Attach(context)) {
+        if (!ResidencyService::Get().Attach(context)) {
             reason = "residency service did not attach";
             return false;
         }
@@ -5021,53 +4025,15 @@ private:
         if (totals.reasons.size() < 24u || totals.reasons.contains(key)) totals.reasons[key]++;
     }
 
-    void maybeDumpDepthArray(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthArray>& array) {
-        static const long long seconds = [] {
-            const char* value = std::getenv("APS5_RECODE_DUMP_DEPTH_ARRAY");
-            return value == nullptr ? -1ll : std::strtoll(value, nullptr, 10);
-        }();
-        static const char* const directory = std::getenv("APS5_RECODE_DUMP_DIR");
-        if (seconds < 0 || directory == nullptr || depthArrayDumps >= 3u) return;
-        if (TickClock::now() - dumpClock < std::chrono::seconds(seconds)) return;
-        if (array->Format() != VK_FORMAT_D16_UNORM && array->Format() != VK_FORMAT_D32_SFLOAT) return;
-        const auto texel = array->Format() == VK_FORMAT_D16_UNORM ? 2u : 4u;
-        const auto commands = recorder.Commands();
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(array->Width()) * array->Height() * texel * array->Layers(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        VkBufferImageCopy region{};
-        region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, array->Layers()};
-        region.imageExtent = {array->Width(), array->Height(), 1u};
-        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, array->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
-        recorder.Keep(buffer);
-        recorder.Keep(array);
-        char name[160];
-        std::snprintf(name, sizeof(name), "/depth-array%u-%ux%ux%u-d%u.raw", depthArrayDumps, array->Width(), array->Height(), array->Layers(), texel * 8u);
-        recorder.OnComplete([buffer, file = std::string(directory) + name] {
-            auto* out = std::fopen(file.c_str(), "wb");
-            if (out == nullptr) return;
-            buffer->Invalidate();
-            const auto bytes = buffer->Bytes();
-            std::fwrite(bytes.data(), 1, bytes.size(), out);
-            std::fclose(out);
-        });
-        std::fprintf(stderr, "[recode-dump] depth array %u (%ux%u, %u layers) copied for dumping\n", depthArrayDumps, array->Width(), array->Height(), array->Layers());
-        ++depthArrayDumps;
-    }
-
     void drainSurfaces(const Context& context, Graphics::Recorder& recorder) {
-        if (!pendingSampledDumps.empty()) {
-            for (const auto& [record, program] : std::exchange(pendingSampledDumps, {})) maybeDumpSampled(context, recorder, record, program);
-        }
         for (auto& pending : Images::Depths().Gathers(drawingDepth)) {
             if (!pending.array->NeedsGather(pending.sources)) continue;
             if (!pending.array->Gather(recorder.Commands(), pending.sources)) continue;
             totals.depthArrayGathers++;
-            maybeDumpDepthArray(context, recorder, pending.array);
             recorder.Keep(pending.array);
             for (auto& source : pending.sources) {
                 if (source != nullptr) {
-                    if (Images::DepthOptimalLayoutEnabled() && source->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && source->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                    if (source->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && source->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
                         noteDepthInAttachmentLayout(source);
                     }
                     recorder.Keep(std::move(source));
@@ -5094,26 +4060,6 @@ private:
             for (const auto& surface : work) seeded.emplace_back(surface->key.address, surface->key.bytes);
             flushPendingGhostsIn(context, recorder, seeded, 3u);
         }
-        if (shadowsGhosts() && !shadowGhosts.empty()) {
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> seeded;
-            seeded.reserve(work.size());
-            for (const auto& surface : work) seeded.emplace_back(surface->key.address, surface->key.bytes);
-            triggerShadows(seeded, 1u);
-        }
-        static const bool zeroesFloats = std::getenv("APS5_RECODE_ZERO_FLOAT_FROM_MEMORY") != nullptr;
-        if (zeroesFloats) {
-            std::erase_if(work, [&](const std::shared_ptr<Images::Surface>& surface) {
-                auto* vulkan = dynamic_cast<Images::VulkanSurface*>(surface->device.get());
-                if (vulkan == nullptr || vulkan->Compressed()) return false;
-                const auto format = vulkan->Format();
-                if (format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && format != VK_FORMAT_R16G16B16A16_SFLOAT && format != VK_FORMAT_R32G32B32A32_SFLOAT && format != VK_FORMAT_R32G32_SFLOAT && format != VK_FORMAT_R32_SFLOAT && format != VK_FORMAT_R16G16_SFLOAT && format != VK_FORMAT_R16_SFLOAT) return false;
-                zeroRecord(context, recorder, *table, *surface);
-                recorder.Keep(surface);
-                totals.floatsZeroed++;
-                return true;
-            });
-            if (work.empty()) return;
-        }
         std::erase_if(work, [&](const std::shared_ptr<Images::Surface>& surface) {
             if (surface->key.samples <= 1u) return false;
             zeroRecord(context, recorder, *table, *surface);
@@ -5130,7 +4076,6 @@ private:
             markHangPhase(context, recorder, 9u);
         }
         surfaceDetiler->Record(recorder, *table, work, [&](const std::string& why) {
-            totals.surfaceFailures++;
             auto key = "surface: " + why.substr(0, 50);
             if (seen.insert(key).second) std::fprintf(stderr, "[recode-record] first surface failure: %s\n", why.c_str());
             if (totals.reasons.size() < 24u || totals.reasons.contains(key)) totals.reasons[key]++;
@@ -5166,11 +4111,10 @@ private:
             due.push_back(std::move(*it));
             it = knownWrites.erase(it);
         }
-        static const bool perOperation = std::getenv("APS5_RECODE_LANDINGS_PER_OPERATION") != nullptr;
         auto& recorder = *context.recorder;
         if (due.empty()) {
-            if (!inlineReadBackEnabled() || !MemoryCore::Get().HasHotPages()) return;
-            if (!perOperation && openLanding != nullptr && openLandingRecorder == recorder.Id() && openLandingSerial != 0u && recorder.OpenBatchSerial() == openLandingSerial) return;
+            if (!MemoryCore::Get().HasHotPages()) return;
+            if (openLanding != nullptr && openLandingRecorder == recorder.Id() && openLandingSerial != 0u && recorder.OpenBatchSerial() == openLandingSerial) return;
             auto held = std::make_shared<BatchedWrites>();
             landWritesAfterBatch(recorder, held);
             openLanding = std::move(held);
@@ -5178,7 +4122,7 @@ private:
             openLandingSerial = recorder.OpenBatchSerial();
             return;
         }
-        if (!perOperation && openLanding != nullptr && openLandingRecorder == recorder.Id() && openLandingSerial != 0u && recorder.OpenBatchSerial() == openLandingSerial) {
+        if (openLanding != nullptr && openLandingRecorder == recorder.Id() && openLandingSerial != 0u && recorder.OpenBatchSerial() == openLandingSerial) {
             std::lock_guard lock(openLanding->mutex);
             for (auto& written : due) openLanding->writes.push_back(std::move(written));
             totals.landingsJoined++;
@@ -5203,12 +4147,7 @@ private:
         const auto serials = std::move(landingSerials);
         landing.clear();
         landingSerials.clear();
-        if (Mirror::WritesEnabled()) {
-            landOwned(written, serials);
-        } else {
-            for (const auto& [begin, size] : written) Downgrades::NoteGuestWrite("a landed GPU write", begin, size);
-            RouteMemory::LandGpuWrites(written);
-        }
+        landOwned(written, serials);
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ends;
         ends.reserve(written.size());
         for (const auto& [begin, size] : written) ends.emplace_back(begin, begin + size);
@@ -5222,7 +4161,6 @@ private:
         for (std::size_t index = 0; index < written.size(); ++index) {
             const auto [begin, size] = written[index];
             const auto serial = index < serials.size() ? serials[index] : 0u;
-            UploadClash::NoteTracked(begin, size);
             const auto mark = core.NoteGpuWrite(begin, size, serial, false);
             for (const auto& range : mark.owned) totals.ownedBytes += range.size;
             for (const auto& range : mark.open) {
@@ -5269,9 +4207,8 @@ private:
         for (const auto& written : diffs) ranges.emplace_back(written.address, written.bytes);
         std::vector<PendingUpload> pieces;
         {
-            static const bool landingsLocked = std::getenv("APS5_RECODE_LANDINGS_LOCKED") != nullptr;
             std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
-            if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread() && (landingsLocked || !ResidencyService::Get().ReadsOffGpuMutex())) recordLock.lock();
+            if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread() && !ResidencyService::Get().ReadsOffGpuMutex()) recordLock.lock();
             pieces = ResidencyService::Get().ReadBack(ranges);
         }
         auto& core = MemoryCore::Get();
@@ -5313,9 +4250,8 @@ private:
             spanAddress = span->address;
             spanEntry = {address, bytes, removals, spanAddress};
         }
-        static const bool notesEvery = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
         auto& entry = notedWriteCache[static_cast<std::size_t>(((noteAddress * 11400714819323198485ull) ^ (noteBytes * 14029467366897019727ull)) >> 51u) & (notedWriteCache.size() - 1u)];
-        if (!notesEvery && entry.address == noteAddress && entry.bytes == noteBytes) {
+        if (entry.address == noteAddress && entry.bytes == noteBytes) {
             const bool stillGpuOnly = entry.gpuOnly && entry.allocGen == GuestAllocations::GuestAllocationsGeneration_nid_postfix();
             const bool stillOwned = !entry.gpuOnly && entry.serial == serial && MemoryCore::Get().Pages().GpuOwnedQuiet(noteAddress, noteBytes);
             if (stillGpuOnly || stillOwned) {
@@ -5324,15 +4260,12 @@ private:
                 return spanAddress;
             }
         }
-        UploadClash::NoteTracked(noteAddress, noteBytes);
         const auto mark = MemoryCore::Get().NoteGpuWrite(noteAddress, noteBytes, serial);
         const bool hadEarlierWrite = mark.hadEarlierWrite;
-        if (!notesEvery) {
-            if (mark.upload.empty() && mark.open.empty() && mark.owned.empty()) {
-                entry = {noteAddress, noteBytes, serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true};
-            } else if (MemoryCore::Get().Pages().GpuOwnedQuiet(noteAddress, noteBytes)) {
-                entry = {noteAddress, noteBytes, serial, 0u, false};
-            }
+        if (mark.upload.empty() && mark.open.empty() && mark.owned.empty()) {
+            entry = {noteAddress, noteBytes, serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true};
+        } else if (MemoryCore::Get().Pages().GpuOwnedQuiet(noteAddress, noteBytes)) {
+            entry = {noteAddress, noteBytes, serial, 0u, false};
         }
         if (Downgrades::Watching()) {
             for (const auto& range : mark.upload) Downgrades::WatchTouch("a range queued for upload before a known-buffer write", range.address, range.size);
@@ -5354,14 +4287,6 @@ private:
         }
         totals.mirrorWriteBytes += noteBytes;
         return spanAddress;
-    }
-
-    static bool reportsTableStores() {
-        static const bool enabled = [] {
-            const char* text = std::getenv("APS5_RECODE_TABLE_STORE_REPORTS");
-            return text == nullptr || *text == '\0' || std::strcmp(text, "0") != 0;
-        }();
-        return enabled;
     }
 
     static bool isFloatingSurfaceFormat(VkFormat format) {
@@ -5395,7 +4320,7 @@ private:
     static bool tableStoresReported(const Tables::Mirror& mirror) {
         namespace Abi = ShaderRecompiler::ImageTableAbi;
         const auto& map = mirror.source != nullptr ? mirror.source->map : mirror.map;
-        return reportsTableStores() && map.size() > Abi::HeaderElementFaults && map[Abi::HeaderElementFaults] + map[Abi::HeaderElementCount] <= map.size();
+        return map.size() > Abi::HeaderElementFaults && map[Abi::HeaderElementFaults] + map[Abi::HeaderElementCount] <= map.size();
     }
 
     static std::uint32_t rejectedStorageElement() {
@@ -5460,7 +4385,7 @@ private:
             std::vector<std::uint64_t> pages;
             if (Abi::ForEachFaultPage(words, [&](std::uint64_t page) { pages.push_back(page); }) && !pages.empty()) {
                 totals.faultPages += pages.size();
-                if (servesFaultPages()) RouteMemory::ServeFaultPages(pages);
+                RouteMemory::ServeFaultPages(pages);
             }
         }
         if (const auto probed = words[Abi::ProbeCountWord]; probed != 0u) {
@@ -5593,182 +4518,6 @@ private:
     }
 
     VkBuffer mapBuffer(const Context& context, const Tables::Mirror& mirror, std::uint64_t serial, std::uint64_t completed) {
-        if (tableMapDeltaEnabled() && mirror.lineage != 0u && context.recorder != nullptr && ring != nullptr && space.has_value()) {
-            auto& lin = lineageMaps[mirror.lineage];
-            if (lin.buffer != nullptr && mirror.id != 0u && lin.lastMirrorId == mirror.id) {
-                lin.lastUse = ++mapUseClock;
-                if (lin.keepSerial != serial) {
-                    context.recorder->Keep(lin.buffer);
-                    lin.keepSerial = serial;
-                }
-                totals.mapHits++;
-                return lin.buffer->Handle();
-            }
-            if (!context.recorder->RenderPassOpen()) {
-                const auto& words = mirror.source != nullptr ? mirror.source->map : mirror.map;
-                const auto bytes = std::max<std::size_t>(words.size() * sizeof(std::uint32_t), 16u);
-                const std::uint64_t sourceId = mirror.source != nullptr ? mirror.source->id : mirror.id;
-                const auto recordOverrides = [&] {
-                    lin.lastSourceId = sourceId;
-                    lin.lastOverridePositions.clear();
-                    if (!mirror.overrides.empty()) {
-                        lin.lastOverridePositions.reserve(mirror.overrides.size());
-                        for (const auto& [position, slot] : mirror.overrides) {
-                            if (position < words.size()) lin.lastOverridePositions.push_back(position);
-                        }
-                    }
-                };
-                if (sourceId != 0u && lin.buffer != nullptr && lin.lastSourceId == sourceId && lin.buffer->Bytes().size() >= bytes && lin.shadow.size() == words.size() && (mirror.overrides.size() + lin.lastOverridePositions.size()) <= words.size() / 4u) {
-                    auto& candidateUpdates = candidateUpdatesScratch;
-                    candidateUpdates.clear();
-                    candidateUpdates.reserve(lin.lastOverridePositions.size() + mirror.overrides.size());
-                    for (const auto pos : lin.lastOverridePositions) {
-                        if (pos < words.size()) candidateUpdates.emplace_back(pos, words[pos]);
-                    }
-                    for (const auto& [pos, slot] : mirror.overrides) {
-                        if (pos < words.size()) candidateUpdates.emplace_back(pos, slot);
-                    }
-                    if (candidateUpdates.size() > 1u) {
-                        std::stable_sort(candidateUpdates.begin(), candidateUpdates.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-                        std::size_t out = 0;
-                        for (std::size_t i = 0; i < candidateUpdates.size(); ++i) {
-                            if (out != 0u && candidateUpdates[out - 1u].first == candidateUpdates[i].first) candidateUpdates[out - 1u].second = candidateUpdates[i].second;
-                            else candidateUpdates[out++] = candidateUpdates[i];
-                        }
-                        candidateUpdates.resize(out);
-                    }
-                    deltaRunsScratch.clear();
-                    deltaWordsScratch.clear();
-                    auto* shadow = lin.shadow.data();
-                    for (const auto& [pos, desiredVal] : candidateUpdates) {
-                        if (desiredVal == shadow[pos]) continue;
-                        const std::size_t packedOff = deltaWordsScratch.size() * sizeof(std::uint32_t);
-                        const std::size_t dstOff = static_cast<std::size_t>(pos) * sizeof(std::uint32_t);
-                        deltaWordsScratch.push_back(desiredVal);
-                        if (!deltaRunsScratch.empty() && deltaRunsScratch.back().dstOffset + deltaRunsScratch.back().size == dstOff) {
-                            deltaRunsScratch.back().size += sizeof(std::uint32_t);
-                        } else {
-                            deltaRunsScratch.push_back(VkBufferCopy{packedOff, dstOff, sizeof(std::uint32_t)});
-                        }
-                    }
-                    const std::size_t changedBytes = deltaWordsScratch.size() * sizeof(std::uint32_t);
-                    if (changedBytes == 0u) {
-                        lin.lastMirrorId = mirror.id;
-                        recordOverrides();
-                        lin.lastUse = ++mapUseClock;
-                        if (lin.keepSerial != serial) {
-                            context.recorder->Keep(lin.buffer);
-                            lin.keepSerial = serial;
-                        }
-                        totals.mapHits++;
-                        return lin.buffer->Handle();
-                    }
-                    if (changedBytes <= bytes / 4u) {
-                        const auto ringSpan = std::as_bytes(std::span<const std::uint32_t>(deltaWordsScratch));
-                        if (const auto ringOff = ringWrite(ringSpan, serial, completed); ringOff.has_value()) {
-                            for (auto& region : deltaRunsScratch) region.srcOffset += *ringOff;
-                            const auto copyCmd = context.recorder->Commands();
-                            const auto copyFn = cmdCopyBufferFn != nullptr ? cmdCopyBufferFn : (cmdCopyBufferFn = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer"));
-                            Graphics::RecordMemoryBarrier(context, copyCmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-                            copyFn(copyCmd, ring->Handle(), lin.buffer->Handle(), static_cast<std::uint32_t>(deltaRunsScratch.size()), deltaRunsScratch.data());
-                            Graphics::RecordMemoryBarrier(context, copyCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-                            for (const auto& [pos, desiredVal] : candidateUpdates) shadow[pos] = desiredVal;
-                            lin.lastMirrorId = mirror.id;
-                            recordOverrides();
-                            lin.lastUse = ++mapUseClock;
-                            if (lin.keepSerial != serial) {
-                                context.recorder->Keep(lin.buffer);
-                                lin.keepSerial = serial;
-                            }
-                            totals.mapUploads++;
-                            totals.mapUploadBytes += changedBytes;
-                            return lin.buffer->Handle();
-                        }
-                    }
-                }
-                if (lin.buffer != nullptr && lin.buffer->Bytes().size() >= bytes && lin.shadow.size() == words.size()) {
-                    deltaRunsScratch.clear();
-                    deltaWordsScratch.clear();
-                    auto* shadow = lin.shadow.data();
-                    Tables::MapDelta(words, mirror.overrides, mirror.slotBase, lin.shadow, mapTailScratch, [&](std::size_t position, std::span<const std::uint32_t> changed) {
-                        const std::size_t packedOff = deltaWordsScratch.size() * sizeof(std::uint32_t);
-                        const std::size_t dstOff = position * sizeof(std::uint32_t);
-                        deltaWordsScratch.insert(deltaWordsScratch.end(), changed.begin(), changed.end());
-                        if (!deltaRunsScratch.empty() && deltaRunsScratch.back().dstOffset + deltaRunsScratch.back().size == dstOff) deltaRunsScratch.back().size += changed.size_bytes();
-                        else deltaRunsScratch.push_back(VkBufferCopy{packedOff, dstOff, changed.size_bytes()});
-                    });
-                    const std::size_t changedBytes = deltaWordsScratch.size() * sizeof(std::uint32_t);
-                    if (changedBytes == 0u) {
-                        lin.lastMirrorId = mirror.id;
-                        recordOverrides();
-                        lin.lastUse = ++mapUseClock;
-                        if (lin.keepSerial != serial) {
-                            context.recorder->Keep(lin.buffer);
-                            lin.keepSerial = serial;
-                        }
-                        totals.mapHits++;
-                        return lin.buffer->Handle();
-                    }
-                    if (changedBytes <= bytes / 4u) {
-                        const auto ringSpan = std::as_bytes(std::span<const std::uint32_t>(deltaWordsScratch));
-                        if (const auto ringOff = ringWrite(ringSpan, serial, completed); ringOff.has_value()) {
-                            for (const auto& region : deltaRunsScratch) std::memcpy(shadow + region.dstOffset / sizeof(std::uint32_t), deltaWordsScratch.data() + region.srcOffset / sizeof(std::uint32_t), static_cast<std::size_t>(region.size));
-                            for (auto& region : deltaRunsScratch) region.srcOffset += *ringOff;
-                            const auto copyCmd = context.recorder->Commands();
-                            const auto copyFn = cmdCopyBufferFn != nullptr ? cmdCopyBufferFn : (cmdCopyBufferFn = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer"));
-                            Graphics::RecordMemoryBarrier(context, copyCmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-                            copyFn(copyCmd, ring->Handle(), lin.buffer->Handle(), static_cast<std::uint32_t>(deltaRunsScratch.size()), deltaRunsScratch.data());
-                            Graphics::RecordMemoryBarrier(context, copyCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-                            lin.lastMirrorId = mirror.id;
-                            recordOverrides();
-                            lin.lastUse = ++mapUseClock;
-                            if (lin.keepSerial != serial) {
-                                context.recorder->Keep(lin.buffer);
-                                lin.keepSerial = serial;
-                            }
-                            totals.mapUploads++;
-                            totals.mapUploadBytes += changedBytes;
-                            return lin.buffer->Handle();
-                        }
-                    }
-                }
-                mapUploadScratch.assign(words.begin(), words.end());
-                for (const auto& [position, slot] : mirror.overrides) {
-                    if (position < mapUploadScratch.size()) mapUploadScratch[position] = slot;
-                }
-                const auto allocBytes = std::bit_ceil(std::max<std::size_t>(bytes, std::size_t{4096}));
-                if (lineageMaps.size() > 64u) {
-                    auto oldest = lineageMaps.end();
-                    for (auto it = lineageMaps.begin(); it != lineageMaps.end(); ++it) {
-                        if (it->first == mirror.lineage || it->second.buffer == nullptr || it->second.keepSerial > completed) continue;
-                        if (oldest == lineageMaps.end() || it->second.lastUse < oldest->second.lastUse) oldest = it;
-                    }
-                    if (oldest != lineageMaps.end()) {
-                        retiredMaps.push_back({std::move(oldest->second.buffer), oldest->second.keepSerial, oldest->second.lastUse});
-                        lineageMaps.erase(oldest);
-                        mapRetireEpoch++;
-                    }
-                }
-                if (lin.buffer != nullptr) {
-                    retiredMaps.push_back({std::move(lin.buffer), serial, lin.lastUse});
-                    mapRetireEpoch++;
-                }
-                if (!retiredMaps.empty() && drainRetiredMaps(completed)) mapRetireEpoch++;
-                auto buffer = takeMap(context, allocBytes);
-                if (!mapUploadScratch.empty()) std::memcpy(buffer->Bytes().data(), mapUploadScratch.data(), mapUploadScratch.size() * sizeof(std::uint32_t));
-                const auto handle = buffer->Handle();
-                lin.buffer = std::move(buffer);
-                lin.shadow = mapUploadScratch;
-                lin.lastMirrorId = mirror.id;
-                recordOverrides();
-                lin.lastUse = ++mapUseClock;
-                lin.keepSerial = serial;
-                context.recorder->Keep(lin.buffer);
-                totals.mapUploads++;
-                totals.mapUploadBytes += bytes;
-                return handle;
-            }
-        }
         if (mirror.id != 0u && mirror.id == lastMapId && lastMapHandle != VK_NULL_HANDLE) {
             if (lastMapEntry != nullptr) {
                 lastMapEntry->serial = serial;
@@ -5836,18 +4585,12 @@ private:
         return WriteRing(*space, ring->Bytes(), bytes, serial, completed);
     }
 
-    static bool dynamicWordsEnabled() {
-        static const bool enabled = std::getenv("APS5_RECODE_NO_DYNAMIC_WORDS") == nullptr;
-        return enabled;
-    }
-
     static bool isDynamicWordsBinding(const Bindings::Binding& binding) {
-        return dynamicWordsEnabled() && binding.source == Bindings::Source::Words && binding.count == 1u;
+        return binding.source == Bindings::Source::Words && binding.count == 1u;
     }
 
     static std::vector<std::uint32_t> layoutKeyFor(const Resolve::ResolvedDraw& draw, std::uint32_t set) {
         auto key = draw.layout.keys[set];
-        if (!dynamicWordsEnabled()) return key;
         std::size_t pos = 0;
         for (const auto& binding : draw.layout.bindings) {
             if (binding.set != set) continue;
@@ -6011,14 +4754,6 @@ private:
 
     VkDescriptorPool poolFor(const Context& context, std::uint64_t serial, std::uint64_t completed, bool fresh) {
         while (!pools.empty() && pools.front().second < serial && pools.front().second <= completed) {
-            static const bool valProbe = std::getenv("APS5_VAL_PROBE") != nullptr;
-            if (valProbe) {
-                for (const auto s : probeBoundSets) {
-                    if (const auto it = probeSetPool.find(s); it != probeSetPool.end() && it->second == pools.front().first) {
-                        std::fprintf(stderr, "[val-probe] RESET POOL %p while set %p bound in serial=%llu (poolSerial=%llu completed=%llu)\n", static_cast<void*>(pools.front().first), static_cast<void*>(s), static_cast<unsigned long long>(probeBoundSerial), static_cast<unsigned long long>(pools.front().second), static_cast<unsigned long long>(completed));
-                    }
-                }
-            }
             CommandEncoder::ResetCompletedDescriptorPool(context.device, pools.front().first, 0, context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool"));
             spare.push_back(pools.front().first);
             pools.pop_front();
@@ -6061,10 +4796,6 @@ private:
             result = allocateFn(context.device, &info, batchSets.data());
         }
         if (result == VK_SUCCESS) {
-            static const bool valProbe = std::getenv("APS5_VAL_PROBE") != nullptr;
-            if (valProbe) {
-                for (const auto s : batchSets) probeSetPool[s] = info.descriptorPool;
-            }
             bucket.insert(bucket.end(), batchSets.begin() + 1, batchSets.end());
             return batchSets[0];
         }
@@ -6073,8 +4804,6 @@ private:
         info.pSetLayouts = &layout;
         info.descriptorPool = poolFor(context, serial, completed, true);
         Graphics::Check(allocateFn(context.device, &info, &set), "vkAllocateDescriptorSets recode draw");
-        static const bool valProbeSingle = std::getenv("APS5_VAL_PROBE") != nullptr;
-        if (valProbeSingle) probeSetPool[set] = info.descriptorPool;
         return set;
     }
 
@@ -6096,38 +4825,16 @@ private:
         static const std::vector<ShaderRecompiler::DescriptorValue> none;
         const auto& known = stage.program.capture != nullptr ? stage.program.capture->snapshot.knownBuffers : none;
         const auto& infos = stage.program.variant->info.info.knownBuffers;
-        static const bool ownedGraphicsReads = std::getenv("APS5_RECODE_NO_OWNED_GRAPHICS_KNOWN") == nullptr;
-        const bool preferOwnedReads = (ownedGraphicsReads || stage.program.stage == ShaderRecompiler::ShaderStage::Compute || stage.program.stage == ShaderRecompiler::ShaderStage::Mesh) &&
-            RouteMemory::ServesOwned() && shaderHasBdaPagetable(stage.program.result.get());
+        const bool preferOwnedReads = RouteMemory::ServesOwned() && shaderHasBdaPagetable(stage.program.result.get());
         if (!knownWrites.empty() && knownWrites.front().serial <= completed) landKnownWrites(completed);
-        const char* const traced = tracedDrawState();
-        if (traced != nullptr) {
-            tracedKnownProgram = Downgrades::ListedHash(traced, Downgrades::ProgramHash(stage.program.codeAddress)) ? Downgrades::ProgramHash(stage.program.codeAddress) : 0u;
-            tracedKnownSerial = serial;
-        }
-        struct TraceEnd {
-            bool traced = false;
-            ~TraceEnd() {
-                if (traced) tracedKnownProgram = 0u;
-            }
-        } traceEnd{traced != nullptr};
         const auto currentFrame = ResidencyService::Get().Frame();
         auto currentRemovals = ResidencyService::Get().Removals();
-        static const bool serveTimers = std::getenv("APS5_RECODE_SERVE_TIMERS") != nullptr;
-        static const bool knownMemoEnabled = std::getenv("APS5_RECODE_NO_KNOWN_MEMO") == nullptr;
-        const bool hasMemo = knownMemoEnabled && stage.knownBuffers.size() == layout.knownBufferCount;
-        const bool anyStream = streamServes() && MemoryCore::Get().Pages().AnyStream();
+        const bool hasMemo = stage.knownBuffers.size() == layout.knownBufferCount;
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             if (index < 64u && ((skipMask >> index) & 1u) != 0u) continue;
             const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             const auto write = [&](std::uint64_t device, std::uint64_t bytes, RecordPlans::KnownPath path) {
                 if (planned.listing) planned.knownPaths.emplace_back(tapStage(stage) | index, path);
-                if (planned.tapping) {
-                    const auto& span = hasMemo ? stage.knownBuffers[index] : Resolve::KnownBufferMemo{};
-                    const auto tapped = tapStage(stage) | index;
-                    tapDecisions.Add(RecordPlans::Field::Known, tapped, RecordPlans::SpanValue(span.address, span.bytes));
-                    if (hasMemo) tapCopy(tapped, span.address, device, bytes);
-                }
                 put(dword, static_cast<std::uint32_t>(device));
                 put(dword + 1u, static_cast<std::uint32_t>(device >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes, 0xffffffffu)));
@@ -6139,7 +4846,6 @@ private:
             const auto zero = ringAddress != 0u ? ringAddress + RingBytes : 0u;
             if (address == 0u || bytes == 0u) {
                 totals.knownSkipped++;
-                tallyKnownPath(stage, "zero-block");
                 if (Downgrades::Active()) {
                     auto& noted = knownNullNotedCache[static_cast<std::size_t>(((stage.program.codeAddress * 11400714819323198485ull) ^ (static_cast<std::uint64_t>(index) * 14029467366897019727ull)) >> 55u) & (knownNullNotedCache.size() - 1u)];
                     if (stage.program.codeAddress != 0u && noted.first == stage.program.codeAddress && noted.second == index) {
@@ -6157,9 +4863,7 @@ private:
                 write(isWritten ? 0u : zero, 0u, RecordPlans::KnownPath::Zero);
                 continue;
             }
-            dumpKnownBuffer(stage, index, address, bytes, index < known.size() ? &known[index] : nullptr);
             if (isWritten && mirrorPart("writes")) {
-                const auto subMark = serveTimers ? TickClock::now() : TickClock::time_point{};
                 auto served = bytes;
                 const auto [noteAddress, noteBytes] = index < known.size() && index < infos.size() ? Resolve::KnownWriteSpan(infos[index], known[index], address, bytes) : std::pair<std::uint64_t, std::uint64_t>{address, bytes};
                 auto mapped = mirrorKnownWrite(address, bytes, serial, noteAddress, noteBytes);
@@ -6178,7 +4882,6 @@ private:
                     totals.knownWriteLookups++;
                     noteKnown(stage, Downgrades::Kind::KnownWriteRefused, index, address, bytes, 0u);
                 }
-                if (serveTimers) totals.serveSub[0] += elapsed(subMark);
                 write(mapped, mapped != 0u ? served : 0u, mapped != 0u ? RecordPlans::KnownPath::WriteMirror : RecordPlans::KnownPath::Refused);
                 continue;
             }
@@ -6194,63 +4897,43 @@ private:
                 totals.knownPadded++;
                 if (const auto padded = paddedKnownBuffer(context, address, bytes, fixedBytes, serial, completed); padded != 0u) {
                     noteKnownPath("padded", address, bytes);
-                    tallyKnownPath(stage, "padded");
                     write(padded, bytes, RecordPlans::KnownPath::Copied);
                     continue;
                 }
                 totals.knownTails++;
                 const auto whole = ResidencyService::Get().TranslateMapped(address, fixedBytes);
                 noteKnownPath(whole != 0u ? "tail" : "tail-refused", address, bytes);
-                tallyKnownPath(stage, "tail");
                 noteKnown(stage, Downgrades::Kind::KnownTail, index, address, bytes, whole != 0u ? bytes : 0u);
                 write(whole != 0u ? whole : zero, whole != 0u ? bytes : 0u, whole != 0u ? RecordPlans::KnownPath::Mapped : RecordPlans::KnownPath::Refused);
                 continue;
             }
-            if (anyStream && MemoryCore::Get().Pages().StreamIn(address, bytes)) {
-                const auto copied = ringAddress != 0u && bytes <= StreamMemory::CopyLimitBytes ? servedStream(address, bytes, serial, completed) : std::nullopt;
-                if (copied.has_value()) {
-                    totals.knownCopied++;
-                    noteKnownPath("stream copy", address, bytes);
-                    tallyKnownPath(stage, "stream copy");
-                    write(ringAddress + *copied, bytes, RecordPlans::KnownPath::Stream);
-                    continue;
-                }
-                StreamMemory::Demote(address, bytes, bytes <= StreamMemory::CopyLimitBytes ? StreamReason::CopyRefused : StreamReason::LargeCopy);
-            }
             const bool preferOwned = preferOwnedReads && !isPointer;
-            static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
-            static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
             auto& pageState = MemoryCore::Get().Pages();
-            const bool checkQuiet = preferOwned && dirtyCopies && bytes <= DrawInputs::KnownCopyLimitBytes;
-            const auto quietMark = serveTimers ? TickClock::now() : TickClock::time_point{};
+            const bool checkQuiet = preferOwned && bytes <= DrawInputs::KnownCopyLimitBytes;
             const bool quiet = checkQuiet ? pageState.QuietIn(address, bytes) : false;
             bool alreadyChecked = false;
-            if (checkQuiet && !quiet && !rehashEveryDraw) {
+            if (checkQuiet && !quiet) {
                 auto& core = MemoryCore::Get();
                 const auto busyFloor = core.BusyCheckFloor();
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{address, bytes}}};
-                if (busyFloor != 0u && pageState.AlreadyCheckedIn(checkSpan, busyFloor, 262144u, true, !RouteMemory::SleepsInCycles()) && core.BusyCheckFloor() == busyFloor) {
+                if (busyFloor != 0u && pageState.AlreadyCheckedIn(checkSpan, busyFloor, 262144u, true, false) && core.BusyCheckFloor() == busyFloor) {
                     alreadyChecked = true;
                 }
             }
-            if (serveTimers && checkQuiet) totals.serveSub[1] += elapsed(quietMark);
             const bool cpuDirty = checkQuiet && !quiet && !alreadyChecked;
             if (cpuDirty) totals.knownDirtyCopies++;
             const int quietHint = checkQuiet ? (quiet ? 1 : 0) : -1;
-            const bool checkedPending = knownPendingFromGuest() && bytes <= DrawInputs::KnownCopyLimitBytes;
-            const bool pendingRead = checkedPending && gpuPending(address, bytes);
-            const int pendingHint = checkedPending ? (pendingRead ? 1 : 0) : -1;
+            const int pendingHint = -1;
             bool copiedSawGpuWritten = false;
             const auto copyReadOnly = [&] {
                 const auto copied = copyKnownBuffer(context, address, bytes, serial, completed, quietHint, &copiedSawGpuWritten, pendingHint);
                 if (copied == 0u) return false;
                 totals.knownCopied++;
                 noteKnownPath("copied", address, bytes);
-                tallyKnownPath(stage, "copied");
                 write(copied, bytes, RecordPlans::KnownPath::Copied);
                 return true;
             };
-            if ((!preferOwned || cpuDirty || pendingRead) && copyReadOnly()) continue;
+            if ((!preferOwned || cpuDirty) && copyReadOnly()) continue;
             if (!copiedSawGpuWritten && pageState.SleepingIn(address, bytes)) {
                 RouteMemory::WakeFor(address, bytes);
                 if (context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
@@ -6264,7 +4947,6 @@ private:
                 if (mappedEntry.mapped != 0u && mappedEntry.gpuWritten && mappedEntry.address == address && mappedEntry.bytes == bytes && mappedEntry.removals == currentRemovals) {
                     totals.knownMapped++;
                     noteKnownPath("mapped", address, bytes);
-                    tallyKnownPath(stage, "mapped");
                     write(mappedEntry.mapped, bytes, RecordPlans::KnownPath::Mapped);
                     continue;
                 }
@@ -6275,14 +4957,12 @@ private:
                 if (hasMemo && stage.knownBuffers[index].mapped != 0u && stage.knownBuffers[index].removals == removals) {
                     totals.knownMapped++;
                     noteKnownPath("mapped", address, bytes);
-                    tallyKnownPath(stage, "mapped");
                     write(stage.knownBuffers[index].mapped, bytes, RecordPlans::KnownPath::Mapped);
                     continue;
                 }
                 if (const auto found = largeKnown.find(address); found != largeKnown.end() && found->second.bytes == bytes && found->second.removals == removals) {
                     totals.knownMapped++;
                     noteKnownPath("mapped", address, bytes);
-                    tallyKnownPath(stage, "mapped");
                     write(found->second.mapped, bytes, RecordPlans::KnownPath::Mapped);
                     continue;
                 }
@@ -6291,7 +4971,7 @@ private:
             const auto currentGpuWrittenEpoch = pageState.GpuWrittenEpoch();
             bool gpuWritten = copiedSawGpuWritten;
             const bool pendingOwned = !gpuWritten && bytes <= DrawInputs::KnownBufferLimitBytes &&
-                ((checkedPending ? pendingRead : gpuPending(address, bytes)) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes))));
+                (gpuPending(address, bytes) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes))));
             OwnedKnownEntry* ownedSlot = nullptr;
             if (!gpuWritten && !pendingOwned && bytes <= DrawInputs::KnownBufferLimitBytes) {
                 ownedSlot = &ownedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
@@ -6299,45 +4979,33 @@ private:
                     if (ownedSlot->gpuWrittenEpoch == currentGpuWrittenEpoch) {
                         totals.knownServed++;
                         noteKnownPath("owned", address, bytes);
-                        tallyKnownPath(stage, "owned");
                         write(ownedSlot->mapped, bytes, RecordPlans::KnownPath::Owned);
                         continue;
                     }
-                    const auto gpuMark = serveTimers ? TickClock::now() : TickClock::time_point{};
                     gpuWritten = pageState.GpuWrittenIn(address, reach);
-                    if (serveTimers) totals.serveSub[1] += elapsed(gpuMark);
                     if (!gpuWritten) {
                         ownedSlot->gpuWrittenEpoch = currentGpuWrittenEpoch;
                         totals.knownServed++;
                         noteKnownPath("owned", address, bytes);
-                        tallyKnownPath(stage, "owned");
                         write(ownedSlot->mapped, bytes, RecordPlans::KnownPath::Owned);
                         continue;
                     }
                 } else {
-                    const auto gpuMark = serveTimers ? TickClock::now() : TickClock::time_point{};
                     gpuWritten = pageState.GpuWrittenIn(address, reach);
-                    if (serveTimers) totals.serveSub[1] += elapsed(gpuMark);
                 }
             }
             if (bytes <= DrawInputs::KnownBufferLimitBytes && !gpuWritten && !pendingOwned) {
-                const auto ownedMark = serveTimers ? TickClock::now() : TickClock::time_point{};
                 auto& ownedEntry = *ownedSlot;
                 RouteMemory::OwnedSpan span;
                 if (((reach != bytes && RouteMemory::ServeOwned(context, address, reach, &span)) || RouteMemory::ServeOwned(context, address, bytes, &span)) && span.address != 0u) {
                     ownedEntry = {address, bytes, currentRemovals, currentFrame, span.address, currentGpuWrittenEpoch};
-                    if (serveTimers) totals.serveSub[2] += elapsed(ownedMark);
                     totals.knownServed++;
                     noteKnownPath("owned", address, bytes);
-                    tallyKnownPath(stage, "owned");
-                    if (context.recorder != nullptr && span.handle != 0u) compareInput(context, *context.recorder, address, bytes, DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle)), static_cast<VkDeviceSize>(address - span.origin)}, 2, stage.program.codeAddress);
                     write(span.address, bytes, RecordPlans::KnownPath::Owned);
                     continue;
                 }
-                if (serveTimers) totals.serveSub[2] += elapsed(ownedMark);
             }
             if (preferOwned && copyReadOnly()) continue;
-            const auto mappedMark = serveTimers ? TickClock::now() : TickClock::time_point{};
             std::uint64_t mapped = 0u;
             if (hasMemo && stage.knownBuffers[index].mapped != 0u && stage.knownBuffers[index].removals == currentRemovals) {
                 mapped = stage.knownBuffers[index].mapped;
@@ -6348,7 +5016,7 @@ private:
                 } else {
                     mapped = ResidencyService::Get().TranslateMapped(address, reach);
                     if (mapped == 0u && reach != bytes) mapped = ResidencyService::Get().TranslateMapped(address, bytes);
-                    if (mapped == 0u && bytes <= DrawInputs::KnownBufferLimitBytes && servesFaultPages()) {
+                    if (mapped == 0u && bytes <= DrawInputs::KnownBufferLimitBytes) {
                         if (const auto pages = ResidencyService::Get().UnmappedPages(address, bytes); !pages.empty()) {
                             RouteMemory::ServeFaultPages(pages);
                             currentRemovals = ResidencyService::Get().Removals();
@@ -6359,12 +5027,11 @@ private:
                     if (mapped != 0u) mappedEntry = {address, bytes, currentRemovals, mapped, gpuWritten};
                 }
             }
-            if (serveTimers) totals.serveSub[3] += elapsed(mappedMark);
             if (mapped != 0u) {
                 const bool needsMirrorMerge = cpuDirty || (gpuWritten && !quiet && !alreadyChecked && (checkQuiet || !pageState.QuietIn(address, bytes)));
                 if (needsMirrorMerge && pageState.NoGpuOwnedIn(address, bytes) && !gpuPending(address, bytes) && (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
                     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> dirtySpan{{{address, bytes}}};
-                    if (!pageState.NoDirtyIn(dirtySpan, KnownMergePageLimit) && RouteMemory::ConsumeIn(dirtySpan, true, nullptr, MemoryCore::Get().BusyCheckFloor()) != 0u && context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
+                    if (!pageState.NoDirtyIn(dirtySpan, KnownMergePageLimit) && RouteMemory::ConsumeIn(dirtySpan, nullptr, MemoryCore::Get().BusyCheckFloor()) != 0u && context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
                         std::vector<std::shared_ptr<void>> kept;
                         static_cast<void>(RouteMemory::RecordUploads(context.recorder->Commands(), kept));
                         for (auto& object : kept) context.recorder->Keep(std::move(object));
@@ -6372,25 +5039,17 @@ private:
                 }
                 totals.knownMapped++;
                 noteKnownPath("mapped", address, bytes);
-                tallyKnownPath(stage, "mapped");
-                static const bool comparesInputs = std::getenv("APS5_RECODE_INPUT_COMPARE") != nullptr;
-                if (comparesInputs && context.recorder != nullptr) {
-                    if (const auto located = ResidencyService::Get().Translate(address, bytes); located && located->handle != 0u) compareInput(context, *context.recorder, address, bytes, DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(located->handle)), static_cast<VkDeviceSize>(located->offset)}, 2, stage.program.codeAddress);
-                }
                 if (large) largeKnown[address] = {bytes, mapped, removals};
                 write(mapped, bytes, RecordPlans::KnownPath::Mapped);
                 continue;
             }
-            if (servesKnownPrefixes()) {
-                if (const auto [device, length] = ResidencyService::Get().MappedPrefix(address, bytes); device != 0u && length >= fixedBytes) {
-                    totals.knownPrefixes++;
-                    noteKnown(stage, Downgrades::Kind::KnownPrefix, index, address, bytes, length);
-                    write(device, length, RecordPlans::KnownPath::Mapped);
-                    continue;
-                }
+            if (const auto [device, length] = ResidencyService::Get().MappedPrefix(address, bytes); device != 0u && length >= fixedBytes) {
+                totals.knownPrefixes++;
+                noteKnown(stage, Downgrades::Kind::KnownPrefix, index, address, bytes, length);
+                write(device, length, RecordPlans::KnownPath::Mapped);
+                continue;
             }
             totals.knownRefused++;
-            tallyKnownPath(stage, "refused");
             noteKnown(stage, Downgrades::Kind::KnownRefused, index, address, bytes, 0u);
             write(zero, 0u, RecordPlans::KnownPath::Refused);
         }
@@ -6410,35 +5069,15 @@ private:
 
     static std::pair<std::uint64_t, std::uint64_t>& gpuWatchRange() {
         static std::pair<std::uint64_t, std::uint64_t> range = [] {
-            const char* value = std::getenv("APS5_RECODE_GPU_WATCH");
-            if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
-            const char* plus = std::strchr(value, '+');
-            return std::pair<std::uint64_t, std::uint64_t>{std::strtoull(value, nullptr, 16), plus != nullptr ? std::min<std::uint64_t>(std::strtoull(plus + 1, nullptr, 16), 65536u) : 0u};
+            return std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
         }();
         return range;
-    }
-
-    static void watchWrittenBy(std::uint64_t codeAddress, std::uint64_t address, std::uint64_t bytes) {
-        static const char* const listed = std::getenv("APS5_RECODE_GPU_WATCH_WRITTEN_BY");
-        auto& range = gpuWatchRange();
-        if (listed == nullptr || range.second != 0u || bytes == 0u || !Downgrades::ListedHash(listed, Downgrades::ProgramHash(codeAddress))) return;
-        range = {address, std::min<std::uint64_t>(bytes, 256u)};
-        std::fprintf(stderr, "[recode-gpu-watch] watching 0x%llx+0x%llx, the start of what %016llx writes\n", static_cast<unsigned long long>(range.first), static_cast<unsigned long long>(range.second), static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)));
-    }
-
-    static bool watchesReadsOf(std::uint64_t codeAddress) {
-        static const char* const listed = std::getenv("APS5_RECODE_GPU_WATCH_READ_BY");
-        return listed != nullptr && gpuWatchRange().second != 0u && Downgrades::ListedHash(listed, Downgrades::ProgramHash(codeAddress));
     }
 
     void watchOnGpu(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t program, std::uint32_t queue, std::uint64_t submission, bool reader = false) {
         const auto range = gpuWatchRange();
         constexpr std::uint32_t Slots = 4096;
-        static const std::uint64_t startsAfter = [] {
-            const char* value = std::getenv("APS5_RECODE_GPU_WATCH_AFTER");
-            return value != nullptr ? std::strtoull(value, nullptr, 10) * 1'000'000'000ull : 0ull;
-        }();
-        if (range.second == 0u || elapsed(processStart()) < startsAfter) return;
+        if (range.second == 0u || elapsed(processStart()) < 0ull) return;
         const auto span = ResidencyService::Get().Translate(range.first, range.second);
         if (!span || span->handle == 0u) return;
         if (gpuWatchBuffer == nullptr) gpuWatchBuffer = std::make_shared<Graphics::Buffer>(context, Slots * range.second, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -6452,11 +5091,7 @@ private:
             const auto* now = buffer->Bytes().data() + slot * bytes;
             auto& watch = gpuWatch();
             std::lock_guard lock(watch.mutex);
-            static const std::uint64_t after = [] {
-                const char* value = std::getenv("APS5_RECODE_GPU_WATCH_AFTER");
-                return value != nullptr ? std::strtoull(value, nullptr, 10) * 1'000'000'000ull : 0ull;
-            }();
-            if (watch.last.size() != bytes || elapsed(processStart()) < after) {
+            if (watch.last.size() != bytes || elapsed(processStart()) < 0ull) {
                 watch.last.assign(now, now + bytes);
                 return;
             }
@@ -6487,18 +5122,6 @@ private:
                 std::memcpy(&before, watch.last.data() + at, 4u);
                 std::memcpy(&after, now + at, 4u);
                 std::fprintf(stderr, "[recode-gpu-watch] queue 0x%x submission %llu program %016llx changed %llu bytes, first at 0x%llx: %08x -> %08x, last at 0x%llx\n", queue, static_cast<unsigned long long>(submission), static_cast<unsigned long long>(program), static_cast<unsigned long long>(changed), static_cast<unsigned long long>(base + first), before, after, static_cast<unsigned long long>(base + lastChanged));
-                static const bool dumps = std::getenv("APS5_RECODE_GPU_WATCH_DUMP") != nullptr;
-                if (dumps) {
-                    std::string text;
-                    for (std::uint64_t offset = 0; offset + 4u <= bytes && offset < 256u; offset += 4u) {
-                        std::uint32_t word = 0;
-                        std::memcpy(&word, now + offset, 4u);
-                        char part[16];
-                        std::snprintf(part, sizeof(part), " %08x", word);
-                        text += part;
-                    }
-                    std::fprintf(stderr, "[recode-gpu-watch] words from 0x%llx:%s\n", static_cast<unsigned long long>(base), text.c_str());
-                }
             }
             watch.last.assign(now, now + bytes);
         });
@@ -6510,68 +5133,11 @@ private:
         std::uint64_t compared = 0;
         std::uint32_t lines = 0;
         std::map<std::string, std::uint64_t> paths;
-        std::uint64_t pathNotes = 0;
     };
 
     static InputCompareTotals& inputCompareTotals() {
         static InputCompareTotals totals;
         return totals;
-    }
-
-    void compareInput(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, const DrawInput& input, int kind, std::uint64_t codeAddress) {
-        static const std::uint64_t every = [] {
-            const char* value = std::getenv("APS5_RECODE_INPUT_COMPARE");
-            return value != nullptr ? std::max<std::uint64_t>(1u, std::strtoull(value, nullptr, 10)) : 0u;
-        }();
-        constexpr VkDeviceSize SlotBytes = 65536;
-        static const std::uint64_t after = [] {
-            const char* value = std::getenv("APS5_RECODE_INPUT_COMPARE_AFTER");
-            return value != nullptr ? std::strtoull(value, nullptr, 10) * 1'000'000'000ull : 0ull;
-        }();
-        static const char* const listed = std::getenv("APS5_RECODE_INPUT_COMPARE_PROGRAMS");
-        static_cast<void>(context);
-        static_cast<void>(recorder);
-        if (every == 0u || bytes == 0u || elapsed(processStart()) < after) return;
-        if (listed != nullptr && !Downgrades::ListedHash(listed, Downgrades::ProgramHash(codeAddress))) return;
-        if (++inputCompareTick % every != 0u) return;
-        bytes = std::min<std::uint64_t>(bytes, SlotBytes);
-        const auto* guest = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address));
-        if (!GuestMemory::Accessible(guest, static_cast<std::size_t>(bytes), false)) return;
-        auto& pages = MemoryCore::Get().Pages();
-        const int state = gpuPending(address, bytes) ? 3 : !pages.GpuOwnedIn(address, bytes).empty() ? 2 : pages.GpuWrittenIn(address, bytes) ? 1 : pages.CleanIn(address, bytes) ? 0 : 4;
-        pendingCompares.push_back({address, bytes, input, kind, codeAddress, state, std::vector<std::byte>(guest, guest + bytes)});
-    }
-
-    void dumpKnownBuffer(const Resolve::ResolvedStage& stage, std::uint32_t index, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::DescriptorValue* descriptor) {
-        static const char* const listed = std::getenv("APS5_RECODE_DUMP_KNOWN_BY");
-        static const char* const directory = std::getenv("APS5_RECODE_DUMP_DIR");
-        if (listed == nullptr || directory == nullptr) return;
-        const auto wanted = Downgrades::ProgramHash(stage.program.codeAddress);
-        if (!Downgrades::ListedHash(listed, wanted)) return;
-        if (TickClock::now() - dumpClock < std::chrono::seconds(recordDumpRequest().seconds)) return;
-        static const std::uint32_t repeats = std::max<std::uint32_t>(static_cast<std::uint32_t>(std::strtoul(std::getenv("APS5_RECODE_DUMP_KNOWN_REPEAT") != nullptr ? std::getenv("APS5_RECODE_DUMP_KNOWN_REPEAT") : "1", nullptr, 10)), 1u);
-        if (knownDumps[{wanted, index}] >= repeats || bytes == 0u || bytes > (std::uint64_t{1} << 20u)) return;
-        if (!GuestMemory::Accessible(reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(bytes), false)) return;
-        const auto repeat = knownDumps[{wanted, index}]++;
-        char name[200];
-        std::snprintf(name, sizeof(name), "%s/known-p%016llx-%u-%llx-%llx%s%s.bin", directory, static_cast<unsigned long long>(wanted), index, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), repeat == 0u ? "" : "-r", repeat == 0u ? "" : std::to_string(repeat).c_str());
-        if (auto* out = std::fopen(name, "wb")) {
-            std::fwrite(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), 1, static_cast<std::size_t>(bytes), out);
-            std::fclose(out);
-        }
-        std::fprintf(stderr, "[recode-dump] known buffer %u of %016llx: 0x%llx+0x%llx descriptor %08x %08x %08x %08x\n", index, static_cast<unsigned long long>(wanted), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), descriptor != nullptr ? descriptor->dwords[0] : 0u, descriptor != nullptr ? descriptor->dwords[1] : 0u, descriptor != nullptr ? descriptor->dwords[2] : 0u, descriptor != nullptr ? descriptor->dwords[3] : 0u);
-    }
-
-    static void tallyKnownPath(const Resolve::ResolvedStage& stage, const char* path) {
-        static const char* const listed = std::getenv("APS5_RECODE_INPUT_COMPARE_PROGRAMS");
-        if (listed == nullptr || !Downgrades::ListedHash(listed, Downgrades::ProgramHash(stage.program.codeAddress))) return;
-        auto& totals = inputCompareTotals();
-        std::lock_guard lock(totals.mutex);
-        ++totals.paths[path];
-        if (++totals.pathNotes % 2000u != 0u) return;
-        std::string line;
-        for (const auto& [name, count] : totals.paths) line += " " + name + " " + std::to_string(count);
-        std::fprintf(stderr, "[recode-input-compare] known buffers of the listed programs by how they were served:%s\n", line.c_str());
     }
 
     void flushCompares(const Context& context, Graphics::Recorder& recorder) {
@@ -6604,7 +5170,6 @@ private:
 
     void recordCompare(Graphics::Recorder& recorder, std::uint32_t slot, PendingCompare&& pending) {
         constexpr VkDeviceSize SlotBytes = 65536;
-        static const bool listed = std::getenv("APS5_RECODE_INPUT_COMPARE_PROGRAMS") != nullptr;
         recorder.OnComplete([buffer = inputCompares, slot, address = pending.address, bytes = pending.bytes, state = pending.state, kind = pending.kind, codeAddress = pending.codeAddress, before = std::move(pending.before)] {
             const auto* mirrored = buffer->Bytes().data() + slot * SlotBytes;
             std::uint64_t differing = 0;
@@ -6620,7 +5185,7 @@ private:
             if (differing != 0u) ++entry.second;
             static const char* const states[] = {"clean", "gpu-written", "gpu-owned", "gpu-pending", "cpu-dirty"};
             static const char* const kinds[] = {"vertex", "index", "known"};
-            if (differing != 0u && (state == 0 || listed) && totals.lines < (listed ? 300u : 60u)) {
+            if (differing != 0u && state == 0 && totals.lines < 60u) {
                 ++totals.lines;
                 std::uint32_t mirrorWord = 0;
                 std::uint32_t guestWord = 0;
@@ -6629,7 +5194,7 @@ private:
                 std::memcpy(&guestWord, before.data() + first, wordBytes);
                 std::fprintf(stderr, "[recode-input-compare] %s 0x%llx+0x%llx %s of %016llx: %llu bytes differ, first at +0x%llx (mirror %08x, guest at record %08x)\n", kinds[kind], static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), states[state], static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), static_cast<unsigned long long>(differing), static_cast<unsigned long long>(first), mirrorWord, guestWord);
             }
-            if (++totals.compared % (listed ? 500u : 5000u) == 0u) {
+            if (++totals.compared % 5000u == 0u) {
                 std::string line;
                 for (const auto& [key, value] : totals.counts) {
                     char region[32];
@@ -6644,8 +5209,7 @@ private:
     void readIndirectGroups(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, VkBuffer arguments, VkDeviceSize offset, std::uint64_t codeAddress) {
         constexpr std::uint32_t Slots = 4096;
         constexpr VkDeviceSize SlotBytes = 16;
-        static const bool readsGroups = std::getenv("APS5_RECODE_INDIRECT_GROUP_COUNTS") != nullptr;
-        if ((!readsGroups && captureManifest == nullptr) || !Downgrades::Active()) return;
+        if (captureManifest == nullptr || !Downgrades::Active()) return;
         if (groupReads == nullptr) groupReads = std::make_shared<Graphics::Buffer>(context, Slots * SlotBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const auto slot = nextGroupRead++ % Slots;
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -6662,24 +5226,11 @@ private:
         });
     }
 
-    static bool indirectPassContinueEnabled() {
-        static const bool enabled = std::getenv("APS5_RECODE_NO_INDIRECT_PASS_CONTINUE") == nullptr;
-        return enabled;
-    }
-
-    static bool indirectPrepatchEnabled() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("APS5_RECODE_NO_INDIRECT_PREPATCH");
-            return value == nullptr || std::strcmp(value, "0") == 0;
-        }();
-        return enabled;
-    }
-
     bool willProbeDrawArguments(const Pm4::DrawParameters::IndirectDraw& args, std::uint64_t codeAddress) const {
         if (!Downgrades::Active() || args.count == 0u || args.recordBytes > 24u) return false;
         const auto found = argumentProbes.find(codeAddress);
         const auto seen = (found != argumentProbes.end() ? found->second : 0u) + 1u;
-        return argumentCensusOn() || seen <= 2u || seen % 200u == 0u;
+        return seen <= 2u || seen % 200u == 0u;
     }
 
     void probeDrawArguments(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, const Pm4::DrawParameters::IndirectDraw& args, bool indexed, const char* source, VkBuffer arguments, VkDeviceSize offset, const std::optional<DrawInput>& count, std::uint64_t codeAddress, VkBuffer original = VK_NULL_HANDLE, VkDeviceSize originalOffset = 0) {
@@ -6689,8 +5240,7 @@ private:
         constexpr VkDeviceSize OriginalOffset = 32;
         if (!Downgrades::Active() || args.count == 0u || args.recordBytes > CountOffset) return;
         const auto seen = ++argumentProbes[codeAddress];
-        const bool census = argumentCensusOn();
-        if (!census && seen > 2u && seen % 200u != 0u) return;
+        if (seen > 2u && seen % 200u != 0u) return;
         if (argumentReads == nullptr) argumentReads = std::make_shared<Graphics::Buffer>(context, Slots * SlotBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const auto slot = nextArgumentRead++ % Slots;
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -6700,14 +5250,12 @@ private:
         if (copiesOriginal) Graphics::CopyBuffer(context, commands, original, originalOffset, argumentReads->Handle(), slot * SlotBytes + OriginalOffset, args.recordBytes);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         recorder.Keep(argumentReads);
-        recorder.OnComplete([buffer = argumentReads, slot, codeAddress, indexed, source, seen, records = args.count, guest = args.arguments, counted = count.has_value(), census, copiesOriginal] {
+        recorder.OnComplete([buffer = argumentReads, slot, codeAddress, indexed, source, seen, records = args.count, guest = args.arguments, counted = count.has_value(), copiesOriginal] {
             std::uint32_t words[8] = {};
             std::memcpy(words, buffer->Bytes().data() + slot * SlotBytes, sizeof(words));
             std::uint32_t originalWords[2] = {};
             std::memcpy(originalWords, buffer->Bytes().data() + slot * SlotBytes + OriginalOffset, sizeof(originalWords));
             if (copiesOriginal && words[1] != originalWords[1]) std::fprintf(stderr, "[recode-arguments] %016llx indirect draw %u: the check changed the first record from %u elements x %u instances\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), seen, originalWords[0], originalWords[1]);
-            if (census) noteArgumentCensus(codeAddress, words[0], words[1], counted ? words[6] : 1u);
-            if (census && seen > 2u && seen % 200u != 0u) return;
             char counter[48] = "";
             if (counted) std::snprintf(counter, sizeof(counter), ", count buffer holds %u", words[6]);
             if (indexed) std::fprintf(stderr, "[recode-arguments] %016llx indirect draw %u (%s, %u records at 0x%llx%s): first record indices %u instances %u first index %u vertex offset %d first instance %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), seen, source, records, static_cast<unsigned long long>(guest), counter, words[0], words[1], words[2], static_cast<std::int32_t>(words[3]), words[4]);
@@ -6736,122 +5284,21 @@ private:
     }
 
     bool rangeReadableCached(std::uint64_t address, std::uint64_t bytes) {
-        if (knownCopyMemoEnabled()) {
-            const auto allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-            const auto forget = GuestMemory::ForgetSerial();
-            const std::size_t slot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (readableRangeCache.size() - 1u);
-            auto& entry = readableRangeCache[slot];
-            if (entry.address == address && entry.bytes == bytes && entry.allocGen == allocGen && entry.forgetSerial == forget) return true;
-            if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes))) return false;
-            if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false)) return false;
-            entry = {address, bytes, allocGen, forget};
-            return true;
-        }
+        const auto allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        const auto forget = GuestMemory::ForgetSerial();
+        const std::size_t slot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (readableRangeCache.size() - 1u);
+        auto& entry = readableRangeCache[slot];
+        if (entry.address == address && entry.bytes == bytes && entry.allocGen == allocGen && entry.forgetSerial == forget) return true;
         if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes))) return false;
-        return GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false);
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false)) return false;
+        entry = {address, bytes, allocGen, forget};
+        return true;
     }
 
     std::optional<std::uint64_t> ringCopy(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, bool skipPendingCheck = false, bool skipOwnedCheck = false, bool skipReadableCheck = false) {
         if (!skipReadableCheck && !rangeReadableCached(address, bytes)) return std::nullopt;
         if ((!skipOwnedCheck && !MemoryCore::Get().Pages().NoGpuOwnedIn(address, bytes)) || (!skipPendingCheck && gpuPending(address, bytes))) return std::nullopt;
         return ringWrite(std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), serial, completed);
-    }
-
-    std::optional<std::uint64_t> streamCopy(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
-        const auto started = TickClock::now();
-        const auto offset = ringCopy(address, bytes, serial, completed);
-        if (offset.has_value()) {
-            StreamMemory::NoteCopy(address, bytes, elapsed(started));
-            if (planned.tapping) noteTapCopy(ringAddress + *offset, bytes, tapDigest(address, bytes));
-        }
-        return offset;
-    }
-
-    std::optional<std::uint64_t> servedStream(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
-        if (planned.active && planned.work != nullptr) {
-            if (const auto batched = runStreamCopy(address, bytes, serial, completed); batched.has_value()) return batched;
-        }
-        return streamCopy(address, bytes, serial, completed);
-    }
-
-    std::optional<std::uint64_t> runStreamCopy(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
-        const auto run = planned.work->operation.structure.run;
-        if (runStream.queue != planned.queue || runStream.run != run || runStream.serial != serial) buildRunStream(run, serial, completed);
-        if (!runStream.built) return std::nullopt;
-        const auto offset = RecordPlans::Locate(runStream.batch, address, bytes);
-        if (!offset.has_value()) return std::nullopt;
-        const auto device = ringAddress + runStream.base + *offset;
-        auto& pages = MemoryCore::Get().Pages();
-        if (device % alignment != 0u || !pages.NoGpuOwnedIn(address, bytes) || pages.GpuWrittenIn(address, bytes) || gpuPending(address, bytes)) {
-            RecordPlans::Note(RecordPlans::Count::PrologueRefused);
-            return std::nullopt;
-        }
-        RecordPlans::Note(RecordPlans::Count::PrologueServed);
-        StreamMemory::NoteCopy(address, bytes, 0u);
-        return runStream.base + *offset;
-    }
-
-    void addRunStreams(const Resolve::ResolvedDraw& work) {
-        auto& pages = MemoryCore::Get().Pages();
-        for (const auto& stage : work.stages) {
-            if (stage.program.variant == nullptr || stage.knownBuffers.size() != stage.program.variant->info.bindings.knownBufferCount) continue;
-            for (const auto& known : stage.knownBuffers) {
-                if (known.written || known.address == 0u || known.bytes == 0u || known.bytes > StreamMemory::CopyLimitBytes || !pages.StreamIn(known.address, known.bytes)) continue;
-                runStream.ranges.push_back({known.address, known.bytes});
-            }
-        }
-    }
-
-    void buildRunStream(std::uint64_t run, std::uint64_t serial, std::uint64_t completed) {
-        const auto started = TickClock::now();
-        runStream.queue = planned.queue;
-        runStream.run = run;
-        runStream.serial = serial;
-        runStream.built = false;
-        runStream.base = 0;
-        runStream.ranges.clear();
-        addRunStreams(*planned.work);
-        const auto queue = planned.queue;
-        static_cast<void>(Loop::QueueFor(queue).TryForEachLeading([&](const Loop::Item& item) {
-            if (item.operation.queue != queue || item.operation.structure.run != run || item.resolved == nullptr || !(IsDraw(item.operation.kind) || IsDispatch(item.operation.kind))) return false;
-            addRunStreams(*item.resolved);
-            return runStream.ranges.size() < RunStreamRanges;
-        }));
-        auto& pages = MemoryCore::Get().Pages();
-        std::erase_if(runStream.ranges, [&](const RecordPlans::StreamRange& range) { return !rangeReadableCached(range.address, range.bytes) || !pages.NoGpuOwnedIn(range.address, range.bytes) || pages.GpuWrittenIn(range.address, range.bytes) || gpuPending(range.address, range.bytes); });
-        runStream.batch = RecordPlans::PlanBatch(runStream.ranges);
-        const auto& batch = runStream.batch;
-        if (batch.ranges < 2u || batch.bytes == 0u || batch.bytes > RecordPlans::BatchLimitBytes) {
-            StageCosts::Note(StageCosts::Stage::RunPrologue, elapsed(started), 1u);
-            return;
-        }
-        const auto offset = space->Allocate(batch.bytes + RecordPlans::BatchAlignment, serial, completed);
-        if (!offset.has_value()) {
-            StageCosts::Note(StageCosts::Stage::RunPrologue, elapsed(started), 1u);
-            return;
-        }
-        const auto phase = (ringAddress + *offset) % RecordPlans::BatchAlignment;
-        runStream.base = *offset + (phase == 0u ? 0u : RecordPlans::BatchAlignment - phase);
-        auto* bytes = ring->Bytes().data() + runStream.base;
-        for (std::size_t index = 0; index < batch.spans.size(); ++index) {
-            const auto& span = batch.spans[index];
-            std::memcpy(bytes + batch.offsets[index], reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(span.address)), static_cast<std::size_t>(span.bytes));
-        }
-        runStream.built = true;
-        RecordPlans::Note(RecordPlans::Count::Prologues);
-        RecordPlans::Note(RecordPlans::Count::PrologueRanges, batch.ranges);
-        RecordPlans::Note(RecordPlans::Count::PrologueSpans, batch.spans.size());
-        RecordPlans::Note(RecordPlans::Count::PrologueBytes, batch.bytes);
-        StageCosts::Note(StageCosts::Stage::RunPrologue, elapsed(started), 1u);
-    }
-
-    static std::uint64_t vertexInputHash(const Graphics::VertexInputLayout& input) {
-        std::uint64_t hash = 0xcbf29ce484222325ull;
-        const auto mix = [&](std::uint64_t value) { hash = (hash ^ value) * 0x100000001b3ull; };
-        for (const auto& binding : input.bindings) mix((static_cast<std::uint64_t>(binding.binding) << 40u) ^ (static_cast<std::uint64_t>(binding.stride) << 8u) ^ binding.inputRate);
-        for (const auto& attribute : input.attributes) mix((static_cast<std::uint64_t>(attribute.location) << 48u) ^ (static_cast<std::uint64_t>(attribute.binding) << 40u) ^ (static_cast<std::uint64_t>(attribute.format) << 20u) ^ attribute.offset);
-        for (const auto location : input.zeroLayoutLocations) mix(location);
-        return hash;
     }
 
     template <typename THandle>
@@ -6871,14 +5318,6 @@ private:
         return {(recordEpoch << 1u) | wide, heapBits};
     }
 
-    bool plannedCaptures() const {
-        return planned.active && (planned.learn || planned.verify);
-    }
-
-    void plannedEmit(RecordPlans::Step step, std::uint64_t handle, std::uint32_t first, std::uint32_t count) {
-        plannedCapture.Emit({step, handle, first, count});
-    }
-
     void plannedMiss(RecordPlans::Miss miss) {
         emitFallback(miss == RecordPlans::Miss::Targets ? RecordPlans::EmitMiss::Pass : miss == RecordPlans::Miss::Records ? RecordPlans::EmitMiss::Records : RecordPlans::EmitMiss::Objects);
         planned.replay = false;
@@ -6887,34 +5326,21 @@ private:
         planned.learn = true;
     }
 
-    void notePlannedDraw(const Graphics::PipelineSetLayouts& sets, const std::shared_ptr<Graphics::Pipeline>& pipeline, std::uint64_t storeHash, const Graphics::VertexInputLayout& vertexInput, const std::optional<Graphics::State>& masked, std::uint32_t outputMask) {
+    void notePlannedDraw(const Graphics::PipelineSetLayouts& sets, const std::shared_ptr<Graphics::Pipeline>& pipeline, std::uint64_t storeHash, const Graphics::VertexInputLayout& vertexInput, const std::optional<Graphics::State>& masked) {
         planned.mainLayout = handleBits(sets.main);
         planned.fragmentLayout = sets.split ? handleBits(sets.fragment) : 0u;
         planned.drawPipeline = pipeline;
         planned.pipelineHash = storeHash;
-        planned.vertexHash = vertexInputHash(vertexInput);
-        if (planned.learn) {
-            planned.vertexInput = std::make_shared<const Graphics::VertexInputLayout>(vertexInput);
-            planned.masked = std::make_shared<const std::optional<Graphics::State>>(masked);
-        }
-        plannedEmit(RecordPlans::Step::Layout, planned.mainLayout, 0u, 0u);
-        plannedEmit(RecordPlans::Step::Layout, planned.fragmentLayout, 1u, 0u);
-        plannedEmit(RecordPlans::Step::Vertex, planned.vertexHash, static_cast<std::uint32_t>(vertexInput.bindings.size()), static_cast<std::uint32_t>(vertexInput.attributes.size()));
-        plannedEmit(RecordPlans::Step::Pipeline, handleBits(pipeline.get()), 0u, 0u);
-        plannedEmit(RecordPlans::Step::Masked, outputMask, masked.has_value() ? 1u : 0u, 0u);
+        planned.vertexInput = std::make_shared<const Graphics::VertexInputLayout>(vertexInput);
+        planned.masked = std::make_shared<const std::optional<Graphics::State>>(masked);
     }
 
     void beginPlanned(const Resolve::ResolvedDraw& work, bool dispatch) {
         if (!RecordPlans::Enabled()) return;
         decidePlanned(work, dispatch);
-        if (!RecordPlans::TapeEnabled()) return;
         if (planned.replay && planned.plan != nullptr) beginTape(work, *planned.plan);
-        planned.tapping = (dispatch || drawTapes(work)) && (planned.learn || planned.verify) && !tapeDiagnostics();
-        if (planned.tapping) {
-            tapDecisions.Clear();
-            predictedDecisions.Clear();
-            tapCopyDigests.fill({});
-        }
+        planned.tapping = planned.learn && (dispatch || drawTapes(work)) && !tapeDiagnostics();
+        if (planned.tapping) learnedInputs.clear();
         beginEmit();
         if (!planned.tape) flushRunNotes(RecordPlans::Flush::Fallback);
     }
@@ -6924,10 +5350,7 @@ private:
     }
 
     static bool tapeDiagnostics() {
-        static const bool fixed = frameCapture().ops != 0u || nanCensus().draws != 0u || dumpsRecords() || tracedDrawState() != nullptr || !targetTraceList().empty() || hangMarking() || watchesBatchPrograms() || Images::WatchesRecords() || sourcesOfProgram() != 0u || dumpsSampledEnabled() || [] {
-            const char* value = std::getenv("APS5_RECODE_PROBE_OUTPUT");
-            return value != nullptr && *value != '\0';
-        }();
+        static const bool fixed = frameCapture().ops != 0u || nanCensus().draws != 0u || dumpsRecords() || hangMarking() || watchesBatchPrograms() || Images::WatchesRecords();
         return fixed || Downgrades::Watching();
     }
 
@@ -6936,7 +5359,7 @@ private:
         stamp.heap = reinterpret_cast<std::uintptr_t>(Resolve::HeapDevice());
         stamp.tapeEpoch = RecordPlans::TapeEpoch();
         stamp.mapRetireEpoch = mapRetireEpoch;
-        stamp.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : 0u;
+        stamp.depthGeneration = Images::Depths().Generation();
         const auto& residency = ResidencyService::Get();
         stamp.removals = residency.Removals();
         stamp.residencyFrame = residency.Frame();
@@ -6993,7 +5416,7 @@ private:
             return;
         }
         if (!RecordPlans::RecordsCurrent(plan.records)) {
-            if (RecordPlans::EmitEnabled()) RecordPlans::NoteEmitMiss(RecordPlans::EmitMiss::Records);
+            RecordPlans::NoteEmitMiss(RecordPlans::EmitMiss::Records);
             plannedMiss(RecordPlans::Miss::Records);
             return;
         }
@@ -7019,12 +5442,7 @@ private:
     }
 
     void refreshTapeDepth() {
-        if (!Images::DepthRecordsOn()) {
-            if (tapeRun.depthGeneration != ~std::uint64_t{0}) {
-                tapeRun.depthGeneration = ~std::uint64_t{0};
-                tapeRun.depth.Assign({});
-            }
-        } else if (Images::Depths().Generation() != tapeRun.depthGeneration) {
+        if (Images::Depths().Generation() != tapeRun.depthGeneration) {
             tapeRun.depthGeneration = Images::Depths().ExtentSpans(tapeDepthScratch);
             tapeRun.depth.Assign(tapeDepthScratch);
         }
@@ -7032,8 +5450,7 @@ private:
 
     bool tapePreClear(const Context& context, const Resolve::ResolvedDraw& work) {
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || context.recorder == nullptr || !ownsImages()) return true;
-        if (shadowsGhosts() && !shadowGhosts.empty()) return false;
+        if (table == nullptr || context.recorder == nullptr) return true;
         tapeUseRanges(work, false);
         if (!pendingGhosts.empty()) {
             if (pendingGhostsOverlap(tapeReadersScratch, tapeWritersScratch) || (!work.decodeReads.empty() && pendingGhostsOverlap(work.decodeReads))) return false;
@@ -7046,37 +5463,8 @@ private:
             }
             if (anyBindless && pendingGhostsOverlapGpuImages(GpuImages::Installed())) return false;
         }
-        if (RecordPlans::PreciseTapeChecksEnabled()) std::erase_if(tapeWritersScratch, [](const auto& range) { return wideWrite(range.second); });
         refreshTapeDepth();
         return RecordPlans::PreClear(*table, tapeRun.depth, tapeReadersScratch, tapeWritersScratch);
-    }
-
-    void tapPre(const Context& context, const Resolve::ResolvedDraw& work) {
-        auto* table = Resolve::Surfaces();
-        bool acted = shadowsGhosts() && !shadowGhosts.empty();
-        if (table != nullptr && context.recorder != nullptr && ownsImages() && !acted) {
-            tapeUseRanges(work, false);
-            auto& writers = tapeWritersScratch;
-            std::erase_if(writers, [](const auto& range) { return wideWrite(range.second); });
-            acted = !table->StaleOverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !table->GpuNewerOverlappingIn(writers).empty());
-            if (!acted && !pendingGhosts.empty()) {
-                acted = pendingGhostsOverlap(tapeReadersScratch, writers) || (!work.decodeReads.empty() && pendingGhostsOverlap(work.decodeReads)) || !work.complete;
-                if (!acted) {
-                    bool anyBindless = false;
-                    for (const auto& stage : work.stages) {
-                        const auto access = shaderUnattributedBdaAccess(stage);
-                        if (access.reads || access.stores) {
-                            acted = true;
-                            break;
-                        }
-                        if (access.bindlessRead) anyBindless = true;
-                    }
-                    if (!acted && anyBindless) acted = pendingGhostsOverlapGpuImages(GpuImages::Installed());
-                }
-            }
-            if (!acted && Images::DepthRecordsOn()) acted = !Images::Depths().OverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !Images::Depths().OverlappingAspectsIn(writers).empty());
-        }
-        tapDecisions.Add(RecordPlans::Field::Pre, 0u, acted ? 1u : 0u);
     }
 
     bool tapeReadsPending(const Resolve::ResolvedDraw& work, const Pm4::DrawParameters* parameters) {
@@ -7123,78 +5511,14 @@ private:
         return static_cast<std::uint32_t>(&stage - stages.data()) << 16u;
     }
 
-    static std::uint64_t slotsValue(std::span<const std::uint32_t> slots) {
-        return RecordPlans::BytesValue(std::as_bytes(slots));
-    }
-
-    static std::size_t tapCopySlot(std::uint64_t device) {
-        return static_cast<std::size_t>(((device >> 4u) * 11400714819323198485ull) >> 58u);
-    }
-
-    void noteTapCopy(std::uint64_t device, std::uint64_t bytes, std::pair<std::uint64_t, std::uint64_t> digest) {
-        if (!planned.tapping) return;
-        tapCopyDigests[tapCopySlot(device)] = {device, std::min<std::uint64_t>(bytes, RecordPlans::CopyHashBytes), digest};
-    }
-
-    std::pair<std::uint64_t, std::uint64_t> tapDigest(std::uint64_t address, std::uint64_t bytes) const {
-        return digestKnownBytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(std::min<std::uint64_t>(bytes, RecordPlans::CopyHashBytes)));
-    }
-
-    void tapCopy(std::uint32_t index, std::uint64_t address, std::uint64_t device, std::uint64_t bytes) {
-        if (ringAddress == 0u || device < ringAddress || device >= ringAddress + RingBytes || bytes == 0u) return;
-        const auto length = std::min<std::uint64_t>(bytes, RecordPlans::CopyHashBytes);
-        const auto& copied = tapCopyDigests[tapCopySlot(device)];
-        if (copied.device != device || copied.length != length) return;
-        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(length), false)) return;
-        if (tapDigest(address, bytes) != copied.digest) tapDecisions.Add(RecordPlans::Field::Copies, index, RecordPlans::SpanValue(address, bytes));
-    }
-
-    static bool insideRecords(const std::vector<RecordPlans::LearnedRecord>& records, std::uint64_t address, std::uint64_t bytes) {
-        return std::ranges::any_of(records, [&](const RecordPlans::LearnedRecord& learned) {
-            const auto record = learned.record.lock();
-            return record != nullptr && record->key.address <= address && address + bytes <= record->key.address + record->key.bytes;
-        });
-    }
-
-    void predictDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, const RecordPlans::Plan& plan) {
-        const auto& stage = dispatch.stages.front();
-        auto& known = tapeKnownScratch;
-        known.clear();
-        RecordPlans::DispatchPatch patch;
-        patch.preClear = tapePreClear(context, dispatch);
-        patch.dispatch = RecordPlans::DispatchValue(dispatch.operation.dispatch.indirect, groups);
-        patch.knownPredicted = stage.program.variant != nullptr && stage.knownBuffers.size() == stage.program.variant->info.bindings.knownBufferCount;
-        if (patch.knownPredicted) {
-            for (const auto& buffer : stage.knownBuffers) known.emplace_back(buffer.address, buffer.bytes);
-        }
-        patch.known = known;
-        patch.keeps = plan.fixedKeeps + static_cast<std::uint32_t>(stage.owners.size());
-        patch.records = plan.records.size();
-        std::vector<RecordPlans::NoteRange> notes;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-        for (const auto& use : dispatch.uses) {
-            if (!use.write || insideRecords(plan.records, use.address, use.size)) continue;
-            ranges.emplace_back(use.address, use.address + use.size);
-        }
-        keepNarrowRanges(ranges);
-        for (const auto& [begin, end] : ranges) notes.push_back({begin, end, 0u, nullptr});
-        patch.notes = RecordPlans::NotesValue(std::move(notes));
-        RecordPlans::PredictDispatch(plan.decisions, patch, predictedDecisions);
-        planned.predicted = true;
-    }
-
     static RecordPlans::PassId tapePassId(Graphics::Recorder& recorder) {
         const auto* table = Resolve::Surfaces();
-        return {recorder.Id(), recorder.RenderPassGeneration(), recorder.OpenBatchSerial(), table != nullptr ? table->Retirements() : 0u, Images::DepthRecordsOn() ? Images::Depths().Generation() : 0u, Graphics::DepthSurfacesReleased()};
-    }
-
-    static bool tracksPass() {
-        return recordsTargets() && memoizesTargets();
+        return {recorder.Id(), recorder.RenderPassGeneration(), recorder.OpenBatchSerial(), table != nullptr ? table->Retirements() : 0u, Images::Depths().Generation(), Graphics::DepthSurfacesReleased()};
     }
 
     bool passMemoCurrent(Graphics::Recorder& recorder, const Graphics::State& state) {
         const auto& memo = recordTargetMemo;
-        if (!memo.valid || !tracksPass() || !tapePass.Current(tapePassId(recorder))) return false;
+        if (!memo.valid || !tapePass.Current(tapePassId(recorder))) return false;
         if (state.colors.size() != memo.colors.size() || !std::equal(state.colors.begin(), state.colors.end(), memo.colors.begin())) return false;
         if (state.depth.has_value() != memo.depth.has_value() || (state.depth && !(*state.depth == *memo.depth))) return false;
         return std::ranges::none_of(memo.targetRecords, [](const std::shared_ptr<Images::Surface>& record) { return record == nullptr || record->retired; });
@@ -7202,7 +5526,7 @@ private:
 
     bool tapeTargetsClear(const Context& context, const Resolve::ResolvedDraw& draw) {
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || context.recorder == nullptr || !ownsImages() || draw.state == nullptr) return true;
+        if (table == nullptr || context.recorder == nullptr || draw.state == nullptr) return true;
         auto& targets = tapeTargetsScratch;
         targets.clear();
         for (std::size_t index = draw.targetBegin; index < draw.targetEnd && index < draw.uses.size(); ++index) {
@@ -7242,26 +5566,6 @@ private:
         for (const auto& color : state.colors) out.shape = out.shape * 0x100000001b3ull ^ (static_cast<std::uint64_t>(color.exportIndex) | (static_cast<std::uint64_t>(color.slot) << 8u));
     }
 
-    void drawStorageRanges(const Resolve::ResolvedDraw& draw, std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const {
-        out.clear();
-        constexpr auto storageWrite = Heap::RequestFlag::Storage | Heap::RequestFlag::Written;
-        for (const auto& stage : draw.stages) {
-            for (const auto& deferred : stage.deferredImages) {
-                if ((deferred.request.flags & storageWrite) != storageWrite) continue;
-                try {
-                    const auto resource = Graphics::DecodeTextureResource(deferred.request.words);
-                    out.emplace_back(resource.baseAddress, resource.baseAddress + Graphics::SurfaceGuestBytes(resource));
-                } catch (const std::exception&) {
-                }
-            }
-        }
-    }
-
-    static std::uint64_t drawValueOf(const Pm4::DrawParameters& parameters) {
-        if (parameters.indirect.has_value()) return RecordPlans::DrawValue(parameters.indexed, true, parameters.indexSize, parameters.indirect->count, parameters.indirect->stride, 0u, 0u);
-        return RecordPlans::DrawValue(parameters.indexed, false, parameters.indexSize, parameters.indexCount, parameters.instanceCount, parameters.firstVertex, parameters.firstInstance);
-    }
-
     static RecordPlans::IndirectRules indirectRulesOf(const Pm4::DrawParameters& parameters, RecordPlans::Indirect indirect, bool checked) {
         RecordPlans::IndirectRules rules;
         rules.indirect = indirect;
@@ -7277,45 +5581,12 @@ private:
         return rules;
     }
 
-    void predictDraw(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const RecordPlans::Plan& plan) {
-        auto& known = tapeKnownSpans;
-        known.clear();
-        RecordPlans::DrawPatch patch;
-        patch.preClear = tapePreClear(context, draw) && tapeTargetsClear(context, draw);
-        patch.draw = drawValueOf(parameters);
-        patch.knownPredicted = true;
-        std::uint32_t owners = 0;
-        for (std::size_t index = 0; index < draw.stages.size(); ++index) {
-            const auto& stage = draw.stages[index];
-            owners += static_cast<std::uint32_t>(stage.owners.size());
-            if (stage.program.variant == nullptr) continue;
-            if (stage.knownBuffers.size() != stage.program.variant->info.bindings.knownBufferCount) patch.knownPredicted = false;
-            for (std::size_t buffer = 0; buffer < stage.knownBuffers.size(); ++buffer) known.push_back({static_cast<std::uint32_t>(index << 16u) | static_cast<std::uint32_t>(buffer), stage.knownBuffers[buffer].address, stage.knownBuffers[buffer].bytes});
-        }
-        patch.known = known;
-        patch.keeps = plan.fixedKeeps + owners;
-        patch.records = plan.records.size();
-        auto& ranges = tapeInputsScratch;
-        drawStorageRanges(draw, ranges);
-        keepNarrowRanges(ranges);
-        std::vector<RecordPlans::NoteRange> notes;
-        for (const auto& [begin, end] : ranges) notes.push_back({begin, end, 0u, nullptr});
-        patch.notes = RecordPlans::NotesValue(std::move(notes));
-        RecordPlans::PredictDraw(plan.decisions, patch, predictedDecisions);
-        planned.predicted = true;
-    }
-
-    void tapDrawWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> writtenRanges, const std::vector<std::shared_ptr<Images::Surface>>& ownRecords) {
+    void learnRecords(const std::vector<std::shared_ptr<Images::Surface>>& ownRecords) {
         if (!planned.tapping) return;
-        std::vector<RecordPlans::NoteRange> notes;
-        notes.reserve(writtenRanges.size());
-        for (const auto& [begin, end] : writtenRanges) notes.push_back({begin, end, 0u, nullptr});
-        tapDecisions.Add(RecordPlans::Field::Notes, 0u, RecordPlans::NotesValue(std::move(notes)));
         planned.records.clear();
         for (const auto& record : ownRecords) {
             if (record != nullptr) planned.records.push_back({record, record->generation});
         }
-        tapDecisions.Add(RecordPlans::Field::Records, 0u, planned.records.size());
     }
 
     void endTape(const Resolve::ResolvedDraw& work, bool recorded) {
@@ -7337,7 +5608,6 @@ private:
 
     void decidePlanned(const Resolve::ResolvedDraw& work, bool dispatch) {
         planned = {};
-        plannedCapture.Clear();
         RecordPlans::Note(RecordPlans::Count::Operations);
         const auto& facts = work.operation.structure;
         planned.active = true;
@@ -7357,24 +5627,15 @@ private:
             planned.miss = RecordPlans::Miss::Ineligible;
             return;
         }
-        if (store.Poisoned(planned.key, frame)) {
-            planned.miss = RecordPlans::Miss::Poisoned;
-            return;
-        }
         planned.generations = plannedGenerations();
         auto* plan = store.Find(planned.key, frame);
-        const auto miss = RecordPlans::Admit(plan, dispatch, place.matches, RecordPlans::PlansByContentEnabled(), planned.generations);
+        const auto miss = RecordPlans::Admit(plan, dispatch, planned.generations);
         if (miss != RecordPlans::Miss::None) {
             planned.miss = miss;
-            planned.learn = plan != nullptr || !RecordPlans::LimitsNewKeys() || store.TakesKey(planned.key, frame);
+            planned.learn = plan != nullptr || store.TakesKey(planned.key, frame);
             return;
         }
         planned.plan = plan;
-        if (RecordPlans::VerifyFrame(frame)) {
-            planned.verify = true;
-            planned.miss = RecordPlans::Miss::Verify;
-            return;
-        }
         planned.replay = true;
     }
 
@@ -7382,7 +5643,7 @@ private:
         if (!planned.active) return;
         auto& runs = RecordPlans::SharedRuns();
         const auto frame = RecordPlans::Frame();
-        if (RecordPlans::TapeEnabled()) endTape(work, recorded);
+        endTape(work, recorded);
         if (recorded && planned.replay) {
             RecordPlans::Note(RecordPlans::Count::Replayed);
             runs.Outcome(planned.queue, RecordPlans::Miss::None);
@@ -7399,30 +5660,7 @@ private:
             planned = {};
             return;
         }
-        auto miss = planned.miss == RecordPlans::Miss::None ? RecordPlans::Miss::Ineligible : planned.miss;
-        if (recorded && planned.verify && planned.plan != nullptr) {
-            RecordPlans::Note(RecordPlans::Count::VerifyCompared);
-            const auto* differs = RecordPlans::Difference(planned.plan->commands, plannedCapture.commands);
-            const bool checked = differs != nullptr && !planned.dispatch && (std::string_view(differs) == "vertex input" || std::string_view(differs) == "pipeline");
-            if (differs == nullptr && planned.predicted) differs = RecordPlans::Compare(predictedDecisions, tapDecisions);
-            if (differs == nullptr && RecordPlans::EmitEnabled()) {
-                if (const auto* emitted = verifyEmit(); emitted != nullptr) {
-                    thread_local std::string named;
-                    named = std::string("record emit: ") + emitted;
-                    differs = named.c_str();
-                }
-            }
-            if (checked) {
-                miss = std::string_view(differs) == "pipeline" ? RecordPlans::Miss::Pipeline : RecordPlans::Miss::Vertex;
-                planned.learn = true;
-            } else if (differs != nullptr) {
-                RecordPlans::Note(RecordPlans::Count::VerifyMismatches);
-                RecordPlans::Shared().Poison(planned.key, frame);
-                const auto code = work.stages.empty() ? 0u : (planned.dispatch ? work.stages.front().program.codeAddress : work.stages.back().program.codeAddress);
-                Downgrades::Note(code, Downgrades::Kind::RecordReplayMismatch, planned.dispatch ? 1u : 0u, differs);
-                planned.learn = false;
-            }
-        }
+        const auto miss = planned.miss == RecordPlans::Miss::None ? RecordPlans::Miss::Ineligible : planned.miss;
         RecordPlans::NoteMiss(miss);
         runs.Outcome(planned.queue, miss);
         if (recorded && planned.learn) learnPlanned(work, frame);
@@ -7441,20 +5679,16 @@ private:
     }
 
     void beginEmit() {
-        planned.listing = RecordPlans::EmitEnabled() && (planned.tape || planned.tapping);
+        planned.listing = planned.tape || planned.tapping;
         planned.emitting = false;
         emitList.Clear();
-        emitRingNormals.fill(0u);
-        emitDryNormals.fill(0u);
         emitBatch.fill(0u);
         emitPatch.fill(0u);
-        if (!RecordPlans::EmitEnabled() || !planned.tape || !planned.replay || planned.plan == nullptr) return;
+        if (!planned.tape || !planned.replay || planned.plan == nullptr) return;
         planned.emitting = true;
-        RecordPlans::EmitState state;
-        state.listLearned = !planned.plan->list.Empty();
-        state.objectsLive = planned.dispatch ? planned.plan->pipeline != nullptr : !planned.plan->drawPipeline.expired();
-        const auto miss = RecordPlans::CheckEmit(state);
-        if (miss != RecordPlans::EmitMiss::None) emitFallback(miss);
+        const bool objectsLive = planned.dispatch ? planned.plan->pipeline != nullptr : !planned.plan->drawPipeline.expired();
+        if (planned.plan->list.Empty()) emitFallback(RecordPlans::EmitMiss::NoList);
+        else if (!objectsLive) emitFallback(RecordPlans::EmitMiss::Objects);
     }
 
     static std::uint8_t staticSetFlags(const Resolve::ResolvedDraw& draw, std::uint32_t set) {
@@ -7529,8 +5763,7 @@ private:
     }
 
     [[nodiscard]] std::uint64_t mirroredWrite(std::uint64_t address, std::uint64_t bytes, std::uint64_t removals) const {
-        static const bool notesEveryWrite = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
-        if (notesEveryWrite || address == 0u || bytes == 0u || bytes > DrawInputs::KnownBufferLimitBytes || !mirrorPart("writes")) return 0u;
+        if (address == 0u || bytes == 0u || bytes > DrawInputs::KnownBufferLimitBytes || !mirrorPart("writes")) return 0u;
         const auto& spanEntry = mirrorSpanCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (mirrorSpanCache.size() - 1u)];
         if (spanEntry.mapped == 0u || spanEntry.address != address || spanEntry.bytes != bytes || spanEntry.removals != removals) return 0u;
         return spanEntry.mapped;
@@ -7560,7 +5793,6 @@ private:
         if (!knownWrites.empty() && knownWrites.front().serial <= completed) landKnownWrites(completed);
         auto& core = MemoryCore::Get();
         auto& pages = core.Pages();
-        const bool anyStream = streamServes() && pages.AnyStream();
         const auto zero = ringAddress != 0u ? ringAddress + RingBytes : 0u;
         const auto currentRemovals = ResidencyService::Get().Removals();
         const auto currentFrame = ResidencyService::Get().Frame();
@@ -7571,7 +5803,7 @@ private:
         };
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto path = index < learnedPaths.size() ? learnedPaths[index] : *RecordPlans::LearnedKnownPath(*planned.plan, base | index);
-            if (path != RecordPlans::KnownPath::Zero && path != RecordPlans::KnownPath::Copied && path != RecordPlans::KnownPath::Stream && path != RecordPlans::KnownPath::Mapped && path != RecordPlans::KnownPath::Owned && path != RecordPlans::KnownPath::WriteMirror) return KnownEmit::Derive;
+            if (path != RecordPlans::KnownPath::Zero && path != RecordPlans::KnownPath::Copied && path != RecordPlans::KnownPath::Mapped && path != RecordPlans::KnownPath::Owned && path != RecordPlans::KnownPath::WriteMirror) return KnownEmit::Derive;
             const auto& span = stage.knownBuffers[index];
             const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             if (KnownReads::EndsInsideFixedReads(span.bytes, KnownReads::FixedBytes(infos, index))) return KnownEmit::Derive;
@@ -7587,7 +5819,6 @@ private:
             }
             if (path == RecordPlans::KnownPath::Mapped) {
                 if (span.address == 0u || span.bytes <= DrawInputs::KnownCopyLimitBytes || span.written) return KnownEmit::Derive;
-                if (anyStream && pages.StreamIn(span.address, span.bytes)) return KnownEmit::Derive;
                 if (pages.NoGpuOwnedIn(span.address, span.bytes) && !pages.QuietIn(span.address, span.bytes)) return KnownEmit::Derive;
                 std::uint64_t mapped = 0u;
                 if (span.mapped != 0u && span.removals == currentRemovals) {
@@ -7607,16 +5838,14 @@ private:
             }
             if (path == RecordPlans::KnownPath::Owned) {
                 if (span.address == 0u || span.bytes == 0u || span.written || span.pointer || span.bytes > DrawInputs::KnownBufferLimitBytes) return KnownEmit::Derive;
-                if (anyStream && pages.StreamIn(span.address, span.bytes)) return KnownEmit::Derive;
                 if (gpuPending(span.address, span.bytes) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(span.address, static_cast<std::size_t>(span.bytes)))) return KnownEmit::Derive;
                 auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
                 if (ownedEntry.mapped == 0u || ownedEntry.address != span.address || ownedEntry.bytes != span.bytes || ownedEntry.removals != currentRemovals || ownedEntry.frame != currentFrame) return KnownEmit::Derive;
                 if (span.bytes <= DrawInputs::KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) {
-                    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
                     auto& core = MemoryCore::Get();
-                    const auto busyFloor = rehashEveryDraw ? std::uint64_t{0} : core.BusyCheckFloor();
+                    const auto busyFloor = core.BusyCheckFloor();
                     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{span.address, span.bytes}}};
-                    if (busyFloor == 0u || !pages.AlreadyCheckedIn(checkSpan, busyFloor, 262144u, true, !RouteMemory::SleepsInCycles()) || core.BusyCheckFloor() != busyFloor) return KnownEmit::Derive;
+                    if (busyFloor == 0u || !pages.AlreadyCheckedIn(checkSpan, busyFloor, 262144u, true, false) || core.BusyCheckFloor() != busyFloor) return KnownEmit::Derive;
                 }
                 if (ownedEntry.gpuWrittenEpoch != currentGpuWrittenEpoch) {
                     if (pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) return KnownEmit::Derive;
@@ -7633,9 +5862,7 @@ private:
             now.bytes = span.bytes;
             now.written = span.written;
             now.copyLimit = DrawInputs::KnownCopyLimitBytes;
-            now.streamLimit = StreamMemory::CopyLimitBytes;
             if (span.address != 0u && span.bytes != 0u && !span.written) {
-                now.stream = anyStream && pages.StreamIn(span.address, span.bytes);
                 now.noGpuOwned = pages.NoGpuOwnedIn(span.address, span.bytes);
                 now.gpuPending = gpuPending(span.address, span.bytes) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(span.address, static_cast<std::size_t>(span.bytes)));
             }
@@ -7644,12 +5871,6 @@ private:
             std::uint64_t bytes = 0;
             if (replay == RecordPlans::KnownReplay::Zero) {
                 device = span.written ? 0u : zero;
-            } else if (replay == RecordPlans::KnownReplay::Stream && ringAddress != 0u) {
-                if (pages.GpuWrittenIn(span.address, span.bytes)) return KnownEmit::Derive;
-                const auto copied = servedStream(span.address, span.bytes, serial, completed);
-                if (!copied.has_value()) return KnownEmit::Failed;
-                device = ringAddress + *copied;
-                bytes = span.bytes;
             } else if (replay == RecordPlans::KnownReplay::Copy) {
                 device = copyKnownBuffer(context, span.address, span.bytes, serial, completed, -1, nullptr, now.gpuPending ? 1 : 0, now.noGpuOwned);
                 if (device == 0u) return KnownEmit::Failed;
@@ -7678,23 +5899,23 @@ private:
         serveKnownBuffers(context, stage, serial, completed, put, (planned.listing || planned.tapping) ? 0u : replayedMask);
     }
 
-    static std::optional<std::uint64_t> learnedDecision(const RecordPlans::Plan& plan, RecordPlans::Field field, std::uint32_t index) {
-        for (const auto& item : plan.decisions.items) {
-            if (item.field == field && item.index == index) return item.value;
+    static std::optional<std::uint64_t> learnedInput(const RecordPlans::Plan& plan, RecordPlans::InputKind kind, std::uint32_t index) {
+        for (const auto& input : plan.inputs) {
+            if (input.kind == kind && input.index == index) return input.source;
         }
         return std::nullopt;
     }
 
-    bool replaysInput(const Context& context, RecordPlans::Field field, std::uint32_t index, std::uint64_t address, std::uint64_t bytes, std::uint64_t submission, InputSource& outSource, std::optional<DrawInput>& outInput, FrozenIndices::Window* window = nullptr) {
+    bool replaysInput(const Context& context, RecordPlans::InputKind kind, std::uint32_t index, std::uint64_t address, std::uint64_t bytes, InputSource& outSource, std::optional<DrawInput>& outInput) {
         if (!planned.emitting || planned.plan == nullptr) return false;
-        const auto learned = learnedDecision(*planned.plan, field, index);
+        const auto learned = learnedInput(*planned.plan, kind, index);
         if (!learned.has_value()) {
             emitFallback(RecordPlans::EmitMiss::InputClass);
             return false;
         }
         if (*learned == static_cast<std::uint64_t>(InputSource::Mirrored)) {
             InputSource resolved = InputSource::Refused;
-            auto candidate = drawInput(context, address, bytes, resolved, submission, field == RecordPlans::Field::Vertex, window);
+            auto candidate = drawInput(context, address, bytes, resolved, kind == RecordPlans::InputKind::Vertex);
             if (candidate && resolved == InputSource::Mirrored) {
                 outSource = InputSource::Mirrored;
                 outInput = std::move(candidate);
@@ -7714,13 +5935,12 @@ private:
         auto& pages = MemoryCore::Get().Pages();
         RecordPlans::InputNow now;
         now.bytes = bytes;
-        now.copyLimit = copiesInputs() ? DrawInputs::WrittenCopyLimit() : 0u;
+        now.copyLimit = DrawInputs::InputCopyLimitBytes;
         if (bytes != 0u && now.copyLimit != 0u) {
-            now.stream = streamServes() && pages.StreamIn(address, bytes);
-            if (!now.stream) now.copyLimit = DrawInputs::InputCopyLimitBytes;
+            now.copyLimit = DrawInputs::InputCopyLimitBytes;
             now.noGpuOwned = pages.NoGpuOwnedIn(address, bytes);
             now.gpuPending = gpuPending(address, bytes) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)));
-            now.gpuWritten = !now.stream && pages.GpuWrittenIn(address, bytes);
+            now.gpuWritten = pages.GpuWrittenIn(address, bytes);
         }
         if (RecordPlans::ReplaysInput(*learned, static_cast<std::uint64_t>(InputSource::Written), now)) {
             outSource = InputSource::Written;
@@ -7790,57 +6010,7 @@ private:
         std::array<std::uint32_t, 16> offsets{};
         for (std::uint32_t index = 0; index < count; ++index) offsets[index] = static_cast<std::uint32_t>(values[5u + index]);
         bind(commands, point, layout, first, 1, &set, count, count != 0u ? offsets.data() : nullptr);
-        static const bool valProbe = std::getenv("APS5_VAL_PROBE") != nullptr;
-        if (valProbe) {
-            if (probeBoundSerial != serial) { probeBoundSets.clear(); probeBoundSerial = serial; }
-            probeBoundSets.insert(set);
-        }
         return true;
-    }
-
-    std::uint64_t normalBlock(const Resolve::ResolvedStage& stage, std::size_t stageIndex, std::uint32_t binding, bool dry) {
-        auto& block = emitScratch;
-        block.assign(writeSetBytes.size(), std::byte{0});
-        if (dry) {
-            const auto words = DrawInputs::WordsOf(stageWords(stageIndex, stage), stage.program, binding);
-            std::memcpy(block.data(), words.data(), std::min<std::size_t>(words.size_bytes(), block.size()));
-        } else {
-            std::memcpy(block.data(), writeSetBytes.data(), block.size());
-        }
-        if (DrawInputs::ShaderDataBinding(stage, binding) && stage.program.variant != nullptr) {
-            const auto& layout = stage.program.variant->info.bindings;
-            if (stage.knownBuffers.size() != layout.knownBufferCount) return 0u;
-            std::array<RecordPlans::KnownWord, 1> known{};
-            for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
-                const auto& span = stage.knownBuffers[index];
-                known[0] = {layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords, RecordPlans::SpanValue(span.address, span.bytes), span.bytes};
-                RecordPlans::PatchKnownWords(block, known);
-            }
-        }
-        return RecordPlans::BytesValue(block);
-    }
-
-    void noteEmitBlock(std::span<const Resolve::ResolvedStage> stages, const Bindings::Binding& binding, std::uint32_t slot) {
-        if (!planned.verify || !planned.listing || slot >= emitRingNormals.size() || binding.stage >= stages.size()) return;
-        emitRingNormals[slot] = normalBlock(stages[binding.stage], binding.stage, binding.index, false);
-        emitDryNormals[slot] = normalBlock(stages[binding.stage], binding.stage, binding.index, true);
-    }
-
-    const char* verifyEmit() {
-        if (planned.plan == nullptr || planned.plan->list.Empty() || emitList.Empty() || !planned.listing) return nullptr;
-        if (planned.plan->emitShape != planned.emitShape) return "command list shape";
-        emitDry = emitPatch;
-        emitVerifyPatch = emitPatch;
-        for (std::size_t index = 0; index < emitRingNormals.size(); ++index) {
-            emitDry[PatchDynamic + index] = emitDryNormals[index];
-            emitVerifyPatch[PatchDynamic + index] = emitRingNormals[index];
-        }
-        emitExpected.Clear();
-        emitActual.Clear();
-        const auto expected = RecordPlans::EmitList(planned.plan->list, {emitBatch, emitDry, {}}, emitExpected);
-        const auto actual = RecordPlans::EmitList(emitList, {emitBatch, emitVerifyPatch, {}}, emitActual);
-        if (expected != RecordPlans::EmitStop::None || actual != RecordPlans::EmitStop::None) return "command list slots";
-        return RecordPlans::DifferenceIn(emitExpected, emitActual);
     }
 
     void mergeKnownPaths(RecordPlans::Plan& plan) const {
@@ -7858,8 +6028,6 @@ private:
         plan.key = planned.key;
         plan.lanePlan = work.lanePlan;
         plan.dispatch = planned.dispatch;
-        plan.commands = std::move(plannedCapture.commands);
-        plannedCapture.Clear();
         plan.generations = planned.generations;
         plan.pipeline = std::move(planned.pipeline);
         plan.drawPipeline = planned.drawPipeline;
@@ -7872,7 +6040,6 @@ private:
         plan.pipelineHash = planned.pipelineHash;
         plan.mainLayout = planned.mainLayout;
         plan.fragmentLayout = planned.fragmentLayout;
-        plan.vertexHash = planned.vertexHash;
         plan.masked = std::move(planned.masked);
         plan.indirect = planned.indirect;
         if (planned.listing && !emitList.Empty()) {
@@ -7885,8 +6052,7 @@ private:
             plan.taped = true;
             plan.stamp = tapeStamp();
             plan.records = std::move(planned.records);
-            plan.decisions = tapDecisions;
-            plan.fixedKeeps = planned.keeps >= planned.owners ? planned.keeps - planned.owners : 0u;
+            plan.inputs = learnedInputs;
             if (!planned.dispatch) {
                 if (planned.facts == nullptr) return;
                 plan.targets = *planned.facts;
@@ -7903,32 +6069,27 @@ private:
         if (runNotes.Pending() && runNotes.Touches(address, bytes)) flushRunNotes(RecordPlans::Flush::Reader);
         auto& pages = MemoryCore::Get().Pages();
         if (ringAddress == 0u || gpuPending(address, bytes) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) return 0u;
-        if (!rangeReadableCached(address, bytes) || !pages.NoGpuOwnedIn(address, bytes) || (refusesGpuWrittenCopies() && pages.GpuWrittenIn(address, bytes))) return 0u;
+        if (!rangeReadableCached(address, bytes) || !pages.NoGpuOwnedIn(address, bytes) || pages.GpuWrittenIn(address, bytes)) return 0u;
         KnownReads::Block block;
         const auto padded = KnownReads::ZeroPadded(std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), fixedBytes, block);
         const auto offset = ringWrite(padded, serial, completed);
         if (!offset.has_value()) return 0u;
-        if (planned.tapping) noteTapCopy(ringAddress + *offset, bytes, tapDigest(address, bytes));
         return ringAddress + *offset;
     }
 
     std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, int quietHint = -1, bool* outGpuWritten = nullptr, int pendingHint = -1, bool knownNotOwned = false) {
         if (runNotes.Pending() && runNotes.Touches(address, bytes)) flushRunNotes(RecordPlans::Flush::Reader);
         if (ringAddress == 0u || bytes > DrawInputs::KnownCopyLimitBytes) return 0u;
-        static const bool serveTimers = std::getenv("APS5_RECODE_SERVE_TIMERS") != nullptr;
-        const auto copyStart = serveTimers ? TickClock::now() : TickClock::time_point{};
+        const auto copyStart = TickClock::time_point{};
         struct CopyTimer {
             std::uint64_t& out;
             TickClock::time_point start;
             bool active;
             ~CopyTimer() { if (active) out += elapsed(start); }
-        } copyTimer{totals.knownSplit[2], copyStart, serveTimers};
+        } copyTimer{totals.knownSplit[2], copyStart, false};
         auto& pages = MemoryCore::Get().Pages();
-        static const bool overlays = std::getenv("APS5_RECODE_KNOWN_PENDING_OVERLAY") != nullptr || knownPendingFromGuest();
         const bool pending = (pendingHint >= 0 ? (pendingHint != 0) : gpuPending(address, bytes)) ||
             (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)));
-        const bool fromGuest = pending && knownPendingFromGuest();
-        const bool checkGpuWritten = !fromGuest && refusesGpuWrittenCopies();
         const auto currentGpuWrittenEpoch = pages.GpuWrittenEpoch();
         const std::size_t cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (copiedKnownCache.size() - 1u);
         const auto& events = Events::Shared();
@@ -7936,7 +6097,7 @@ private:
         const auto currentShared = events.SettledSerial();
         const bool isQuiet = !pending && (quietHint >= 0 ? (quietHint != 0) : pages.QuietIn(address, bytes));
         const auto cacheGpuClean = [&](CopiedKnownEntry& cached) -> bool {
-            if (!checkGpuWritten || cached.gpuWrittenEpoch == currentGpuWrittenEpoch) return true;
+            if (cached.gpuWrittenEpoch == currentGpuWrittenEpoch) return true;
             if (pages.GpuWrittenIn(address, bytes)) {
                 if (outGpuWritten != nullptr) *outGpuWritten = true;
                 totals.knownGpuWritten++;
@@ -7951,7 +6112,6 @@ private:
                 (cached.sharedStamp == latestShared || (cached.sharedStamp != 0u && !events.ChangedSince(address, bytes, cached.sharedStamp)))) {
                 if (!cacheGpuClean(cached)) return 0u;
                 cached.sharedStamp = currentShared;
-                if (cached.hasDigest) noteTapCopy(cached.deviceAddress, bytes, {cached.digestLo, cached.digestHi});
                 return cached.deviceAddress;
             }
         }
@@ -7959,7 +6119,7 @@ private:
         bool hasDirtyDigest = false;
         bool checkedReadable = false;
         bool checkedNotOwned = knownNotOwned;
-        if (!pending && !isQuiet && knownCopyMemoEnabled() && bytes <= 4096u) {
+        if (!pending && !isQuiet && bytes <= 4096u) {
             auto& cached = copiedKnownCache[cacheSlot];
             if (cached.serial == serial && cached.address == address && cached.bytes == bytes && cached.deviceAddress != 0u && cached.hasDigest &&
                 rangeReadableCached(address, bytes) && (checkedReadable = true) && (checkedNotOwned || (pages.NoGpuOwnedIn(address, bytes) && (checkedNotOwned = true)))) {
@@ -7967,29 +6127,25 @@ private:
                 dirtyDigest = digestKnownBytes(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes));
                 hasDirtyDigest = true;
                 if (dirtyDigest.first == cached.digestLo && dirtyDigest.second == cached.digestHi) {
-                    noteTapCopy(cached.deviceAddress, bytes, dirtyDigest);
                     return cached.deviceAddress;
                 }
             }
         }
-        const bool gpuWrittenPage = checkGpuWritten && pages.GpuWrittenIn(address, bytes);
+        const bool gpuWrittenPage = pages.GpuWrittenIn(address, bytes);
         if (gpuWrittenPage) {
             if (outGpuWritten != nullptr) *outGpuWritten = true;
             totals.knownGpuWritten++;
             return 0u;
         }
-        if (pending && (!overlays || context.recorder == nullptr || ring == nullptr)) {
+        if (pending) {
             totals.knownGpuWritten++;
             return 0u;
         }
         const auto offset = pending ? ringCopyOverPending(address, bytes, serial, completed) : ringCopy(address, bytes, serial, completed, true, isQuiet || checkedNotOwned, checkedReadable);
         if (!offset.has_value()) {
-            if (fromGuest) totals.knownPendingCopyRefused++;
             return 0u;
         }
-        if (pending && knownPendingFromGuest()) {
-            totals.knownPendingFromGuest++;
-        } else if (pending) {
+        if (pending) {
             if (!overlayPendingWrites(context, address, bytes, *offset)) {
                 totals.knownGpuWritten++;
                 return 0u;
@@ -7997,18 +6153,12 @@ private:
             totals.knownPendingOverlays++;
         } else if (isQuiet) {
             copiedKnownCache[cacheSlot] = {serial, currentShared, address, bytes, ringAddress + *offset, 0u, 0u, currentGpuWrittenEpoch, false};
-        } else if (knownCopyMemoEnabled() && bytes <= 4096u) {
+        } else if (bytes <= 4096u) {
             if (!hasDirtyDigest) dirtyDigest = digestKnownBytes(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes));
             hasDirtyDigest = true;
             copiedKnownCache[cacheSlot] = {serial, 0u, address, bytes, ringAddress + *offset, dirtyDigest.first, dirtyDigest.second, currentGpuWrittenEpoch, true};
         }
-        if (planned.tapping) noteTapCopy(ringAddress + *offset, bytes, hasDirtyDigest && bytes <= RecordPlans::CopyHashBytes ? dirtyDigest : tapDigest(address, bytes));
         return ringAddress + *offset;
-    }
-
-    static bool knownPendingFromGuest() {
-        static const bool fromGuest = std::getenv("APS5_RECODE_KNOWN_PENDING_FROM_GUEST") != nullptr;
-        return fromGuest;
     }
 
     std::optional<std::uint64_t> ringCopyOverPending(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
@@ -8060,7 +6210,7 @@ private:
         for (const auto& copy : done) {
             if (copy.address <= address && address + bytes <= copy.address + copy.bytes) return DrawInput{ring->Handle(), copy.offset + (address - copy.address)};
         }
-        const auto offset = streamServes() && MemoryCore::Get().Pages().AnyStream() && MemoryCore::Get().Pages().StreamIn(address, bytes) ? streamCopy(address, bytes, serial, completed) : ringCopy(address, bytes, serial, completed);
+        const auto offset = ringCopy(address, bytes, serial, completed);
         if (!offset.has_value()) return std::nullopt;
         done.push_back({address, bytes, *offset});
         return DrawInput{ring->Handle(), *offset};
@@ -8286,10 +6436,6 @@ private:
             writes.push_back(write);
         }
         if (flush && !writes.empty()) {
-            static const bool valProbe = std::getenv("APS5_VAL_PROBE") != nullptr;
-            if (valProbe && probeBoundSets.contains(target)) {
-                std::fprintf(stderr, "[val-probe] writeSet UPDATE SET %p while bound in serial=%llu (current=%llu)\n", static_cast<void*>(target), static_cast<unsigned long long>(probeBoundSerial), static_cast<unsigned long long>(serial));
-            }
             const auto updateFn = updateDescriptorSetsFn != nullptr ? updateDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets");
             updateFn(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0u, nullptr);
         }
@@ -8564,7 +6710,6 @@ public:
         if (attachedDevice.load(std::memory_order_acquire) != context.device || dispatch.stages.size() != 1u || dispatch.stages.front().program.result == nullptr || !dispatchPrecheck(dispatch, reason)) return;
         attachedOwner.store(&owner, std::memory_order_release);
         const auto key = pipelineKey(dispatch);
-        startListReplay(context, owner);
         std::lock_guard pipelineLock(pipelineMutex);
         if (computePipelines.contains(key) || buildingPipelines.contains(key) || failedPipelines.contains(key)) return;
         if (queuePipeline(context, owner, dispatch, key, reason)) pipelinesPrebuilt.fetch_add(1, std::memory_order_relaxed);
@@ -8574,11 +6719,9 @@ private:
 
     bool pipelineReady(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::unique_lock<SrwMutex>& lock, std::string& reason) {
         const auto key = pipelineKey(dispatch);
-        startListReplay(context, owner);
         std::unique_lock pipelineLock(pipelineMutex);
         if (computePipelines.contains(key)) return true;
         if (!queuePipeline(context, owner, dispatch, key, reason)) return false;
-        if (buildsPipelinesAhead()) return false;
         const auto queued = std::ranges::find_if(pipelineJobs, [&](const PipelineJob& job) { return job.key == key; });
         if (queued != pipelineJobs.end() && queued != pipelineJobs.begin()) {
             const auto ahead = std::distance(pipelineJobs.begin(), queued);
@@ -8601,108 +6744,6 @@ private:
         if (computePipelines.contains(key)) return true;
         if (const auto failed = failedPipelines.find(key); failed != failedPipelines.end()) reason = "compute pipeline failed: " + failed->second;
         return false;
-    }
-
-    static const std::filesystem::path& pipelineListDirectory() {
-        static const std::filesystem::path directory = PipelineList::Directory();
-        return directory;
-    }
-
-    static void listPipeline(const PipelineJob& job) {
-        const auto& directory = pipelineListDirectory();
-        if (directory.empty() || PipelineList::Listed(directory, job.key)) return;
-        PipelineList::Entry entry{job.key, {}};
-        ShaderRecompiler::ShaderDiskCache::EncodeResult(*job.result, entry.result);
-        PipelineList::Store(directory, entry);
-    }
-
-    void startListReplay(const Context& context, VulkanDevice& owner) {
-        if (listReplayStarted.load(std::memory_order_acquire) || pipelineListDirectory().empty() || Resolve::HeapDevice() == nullptr || attachedDevice.load(std::memory_order_acquire) != context.device) return;
-        if (listReplayStarted.exchange(true, std::memory_order_acq_rel)) return;
-        listReplaying.store(true, std::memory_order_release);
-        if (std::getenv("APS5_RECODE_REPLAY_SYNC") != nullptr) {
-            replayList(context, owner);
-            listReplaying.store(false, std::memory_order_release);
-            for (;;) {
-                std::size_t pending = 0;
-                {
-                    std::lock_guard lock(pipelineMutex);
-                    pending = listedJobs;
-                }
-                if (pending == 0u) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-            return;
-        }
-        std::thread([this, context, &owner] {
-            AgcDriver::DriverDetail::NameDriverThread("rc replay");
-            replayList(context, owner);
-            listReplaying.store(false, std::memory_order_release);
-        }).detach();
-    }
-
-    VkDescriptorSetLayout listedSetLayout(const Context& context, std::span<const std::uint64_t> triplets) {
-        std::vector<std::uint32_t> key(triplets.begin(), triplets.end());
-        std::lock_guard layoutLock(layoutMutex);
-        if (const auto found = layouts.find(key); found != layouts.end()) return found->second;
-        std::vector<VkDescriptorSetLayoutBinding> bindings;
-        for (std::size_t index = 0; index + 3u <= key.size(); index += 3u) {
-            const bool dynamic = (key[index + 2u] & DynamicLayoutBit) != 0u;
-            const VkDescriptorType type = dynamic ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            const VkShaderStageFlags stages = (key[index + 2u] & Bindings::StageBit(ShaderRecompiler::ShaderStage::Compute)) != 0u ? VK_SHADER_STAGE_COMPUTE_BIT : 0u;
-            bindings.push_back({key[index], type, key[index + 1u], stages, nullptr});
-        }
-        VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        info.bindingCount = static_cast<std::uint32_t>(bindings.size());
-        info.pBindings = bindings.data();
-        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
-        Graphics::Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &info, nullptr, &layout), "vkCreateDescriptorSetLayout recode pipeline list");
-        layouts.emplace(std::move(key), layout);
-        return layout;
-    }
-
-    void replayList(const Context& context, VulkanDevice& owner) {
-        const auto started = TickClock::now();
-        const auto files = PipelineList::Newest(pipelineListDirectory());
-        std::uint32_t queued = 0;
-        const char* stopped = "";
-        for (const auto& file : files) {
-            auto loaded = PipelineList::Load(file);
-            if (!loaded.has_value() || loaded->key.size() < 2u || (loaded->key.size() - 2u) % 3u != 0u) continue;
-            {
-                std::lock_guard lock(pipelineMutex);
-                if (computePipelines.contains(loaded->key) || buildingPipelines.contains(loaded->key) || failedPipelines.contains(loaded->key)) continue;
-            }
-            const auto held = std::make_shared<const PipelineList::Entry>(std::move(*loaded));
-            auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
-            if (!ShaderRecompiler::ShaderDiskCache::DecodeResult(held->result, *result, held)) continue;
-            const auto hash = result->spirv.ContentHash();
-            if (hash.low != held->key[0] || hash.high != held->key[1]) continue;
-            const auto* heap = Resolve::HeapDevice();
-            if (heap == nullptr || attachedDevice.load(std::memory_order_acquire) != context.device || listReplayStops.load(std::memory_order_acquire)) {
-                stopped = heap == nullptr ? "; stopped: no heap" : listReplayStops.load(std::memory_order_acquire) ? "; stopped: the device is being replaced" : "; stopped: another device is attached";
-                break;
-            }
-            try {
-                const auto main = listedSetLayout(context, std::span(held->key).subspan(2));
-                std::lock_guard lock(pipelineMutex);
-                if (computePipelines.contains(held->key) || buildingPipelines.contains(held->key) || failedPipelines.contains(held->key)) continue;
-                const auto workgroup = result->workgroupMemoryDwords != 0u ? workgroupSetLayout(context) : VK_NULL_HANDLE;
-                PipelineJob job{held->key, context, result, main, heap->Layout(), emptySetLayout(context), workgroup, owner.computePipelineFlags(), owner.computeStageFlags(*result), owner.computeSubgroupSize(*result), &owner, 0u};
-                job.spirvBytes = result->spirv.size() * sizeof(std::uint32_t);
-                job.listed = true;
-                buildingPipelines.insert(job.key);
-                pipelineJobs.push_back(std::move(job));
-                listedJobs++;
-                queued++;
-                const std::size_t wanted = std::min<std::size_t>(BuildBudget::Threads(BuildBudget::Host()), pipelineJobs.size() + runningBuilds.builds);
-                while (builders.size() < wanted) builders.emplace_back([this] { buildPipelines(); });
-                jobsReady.notify_all();
-            } catch (const std::exception&) {
-                continue;
-            }
-        }
-        std::fprintf(stderr, "[recode-pipeline-list] %u of %zu listed compute pipelines queued in %.0f ms%s\n", queued, files.size(), static_cast<double>(elapsed(started)) / 1e6, stopped);
     }
 
     struct PipelineCounts {
@@ -8771,7 +6812,7 @@ private:
             std::optional<PipelineJob> job;
             {
                 std::unique_lock lock(pipelineMutex);
-                jobsReady.wait(lock, [&] { return !pipelineJobs.empty() && BuildBudget::Admits(BuildBudget::Host(), framesWaiting != 0u || listedJobs != 0u, runningBuilds, pipelineJobs.front().spirvBytes); });
+                jobsReady.wait(lock, [&] { return !pipelineJobs.empty() && BuildBudget::Admits(BuildBudget::Host(), framesWaiting != 0u, runningBuilds, pipelineJobs.front().spirvBytes); });
                 job.emplace(std::move(pipelineJobs.front()));
                 pipelineJobs.pop_front();
                 runningBuilds.builds++;
@@ -8808,16 +6849,11 @@ private:
             StoryPipelineCompiled_nid_no_patch(static_cast<double>(built) / 1e6);
             if (made != nullptr && Downgrades::Active() && job->result != nullptr) std::fprintf(stderr, "[recode-build] %016llx module %016llx %s %.0f ms (cache lock %.0f ms)\n", static_cast<unsigned long long>(Downgrades::ProgramHash(job->codeAddress)), static_cast<unsigned long long>(job->result->spirv.ContentHash().low), (made->feedback & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) == 0u ? "no-feedback" : (made->feedback & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0u ? "cache-hit" : "cache-miss", static_cast<double>(built) / 1e6, static_cast<double>(made->lockNanoseconds) / 1e6);
             if (job->result != nullptr && Downgrades::DumpsModule(job->codeAddress)) Downgrades::DumpModule(job->codeAddress, job->result->spirv.ContentHash().low, job->result->spirv.Words());
-            if (made != nullptr && !job->listed && job->result != nullptr) listPipeline(*job);
             Downgrades::NoteBuild(job->codeAddress, built, job->result != nullptr ? job->result->spirv.size() * sizeof(std::uint32_t) : 0u, job->result != nullptr ? job->result->spirv.ContentHash().low : 0u, job->key.size() > 2u ? Downgrades::HashCode(std::as_bytes(std::span(job->key).subspan(2))) : 0u);
             {
                 std::lock_guard lock(pipelineMutex);
                 runningBuilds.builds--;
                 runningBuilds.memoryBytes -= BuildBudget::MemoryBytes(job->spirvBytes);
-                if (job->listed) {
-                    listedJobs--;
-                    if (made != nullptr) pipelinesReplayed.fetch_add(1, std::memory_order_relaxed);
-                }
                 buildingPipelines.erase(job->key);
                 buildNanoseconds += built;
                 unsavedBuildNanoseconds += made != nullptr ? built : 0u;
@@ -8836,79 +6872,6 @@ private:
                 jobsReady.notify_all();
             }
             if (Waits::Enabled()) Loop::Wake();
-        }
-    }
-
-    static void traceSourceWrites(const Resolve::ResolvedDraw& work) {
-        if (sourcesOfProgram() == 0 || work.stages.empty()) return;
-        static const long long after = [] {
-            const char* value = std::getenv("APS5_RECODE_TRACE_SOURCES_AFTER");
-            return value == nullptr ? 0ll : std::strtoll(value, nullptr, 10);
-        }();
-        if (TickClock::now() - processStart() < std::chrono::seconds(after)) return;
-        const auto program = Downgrades::ProgramHash(work.stages.back().program.codeAddress);
-        for (std::size_t index = 0; index < work.uses.size(); ++index) {
-            const auto& use = work.uses[index];
-            static std::atomic<std::uint32_t> lines{0};
-            if (!use.write || !sourceTarget(use.address, use.size) || lines.fetch_add(1, std::memory_order_relaxed) >= 3000u) continue;
-            const char* kind = index >= work.imageBegin ? "image" : index >= work.targetBegin && index < work.targetEnd ? "target" : "memory";
-            std::fprintf(stderr, "[recode-source-write] %lld s: program %016llx writes %s 0x%llx+0x%llx\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(TickClock::now() - processStart()).count()), static_cast<unsigned long long>(program), kind, static_cast<unsigned long long>(use.address), static_cast<unsigned long long>(use.size));
-        }
-    }
-
-    void dumpImageReads(const Context& context, const Resolve::ResolvedDraw& work) {
-        static const bool on = std::getenv("APS5_RECODE_DUMP_SAMPLED_BY") != nullptr;
-        auto* table = Resolve::Surfaces();
-        if (!on || table == nullptr || context.recorder == nullptr || work.stages.empty()) return;
-        const auto program = Downgrades::ProgramHash(work.stages.back().program.codeAddress);
-        std::size_t reads = 0;
-        std::size_t matched = 0;
-        for (std::size_t index = work.imageBegin; index < work.uses.size(); ++index) {
-            const auto& use = work.uses[index];
-            if (use.write) continue;
-            ++reads;
-            for (const auto& record : table->Overlapping(use.address, use.size)) {
-                if (record->key.address != use.address) continue;
-                ++matched;
-                maybeDumpSampled(context, *context.recorder, record, program);
-            }
-        }
-        if (seen.insert("image reads " + std::to_string(program)).second && program == std::strtoull(std::getenv("APS5_RECODE_DUMP_SAMPLED_BY"), nullptr, 16)) std::fprintf(stderr, "[recode-dump] dispatch %016llx: %zu image reads, %zu with a record at their address\n", static_cast<unsigned long long>(program), reads, matched);
-    }
-
-    static void streamKnownReads(const Resolve::ResolvedStage& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& allowed) {
-        if (stage.program.variant == nullptr) return;
-        const auto& layout = stage.program.variant->info.bindings;
-        const auto& infos = stage.program.variant->info.info.knownBuffers;
-        const bool hasMemo = stage.knownBuffers.size() == layout.knownBufferCount;
-        for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
-            std::pair<std::uint64_t, std::uint64_t> span{};
-            bool written = false;
-            if (hasMemo) {
-                span = {stage.knownBuffers[index].address, stage.knownBuffers[index].bytes};
-                written = stage.knownBuffers[index].written;
-            } else if (stage.program.capture != nullptr && index < stage.program.capture->snapshot.knownBuffers.size()) {
-                span = Resolve::KnownBufferSpan(index < infos.size() ? infos[index] : ShaderRecompiler::KnownBuffer{}, stage.program.capture->snapshot.knownBuffers[index]);
-                written = index < infos.size() && infos[index].written;
-            }
-            if (!written && span.first != 0u && span.second != 0u && span.second <= StreamMemory::CopyLimitBytes) allowed.push_back(span);
-        }
-    }
-
-    void scanStreamPointers(const PageTable& pages, std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, std::vector<std::uint64_t>& pointed, std::uint64_t submission = 0u) {
-        auto budget = StreamMemory::ScanLimitBytes;
-        const auto stamp = Events::Shared().SettledSerial();
-        const auto generation = pages.StreamGeneration();
-        for (const auto& [address, size] : reads) {
-            if (address == 0u || size == 0u || budget == 0u) continue;
-            const auto bytes = std::min(size, budget);
-            auto& memo = streamScans[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 55u) & (streamScans.size() - 1u)];
-            if (memo.address == address && memo.bytes == bytes && memo.generation == generation && (pages.QuietIn(address, bytes) || (submission != 0u && memo.submission == submission && pages.NoFaultsIn(address, bytes, 32768u))) && !Events::Shared().ChangedSince(address, bytes, memo.stamp)) continue;
-            if (!rangeReadableCached(address, bytes) || !pages.NoGpuOwnedIn(address, bytes)) continue;
-            budget -= bytes;
-            const auto before = pointed.size();
-            StreamMemory::PointedRegions(pages, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), pointed);
-            if (pointed.size() == before) memo = {address, bytes, stamp, generation, submission};
         }
     }
 
@@ -8948,7 +6911,7 @@ private:
             sleepingAt(pages, std::as_bytes(std::span(stage.program.capture->snapshot.userData)));
             sleepingAt(pages, std::as_bytes(std::span(stage.program.capture->snapshot.flattenedSrt)));
         }
-        auto budget = StreamMemory::ScanLimitBytes;
+        auto budget = SleepScanBytes;
         const auto submission = operation.operation.submission;
         const auto stamp = Events::Shared().SettledSerial();
         const auto generation = pages.SleepGeneration();
@@ -8968,12 +6931,12 @@ private:
         }
         for (const auto base : sleepingHalves) {
             pages.KeepAwake(base);
-            sleepingSpans.emplace_back(base, StreamRegionBytes);
+            sleepingSpans.emplace_back(base, HalfRegionBytes);
         }
     }
 
     [[nodiscard]] static bool copiedIfChanged(const Resolve::ResolvedDraw& operation, const GuestUse& use) {
-        if (use.write || !RouteMemory::SleepsInCycles()) return false;
+        if (use.write) return false;
         std::size_t copies = 0;
         if (use.size <= DrawInputs::KnownCopyLimitBytes) {
             for (const auto& stage : operation.stages) {
@@ -8998,160 +6961,12 @@ private:
         }
         if (readsUnknownAddresses(operation)) wakePointed(pages, operation);
         if (sleepingSpans.empty()) return false;
-        static_cast<void>(RouteMemory::ConsumeIn(sleepingSpans, true));
+        static_cast<void>(RouteMemory::ConsumeIn(sleepingSpans));
         return true;
     }
 
-    [[nodiscard]] static bool countsSleepers(std::uint64_t rounds) {
-        static const bool checks = std::getenv("APS5_RECODE_SLEEP_VERIFY") != nullptr;
-        if (!checks) return false;
-        RouteMemory::Counts().sleepChecks.fetch_add(1, std::memory_order_relaxed);
-        return rounds % 2u == 0u && MemoryCore::Get().Pages().AnySleeping();
-    }
-
-    static void noteSleeper(const Resolve::ResolvedDraw& operation, const char* path, const char* what, std::uint64_t address, std::uint64_t bytes) {
-        if (RouteMemory::Counts().sleepMisses.fetch_add(1, std::memory_order_relaxed) >= 32u) return;
-        std::fprintf(stderr, "[recode-sleep-verify] %s of %016llx reads %s at 0x%llx+0x%llx, which sleeps\n", path, static_cast<unsigned long long>(operation.stages.empty() ? 0u : Downgrades::ProgramHash(operation.stages.back().program.codeAddress)), what, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
-    }
-
-    void checkAwake(const Resolve::ResolvedDraw& operation, const char* path, std::uint64_t rounds) {
-        if (!countsSleepers(rounds)) return;
-        auto& core = MemoryCore::Get();
-        const auto found = std::ranges::find_if(operation.uses, [&](const auto& use) { return use.size != 0u && core.Pages().SleepingIn(use.address, use.size, core.BusyCheckFloor()) && !copiedIfChanged(operation, use); });
-        if (found != operation.uses.end() && core.Pages().SleepRounds() == rounds) noteSleeper(operation, path, "memory", found->address, found->size);
-    }
-
-    void checkAsked(Hand& hand, std::span<const std::pair<std::uint64_t, std::uint64_t>> asked, std::uint64_t rounds) {
-        if (!countsSleepers(rounds)) return;
-        auto& core = MemoryCore::Get();
-        const auto found = std::ranges::find_if(asked, [&](const auto& range) { return core.Pages().SleepingIn(range.first, range.second, core.BusyCheckFloor()); });
-        if (found != asked.end() && core.Pages().SleepRounds() == rounds) noteSleeper(hand.chainReader != nullptr ? *hand.chainReader : *hand.chain->opener, "chained draw", "memory it asked for", found->first, found->second);
-    }
-
-    void guardStream(const Resolve::ResolvedDraw& operation, bool dispatch) {
-        const auto rounds = MemoryCore::Get().Pages().SleepRounds();
+    void guardStream(const Resolve::ResolvedDraw& operation) {
         static_cast<void>(wakeFor(operation));
-        checkAwake(operation, dispatch ? "dispatch" : "draw", rounds);
-        static const bool classifying = StreamMemory::Classifying();
-        if (!classifying) return;
-        auto& pages = MemoryCore::Get().Pages();
-        if (!pages.AnyStreamOrCandidate()) return;
-        const auto [windowLow, windowHigh] = pages.StreamWindow();
-        if (windowLow >= windowHigh) return;
-        StreamMemory::NoteGatePassed();
-        const StreamMemory::ProgramScope scope(operation.stages.empty() ? 0u : operation.stages.back().program.codeAddress);
-        auto& allowed = streamAllowedScratch;
-        auto& pointed = streamPointedScratch;
-        allowed.clear();
-        pointed.clear();
-        const bool pageTable = std::ranges::any_of(operation.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
-        bool meshComputed = false;
-        bool mesh = false;
-        const auto isMesh = [&] {
-            if (!meshComputed) {
-                meshComputed = true;
-                mesh = std::ranges::any_of(operation.stages, [](const Resolve::ResolvedStage& stage) { return stage.program.stage == ShaderRecompiler::ShaderStage::Mesh; });
-            }
-            return mesh;
-        };
-        if (pageTable) {
-            for (const auto& stage : operation.stages) {
-                if (stage.program.capture == nullptr) continue;
-                StreamMemory::PointedRegions(pages, std::span<const std::uint32_t>(stage.program.capture->snapshot.userData), pointed);
-                StreamMemory::PointedRegions(pages, std::span<const std::uint32_t>(stage.program.capture->snapshot.flattenedSrt), pointed);
-            }
-        }
-        bool allowedBuilt = false;
-        const auto ensureAllowed = [&] {
-            if (allowedBuilt) return;
-            allowedBuilt = true;
-            for (const auto& stage : operation.stages) streamKnownReads(stage, allowed);
-            if (!dispatch && !isMesh() && !operation.stages.empty()) {
-                for (const auto& attribute : operation.stages.front().program.vertexAttributes) {
-                    if (const auto address = DrawInputs::VertexAddress(attribute); address != 0u) allowed.emplace_back(address, Graphics::VertexBufferExtent(attribute));
-                }
-            }
-        };
-        constexpr auto None = std::numeric_limits<std::size_t>::max();
-        std::size_t fixed = 0;
-        std::size_t indexAt = None;
-        std::size_t indirectAt = None;
-        if (dispatch) {
-            if (operation.operation.dispatch.indirect && operation.operation.dispatch.indirectAddress != 0u) indirectAt = fixed++;
-        } else {
-            const auto& facts = operation.operation.draw;
-            if (facts.indexed && facts.indexAddress != 0u) indexAt = fixed++;
-            if (facts.indirect && facts.indirectAddress != 0u && facts.indirectBytes != 0u) ++fixed;
-            if (facts.indirect && facts.countAddress != 0u) ++fixed;
-        }
-        bool decodeEndComputed = false;
-        std::size_t decodeEnd = 0;
-        const auto getDecodeEnd = [&] {
-            if (!decodeEndComputed) {
-                decodeEndComputed = true;
-                decodeEnd = fixed + static_cast<std::size_t>(std::ranges::count_if(operation.decodeReads, [](const auto& read) { return read.first != 0u && read.second != 0u; }));
-            }
-            return decodeEnd;
-        };
-        for (std::size_t index = 0; index < operation.uses.size(); ++index) {
-            const auto& use = operation.uses[index];
-            if (use.size == 0u || use.address >= windowHigh || use.address + use.size <= windowLow || !pages.StreamOrCandidateIn(use.address, use.size)) continue;
-            auto reason = StreamReason::Count;
-            if (use.write || (index >= operation.targetBegin && index < operation.targetEnd)) {
-                reason = StreamReason::GpuWrite;
-            } else if (index < fixed) {
-                if (index == indexAt) reason = isMesh() ? StreamReason::MirrorRead : StreamReason::Count;
-                else if (index != indirectAt) reason = StreamReason::MirrorArguments;
-            } else if (index >= operation.imageBegin) {
-                reason = StreamReason::TableRead;
-            } else if (index < getDecodeEnd()) {
-                if (pageTable) reason = StreamReason::MirrorRead;
-            } else {
-                ensureAllowed();
-                if (!StreamMemory::Covered(allowed, use.address, use.size)) reason = StreamReason::BufferRead;
-            }
-            if (reason != StreamReason::Count) StreamMemory::Demote(use.address, use.size, reason);
-        }
-        if (pageTable) scanStreamPointers(pages, operation.decodeReads, pointed, operation.operation.submission);
-        for (const auto base : pointed) StreamMemory::Demote(base, StreamRegionBytes, StreamReason::ComputedAddress);
-        StreamMemory::ConsumeDemoted();
-    }
-
-    static void consumeForUses(const Resolve::ResolvedDraw& operation) {
-        static const char* const mode = std::getenv("APS5_RECODE_CONSUME_USES");
-        static const bool global = mode != nullptr && std::string_view(mode) == "global";
-        static const bool quick = mode != nullptr && std::string_view(mode) == "quick";
-        static const bool every = mode != nullptr && std::string_view(mode) == "every";
-        if (mode == nullptr || std::string_view(mode) == "0") return;
-        if (every) {
-            if (RouteMemory::ConsumeIn({}) != 0u) inputConsumes().fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        if (quick) {
-            for (const auto& use : operation.uses) {
-                if (use.size == 0u || use.write || MemoryCore::Get().Pages().CleanIn(use.address, use.size)) continue;
-                static_cast<void>(RouteMemory::ConsumeIn({}));
-                inputConsumes().fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-            return;
-        }
-        auto& pages = MemoryCore::Get().Pages();
-        static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> dirtyTls;
-        auto& dirty = dirtyTls.Get();
-        dirty.clear();
-        for (const auto& use : operation.uses) {
-            if (use.size == 0u || use.write || pages.CleanIn(use.address, use.size)) continue;
-            if (global) {
-                RouteMemory::ConsumeNow();
-                inputConsumes().fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-            dirty.emplace_back(use.address, use.size);
-        }
-        if (dirty.empty()) return;
-        static_cast<void>(RouteMemory::ConsumeIn(dirty));
-        inputConsumes().fetch_add(1, std::memory_order_relaxed);
     }
 
     struct StageOverride {
@@ -9189,29 +7004,23 @@ private:
 
     bool recordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
         recordingProgram = dispatch.stages.empty() ? 0u : dispatch.stages.back().program.codeAddress;
-        traceQueue("dispatch", recordingProgram, static_cast<std::uint32_t>(dispatch.operation.queue), dispatch.operation.submission);
         drawTargets.clear();
-        dumpImageReads(context, dispatch);
         writtenRecords.clear();
         stageStorageImages.clear();
         const bool splitTimers = splitTimersEnabled();
         auto dMark = splitTimers ? TickClock::now() : TickClock::time_point{};
-        if (planned.active && planned.verify && planned.tapping && planned.plan != nullptr && planned.plan->taped && !dispatch.stages.empty() && RecordPlans::RecordsCurrent(planned.plan->records)) predictDispatch(context, dispatch, groups, *planned.plan);
         if (planned.tape) {
             if (tapeReadsPending(dispatch, nullptr)) flushRunNotes(RecordPlans::Flush::Reader);
             else if (std::ranges::any_of(dispatch.stages, [](const Resolve::ResolvedStage& stage) { return !stage.deferredImages.empty() || tableImagesDeferred(stage); })) flushRunNotes(RecordPlans::Flush::Images);
         }
         auto preSubMark = splitTimers ? TickClock::now() : TickClock::time_point{};
-        guardStream(dispatch, true);
-        consumeForUses(dispatch);
+        guardStream(dispatch);
         if (splitTimers) {
             totals.dispatchPreSplit[0] += elapsed(preSubMark);
             preSubMark = TickClock::now();
         }
         if (planned.tape && tapePreClear(context, dispatch)) {
-            noteClashWrites(dispatch);
-            if (RecordPlans::PreciseTapeChecksEnabled()) noteMetadataWritesRanges(dispatch, tapeWritersScratch);
-            else noteMetadataWrites(dispatch);
+            noteMetadataWritesRanges(tapeWritersScratch);
             if (splitTimers) totals.dispatchPreSplit[1] += elapsed(preSubMark);
         } else {
             if (planned.tape) {
@@ -9219,7 +7028,6 @@ private:
                 planned.emitting = false;
                 flushRunNotes(RecordPlans::Flush::Partial);
             }
-            if (planned.tapping) tapPre(context, dispatch);
             if (splitTimers) {
                 totals.dispatchPreSplit[1] += elapsed(preSubMark);
                 preSubMark = TickClock::now();
@@ -9236,7 +7044,7 @@ private:
         }
         if (splitTimers) totals.dispatchSplit[0] += elapsed(dMark);
         if (dispatch.stages.size() != 1u || (dispatch.stages.front().deferredImages.empty() && !tableImagesDeferred(dispatch.stages.front()))) {
-            if (!prepareGpuImages(context, dispatch, true, reason)) return false;
+            if (!prepareGpuImages(context, dispatch, reason)) return false;
             return recordBound(context, dispatch, dispatch.stages, groups, {}, reason);
         }
         if (splitTimers) dMark = TickClock::now();
@@ -9255,7 +7063,7 @@ private:
         if (!bindTableImages(context, stage, stageOverridesScratch[0].tableMap, reason)) return false;
         if (splitTimers) totals.hotSplit[5] += elapsed(hMark);
         const auto promotionsBeforeGpu = totals.surfacesPromoted;
-        if (!prepareGpuImages(context, dispatch, true, reason)) return false;
+        if (!prepareGpuImages(context, dispatch, reason)) return false;
         if (totals.surfacesPromoted != promotionsBeforeGpu && tableImagesDeferred(stage)) {
             if (!bindTableImages(context, stage, stageOverridesScratch[0].tableMap, reason)) return false;
         }
@@ -9280,20 +7088,20 @@ private:
         auto& sampled = sampledDeferredScratch;
         sampled.clear();
         SampledHoist hoist;
-        const bool hasHoist = !stage.deferredImages.empty() && ownsImages();
+        const bool hasHoist = !stage.deferredImages.empty();
         if (hasHoist) {
             hoist.table = Resolve::Surfaces();
-            hoist.memoizes = memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching();
-            hoist.refreshes = refreshesRecords();
-            hoist.hasSampledHooks = sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u;
+            hoist.memoizes = !Downgrades::Watching();
+            hoist.refreshes = true;
+            hoist.hasSampledHooks = nanCensus().draws != 0u || frameCapture().ops != 0u;
             hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
-            hoist.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+            hoist.depthGeneration = Images::Depths().Generation();
             hoist.currentFrame = ResidencyService::Get().Frame();
             hoist.latestShared = Events::Shared().Serial();
             hoist.currentShared = Events::Shared().SettledSerial();
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
-            hoist.colorOptimalLayout = Images::ColorOptimalLayoutEnabled();
+            hoist.colorOptimalLayout = true;
         }
         const bool splitTimers = splitTimersEnabled();
         auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
@@ -9307,7 +7115,7 @@ private:
             bool storageKept = false;
             if ((deferred.request.flags & Heap::RequestFlag::Atomic64) != 0u) {
                 const auto& program = stage.program;
-                if (!ownsImages() || !program.result || !program.result->directHeap ||
+                if (!program.result || !program.result->directHeap ||
                     (program.stage != ShaderRecompiler::ShaderStage::Compute && program.stage != ShaderRecompiler::ShaderStage::Fragment)) {
                     reason = "64-bit image atomic without direct storage";
                     return false;
@@ -9322,10 +7130,9 @@ private:
                     }
                 }
             }
-            auto record = ownsImages() ? ownedStorage(context, deferred.request, slot, stage.program.codeAddress, &storageImage, &storageKept, hasHoist ? &hoist : nullptr) : Resolve::BindDeferredRecord(deferred.request, slot);
+            auto record = ownedStorage(context, deferred.request, slot, stage.program.codeAddress, &storageImage, &storageKept, hasHoist ? &hoist : nullptr);
             if (record == nullptr && Downgrades::Active() && Resolve::StorageRecordShape(deferred.request)) Downgrades::Note(stage.program.codeAddress, Downgrades::Kind::StorageRecordMissing, deferred.index, "bound from the existing cache");
             const bool storageWritten = (deferred.request.flags & Heap::RequestFlag::Written) != 0u;
-            if (record != nullptr && storageWritten && sourceTarget(record->key.address, record->key.bytes)) std::fprintf(stderr, "[recode-target] program %016llx storage -> record 0x%llx+0x%llx %ux%u mips %u dimension %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stage.program.codeAddress)), static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.mips, record->key.dimension);
             if (record != nullptr) {
                 out.slots[deferred.index] = slot;
                 if (context.recorder != nullptr && !storageKept && record->device != nullptr) {
@@ -9353,7 +7160,7 @@ private:
         auto& refusedImage = lastRefusedImage();
         for (const auto* deferred : sampled) {
             if (!refusedImage.empty()) refusedImage.clear();
-            if (ownsImages() && bindOwnedSampled(context, stage, out.slots, *deferred, hasHoist ? &hoist : nullptr, feedbackDepthAddress, feedbackStencilAddress)) continue;
+            if (bindOwnedSampled(context, stage, out.slots, *deferred, hasHoist ? &hoist : nullptr, feedbackDepthAddress, feedbackStencilAddress)) continue;
             if (Downgrades::Active()) noteStaleRecordRead(stage, *deferred);
             const auto why = "sampled image without a record (" + (refusedImage.empty() ? std::string(Resolve::Surfaces() == nullptr ? "no surface table" : "not held") : refusedImage) + ")";
             noteImage(stage, Downgrades::Kind::UpstreamSampled, deferred->index, deferred->request, why.c_str());
@@ -9383,20 +7190,12 @@ private:
         return entry.bound != nullptr && std::ranges::any_of(stageOverridesScratch, [&](const StageOverride& held) { return held.tableMap == entry.bound; });
     }
 
-    static bool dropsUnusedTables() {
-        static const bool drops = [] {
-            const char* value = std::getenv("APS5_RECODE_DROP_UNUSED_TABLES");
-            return value == nullptr || std::string_view(value) != "0";
-        }();
-        return drops;
-    }
-
     [[nodiscard]] bool tablesCrowded() {
         if (const auto frame = ResidencyService::Get().Frame(); frame != tableFrame) {
             tableFrame = frame;
             tableNow = std::chrono::steady_clock::now();
         }
-        if (tableNow - crowdedTablesAt < CrowdedTablesInterval || !dropsUnusedTables()) return false;
+        if (tableNow - crowdedTablesAt < CrowdedTablesInterval) return false;
         if (!Resolve::SampledHeapPressure() && Images::CurrentVideoPressure() == Images::VideoPressure::None) return false;
         crowdedTablesAt = tableNow;
         return true;
@@ -9417,7 +7216,7 @@ private:
         const auto sharedNoted = tableChanges.Pull();
         const auto imagesNoted = tableImageChanges.Pull();
         const auto comparedStamp = tableChangesFollowed() == TableCheck::Compare ? Events::Shared().SettledSerial() : sharedStamp;
-        const auto depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        const auto depthGeneration = Images::Depths().Generation();
         const bool crowded = tablesCrowded();
         if (tableImages.size() >= tableImagesSweepAt || crowded) {
             TableReaper::RetiredBatch batch;
@@ -9493,7 +7292,7 @@ private:
             bool released = false;
             for (std::size_t position = 0; position < held.records.size(); ++position) {
                 if (held.records[position] == nullptr || !held.records[position]->retired) continue;
-                if (keepsOverwrittenTableImages() && held.records[position]->handedToWrite) markOverwritten(held, position, held.records[position]->handedToWriteSerial);
+                if (held.records[position]->handedToWrite) markOverwritten(held, position, held.records[position]->handedToWriteSerial);
                 retiredBatch.records.push_back(held.records.Take(position));
                 if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(held.owners.Take(position));
                 if (auto block = held.ownerRuns.Take(position)) retiredBatch.owners.push_back(std::move(block));
@@ -9528,7 +7327,7 @@ private:
                 held.index.AtAddress(target->key.address, retirePosScratch);
                 for (const auto position : retirePosScratch) {
                     if (position >= held.records.size() || held.records[position].get() != target) continue;
-                    if (keepsOverwrittenTableImages() && target->handedToWrite) markOverwritten(held, position, target->handedToWriteSerial);
+                    if (target->handedToWrite) markOverwritten(held, position, target->handedToWriteSerial);
                     retiredBatch.records.push_back(held.records.Take(position));
                     if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(held.owners.Take(position));
                     if (auto block = held.ownerRuns.Take(position)) retiredBatch.owners.push_back(std::move(block));
@@ -9544,9 +7343,7 @@ private:
             }
             totals.tableImageEntriesDropped++;
         };
-        static const bool sweepsEveryChange = std::getenv("APS5_RECODE_TABLE_RETIREMENTS_EVERY_DRAW") != nullptr;
-        static const bool sweepsAll = sweepsEveryChange || std::getenv("APS5_RECODE_TABLE_RETIREMENTS_SWEEP") != nullptr;
-        if (!sweepsAll && surfaces != nullptr) {
+        if (surfaces != nullptr) {
             if (retirements != retiredCursor) {
                 retiredScratch.clear();
                 if (!surfaces->RetiredSince(retiredCursor, retiredScratch)) {
@@ -9575,27 +7372,20 @@ private:
                     }
                 }
             }
-        } else if (const auto now = TickClock::now(); retirements != tableRetirements && (sweepsEveryChange || now - tableRetirementSweep >= TableRetirementSweepInterval)) {
+        } else if (const auto now = TickClock::now(); retirements != tableRetirements && now - tableRetirementSweep >= TableRetirementSweepInterval) {
             tableRetirements = retirements;
             tableRetirementSweep = now;
             for (auto& [lineage, held] : tableImages) {
                 if (held.retirements != retirements) releaseRetired(held);
             }
         }
-        if (keepsOverwrittenTableImages() && surfaces != nullptr && !overwrittenWaiting.empty() && surfaces->Creations() != createdCursor) {
+        if (surfaces != nullptr && !overwrittenWaiting.empty() && surfaces->Creations() != createdCursor) {
             createdScratch.clear();
-            const auto wake = [&](TableImages& held) {
-                if (!takesTablesOver() && held.bound != nullptr) {
-                    retireMapId(held.bound->id);
-                    retiredBatch.bounds.push_back(std::move(held.bound));
-                }
-            };
             if (!surfaces->CreatedSince(createdCursor, createdScratch)) {
                 for (auto& [lineage, held] : tableImages) {
                     if (!held.anyOverwritten) continue;
                     held.retiredScanAll = true;
                     held.retiredPositions.clear();
-                    wake(held);
                 }
                 overwrittenWaiting.clear();
             } else {
@@ -9610,8 +7400,7 @@ private:
                             if (held == tableImages.end() || held->second.holder != waiting.holder) continue;
                             if (held->second.Overwritten(waiting.position) != 0u) {
                                 if (!held->second.retiredScanAll) held->second.retiredPositions.push_back(waiting.position);
-                                if (takesTablesOver() && keepsOverwrittenAcrossTables()) held->second.SetOverwritten(waiting.position, 0u);
-                                wake(held->second);
+                                held->second.SetOverwritten(waiting.position, 0u);
                                 totals.tableOverwrittenWoken++;
                             }
                         }
@@ -9627,7 +7416,7 @@ private:
         bool opened = false;
         if (entryPtr == nullptr) {
             auto found = tableImages.find(tableKey);
-            if (found != tableImages.end() && base->lineage != 0u && takesTablesOver()) {
+            if (found != tableImages.end() && base->lineage != 0u) {
                 if (const auto lin = lineageLastId.find(base->lineage); lin != lineageLastId.end() && lin->second != tableKey) lineageKeeps[base->lineage] = TableVersionKeeps;
             }
             if (found == tableImages.end() && base->lineage != 0u) {
@@ -9642,18 +7431,12 @@ private:
                         retiredBatch.bounds.push_back(std::move(stolen.bound));
                     }
                     removeLineageTable(tableGroupKey(stolen.lineage, victimKey), victimKey);
-                    if (takesTablesOver()) {
-                        stolen.taken = true;
-                    } else if (stolen.anyOverwritten) {
-                        stolen.ClearOverwritten();
-                        stolen.retiredScanAll = true;
-                        stolen.retiredPositions.clear();
-                    }
+                    stolen.taken = true;
                     tableImages.erase(victimIt);
                     return tableImages.emplace(tableKey, std::move(stolen)).first;
                 };
                 const auto linIt = lineageLastId.find(base->lineage);
-                if (const auto built = tableImages.find(base->previous); linIt == lineageLastId.end() && takesTablesOver() && built != tableImages.end() && !built->second.elements.empty()) {
+                if (const auto built = tableImages.find(base->previous); linIt == lineageLastId.end() && built != tableImages.end() && !built->second.elements.empty()) {
                     auto& pred = built->second;
                     if (pred.retirements != retirements) releaseRetired(pred);
                     found = tableImages.emplace(tableKey, TableImages{}).first;
@@ -9677,7 +7460,7 @@ private:
                     }
                     if (const auto predIt = tableImages.find(predKey); predIt != tableImages.end() && !predIt->second.elements.empty()) {
                         const bool unreferenced = tableBaseUnreferenced(predIt->second);
-                        bool keepsVersions = !takesTablesOver();
+                        bool keepsVersions = false;
                         if (!keepsVersions) {
                             if (tableKey < lastKey) {
                                 totals.tablesReturned++;
@@ -9711,12 +7494,10 @@ private:
                             if (victimIt != tableImages.end()) {
                                 followTable(victimIt->second, pred, retiredBatch);
                                 found = stealEntry(victimIt, victimKey);
-                            } else if (takesTablesOver()) {
+                            } else {
                                 found = tableImages.emplace(tableKey, TableImages{}).first;
                                 followTable(found->second, pred, retiredBatch);
                                 found->second.taken = true;
-                            } else {
-                                seedSource = &pred;
                             }
                         }
                     }
@@ -9745,7 +7526,7 @@ private:
         }
         auto& entry = *entryPtr;
         const std::uint64_t groupKey = tableGroupKey(entry.lineage, tableKey);
-        for (std::size_t position = 0; opened && !sweepsAll && position < entry.records.size(); ++position) {
+        for (std::size_t position = 0; opened && position < entry.records.size(); ++position) {
             const auto* surface = entry.records[position].get();
             if (surface == nullptr) continue;
             entry.SetIndexed(position, surface);
@@ -9755,7 +7536,7 @@ private:
         const auto& prev = seedSource != nullptr ? *seedSource : entry;
         entry.lastUse = ++tableImagesClock;
         entry.usedAt = tableNow;
-        if (!sweepsAll && surfaces != nullptr) entry.retirements = retirements;
+        if (surfaces != nullptr) entry.retirements = retirements;
         else if (entry.retirements != retirements) releaseRetired(entry);
         if (!retiredBatch.records.empty() || !retiredBatch.owners.empty() || !retiredBatch.bounds.empty() || !retiredBatch.tables.empty()) {
             retireTableBatch(context.recorder, std::move(retiredBatch));
@@ -9764,10 +7545,9 @@ private:
             totals.tableSplit[0] += elapsed(tMark);
             tMark = TickClock::now();
         }
-        static const bool refinesDepth = std::getenv("APS5_RECODE_TABLE_DEPTH_WHOLE") == nullptr;
         const bool emptyEntry = entry.bound == nullptr && prev.elements.empty();
         const bool depthsMoved = entry.depths != depthGeneration;
-        const bool fresh = emptyEntry || (depthsMoved && !refinesDepth);
+        const bool fresh = emptyEntry;
         if (fresh && emptyEntry) totals.tableWholeNew++;
         else if (fresh) totals.tableWholeDepth++;
         const bool rebased = !fresh && (seedSource != nullptr || entry.basePtr != base.get() || (entry.base.expired() ? entry.base.lock() != base : false));
@@ -9822,7 +7602,7 @@ private:
             }
             if (!anyStale) entry.depths = depthGeneration;
         }
-        if (!fresh && Images::DepthOptimalLayoutEnabled() && !prev.depthPositions.empty() && (entry.feedbackDepth != feedbackDepthAddress || entry.feedbackStencil != feedbackStencilAddress)) {
+        if (!fresh && !prev.depthPositions.empty() && (entry.feedbackDepth != feedbackDepthAddress || entry.feedbackStencil != feedbackStencilAddress)) {
             const auto count = std::min({prev.elements.size(), prev.index.Size(), prev.owners.size(), prev.records.size()});
             for (const auto position : prev.depthPositions) {
                 if (position >= count) continue;
@@ -9922,7 +7702,7 @@ private:
                 }
                 if (record != nullptr && !record->retired && table != nullptr) {
                     totals.tableImageRefreshes++;
-                    if (!refreshesRecords() || record->gpuNewer || record->mirrorStale || notedAt < record->checkedNotes) continue;
+                    if (record->gpuNewer || record->mirrorStale || notedAt < record->checkedNotes) continue;
                     if (record->state == Images::State::Ready) record->checkedNotes = sharedNoted;
                     totals.tableImageRefreshesAsked++;
                     if (table->RefreshIfChanged(record)) {
@@ -9945,14 +7725,6 @@ private:
         if (!fresh && !rebased && !anyStale) {
             if (splitTimers) totals.tableSplit[1] += elapsed(tMark);
             totals.tableImageHits++;
-            if (dumpsSampledEnabled() && dumpsSampled(Downgrades::ProgramHash(stage.program.codeAddress))) {
-                for (std::size_t position = 0; position < entry.records.size(); ++position) {
-                    const auto& record = entry.records[position];
-                    if (record == nullptr) continue;
-                    if (context.recorder != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress));
-                    else if (pendingSampledDumps.size() < 64u) pendingSampledDumps.emplace_back(record, Downgrades::ProgramHash(stage.program.codeAddress));
-                }
-            }
             outTableMap = entry.bound;
             const auto batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
             noteTableStorage(context, entry, batchSerial != 0u && entry.lastBatchSerial == batchSerial);
@@ -9968,7 +7740,7 @@ private:
         auto& claiming = claimingScratch;
         claiming.clear();
         const auto priorId = prev.baseId;
-        const bool takesClaims = rebased && base->lineage != 0u && priorId != 0u && base->id > priorId && buriesImages();
+        const bool takesClaims = rebased && base->lineage != 0u && priorId != 0u && base->id > priorId;
         const auto wordsHash = [](const Heap::SlotRequest& request) {
             std::uint64_t hash = 0xcbf29ce484222325ull;
             for (std::size_t index = 0; index < request.words.size(); index += 2u) {
@@ -10114,7 +7886,7 @@ private:
             const auto placeholderAt = [&](std::size_t position) { return seedSource == nullptr && entry.Overwritten(position) != 0u; };
             const auto count = base->deferred.size();
             std::size_t positionalMisses = 0;
-            const bool follows = rebased && followsTableMoves();
+            const bool follows = rebased;
             const bool takesPointers = follows && seedSource == nullptr;
             const auto usable = [&](std::size_t at, const Heap::SlotRequest& request) { return at < prev.elements.size() && (!staleInit || !stale[at]) && !placeholderAt(at) && sameRequest(prev.elements[at].request, request); };
             auto& landed = landedPositionsScratch;
@@ -10155,7 +7927,7 @@ private:
                     if (record != nullptr) records.At(position) = std::move(record);
                     if (surface != nullptr) {
                         row.indexed = surface;
-                        if (!sweepsAll && held.indexed != surface) {
+                        if (held.indexed != surface) {
                             auto& list = recordTables[surface];
                             if (list.empty() || list.back() != groupKey) list.push_back(groupKey);
                         }
@@ -10205,9 +7977,9 @@ private:
         if (!rebind.empty()) {
             if (planned.tape && runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Images);
             hoist.table = Resolve::Surfaces();
-            hoist.memoizes = memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching();
-            hoist.refreshes = refreshesRecords();
-            hoist.hasSampledHooks = sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u;
+            hoist.memoizes = !Downgrades::Watching();
+            hoist.refreshes = true;
+            hoist.hasSampledHooks = nanCensus().draws != 0u || frameCapture().ops != 0u;
             hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
             hoist.depthGeneration = depthGeneration;
             hoist.currentFrame = ResidencyService::Get().Frame();
@@ -10216,7 +7988,7 @@ private:
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
             hoist.deferDrain = true;
-            hoist.colorOptimalLayout = Images::ColorOptimalLayoutEnabled();
+            hoist.colorOptimalLayout = true;
         }
         auto& refusedImage = lastRefusedImage();
         bool anyOverrideChanged = fresh || rebased || entry.bound == nullptr;
@@ -10238,7 +8010,7 @@ private:
             }
         };
         const auto indexRecordPos = [&](std::size_t position) {
-            if (sweepsAll || position >= entry.records.size()) return;
+            if (position >= entry.records.size()) return;
             const auto* surface = entry.records[position].get();
             if (entry.rows[position].indexed == surface) return;
             entry.SetIndexed(position, surface);
@@ -10358,7 +8130,7 @@ private:
                 return false;
             }
             entry.SetSlot(position, slot);
-            if (const auto& record = entry.records[position]; record != nullptr && hoist.table != nullptr && buriesImages()) {
+            if (const auto& record = entry.records[position]; record != nullptr && hoist.table != nullptr) {
                 if (isNew) hoist.table->NoteRegistered(record, priorId, base->id, std::chrono::steady_clock::now());
                 else if (!record->registered.Known() && base->id != 0u) hoist.table->NoteSeen(record, base->id, std::chrono::steady_clock::now());
             }
@@ -10441,7 +8213,7 @@ private:
                 }
             }
         }
-        entry.depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        entry.depths = Images::Depths().Generation();
         entry.feedbackDepth = feedbackDepthAddress;
         entry.feedbackStencil = feedbackStencilAddress;
         if (!anyOverrideChanged && !anyOwnerChanged && entry.bound != nullptr) {
@@ -10459,35 +8231,23 @@ private:
         bound->id = (!anyOverrideChanged && entry.bound != nullptr) ? entry.bound->id : nextTableImagesId++;
         bound->lineage = base->lineage;
         bound->slotBase = base->slotBase;
-        static const bool copiesMaps = std::getenv("APS5_RECODE_TABLE_MAP_COPY") != nullptr;
-        if (copiesMaps) {
-            bound->map = base->source != nullptr ? base->source->map : base->map;
-            for (const auto& [position, slot] : base->overrides) bound->map[position] = slot;
-            for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->map[base->slotBase + entry.elements[position].index] = entry.rows[position].slot;
-            for (const auto position : entry.storagePositions) {
-                if (position < entry.records.size() && entry.records[position] == nullptr) bound->map[bound->map[ShaderRecompiler::ImageTableAbi::HeaderElementFaults] + entry.elements[position].index] = rejectedStorageElement();
-            }
-            if (entry.reportsStores) bound->map[ShaderRecompiler::ImageTableAbi::HeaderVersion] |= ShaderRecompiler::ImageTableAbi::StoreNoteFlag;
+        bound->source = base->source != nullptr ? base->source : base;
+        if (base->source != nullptr) {
+            bound->overrides = base->overrides;
             bound->owners = base->owners;
-        } else {
-            bound->source = base->source != nullptr ? base->source : base;
-            if (base->source != nullptr) {
-                bound->overrides = base->overrides;
-                bound->owners = base->owners;
-            }
-            const auto& words = bound->source->map;
-            if (base->source != nullptr || tableMapDeltaEnabled() || base->slotBase > words.size()) {
-                entry.tail.reset();
-                bound->overrides.reserve(bound->overrides.size() + entry.elements.size());
-                for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->overrides.emplace_back(base->slotBase + entry.elements[position].index, entry.rows[position].slot);
-            } else {
-                bound->tail = tableTail(*base, entry, rebind);
-            }
-            for (const auto position : entry.storagePositions) {
-                if (position < entry.records.size() && entry.records[position] == nullptr) bound->overrides.emplace_back(bound->source->map[ShaderRecompiler::ImageTableAbi::HeaderElementFaults] + entry.elements[position].index, rejectedStorageElement());
-            }
-            if (entry.reportsStores) bound->overrides.emplace_back(ShaderRecompiler::ImageTableAbi::HeaderVersion, bound->source->map[ShaderRecompiler::ImageTableAbi::HeaderVersion] | ShaderRecompiler::ImageTableAbi::StoreNoteFlag);
         }
+        const auto& words = bound->source->map;
+        if (base->source != nullptr || base->slotBase > words.size()) {
+            entry.tail.reset();
+            bound->overrides.reserve(bound->overrides.size() + entry.elements.size());
+            for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->overrides.emplace_back(base->slotBase + entry.elements[position].index, entry.rows[position].slot);
+        } else {
+            bound->tail = tableTail(*base, entry, rebind);
+        }
+        for (const auto position : entry.storagePositions) {
+            if (position < entry.records.size() && entry.records[position] == nullptr) bound->overrides.emplace_back(bound->source->map[ShaderRecompiler::ImageTableAbi::HeaderElementFaults] + entry.elements[position].index, rejectedStorageElement());
+        }
+        if (entry.reportsStores) bound->overrides.emplace_back(ShaderRecompiler::ImageTableAbi::HeaderVersion, bound->source->map[ShaderRecompiler::ImageTableAbi::HeaderVersion] | ShaderRecompiler::ImageTableAbi::StoreNoteFlag);
         entry.ownerRuns.Fill(entry.owners.size(), ownerBlockRetired.owners, [&](std::size_t beginPos, std::size_t endPos) {
             Tables::OwnerRuns::Block blockOwners;
             blockOwners.reserve((endPos - beginPos) * 2u);
@@ -10788,7 +8548,7 @@ private:
             if (read) std::fprintf(stderr, ", layers with content %u of %u, guest memory samples non-zero %llu, record format %u, last written by %s%016llx%s", filledLayers, layers, static_cast<unsigned long long>(guestNonzero), recordFormat, lastWriter == 0u ? "memory " : "", static_cast<unsigned long long>(lastWriter), gpuNewer ? " (GPU-newer)" : "");
             if (read && (bad != 0u || huge != 0u)) std::fputs(neighbours.c_str(), stderr);
             if (read && bad != 0u && lastWriter == 0u) watchCensusRange(address, recordBytes);
-            if (read && (bad != 0u || (filledLayers == 0u && gpuNewer))) Images::PrintLifeOver(address, recordBytes, 60u);
+            if (read && (bad != 0u || (filledLayers == 0u && gpuNewer))) {}
             if (read) std::fprintf(stderr, ", at %.3f s", censusSeconds);
             if (read) std::fputc(10, stderr);
             else if (!censusSizes().empty()) {
@@ -10929,16 +8689,14 @@ private:
             captureBytes += total;
             auto buffer = std::make_shared<Graphics::Buffer>(context, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             const auto commands = recorder.Commands();
-            const bool optimal = Images::DepthOptimalLayoutEnabled();
             const VkImageLayout savedLayout = captureDepth->CurrentLayout();
-            const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-            if (optimal) captureDepth->EnsureLayout(commands, srcLayout);
-            else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            const VkImageLayout srcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            captureDepth->EnsureLayout(commands, srcLayout);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
             region.imageExtent = {key.width, key.height, 1u};
             context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, captureDepth->Image(), srcLayout, buffer->Handle(), 1, &region);
-            if (optimal) captureDepth->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            captureDepth->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
             recorder.Keep(buffer);
             recorder.Keep(captureDepth);
@@ -10987,14 +8745,6 @@ private:
         totals.zeroedChains++;
     }
 
-    static bool loadOpClearEnabled() {
-        static const bool on = [] {
-            const char* value = std::getenv("APS5_RECODE_LOAD_OP_CLEAR");
-            return value == nullptr || *value == '\0' || std::string_view(value) != "0";
-        }();
-        return on;
-    }
-
     static void flushPendingSurfaceClear(const Context& context, const std::shared_ptr<Images::Surface>& record) {
         if (record == nullptr || context.recorder == nullptr) return;
         if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get()); vulkan != nullptr && vulkan->PendingClear()) {
@@ -11008,7 +8758,7 @@ private:
         if (vulkan == nullptr || vulkan->Compressed() || record.state == Images::State::Ready) return;
         const std::array range{std::pair{record.key.address, record.key.bytes}};
         RouteMemory::StartGpuContent(range);
-        if (deferAttachmentClear && loadOpClearEnabled() && context.graphicsPipelineLibrary && record.key.mips == 1u && vulkan->Slices(0u) == 1u) {
+        if (deferAttachmentClear && context.graphicsPipelineLibrary && record.key.mips == 1u && vulkan->Slices(0u) == 1u) {
             vulkan->SetPendingClear(VkClearColorValue{});
         } else {
             clearRecord(context, recorder, *vulkan, VkClearColorValue{});
@@ -11021,16 +8771,6 @@ private:
             clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&cleared, 1u));
         }
         totals.recordsStartedCleared++;
-    }
-
-    void poisonRecord(const Context& context, Images::Surface* record) {
-        const auto value = poisonValue();
-        if (!value.has_value() || record == nullptr || context.recorder == nullptr) return;
-        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
-        if (vulkan == nullptr || vulkan->Initialized() || vulkan->Compressed()) return;
-        clearRecord(context, *context.recorder, *vulkan, *value);
-        context.recorder->Keep(record->device);
-        totals.poisonedRecords++;
     }
 
     static void clearRecord(const Context& context, Graphics::Recorder& recorder, Images::VulkanSurface& surface, const VkClearColorValue& value) {
@@ -11064,8 +8804,7 @@ private:
     void maybeDumpRecord(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::Surface>& record, std::uint64_t program, std::uint32_t writtenLevel = 0) {
         if (record == nullptr || record->key.samples > 1u) return;
         const auto& request = recordDumpRequest();
-        static const bool single = std::getenv("APS5_RECODE_DUMP_SINGLE") != nullptr;
-        if (record->key.width < request.width || (record->key.mips <= 1u && !single) || (request.trace && record->key.width != request.width)) return;
+        if (record->key.width < request.width || record->key.mips <= 1u || (request.trace && record->key.width != request.width)) return;
         const auto now = TickClock::now();
         if (now - dumpClock < std::chrono::seconds(request.seconds)) return;
         std::string prefix;
@@ -11139,18 +8878,16 @@ private:
         const auto sequence = censusDraws++;
         const auto side = std::min({key.width, key.height, std::max(censusCrop(), 1u)});
         const auto commands = recorder.Commands();
-        const bool optimal = Images::DepthOptimalLayoutEnabled();
         const VkImageLayout savedLayout = record->CurrentLayout();
-        const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-        if (optimal) record->EnsureLayout(commands, srcLayout);
-        else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const VkImageLayout srcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        record->EnsureLayout(commands, srcLayout);
         auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(side) * side * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
         region.imageOffset = {static_cast<std::int32_t>((key.width - side) / 2u), static_cast<std::int32_t>((key.height - side) / 2u), 0};
         region.imageExtent = {side, side, 1u};
         context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, record->Image(), srcLayout, buffer->Handle(), 1, &region);
-        if (optimal) record->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        record->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         recorder.Keep(buffer);
         const double seconds = std::chrono::duration<double>(now - censusClock).count();
@@ -11184,17 +8921,15 @@ private:
         if (depthDumps >= 6u || depthSeen++ % std::max<std::uint32_t>(request.every, 1u) != 0u) return;
         const auto& key = record->Key();
         const auto commands = recorder.Commands();
-        const bool optimal = Images::DepthOptimalLayoutEnabled();
         const VkImageLayout savedLayout = record->CurrentLayout();
-        const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-        if (optimal) record->EnsureLayout(commands, srcLayout);
-        else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const VkImageLayout srcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        record->EnsureLayout(commands, srcLayout);
         auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(key.width) * key.height * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
         region.imageExtent = {key.width, key.height, 1u};
         context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, record->Image(), srcLayout, buffer->Handle(), 1, &region);
-        if (optimal) record->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        record->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         recorder.Keep(buffer);
         char name[192];
@@ -11207,100 +8942,6 @@ private:
             std::fwrite(bytes.data(), 1, bytes.size(), out);
             std::fclose(out);
         });
-    }
-
-    void maybeDumpSampled(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::Surface>& record, std::uint64_t program) {
-        if (record == nullptr || record->key.samples > 1u) return;
-        static const std::uint64_t wanted = [] {
-            const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_BY");
-            return value == nullptr ? std::uint64_t{0} : static_cast<std::uint64_t>(std::strtoull(value, nullptr, 16));
-        }();
-        const auto& request = recordDumpRequest();
-        static const std::uint32_t minimumWidth = [] {
-            const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_MIN_WIDTH");
-            return value == nullptr ? 0u : static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
-        }();
-        if (wanted == 0 || program != wanted || request.directory.empty() || record->key.width < minimumWidth) return;
-        if (TickClock::now() - dumpClock < std::chrono::seconds(request.seconds)) return;
-        static const std::size_t maximumDumps = [] {
-            const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_MAX");
-            return value == nullptr ? std::size_t{16} : static_cast<std::size_t>(std::strtoul(value, nullptr, 10));
-        }();
-        static const bool allLevels = [] {
-            const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_LEVELS");
-            return value != nullptr && *value != '\0' && *value != '0';
-        }();
-        if (sampledDumps.contains(record->key.address) || sampledDumps.size() >= maximumDumps) return;
-        sampledDumps.insert(record->key.address);
-        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
-        if (vulkan == nullptr) {
-            std::fprintf(stderr, "[recode-dump] sampled record 0x%llx skipped: not a Vulkan surface\n", static_cast<unsigned long long>(record->key.address));
-            return;
-        }
-        const auto elementBytes = Graphics::BytesPerElement(vulkan->Resource().format);
-        const auto block = std::max(Graphics::BlockWidth(vulkan->Resource().format), 1u);
-        const auto width = record->key.width;
-        const auto height = record->key.height;
-        if (Downgrades::Active()) {
-            std::uint64_t nonZero = 0;
-            std::uint64_t checked = 0;
-            for (std::uint64_t page = record->key.address & ~(PageBytes - 1u); page < record->key.address + record->key.bytes; page += PageBytes) {
-                if (!Protector::Readable(page)) continue;
-                const auto* words = reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(page));
-                for (std::uint64_t at = 0; at < PageBytes / 8u; ++at) nonZero += words[at] != 0u ? 1u : 0u;
-                checked += PageBytes / 8u;
-            }
-            std::fprintf(stderr, "[recode-dump] sampled record 0x%llx %ux%u guest format %u vk %u, %u bytes per element, block %u, by %016llx; guest memory %.2f %% non-zero (%llu words checked), aliased %d\n", static_cast<unsigned long long>(record->key.address), width, height, static_cast<unsigned>(vulkan->Resource().format), static_cast<unsigned>(vulkan->Format()), elementBytes, block, static_cast<unsigned long long>(program), checked != 0u ? 100.0 * static_cast<double>(nonZero) / static_cast<double>(checked) : 0.0, static_cast<unsigned long long>(checked), DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(record->key.address), static_cast<std::size_t>(record->key.bytes)) ? 1 : 0);
-        }
-        const auto commands = recorder.Commands();
-        const bool optimal = vulkan->OptimalLayout();
-        const VkImageLayout savedLayout = vulkan->CurrentLayout();
-        const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-        if (optimal) vulkan->EnsureLayout(commands, srcLayout);
-        else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        const auto levels = allLevels ? static_cast<std::uint32_t>(std::max<std::size_t>(vulkan->Geometry().mips.size(), 1u)) : 1u;
-        for (std::uint32_t level = 1; level < levels; ++level) {
-            const auto levelWidth = std::max(width >> level, 1u);
-            const auto levelHeight = std::max(height >> level, 1u);
-            const auto layerCount = vulkan->Volume() ? 1u : std::clamp(vulkan->Geometry().imageLayers, 1u, 12u);
-            auto levelBuffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>((levelWidth + block - 1u) / block) * ((levelHeight + block - 1u) / block) * elementBytes * layerCount, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-            VkBufferImageCopy levelRegion{};
-            levelRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0u, layerCount};
-            levelRegion.imageExtent = {levelWidth, levelHeight, 1u};
-            context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), srcLayout, levelBuffer->Handle(), 1, &levelRegion);
-            recorder.Keep(levelBuffer);
-            char levelName[192];
-            std::snprintf(levelName, sizeof(levelName), "sampled-p%016llx-record-%llx-L%u-%ux%u-vk%u.raw", static_cast<unsigned long long>(program), static_cast<unsigned long long>(record->key.address), level, levelWidth, levelHeight, static_cast<unsigned>(vulkan->Format()));
-            recorder.OnComplete([levelBuffer, file = request.directory + "/" + levelName] {
-                auto* out = std::fopen(file.c_str(), "wb");
-                if (out == nullptr) return;
-                levelBuffer->Invalidate();
-                const auto bytes = levelBuffer->Bytes();
-                std::fwrite(bytes.data(), 1, bytes.size(), out);
-                std::fclose(out);
-            });
-        }
-        const auto slices = vulkan->Volume() ? std::clamp(vulkan->Geometry().imageDepth, 1u, 64u) : 1u;
-        const auto layers = vulkan->Volume() ? 1u : std::clamp(vulkan->Geometry().imageLayers, 1u, 12u);
-        auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>((width + block - 1u) / block) * ((height + block - 1u) / block) * elementBytes * layers * slices, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        VkBufferImageCopy region{};
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, layers};
-        region.imageExtent = {width, height, slices};
-        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), srcLayout, buffer->Handle(), 1, &region);
-        if (optimal) vulkan->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : vulkan->DefaultLayout());
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-        recorder.Keep(buffer);
-        char name[192];
-        std::snprintf(name, sizeof(name), "sampled-p%016llx-record-%llx-L0-%ux%u%s-vk%u.raw", static_cast<unsigned long long>(program), static_cast<unsigned long long>(record->key.address), width, height, layers * slices > 1u ? ("x" + std::to_string(layers * slices)).c_str() : "", static_cast<unsigned>(vulkan->Format()));
-        recorder.OnComplete([buffer, file = request.directory + "/" + name] {
-            auto* out = std::fopen(file.c_str(), "wb");
-            if (out == nullptr) return;
-            buffer->Invalidate();
-            const auto bytes = buffer->Bytes();
-            std::fwrite(bytes.data(), 1, bytes.size(), out);
-            std::fclose(out);
-        });
-        std::fprintf(stderr, "[recode-dump] sampled record 0x%llx %ux%u format %u by %016llx\n", static_cast<unsigned long long>(record->key.address), width, height, record->key.format, static_cast<unsigned long long>(program));
     }
 
     void maybeDumpUpstream(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Graphics::StorageTexture>& resident, std::uint64_t program, std::uint32_t level) {
@@ -11341,16 +8982,9 @@ private:
     }
 
     void markRecordWritten(Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record) {
-        static const bool retiresDepth = std::getenv("APS5_RECODE_NO_DEPTH_RETIRE_ON_WRITE") == nullptr;
-        if (retiresDepth && Images::DepthRecordsOn()) {
-            static_cast<void>(Images::Depths().RetireOverlapping(record.key.address, record.key.bytes, startingDepth));
-        }
+        static_cast<void>(Images::Depths().RetireOverlapping(record.key.address, record.key.bytes, startingDepth));
         const bool wasStale = record.mirrorStale;
         const bool wasNewer = record.gpuNewer;
-        if (shadowsGhosts()) {
-            const std::pair<std::uint64_t, std::uint64_t> written{record.key.address, record.key.bytes};
-            clobberShadows(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&written, 1u));
-        }
         if (!pendingGhosts.empty()) {
             const std::pair<std::uint64_t, std::uint64_t> written{record.key.address, record.key.bytes};
             clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&written, 1u));
@@ -11359,7 +8993,7 @@ private:
         table.MarkGpuWritten(record);
         record.lastWriter = Downgrades::ProgramHash(recordingProgram);
         watchRecordEvent("written", record, record.lastWriter);
-        if (!wasNewer && keepsReadShapes()) {
+        if (!wasNewer) {
             for (const auto& other : table.Overlapping(record.key.address, record.key.bytes)) {
                 if (other.get() == &record || !other->seeded || other->retired || other->gpuNewer || other->mirrorStale || Images::SameBacking(other->key, record.key)) continue;
                 keepRetiredSurfaceBytes(&recorder, other);
@@ -11368,17 +9002,11 @@ private:
             }
         }
         if (!wasStale && record.mirrorStale) Downgrades::WatchTouch("a record's first GPU write", record.key.address, record.key.bytes);
-        if (wasStale || !record.mirrorStale || !Mirror::WritesEnabled() || !notesRecordRanges()) return;
-        UploadClash::NoteTracked(record.key.address, record.key.bytes);
-        const auto mark = MemoryCore::Get().NoteGpuWrite(record.key.address, record.key.bytes, recorder.OpenBatchSerial());
-        if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
-        totals.recordRangesNoted++;
+        return;
     }
 
-
     bool checkDispatchArguments(Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t serial, std::uint64_t completed, VkDeviceAddress source, VkBuffer& buffer, VkDeviceSize& offset, std::uint32_t maxTotal = 0u, bool leadingBarrier = false, bool trailingBarrier = true) {
-        static const bool unchecked = std::getenv("APS5_RECODE_UNCHECKED_DISPATCH_ARGUMENTS") != nullptr;
-        if (unchecked || ringAddress == 0u || source == 0u) return false;
+        if (ringAddress == 0u || source == 0u) return false;
         constexpr std::array<std::byte, 3u * sizeof(std::uint32_t)> cleared{};
         const auto placed = ringWrite(std::span<const std::byte>(cleared), serial, completed);
         if (!placed.has_value() || !recorder.RecordDispatchArguments(commands, source, ringAddress + *placed, nullptr, maxTotal, leadingBarrier, trailingBarrier)) return false;
@@ -11398,7 +9026,7 @@ private:
     }
 
     void checkArgumentsAhead(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t serial, std::uint64_t completed, const ArgumentCheck& own) {
-        if (dispatchesAhead == nullptr || !checksArgumentsAhead() || !mirrorPart("args") || !argumentsFromMirror()) return;
+        if (dispatchesAhead == nullptr || !mirrorPart("args")) return;
         constexpr std::size_t bytes = 3u * sizeof(std::uint32_t);
         auto& wanted = argumentsAheadScratch;
         wanted.clear();
@@ -11421,7 +9049,6 @@ private:
         };
         if (own.source != 0u && !check(own)) return;
         for (const auto address : wanted) {
-            if (streamServes() && MemoryCore::Get().Pages().StreamIn(address, bytes)) continue;
             if (!prepatchPagesSafe(address, bytes)) continue;
             const auto span = ResidencyService::Get().MirrorSpan(address, bytes);
             if (!span || argumentChecks.Find(address, span->address, RefusedIndirectDispatchGroups) != nullptr) continue;
@@ -11451,10 +9078,9 @@ private:
             const auto& pages = MemoryCore::Get().Pages();
             if (pages.GpuWrittenIn(address, bytes) || !pages.NoGpuOwnedIn(address, bytes) || gpuPending(address, bytes)) return;
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> argSpan{{{address, static_cast<std::uint64_t>(bytes)}}};
-            if (!pages.NoDirtyIn(argSpan, 32768u)) static_cast<void>(RouteMemory::ConsumeIn(argSpan, true));
+            if (!pages.NoDirtyIn(argSpan, 32768u)) static_cast<void>(RouteMemory::ConsumeIn(argSpan));
         };
-        const bool stream = streamServes() && MemoryCore::Get().Pages().StreamIn(address, bytes);
-        if (mirrorPart("args") && argumentsFromMirror() && !stream) {
+        if (mirrorPart("args")) {
             consumeCpuArg();
             if (const auto input = mirrorInput(address, bytes)) {
                 buffer = input->buffer;
@@ -11486,7 +9112,6 @@ private:
             totals.snapshotArguments++;
             return true;
         }
-        if (stream) StreamMemory::Demote(address, bytes, StreamReason::MirrorArguments);
         if (mirrorPart("args")) {
             consumeCpuArg();
             if (const auto input = mirrorInput(address, bytes)) {
@@ -11611,15 +9236,9 @@ private:
             reason = "compute pipeline not ready";
             return false;
         }
-        if (plannedCaptures()) {
+        if (planned.learn) {
             planned.mainLayout = handleBits(main);
             planned.pipeline = pipeline;
-            plannedEmit(RecordPlans::Step::Layout, planned.mainLayout, 0u, 0u);
-            plannedEmit(RecordPlans::Step::Pipeline, handleBits(pipeline->pipeline), 0u, 0u);
-        }
-        if (planned.tapping) {
-            tapDecisions.Add(RecordPlans::Field::Layout, 0u, handleBits(main));
-            tapDecisions.Add(RecordPlans::Field::Pipeline, 0u, handleBits(pipeline->pipeline));
         }
 
         recorder->OpenBatch();
@@ -11650,7 +9269,7 @@ private:
         bool setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason, true, true, &faultHandle);
         std::array<std::uint32_t, 8> dynamicOffsets{};
         std::uint32_t dynamicOffsetCount = 0;
-        if (setWritten && dynamicWordsEnabled()) {
+        if (setWritten) {
             const auto emitDynamic = [&](const Bindings::Binding& binding) {
                 if (dynamicOffsetCount >= dynamicOffsets.size()) {
                     reason = "too many dynamic word bindings";
@@ -11662,7 +9281,6 @@ private:
                     setWritten = false;
                     return false;
                 }
-                noteEmitBlock(stages, binding, dynamicOffsetCount);
                 ++dynamicOffsetCount;
                 return true;
             };
@@ -11701,7 +9319,6 @@ private:
         if (!argsOk) {
             return false;
         }
-        if (planned.tapping && indirect && ring != nullptr && argumentBuffer == ring->Handle()) tapCopy(0xffffu, dispatch.operation.dispatch.indirectAddress, ringAddress + argumentOffset, 3u * sizeof(std::uint32_t));
         if (splitTimers) {
             totals.dispatchSplit[2] += elapsed(dMark);
             dMark = TickClock::now();
@@ -11904,7 +9521,6 @@ private:
         const auto bind = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
         const auto pushFn = cmdPushConstantsFn != nullptr ? cmdPushConstantsFn : context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants");
         const VkDescriptorSet heapSet = heap->Set();
-        const bool probed = probesOutput(stage.program.codeAddress) && outputProbeDue(stage.program.codeAddress);
         static const bool timesPrograms = std::getenv("APS5_PROFILE_GPU_DISPATCHES") != nullptr;
         const auto issueDispatch = [&](const RecordPlans::Issued& command) -> bool {
             const auto values = command.values;
@@ -11928,8 +9544,6 @@ private:
                     const auto buffer = viaArguments ? handleFrom<VkBuffer>(values[0]) : VK_NULL_HANDLE;
                     const auto offset = viaArguments ? static_cast<VkDeviceSize>(values[1]) : VkDeviceSize{0};
                     noteFaultToken(context, *recorder, commands, stages, FaultStage::compute, indirect ? "dispatch indirect" : "dispatch", groups[0], groups[1] * groups[2]);
-                    if (probed && indirect) probeArguments(context, *recorder, commands, dispatch.operation.dispatch.indirectAddress, buffer, offset, stage.program.codeAddress);
-                    if (probed && probesInputs()) probeOutputs(context, *recorder, commands, dispatch, stage.program.codeAddress, true);
                     const auto dispatchTiming = recorder->BeginGpuTiming(timesPrograms ? (std::uint64_t{0x7ed} << 48u) | (Downgrades::ProgramHash(stage.program.codeAddress) >> 16u) : DispatchTimingKey);
                     if (viaArguments) {
                         if (watchesBatchPrograms()) {
@@ -12014,49 +9628,18 @@ private:
             if (recorder->HasQueuedStores()) recorder->FlushStores();
             markHangPhase(context, *recorder, 3u);
         }
-        if (probed) probeOutputs(context, *recorder, commands, dispatch, stage.program.codeAddress);
         if (splitTimers) {
             totals.dispatchSplit[4] += elapsed(dMark);
             dMark = TickClock::now();
         }
 
-        if (plannedCaptures()) {
-            plannedEmit(RecordPlans::Step::Sets, 0u, dynamicOffsetCount, workgroupSlice != nullptr ? 2u : 1u);
-            plannedEmit(RecordPlans::Step::Push, 0u, 0u, static_cast<std::uint32_t>(push.size()));
-            plannedEmit(RecordPlans::Step::Dispatch, 0u, 0u, 0u);
-        }
-        std::uint32_t keeps = 0;
         const bool keptForPlan = planned.tape && planned.plan != nullptr && planned.plan->keptSerial == serial && planned.plan->pipeline == pipeline;
         if (!keptForPlan) recorder->Keep(pipeline);
         if (planned.tape && planned.plan != nullptr && planned.plan->pipeline == pipeline) planned.plan->keptSerial = serial;
-        ++keeps;
-        if (workgroupSlice != nullptr) {
-            recorder->Keep(workgroupSlice);
-            ++keeps;
-        }
-        for (const auto& owned : stage.owners) {
-            recorder->Keep(std::const_pointer_cast<void>(owned));
-            ++keeps;
-        }
-        if (const auto& tableMap = stageTableMap(0u, stage); tableMap != nullptr) {
-            recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
-            ++keeps;
-        }
-        if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) {
-            recorder->Keep(cachedMirrorTable);
-            ++keeps;
-        }
-        if (planned.tapping) {
-            tapDecisions.Add(RecordPlans::Field::Sets, 0u, static_cast<std::uint64_t>(dynamicOffsetCount) | (workgroupSlice != nullptr ? 0x100u : 0u));
-            tapDecisions.Add(RecordPlans::Field::Push, 0u, push.size());
-            tapDecisions.Add(RecordPlans::Field::Barrier, 0u, (runs ? 1u : 0u) | (indirect ? 2u : 0u));
-            tapDecisions.Add(RecordPlans::Field::Dispatch, 0u, RecordPlans::DispatchValue(indirect, groups));
-            tapDecisions.Add(RecordPlans::Field::Keep, 0u, keeps);
-            if (hasStageOverrides && !stageOverridesScratch.empty() && stageOverridesScratch[0].hasWords) tapDecisions.Add(RecordPlans::Field::Slots, 0u, slotsValue(stageOverridesScratch[0].slots));
-            else tapDecisions.Cover(RecordPlans::Field::Slots);
-            planned.keeps = keeps;
-            planned.owners = static_cast<std::uint32_t>(stage.owners.size());
-        }
+        if (workgroupSlice != nullptr) recorder->Keep(workgroupSlice);
+        for (const auto& owned : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owned));
+        if (const auto& tableMap = stageTableMap(0u, stage); tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
+        if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder->Keep(cachedMirrorTable);
         if (planned.tape && (!written.empty() || !writtenRecords.empty())) flushRunNotes(RecordPlans::Flush::Records);
         noteStorageWrites(context, *recorder, written, Downgrades::ProgramHash(stage.program.codeAddress));
         if (nanCensus().draws != 0u && (censusReads().empty() || !censusWriters().empty())) {
@@ -12072,10 +9655,8 @@ private:
             const auto& use = dispatch.uses[index];
             if (!use.write) continue;
             if (Downgrades::Watching()) Downgrades::WatchProgramWrite(stage.program.codeAddress, use.address, use.size);
-            watchWrittenBy(stage.program.codeAddress, use.address, use.size);
             if (std::ranges::any_of(writtenRecords, [&](const std::shared_ptr<Images::Surface>& record) { return record->key.address <= use.address && use.address + use.size <= record->key.address + record->key.bytes; })) continue;
             writtenRanges.emplace_back(use.address, use.address + use.size);
-            reportForeignOverlap(dispatch, index, stage.program.codeAddress);
         }
         auto ownRecords = std::exchange(writtenRecords, {});
         if (Downgrades::Watching()) {
@@ -12086,20 +9667,9 @@ private:
                 if (end - begin <= 0x4000u && GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(begin)), static_cast<std::size_t>(end - begin), false)) Downgrades::WatchWords("guest memory when that dispatch is recorded", begin, std::span<const std::byte>(reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(begin)), static_cast<std::size_t>(end - begin)));
             }
         }
-        keepNarrowRanges(writtenRanges);
-        if (planned.tapping) {
-            std::vector<RecordPlans::NoteRange> notes;
-            notes.reserve(writtenRanges.size());
-            for (const auto& [begin, end] : writtenRanges) notes.push_back({begin, end, 0u, nullptr});
-            tapDecisions.Add(RecordPlans::Field::Notes, 0u, RecordPlans::NotesValue(std::move(notes)));
-            planned.records.clear();
-            for (const auto& record : ownRecords) {
-                if (record != nullptr) planned.records.push_back({record, record->generation});
-            }
-            tapDecisions.Add(RecordPlans::Field::Records, 0u, planned.records.size());
-        }
+        learnRecords(ownRecords);
         if (!writtenRanges.empty()) {
-            if (planned.tape && RecordPlans::RunNotesEnabled() && ownRecords.empty() && written.empty()) {
+            if (planned.tape && ownRecords.empty() && written.empty()) {
                 deferRunNotes(writtenRanges, "dispatch writes");
             } else {
                 if (planned.tape) RecordPlans::Note(RecordPlans::Count::NotesImmediate, writtenRanges.size());
@@ -12107,10 +9677,8 @@ private:
             }
         }
         restampOwnRecords(ownRecords, writtenRanges);
-        if (marksDispatchWrites()) {
-            for (const auto& [begin, end] : writtenRanges) {
-                MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
-            }
+        for (const auto& [begin, end] : writtenRanges) {
+            MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
         }
         if (splitTimers) totals.dispatchSplit[5] += elapsed(dMark);
         return true;
@@ -12131,10 +9699,10 @@ private:
 
     void prepareDepth(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record, const Graphics::DepthTarget& target, std::uint64_t program) {
         startDepth(context, recorder, record, target, program);
-        if (record != nullptr && Images::DepthOptimalLayoutEnabled() && record->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && record->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+        if (record != nullptr && record->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && record->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
             noteDepthInAttachmentLayout(record);
         }
-        if (target.htileAddress == 0u || !Images::HtileClearsOn()) return;
+        if (target.htileAddress == 0u) return;
         const bool gpuWritten = record->TakeGpuHtileWrite();
         if (!gpuWritten && !record->HtileSaysCleared()) return;
         const auto bytes = record->HtileBytes();
@@ -12153,8 +9721,6 @@ private:
             if (htileClears == nullptr) htileClears = std::make_unique<Images::HtileClears>(context);
             const Images::HtileClear clear{buffer, target.htileAddress - span.origin, bytes, target.htileStencil, target.clearDepth, target.clearStencil};
             if (htileClears->Apply(recorder, record, clear, reason)) {
-                static const bool traced = std::getenv("APS5_RECODE_TRACE_HTILE_CHECKS") != nullptr;
-                if (traced && totals.depthGpuHtileClears < 60u) std::fprintf(stderr, "[recode-htile-check] %llu: before program %016llx on record 0x%llx\n", static_cast<unsigned long long>(totals.depthGpuHtileClears), static_cast<unsigned long long>(Downgrades::ProgramHash(program)), static_cast<unsigned long long>(record->Key().address));
                 totals.depthGpuHtileClears++;
                 if (seen.insert("htile clear checked").second) std::fprintf(stderr, "[recode-depth] first GPU write over HTILE checked for a clear: record 0x%llx htile 0x%llx+0x%llx stencil in tiles %d clear %g/%u\n", static_cast<unsigned long long>(record->Key().address), static_cast<unsigned long long>(target.htileAddress), static_cast<unsigned long long>(bytes), target.htileStencil ? 1 : 0, static_cast<double>(target.clearDepth), static_cast<unsigned>(target.clearStencil));
                 record->SetHtileSaysCleared(true);
@@ -12176,14 +9742,14 @@ private:
         const auto commands = recorder.Commands();
         context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, buffer, target.htileAddress - span.origin, bytes, Images::ExpandedHtileWord(target.htileStencil));
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, GuestShaderStages(context) | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-        noteWrittenBack(recorder, target.htileAddress, bytes, false, "HTILE write-backs");
+        noteWrittenBack(target.htileAddress, bytes, false, "HTILE write-backs");
         record->SetHtileSaysCleared(false);
         totals.depthHtileExpanded++;
     }
 
     bool seedFromPredecessors(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record) {
         const auto predecessors = record->TakePredecessors();
-        if (predecessors.empty() || !seedsDepth() || !writesBackDepth()) return false;
+        if (predecessors.empty()) return false;
         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
         std::string reason;
         for (const auto& previous : predecessors) {
@@ -12195,7 +9761,7 @@ private:
                 break;
             }
             for (const auto& [begin, size] : written) {
-                noteWrittenBack(recorder, begin, size, false, "depth write-backs for readers");
+                noteWrittenBack(begin, size, false, "depth write-backs for readers");
                 keepColourOver(begin, size);
             }
         }
@@ -12226,7 +9792,7 @@ private:
 
     void writeBackStaleForDepth(const Context& context, Images::DepthRecord& record, VkImageAspectFlags aspectMask) {
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || context.recorder == nullptr || !ownsImages()) return;
+        if (table == nullptr || context.recorder == nullptr) return;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> planeRanges;
         if ((aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && (record.Aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && record.PlaneBytes() != 0u) {
             planeRanges.emplace_back(record.Key().address, record.PlaneBytes());
@@ -12254,7 +9820,7 @@ private:
                 continue;
             }
             const auto writtenAt = surface->stamp;
-            noteWrittenBack(*context.recorder, surface->key.address, surface->key.bytes, false, "depth seed write-backs");
+            noteWrittenBack(surface->key.address, surface->key.bytes, false, "depth seed write-backs");
             restampAfterWriteBack(*table, surface, writtenAt, true);
             table->MarkWrittenBack(*surface);
             totals.readerWriteBacks++;
@@ -12264,7 +9830,7 @@ private:
 
     void retireSurfacesUnderDepthWrite(const Context& context, const Images::DepthRecord& record, VkImageAspectFlags aspectMask) {
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || !ownsImages()) return;
+        if (table == nullptr) return;
         std::array<std::pair<std::uint64_t, std::uint64_t>, 2> planeRanges{};
         std::size_t rangeCount = 0;
         if ((aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && (record.Aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && record.PlaneBytes() != 0u) {
@@ -12288,7 +9854,7 @@ private:
                     std::string why;
                     askOrigin = "depth write";
                     askWrites = true;
-                    static_cast<void>(handOverShape(context, *table, other, why));
+                    static_cast<void>(handOverShape(context, *table, other));
                 } else {
                     keepRetiredSurfaceBytes(context.recorder, other);
                     table->Retire(other, "depth target write");
@@ -12335,7 +9901,7 @@ private:
         const auto htile = htileWritten && target.htileAddress != 0u ? Images::ReadHtile(target.htileAddress, record->HtileBytes(), target.htileDepthOnly, stencil, target.clearDepth) : Images::HtileState::Written;
         if (htileWritten) {
             if (htile == Images::HtileState::Cleared) {
-                if (loadOpClearEnabled() && context.graphicsPipelineLibrary) record->SetPendingClear(target.clearDepth, target.clearStencil);
+                if (context.graphicsPipelineLibrary) record->SetPendingClear(target.clearDepth, target.clearStencil);
                 else record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
                 record->SetHtileSaysCleared(true);
                 Images::Depths().NoteCleared();
@@ -12347,7 +9913,7 @@ private:
         }
         if (!fresh) {
             const VkImageAspectFlags reseedAspects = (htileWritten && htile == Images::HtileState::Cleared) ? 0u : writtenAspects;
-            if (reseedAspects == 0u || !seedsDepth()) return;
+            if (reseedAspects == 0u) return;
             writeBackStaleForDepth(context, *record, reseedAspects);
             if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
             std::string refusal;
@@ -12365,8 +9931,8 @@ private:
             }
             return;
         }
-        if (htile != Images::HtileState::Written || !seedsDepth()) {
-            if (loadOpClearEnabled() && context.graphicsPipelineLibrary) record->SetPendingClear(target.clearDepth, target.clearStencil);
+        if (htile != Images::HtileState::Written) {
+            if (context.graphicsPipelineLibrary) record->SetPendingClear(target.clearDepth, target.clearStencil);
             else record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
             record->SetHtileSaysCleared(htile == Images::HtileState::Cleared);
             Images::Depths().NoteCleared();
@@ -12388,7 +9954,7 @@ private:
             std::snprintf(detail, sizeof(detail), "depth record 0x%llx started from its clear value, not memory: %s", static_cast<unsigned long long>(record->Key().address), reason.c_str());
             Downgrades::Note(program, Downgrades::Kind::DepthSeedRefused, 8u, detail);
         }
-        if (loadOpClearEnabled() && context.graphicsPipelineLibrary) record->SetPendingClear(target.clearDepth, target.clearStencil);
+        if (context.graphicsPipelineLibrary) record->SetPendingClear(target.clearDepth, target.clearStencil);
         else record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
         Images::Depths().NoteCleared();
         retireSurfacesUnderDepthWrite(context, *record, record->Aspects());
@@ -12407,7 +9973,6 @@ private:
         if (records.empty()) return;
         totals.depthBufferReads++;
         if (seen.insert("depth buffer read").second) std::fprintf(stderr, "[recode-depth] first buffer read of depth record memory: 0x%llx+0x%llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
-        if (!writesBackDepth()) return;
         for (const auto& record : records) {
             const auto unsaved = record->TakeDrawnIn(unsavedPlanes(*record, record->Aspects()));
             if (unsaved == 0u) continue;
@@ -12422,50 +9987,28 @@ private:
             }
             if (totals.depthWriteBacks++ == 0u) std::fprintf(stderr, "[recode-depth] first depth write-back: record 0x%llx %ux%u format %d pipe-bank xor %u, %zu planes\n", static_cast<unsigned long long>(record->Key().address), record->Key().width, record->Key().height, static_cast<int>(record->Key().format), record->PipeBankXor(), written.size());
             for (const auto& [begin, size] : written) {
-                noteWrittenBack(*context.recorder, begin, size, false, "depth write-backs for writers");
+                noteWrittenBack(begin, size, false, "depth write-backs for writers");
                 keepColourOver(begin, size);
             }
         }
     }
 
-    void writeBackDepthForReader(const Context& context, std::uint64_t address, std::uint64_t bytes) {
-        writeBackDepthRecords(context, Images::Depths().Overlapping(address, bytes), address, bytes);
-    }
-
-    static void noteClashWrites(const Resolve::ResolvedDraw& work) {
-        if ((!UploadClash::Active() && !MetadataWatch::Active()) || work.stages.empty()) return;
-        const auto program = Downgrades::ProgramHash(work.stages.back().program.codeAddress);
-        for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
-            const auto& use = work.uses[index];
-            if (!use.write || use.size == 0u || (index >= work.targetBegin && index < work.targetEnd)) continue;
-            UploadClash::NoteWrite(use.address, use.size, program);
-            MetadataWatch::CheckWrite(use.address, use.size, false, program);
-        }
-    }
-
-    void noteMetadataWritesRanges(const Resolve::ResolvedDraw& work, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes) {
+    void noteMetadataWritesRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes) {
         if (writes.empty()) return;
-        const bool depth = Images::DepthRecordsOn() && Images::HtileClearsOn();
-        if (metadataClears == nullptr && !depth) return;
         if (metadataClears != nullptr) metadataClears->NoteWrites(writes);
-        if (depth && Images::Depths().NoteGpuHtileWritesIn(writes) != 0u) {
-            static const bool traced = std::getenv("APS5_RECODE_TRACE_HTILE_CHECKS") != nullptr;
-            static std::atomic<std::uint32_t> lines{0};
-            if (traced && !work.stages.empty() && lines.fetch_add(1, std::memory_order_relaxed) < 60u) std::fprintf(stderr, "[recode-htile-write] program %016llx writes 0x%llx+0x%llx over a depth record's HTILE\n", static_cast<unsigned long long>(Downgrades::ProgramHash(work.stages.back().program.codeAddress)), static_cast<unsigned long long>(writes.front().first), static_cast<unsigned long long>(writes.front().second));
+        if (Images::Depths().NoteGpuHtileWritesIn(writes) != 0u) {
         }
     }
 
     void noteMetadataWrites(const Resolve::ResolvedDraw& work) {
-        const bool depth = Images::DepthRecordsOn() && Images::HtileClearsOn();
-        if (metadataClears == nullptr && !depth) return;
         auto& writes = metadataWritesScratch;
         writes.clear();
         for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
             const auto& use = work.uses[index];
-            if (!use.write || use.size == 0u || (index >= work.targetBegin && index < work.targetEnd) || wideWrite(use.size)) continue;
+            if (!use.write || use.size == 0u || (index >= work.targetBegin && index < work.targetEnd)) continue;
             writes.emplace_back(use.address, use.size);
         }
-        noteMetadataWritesRanges(work, writes);
+        noteMetadataWritesRanges(writes);
     }
 
     bool noteMetadataPlace(const std::shared_ptr<Images::Surface>& record, std::span<const std::uint32_t, 8> words) {
@@ -12501,7 +10044,7 @@ private:
         std::string reason;
         const bool applied = metadataClears->Apply(*context.recorder, record->key.address, *vulkan, reason);
         if (Images::WatchesRecords()) Images::WatchRecord(applied ? "metadata clear applied" : "metadata clear not applied", *record, reason);
-        for (const auto& [begin, size] : metadataClears->TakeExpanded()) noteWrittenBack(*context.recorder, begin, size, false, "metadata expansions");
+        for (const auto& [begin, size] : metadataClears->TakeExpanded()) noteWrittenBack(begin, size, false, "metadata expansions");
         if (applied || !reason.empty()) {
             context.recorder->Keep(record->device);
             context.recorder->Keep(record);
@@ -12524,9 +10067,8 @@ private:
     }
 
     bool writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work, bool collectWriters = false) {
-        noteClashWrites(work);
         auto* table = Resolve::Surfaces();
-        const bool active = table != nullptr && context.recorder != nullptr && ownsImages();
+        const bool active = table != nullptr && context.recorder != nullptr;
         if (!active) {
             noteMetadataWrites(work);
             return false;
@@ -12535,31 +10077,23 @@ private:
         readerRanges.clear();
         const auto limit = std::min(work.uses.size(), static_cast<std::size_t>(work.imageBegin));
         readerRanges.reserve(limit);
-        const bool wantWriters = collectWriters && handsOverForWriters();
-        const bool wantMetadata = metadataClears != nullptr || (Images::DepthRecordsOn() && Images::HtileClearsOn());
+        const bool wantWriters = collectWriters;
         auto& writerRanges = writerRangesScratch;
-        if (wantWriters || wantMetadata) writerRanges.clear();
+        writerRanges.clear();
         for (std::size_t index = 0; index < limit; ++index) {
             const auto& use = work.uses[index];
             if (use.size == 0u || (index >= work.targetBegin && index < work.targetEnd)) continue;
             if (use.write) {
-                if (wantWriters || wantMetadata) {
-                    if (wideWrite(use.size)) {
-                        if (wantWriters) totals.wideWritesKept++;
-                    } else {
-                        writerRanges.emplace_back(use.address, use.size);
-                    }
-                }
+                writerRanges.emplace_back(use.address, use.size);
             } else {
                 readerRanges.emplace_back(use.address, use.size);
             }
         }
-        if (wantMetadata && !writerRanges.empty()) noteMetadataWritesRanges(work, writerRanges);
-        if (Images::DepthRecordsOn() && !readerRanges.empty()) {
+        if (!writerRanges.empty()) noteMetadataWritesRanges(writerRanges);
+        if (!readerRanges.empty()) {
             const auto depthRecords = Images::Depths().OverlappingIn(readerRanges);
             if (!depthRecords.empty()) writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);
         }
-        triggerShadows(readerRanges, 0u);
         if (!pendingGhosts.empty()) {
             std::uint64_t unattributedProgram = 0u;
             bool anyUnattributedAccess = !work.complete;
@@ -12623,7 +10157,7 @@ private:
                 continue;
             }
             const auto writtenAt = record->stamp;
-            noteWrittenBack(*context.recorder, record->key.address, record->key.bytes, false, "reader write-backs");
+            noteWrittenBack(record->key.address, record->key.bytes, false, "reader write-backs");
             restampAfterWriteBack(*table, record, writtenAt, true);
             table->MarkWrittenBack(*record);
             totals.readerWriteBacks++;
@@ -12632,36 +10166,19 @@ private:
         return wantWriters;
     }
 
-    static bool wideWrite(std::uint64_t bytes) {
-        static const std::uint64_t limit = [] {
-            const char* text = std::getenv("APS5_RECODE_WIDE_WRITES_KEEP_IMAGES");
-            return text != nullptr ? static_cast<std::uint64_t>(std::strtoull(text, nullptr, 10)) << 20u : std::uint64_t{0};
-        }();
-        return limit != 0u && bytes > limit;
-    }
-
-    static void keepNarrowRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
-        std::erase_if(ranges, [](const auto& range) { return wideWrite(range.second - range.first); });
-    }
-
     void handOverForWriters(const Context& context, const Resolve::ResolvedDraw& work, bool writersReady = false) {
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || context.recorder == nullptr || !ownsImages() || !handsOverForWriters()) return;
+        if (table == nullptr || context.recorder == nullptr) return;
         auto& writerRanges = writerRangesScratch;
         if (!writersReady) {
             writerRanges.clear();
             for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
                 const auto& use = work.uses[index];
                 if (!use.write || use.size == 0u || (index >= work.targetBegin && index < work.targetEnd)) continue;
-                if (wideWrite(use.size)) {
-                    totals.wideWritesKept++;
-                    continue;
-                }
                 writerRanges.emplace_back(use.address, use.size);
             }
         }
         if (writerRanges.empty()) return;
-        clobberShadows(writerRanges);
         const bool directDispatch = work.operation.kind == OpKind::Dispatch;
         if (!pendingGhosts.empty()) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> flushRanges;
@@ -12669,7 +10186,7 @@ private:
             for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
                 const auto& use = work.uses[index];
                 if (!use.write || use.size == 0u || (index >= work.targetBegin && index < work.targetEnd)) continue;
-                if (directDispatch && use.writeOnly && !wideWrite(use.size)) writeOnlyClobbers.emplace_back(use.address, use.size);
+                if (directDispatch && use.writeOnly) writeOnlyClobbers.emplace_back(use.address, use.size);
                 else flushRanges.emplace_back(use.address, use.size);
             }
             for (const auto& [readBegin, readBytes] : work.decodeReads) {
@@ -12678,29 +10195,27 @@ private:
             if (!flushRanges.empty()) flushPendingGhostsIn(context, *context.recorder, flushRanges, 2u);
             if (!writeOnlyClobbers.empty()) clobberPendingGhostsBounded(context, *context.recorder, writeOnlyClobbers);
         }
-        if (Images::DepthRecordsOn() && depthHandOverForWriters()) {
-            const auto depthRecords = Images::Depths().OverlappingAspectsIn(writerRanges);
-            if (!depthRecords.empty()) {
-                for (const auto& [record, aspectMask] : depthRecords) {
-                    const auto unsaved = writesBackDepth() ? unsavedPlanes(*record, aspectMask) : VkImageAspectFlags{0};
-                    if (unsaved != 0u) {
-                        if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
-                        std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
-                        std::string reason;
-                        if (surfaceDetiler->WriteBackDepth(*context.recorder, record, written, reason, unsaved)) {
-                            static_cast<void>(record->TakeDrawnIn(unsaved));
-                            totals.depthWriteBacks++;
-                            totals.depthWriterHandOvers++;
-                            for (const auto& [begin, size] : written) {
-                                noteWrittenBack(*context.recorder, begin, size, false, "depth write-backs for writers");
-                                keepColourOver(begin, size);
-                            }
-                        } else {
-                            totals.depthWriteBackRefusals++;
+        const auto depthRecords = Images::Depths().OverlappingAspectsIn(writerRanges);
+        if (!depthRecords.empty()) {
+            for (const auto& [record, aspectMask] : depthRecords) {
+                const auto unsaved = unsavedPlanes(*record, aspectMask);
+                if (unsaved != 0u) {
+                    if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+                    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+                    std::string reason;
+                    if (surfaceDetiler->WriteBackDepth(*context.recorder, record, written, reason, unsaved)) {
+                        static_cast<void>(record->TakeDrawnIn(unsaved));
+                        totals.depthWriteBacks++;
+                        totals.depthWriterHandOvers++;
+                        for (const auto& [begin, size] : written) {
+                            noteWrittenBack(begin, size, false, "depth write-backs for writers");
+                            keepColourOver(begin, size);
                         }
+                    } else {
+                        totals.depthWriteBackRefusals++;
                     }
-                    record->NotePlaneWrites(aspectMask);
                 }
+                record->NotePlaneWrites(aspectMask);
             }
         }
         if (!table->OccupiedIn(writerRanges)) return;
@@ -12722,7 +10237,6 @@ private:
             if (Images::WatchesRecords()) handOverAsk = "buffer write by " + std::to_string(Downgrades::ProgramHash(recordingProgram));
             askOrigin = "buffer write";
             askWrites = true;
-            if (shadowsGhosts() && record->mirrorStale && record->gpuNewer) makeShadow(*record, writerRanges);
             const auto recBegin = record->key.address;
             const auto recEnd = recBegin + record->key.bytes;
             const auto maxCoverBytes = std::max(record->key.bytes * 2u, record->key.bytes + 65536u);
@@ -12769,9 +10283,9 @@ private:
                 table->Retire(record, "overwritten by write-only buffer dispatch");
                 totals.shapesReplaced++;
             } else if (record->mirrorStale) {
-                if (pendingGhostsEnabled() && !hasOverlappingRead && !writeOnlySpans.empty()) {
+                if (!hasOverlappingRead && !writeOnlySpans.empty()) {
                     static_cast<void>(deferGhost(context, *table, record, writeOnlySpans));
-                } else if (pendingGhostsEnabled()) {
+                } else {
                     std::vector<std::pair<std::uint64_t, std::uint64_t>> overlap;
                     const auto addOverlap = [&](std::uint64_t addr, std::uint64_t sz) {
                         if (sz == 0u) return;
@@ -12803,10 +10317,8 @@ private:
                     });
                     if (!unattributed && !overlap.empty() && overlapBytes * 4u <= record->key.bytes * 3u && handOverPartialAndDeferGhost(context, *table, record, overlap, why)) {
                     } else {
-                        static_cast<void>(handOverShape(context, *table, record, why));
+                        static_cast<void>(handOverShape(context, *table, record));
                     }
-                } else {
-                    static_cast<void>(handOverShape(context, *table, record, why));
                 }
             } else {
                 keepRetiredSurfaceBytes(context.recorder, record);
@@ -12823,14 +10335,12 @@ private:
         noteDrawTargets(draw);
         writtenRecords.clear();
         stageStorageImages.clear();
-        if (planned.active && planned.verify && planned.tapping && planned.plan != nullptr && planned.plan->taped && RecordPlans::RecordsCurrent(planned.plan->records)) predictDraw(context, draw, parameters, *planned.plan);
         const bool plainImages = std::ranges::all_of(draw.stages, [](const Resolve::ResolvedStage& stage) { return stage.deferredImages.empty() && !tableImagesDeferred(stage); });
         if (planned.tape) {
             if (tapeReadsPending(draw, &parameters)) flushRunNotes(RecordPlans::Flush::Reader);
             else if (!plainImages) flushRunNotes(RecordPlans::Flush::Images);
         }
-        guardStream(draw, false);
-        consumeForUses(draw);
+        guardStream(draw);
         if (!pendingGhosts.empty() && context.recorder != nullptr) {
             auto& drawReadRanges = drawReadRangesScratch;
             drawReadRanges.clear();
@@ -12853,9 +10363,7 @@ private:
         }
         auto preMark = TickClock::now();
         if (planned.tape && tapePreClear(context, draw) && tapeTargetsClear(context, draw)) {
-            noteClashWrites(draw);
-            if (RecordPlans::PreciseTapeChecksEnabled()) noteMetadataWritesRanges(draw, tapeWritersScratch);
-            else noteMetadataWrites(draw);
+            noteMetadataWritesRanges(tapeWritersScratch);
             totals.preSplit[0] += elapsed(preMark);
         } else {
             if (planned.tape) {
@@ -12863,7 +10371,6 @@ private:
                 planned.emitting = false;
                 flushRunNotes(RecordPlans::Flush::Partial);
             }
-            if (planned.tapping) tapPre(context, draw);
             const bool collectedWriters = writeBackForReaders(context, draw, true);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
             totals.preSplit[0] += elapsed(preMark);
@@ -12872,7 +10379,7 @@ private:
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
             totals.preSplit[1] += elapsed(preMark);
         }
-        if (Images::ColorOptimalLayoutEnabled() && draw.state != nullptr && !draw.state->colors.empty()) {
+        if (draw.state != nullptr && !draw.state->colors.empty()) {
             if (auto* surfaceTable = Resolve::Surfaces(); surfaceTable != nullptr) {
                 const bool anyMetaPending = metadataClears != nullptr && metadataClears->AnyPending();
                 const auto metaGen = metadataClears != nullptr ? metadataClears->PendingGeneration() : std::uint64_t{0};
@@ -12942,7 +10449,7 @@ private:
         }
         if (plainImages) {
             if (!recordWithSlots(context, draw, draw.stages, parameters, reason)) return false;
-            tapDrawWrites({}, {});
+            learnRecords({});
             return true;
         }
         preMark = TickClock::now();
@@ -12987,10 +10494,9 @@ private:
         if (Downgrades::Watching()) {
             for (const auto& [begin, end] : writtenRanges) Downgrades::WatchTouch("a draw storage write outside its records", begin, end - begin);
         }
-        keepNarrowRanges(writtenRanges);
-        tapDrawWrites(writtenRanges, ownRecords);
+        learnRecords(ownRecords);
         if (!writtenRanges.empty()) {
-            if (planned.tape && RecordPlans::RunNotesEnabled() && ownRecords.empty() && written.empty()) {
+            if (planned.tape && ownRecords.empty() && written.empty()) {
                 deferRunNotes(writtenRanges, "draw writes");
             } else {
                 if (planned.tape) RecordPlans::Note(RecordPlans::Count::NotesImmediate, writtenRanges.size());
@@ -13001,24 +10507,9 @@ private:
         return true;
     }
 
-    void reportForeignOverlap(const Resolve::ResolvedDraw& work, std::size_t index, std::uint64_t codeAddress) {
-        static const bool reports = std::getenv("APS5_RECODE_NOTE_SOURCES") != nullptr;
-        auto* table = Resolve::Surfaces();
-        if (!reports || table == nullptr) return;
-        const auto& use = work.uses[index];
-        for (const auto& record : table->Overlapping(use.address, use.size)) {
-            if (record->retired || !record->gpuNewer || std::ranges::any_of(writtenRecords, [&](const auto& own) { return own.get() == record.get(); })) continue;
-            const char* kind = index >= work.targetBegin && index < work.targetEnd ? "target" : index >= work.imageBegin ? "image" : "buffer";
-            totals.foreignOverlaps[kind]++;
-            if (totals.foreignOverlapLines++ < 24u) std::fprintf(stderr, "[recode-images] dispatch %016llx %s write #%zu (image uses from #%zu) 0x%llx+0x%llx over live GPU-written record 0x%llx+0x%llx %ux%u format %u%s\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), kind, index, static_cast<std::size_t>(work.imageBegin), static_cast<unsigned long long>(use.address), static_cast<unsigned long long>(use.size), static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.format, wideWrite(use.size) ? " (wide, kept)" : "");
-            break;
-        }
-    }
-
     void restampOwnRecords(const std::vector<std::shared_ptr<Images::Surface>>& records, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
-        static const bool restamps = std::getenv("APS5_RECODE_OWN_WRITES_NO_RESTAMP") == nullptr;
         auto* table = Resolve::Surfaces();
-        if (!restamps || table == nullptr || records.empty() || ranges.empty()) return;
+        if (table == nullptr || records.empty() || ranges.empty()) return;
         for (const auto& record : records) {
             if (record == nullptr || record->retired || !record->gpuNewer) continue;
             const auto begin = record->key.address;
@@ -13037,7 +10528,7 @@ private:
         const auto* notedTable = Resolve::Surfaces();
         const auto creations = notedTable != nullptr ? notedTable->Creations() : 0u;
         const auto retirements = notedTable != nullptr ? notedTable->Retirements() : 0u;
-        const bool looksCloser = sameNotedPass && DrawChain::NotesTargetsOnce() && creations == lastNotedCreations && retirements == lastNotedRetirements;
+        const bool looksCloser = sameNotedPass && creations == lastNotedCreations && retirements == lastNotedRetirements;
         const auto untouched = [&](std::uint64_t address, std::uint64_t bytes, std::uint64_t writes, std::uint64_t shared, std::uintptr_t owner) {
             return !Events::GpuWrites().ChangedSince(address, bytes, writes, owner) && !Events::Shared().ChangedSince(address, bytes, shared, owner);
         };
@@ -13068,23 +10559,23 @@ private:
             const bool canCoalesceTargets = sameNotedPass && !diagnosticsOn;
             const auto writeSerialNow = Events::GpuWrites().Serial();
             const auto sharedSerialNow = Events::Shared().Serial();
-            const auto depthGenNow = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+            const auto depthGenNow = Images::Depths().Generation();
             const bool skipEvents = canCoalesceTargets && writeSerialNow == lastNotedWriteSerial && sharedSerialNow == lastNotedSharedSerial;
-            const bool skipMarkBase = skipEvents && depthGenNow == lastNotedDepthGen && !shadowsGhosts() && !censusWatched().any.load(std::memory_order_acquire);
+            const bool skipMarkBase = skipEvents && depthGenNow == lastNotedDepthGen && !censusWatched().any.load(std::memory_order_acquire);
             bool allNoted = !skipEvents;
             for (std::size_t index = 0; index < targetRecords.size(); ++index) {
                 const auto& record = targetRecords[index];
                 record->rawWritten = false;
                 const auto owner = Images::OwnerOf(*record);
                 const bool isMarked = record->gpuNewer && record->mirrorStale && !record->retired && record->state == Images::State::Ready && !record->refreshing;
-                const bool stillNoted = !skipEvents && canCoalesceTargets && looksCloser && isMarked && depthGenNow == lastNotedDepthGen && !shadowsGhosts() && !censusWatched().any.load(std::memory_order_acquire) &&
+                const bool stillNoted = !skipEvents && canCoalesceTargets && looksCloser && isMarked && depthGenNow == lastNotedDepthGen && !censusWatched().any.load(std::memory_order_acquire) &&
                     record->stamp >= lastNotedTargetShared && record->imageStamp >= lastNotedTargetWrites && untouched(record->key.address, record->key.bytes, lastNotedWritesSettled, lastNotedSharedSettled, owner);
                 if (!skipEvents && !stillNoted) {
                     static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, owner));
                     static_cast<void>(Events::Shared().Note(record->key.address, record->key.bytes, owner));
                 }
                 if (surfaceTable != nullptr) {
-                    const bool stampHolds = DrawChain::NotesTargetsOnce() ? record->stamp >= lastNotedTargetShared && record->imageStamp >= lastNotedTargetWrites : record->stamp == sharedSerialNow && record->imageStamp == writeSerialNow;
+                    const bool stampHolds = record->stamp >= lastNotedTargetShared && record->imageStamp >= lastNotedTargetWrites;
                     allNoted = allNoted && !stillNoted;
                     if (stillNoted || (skipMarkBase && isMarked && stampHolds)) {
                         record->lastWriter = Downgrades::ProgramHash(recordingProgram);
@@ -13118,7 +10609,7 @@ private:
             lastNotedSharedSettled = sharedSettled;
             lastNotedCreations = notedTable != nullptr ? notedTable->Creations() : 0u;
             lastNotedRetirements = notedTable != nullptr ? notedTable->Retirements() : 0u;
-            lastNotedDepthGen = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+            lastNotedDepthGen = Images::Depths().Generation();
             lastNotedDepthRecord = depthRecord.get();
             lastNotedDepthAspects = depthRecord != nullptr ? notedDepthAspects : VkImageAspectFlags{0};
         } else {
@@ -13154,7 +10645,6 @@ private:
         bool matched = false;
         bool later = false;
         bool noted = false;
-        bool verified = false;
         bool fenced = false;
         bool anyReads = false;
         bool unnamedReads = false;
@@ -13211,7 +10701,6 @@ private:
         std::uint64_t removals = 0;
         std::uint64_t detaches = 0;
         std::uint64_t allocations = 0;
-        std::uint64_t streams = 0;
         std::size_t targets = 0;
         std::uint32_t queue = 0;
         std::uint32_t step = 0;
@@ -13313,7 +10802,6 @@ private:
         std::vector<ChainKnown> chainKnown;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> chainPairs;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> chainSpans;
-        bool chainStreams = false;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> chainWrites;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> chainImages;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> directTargets;
@@ -13374,24 +10862,19 @@ private:
     std::vector<std::shared_ptr<Images::Surface>> computeStored;
 
     static bool chainAllowed() {
-        static const bool allowed = DrawChain::Chosen() != DrawChain::Mode::Off && dynamicWordsEnabled() && recordsTargets() && memoizesTargets() && mirrorMode() && mergesPasses() && RouteMemory::ServesOwned() && indirectPassContinueEnabled() &&
-            !frozenIndicesEnabled() && !shadowsGhosts() && !knownPendingFromGuest() && !drawReadCostsEnabled() && !targetDetailOn() && !splitTimersEnabled() && std::ranges::none_of(std::array{"APS5_RECODE_REHASH_EVERY_DRAW", "APS5_RECODE_CONSUME_USES", "APS5_VAL_PROBE", "APS5_RECODE_MIRROR_INPUTS_MARGIN", "APS5_RECODE_MIRROR_INPUTS_COPY_SMALL", "APS5_RECODE_NO_OWNED_GRAPHICS_KNOWN", "APS5_RECODE_NO_DIRTY_KNOWN_COPY", "APS5_RECODE_INPUT_COMPARE", "APS5_RECODE_TRACE_DRAW_STATE", "APS5_RECODE_NOTE_SOURCES"}, [](const char* name) { return std::getenv(name) != nullptr; });
+        static const bool allowed = DrawChain::Chosen() != DrawChain::Mode::Off && RouteMemory::ServesOwned() && !splitTimersEnabled();
         return allowed && !tapeDiagnostics();
     }
 
     [[nodiscard]] static std::uint32_t passStepOf(const Resolve::ResolvedDraw& draw) {
-        static const bool enabled = [] {
-            const char* value = std::getenv("APS5_RECODE_PASS_STEPS");
-            return value == nullptr || std::string_view(value) != "0";
-        }();
-        return enabled && draw.operation.queue == 0u ? draw.operation.barrierEpoch : 0u;
+        return draw.operation.queue == 0u ? draw.operation.barrierEpoch : 0u;
     }
 
     void pauseChains() const { drawChainOpen().store(passBase.open, std::memory_order_release); }
 
     void registerWrites() {
         const auto* table = Resolve::Surfaces();
-        const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0}, {}};
+        const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::Depths().Generation(), {}};
         if (!registeredWrites.SameTime(now)) {
             registeredWrites.allocations = now.allocations;
             registeredWrites.creations = now.creations;
@@ -13404,9 +10887,9 @@ private:
     }
 
     [[nodiscard]] bool isRegisteredWrite(const std::pair<std::uint64_t, std::uint64_t>& range) const {
-        if (!DrawChain::OpensWrites() || registeredWrites.ranges.empty()) return false;
+        if (registeredWrites.ranges.empty()) return false;
         const auto* table = Resolve::Surfaces();
-        const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0}, {}};
+        const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::Depths().Generation(), {}};
         return registeredWrites.SameTime(now) && std::ranges::find(registeredWrites.ranges, range) != registeredWrites.ranges.end();
     }
 
@@ -13428,12 +10911,12 @@ private:
         const auto* table = Resolve::Surfaces();
         if (table == nullptr) return false;
         const auto creations = table->Creations();
-        const auto depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        const auto depths = Images::Depths().Generation();
         if (std::exchange(apartCreations, creations) != creations || std::exchange(apartDepths, depths) != depths) apartWrites = {};
         for (const auto& write : writes) {
             if (write.first >= write.second || std::ranges::find(apartWrites, write) != apartWrites.end()) continue;
             const auto bytes = write.second - write.first;
-            if (!table->Overlapping(write.first, bytes).empty() || (Images::DepthRecordsOn() && Images::Depths().Overlaps(write.first, bytes, true))) return false;
+            if (!table->Overlapping(write.first, bytes).empty() || Images::Depths().Overlaps(write.first, bytes, true)) return false;
             apartWrites[apartNext++ % apartWrites.size()] = write;
         }
         return true;
@@ -13454,14 +10937,12 @@ private:
     }
 
     [[nodiscard]] bool notesSpareSetups(std::uint64_t since) {
-        if (!DrawChain::KeepsOverNotes() || !Events::ThreadNotesSince(since, notedRanges)) return false;
-        return DrawChain::KeepsOverTargets() || std::ranges::none_of(passTargets, [&](const auto& target) { return overlapsAny(target.first, target.second, notedRanges); });
+        if (!Events::ThreadNotesSince(since, notedRanges)) return false;
+        return true;
     }
 
-    [[nodiscard]] bool notesAreHarmless(const Resolve::ResolvedDraw& draw, std::uint64_t since) { return notesSpareSetups(since) && !notesReachSetup(draw, notedRanges); }
-
-    void takeNotes(const Resolve::ResolvedDraw& draw, std::uint64_t since) {
-        if (DrawChain::ClosesOnlyNoted() ? notesSpareSetups(since) : notesAreHarmless(draw, since)) return closeNotedSetups();
+    void takeNotes(std::uint64_t since) {
+        if (notesSpareSetups(since)) return closeNotedSetups();
         dropBase();
     }
 
@@ -13478,7 +10959,7 @@ private:
         passBase.breaks = drawChainBreaks().load(std::memory_order_acquire);
         passBase.creations = table != nullptr ? table->Creations() : 0u;
         passBase.retirements = table != nullptr ? table->Retirements() : 0u;
-        passBase.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : 0u;
+        passBase.depthGeneration = Images::Depths().Generation();
         passBase.removals = residency.Removals();
         passBase.detaches = residency.Detaches();
         passBase.mapRetireEpoch = mapRetireEpoch;
@@ -13523,7 +11004,7 @@ private:
         return held.recorder == recorder.Id() && held.generation == recorder.RenderPassGeneration() && held.serial == recorder.OpenBatchSerial() && held.breaks == drawChainBreaks().load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] DrawChain::Miss sameChain(Hand& hand, const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& draw) {
+    [[nodiscard]] DrawChain::Miss sameChain(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& draw) {
         const auto miss = DrawChain::SameKeyedShape(opener, draw);
         if (DrawChain::Chosen() != DrawChain::Mode::Compare || shapeCompareTurn++ % DrawChain::CompareEvery() != 0u) return miss;
         const auto whole = DrawChain::SameShape(opener, draw);
@@ -13542,13 +11023,13 @@ private:
             return;
         }
         const auto limit = DrawChain::Held();
-        if (limit < 2u || !main.chain->open || sameChain(main, *main.chain->opener, draw) == DrawChain::Miss::None) return;
+        if (limit < 2u || !main.chain->open || sameChain(*main.chain->opener, draw) == DrawChain::Miss::None) return;
         main.chainNext = main.chainsUsed < limit ? main.chainsUsed : (main.chainNext + 1u) % limit;
         main.chain = &main.chains[main.chainNext];
     }
 
     DrawChain::Miss findChain(Hand& hand, const Resolve::ResolvedDraw& draw) {
-        auto miss = hand.chain->open ? sameChain(hand, *hand.chain->opener, draw) : DrawChain::Miss::NotOpen;
+        auto miss = hand.chain->open ? sameChain(*hand.chain->opener, draw) : DrawChain::Miss::NotOpen;
         const auto limit = DrawChain::Held();
         if (limit < 2u || miss == DrawChain::Miss::None) return miss;
         const auto* found = draw.aheadPipeline.Get();
@@ -13557,7 +11038,7 @@ private:
             if (hand.chainShapes[index] != found->shape) continue;
             auto& held = hand.chains[index];
             if (&held == hand.chain || !held.open) continue;
-            if (const auto differs = sameChain(hand, *held.opener, draw); differs != DrawChain::Miss::None) {
+            if (const auto differs = sameChain(*held.opener, draw); differs != DrawChain::Miss::None) {
                 miss = std::max(miss, differs);
                 continue;
             }
@@ -13587,8 +11068,6 @@ private:
         for (const auto& stage : stages) {
             const auto access = shaderUnattributedBdaAccess(stage);
             if (access.stores) return DrawChain::Refusal::UnnamedStores;
-            if ((access.reads || access.bindlessRead) && !DrawChain::UnnamedReads()) return DrawChain::Refusal::Unattributed;
-            if (watchesReadsOf(stage.program.codeAddress)) return DrawChain::Refusal::Diagnostics;
         }
         return DrawChain::Refusal::None;
     }
@@ -13612,7 +11091,7 @@ private:
 
     void rememberBase(Graphics::Recorder& recorder, const ChainStart& start) {
         const auto& memo = recordTargetMemo;
-        if (!DrawChain::OpensFromPass() || !chainAllowed() || !recorder.RenderPassOpen() || start.forced || start.anyWrites || !passWritesScratch.empty() || !stageStorageImages.empty() || !residentsScratch.empty()) return;
+        if (!chainAllowed() || !recorder.RenderPassOpen() || start.forced || start.anyWrites || !passWritesScratch.empty() || !stageStorageImages.empty() || !residentsScratch.empty()) return;
         if (!memo.valid || memo.recorder != recorder.Id() || memo.generation != recorder.RenderPassGeneration() || (start.depthRecord != nullptr && (start.depthRecord->PendingClear() || start.depthRecord->HasPendingUpdates()))) return;
         if (RecordPlans::PassFeedback(true, passReadsScratch, passTargets)) return;
         passBase.opener = *chainOffer;
@@ -13645,7 +11124,7 @@ private:
             return;
         }
         if (const auto refusal = chainRefusal(draw, stages, recorder, start.pipeline, start.depthRecord, start.forced, start.anyWrites, start.knownWrites); refusal != DrawChain::Refusal::None) {
-            if (start.knownWrites || (DrawChain::KeepsSetups() && DrawChain::LeavesSetups(refusal))) keepChains(recorder);
+            if (start.knownWrites || DrawChain::LeavesSetups(refusal)) keepChains(recorder);
             else dropChains();
             if (start.knownWrites && main.chain->open) registerWrites();
             ++chainCounts.refusals[static_cast<std::size_t>(refusal)];
@@ -13674,7 +11153,7 @@ private:
         main.chain->breaks = drawChainBreaks().load(std::memory_order_acquire);
         main.chain->creations = table != nullptr ? table->Creations() : 0u;
         main.chain->retirements = table != nullptr ? table->Retirements() : 0u;
-        main.chain->depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : 0u;
+        main.chain->depthGeneration = Images::Depths().Generation();
         main.chain->clearGeneration = metadataClears != nullptr ? metadataClears->PendingGeneration() : 0u;
         main.chain->removals = ResidencyService::Get().Removals();
         main.chain->detaches = ResidencyService::Get().Detaches();
@@ -13735,11 +11214,10 @@ private:
         }
         if (!hand.chain->open && !standOnBase(hand, recorder)) return shape == Miss::Broken ? shape : Miss::NotOpen;
         if (device != context.device || recorder.Id() != hand.chain->recorder || !recorder.RenderPassOpen() || recorder.RenderPassGeneration() != hand.chain->generation || recorder.OpenBatchSerial() != hand.chain->serial) return Miss::Pass;
-        if (shape != Miss::None && !DrawChain::Direct()) return shape;
         const auto* table = Resolve::Surfaces();
         if (table == nullptr || table->Creations() != hand.chain->creations || table->Retirements() != hand.chain->retirements || Resolve::HeapDevice() != hand.chain->heap) return Miss::Surfaces;
         if (table->HasWork() || table->HasEvicted() || Resolve::StorageHeapPressure()) return Miss::Work;
-        if (Images::DepthRecordsOn() && Images::Depths().Generation() != hand.chain->depthGeneration) return Miss::Depths;
+        if (Images::Depths().Generation() != hand.chain->depthGeneration) return Miss::Depths;
         const auto& memo = recordTargetMemo;
         if (!memo.valid || memo.recorder != hand.chain->recorder || memo.generation != hand.chain->generation || memo.surfaceRetirements != hand.chain->retirements || memo.depthGeneration != hand.chain->depthGeneration || recordTargetMemoEpoch != hand.chain->targetEpoch || passTargets.size() != hand.chain->targets) return Miss::Targets;
         if (memo.depthRecord != nullptr && memo.depthRecord->HasPendingUpdates()) return Miss::Depths;
@@ -13777,7 +11255,6 @@ private:
     }
 
     void rememberArray(const SampledMemoKey& key, std::size_t fast, const std::shared_ptr<Images::DepthArray>& array, std::uint32_t slot, std::uint64_t depths) {
-        if (!DrawChain::RemembersArrays()) return;
         if (sampledMemos.size() >= SampledMemosKept) {
             sampledMemos.clear();
             sampledFastPtrs.fill(nullptr);
@@ -13802,9 +11279,9 @@ private:
 
     [[nodiscard]] bool directDepth(Graphics::Recorder& recorder, SampledMemo& memo) {
         const auto depth = memo.depth.lock();
-        const auto generation = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        const auto generation = Images::Depths().Generation();
         if (depth == nullptr || memo.depths != generation || depth->PendingClear()) return false;
-        if (Images::DepthOptimalLayoutEnabled() && depth->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) return false;
+        if (depth->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) return false;
         if (const auto serial = recorder.OpenBatchSerial(); memo.keptSerial != serial) {
             recorder.Keep(depth);
             memo.keptSerial = serial;
@@ -13828,7 +11305,7 @@ private:
         const auto shared = Events::Shared().SettledSerial();
         if (record->gpuNewer || record->mirrorStale) {
             memo.cleanStamp = 0u;
-        } else if (refreshesRecords() && memo.sharedStamp != latest) {
+        } else if (memo.sharedStamp != latest) {
             if ((memo.cleanStamp == 0u || Events::Shared().RecordChangedSince(record->key.address, record->key.bytes, memo.cleanStamp, Images::OwnerOf(*record))) && table.RefreshIfChanged(record)) {
                 totals.recordsRefreshed++;
                 return false;
@@ -13846,12 +11323,12 @@ private:
     [[nodiscard]] bool directColor(Graphics::Recorder& recorder, Images::SurfaceTable& table, SampledMemo& memo, std::span<const std::uint32_t, 8> words) {
         const auto record = memo.record.lock();
         if (!recordReady(record, memo, words)) return false;
-        const auto depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        const auto depths = Images::Depths().Generation();
         if (memo.depths != depths) {
             if (Images::Depths().Overlaps(record->key.address, record->key.bytes)) return false;
             memo.depths = depths;
         }
-        if (Images::ColorOptimalLayoutEnabled() && memo.vulkan->OptimalLayout() && memo.vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
+        if (memo.vulkan->OptimalLayout() && memo.vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
         if (!recordCurrent(table, record, memo)) return false;
         if (const auto serial = recorder.OpenBatchSerial(); memo.keptSerial != serial) {
             recorder.Keep(record->device);
@@ -13874,7 +11351,7 @@ private:
     }
 
     [[nodiscard]] bool directStorage(Graphics::Recorder& recorder, Images::SurfaceTable& table, const Heap::DeferredImage& deferred, std::uint32_t& slot) {
-        if (!ownsStorage() || (deferred.request.flags & Heap::RequestFlag::Atomic64) != 0u) return false;
+        if ((deferred.request.flags & Heap::RequestFlag::Atomic64) != 0u) return false;
         auto* const memo = storageMemoFor(deferred);
         if (memo == nullptr || memo->slot == Heap::NoSlot || memo->heap != Resolve::HeapDevice()) return false;
         auto record = memo->record.lock();
@@ -13932,7 +11409,7 @@ private:
 
     [[nodiscard]] bool directDepthFits(const Resolve::ResolvedDraw& draw) const {
         const auto& record = recordTargetMemo.depthRecord;
-        if (record == nullptr || record->CurrentLayout() == VK_IMAGE_LAYOUT_GENERAL || !Images::DepthOptimalLayoutEnabled()) return true;
+        if (record == nullptr || record->CurrentLayout() == VK_IMAGE_LAYOUT_GENERAL) return true;
         bool sampled = false;
         for (std::size_t index = 0; index < draw.uses.size() && !sampled; ++index) {
             const auto& use = draw.uses[index];
@@ -13989,10 +11466,10 @@ private:
     }
 
     [[nodiscard]] static std::pair<std::uint64_t, std::uint64_t> depthFeedbackOf(const Resolve::ResolvedDraw& draw) {
-        if (!Images::DepthOptimalLayoutEnabled() || draw.state == nullptr || !draw.state->depth.has_value()) return {};
+        if (draw.state == nullptr || !draw.state->depth.has_value()) return {};
         const auto& state = *draw.state;
         bool writable = state.depthWrite || (state.stencilTest && writesStencil(state));
-        if (!writable && Images::DepthRecordsOn()) {
+        if (!writable) {
             bool stencilPlane = false;
             const auto live = Images::Depths().At(state.depth->address, stencilPlane);
             writable = live != nullptr && live->PendingClear();
@@ -14001,13 +11478,13 @@ private:
     }
 
     [[nodiscard]] bool depthWaitsForSampling(const Images::DepthRecord* keep) const {
-        return Images::DepthOptimalLayoutEnabled() && std::ranges::any_of(depthsInAttachmentLayout, [&](const auto& held) {
+        return std::ranges::any_of(depthsInAttachmentLayout, [&](const auto& held) {
             return held != nullptr && !held->Retired() && held.get() != keep && held->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && held->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
         });
     }
 
     [[nodiscard]] bool colorWaitsForSampling(std::span<const std::shared_ptr<Images::Surface>> targets) const {
-        return Images::ColorOptimalLayoutEnabled() && std::ranges::any_of(colorsInAttachmentLayout, [&](const auto& held) {
+        return std::ranges::any_of(colorsInAttachmentLayout, [&](const auto& held) {
             if (held == nullptr || held->retired || held->device == nullptr) return false;
             const auto* vulkan = dynamic_cast<Images::VulkanSurface*>(held->device.get());
             if (vulkan == nullptr || !vulkan->OptimalLayout() || vulkan->CurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
@@ -14033,7 +11510,7 @@ private:
         const auto* table = Resolve::Surfaces();
         if (table == nullptr || table->Creations() != hand.chain->creations || table->Retirements() != hand.chain->retirements) return Miss::Surfaces;
         if (table->HasWork() || table->HasEvicted() || !pendingTableStores.empty()) return Miss::Work;
-        if (Images::DepthRecordsOn() && Images::Depths().Generation() != hand.chain->depthGeneration) return Miss::Depths;
+        if (Images::Depths().Generation() != hand.chain->depthGeneration) return Miss::Depths;
         if (depthWaitsForSampling(recordTargetMemo.depthRecord.get()) || colorWaitsForSampling(recordTargetMemo.targetRecords)) return Miss::ImageNotReady;
         ++chainCounts.directTables;
         return Miss::None;
@@ -14062,23 +11539,21 @@ private:
         auto& recorder = *context.recorder;
         const auto limit = DrawChain::Held();
         const auto* made = draw.aheadPipeline.Get();
-        if (limit < 2u || !chainAllowed() || !ownsImages()) return shape;
+        if (limit < 2u || !chainAllowed()) return shape;
         if (made == nullptr || made->shape == 0u) return Miss::Pipeline;
         if (!draw.complete || draw.state == nullptr || draw.stages.empty() || ringAddress == 0u || layoutUsesGds(draw.layout)) return Miss::Stages;
         const Chain* base = nullptr;
         if (const auto miss = directPlace(hand, draw, base); miss != Miss::None) return miss;
         if (made->device != handleBits(context.device) || made->heap != handleBits(hand.chain->heap->Layout())) return Miss::Pipeline;
-        if (!memoizesSampled() || !targetTraceList().empty() || Downgrades::Watching() || sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u) return shape;
+        if (Downgrades::Watching() || nanCensus().draws != 0u || frameCapture().ops != 0u) return shape;
         if (gpuImagesProgram(draw) != nullptr) return Miss::Images;
-        if (!DrawChain::OpensTables() && std::ranges::any_of(draw.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::TableMap; })) return Miss::Tables;
         bool readsUnnamed = false;
         bool readsImagesUnnamed = false;
         for (const auto& stage : draw.stages) {
-            if (stage.tableMap != nullptr && !DrawChain::OpensTables()) return Miss::Tables;
             const auto access = shaderUnattributedBdaAccess(stage);
             readsUnnamed |= access.reads;
             readsImagesUnnamed |= access.bindlessRead;
-            if (access.stores || ((access.reads || access.bindlessRead) && !DrawChain::UnnamedReads()) || (!DrawChain::OpensWrites() && shaderStoresThroughAddresses(stage.program.result.get())) || watchesReadsOf(stage.program.codeAddress)) return Miss::Written;
+            if (access.stores) return Miss::Written;
         }
         std::string reason;
         if (!precheck(draw, parameters, nullptr, reason)) return Miss::Stages;
@@ -14196,7 +11671,7 @@ private:
         return !args.countIndirect && !Graphics::Recorder::SnapshotWriteOverlaps(args.arguments, bytes) && recorder.PendingLeaseSerial(args.arguments, bytes) == 0u && !gpuPending(args.arguments, bytes) && MemoryCore::Get().Pages().GpuOwnedIn(args.arguments, bytes).empty() && GuestMemory::Accessible(reinterpret_cast<const std::byte*>(args.arguments), bytes, false);
     }
 
-    std::optional<std::uint64_t> snapshotArguments(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters::IndirectDraw& args, std::size_t bytes, std::uint64_t serial, std::uint64_t completed) {
+    std::optional<std::uint64_t> snapshotArguments(const Pm4::DrawParameters::IndirectDraw& args, std::size_t bytes, std::uint64_t serial, std::uint64_t completed) {
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         const auto* source = reinterpret_cast<const std::byte*>(args.arguments);
         auto& copy = argumentCopyScratch;
@@ -14210,23 +11685,6 @@ private:
                 std::memcpy(words, copy.data() + base, sizeof(words));
                 const auto work = static_cast<std::uint64_t>(words[0]) * words[1];
                 lastHangDrawWork += work;
-                if (work > RefusedIndirectDrawWork && indirectCountGuardEnabled()) {
-                    const std::uint32_t none = 0;
-                    std::memcpy(copy.data() + base + 4u, &none, sizeof(none));
-                    const auto program = draw.stages.empty() ? 0u : draw.stages.back().program.codeAddress;
-                    char detail[160];
-                    std::snprintf(detail, sizeof(detail), "record %u of %u at 0x%llx holds elements %u instances %u; drawn with no instances", record, args.count, static_cast<unsigned long long>(args.arguments), words[0], words[1]);
-                    Downgrades::Note(program, Downgrades::Kind::IndirectCountRefused, 0u, detail);
-                    static std::atomic<std::uint32_t> refusedShown{0};
-                    if (refusedShown.fetch_add(1, std::memory_order_relaxed) < 32u) std::fprintf(stderr, "[recode-arguments] %016llx indirect draw refused: %s (queue 0x%x submission %llu, GPU-written page %d)\n", static_cast<unsigned long long>(Downgrades::ProgramHash(program)), detail, draw.operation.queue, static_cast<unsigned long long>(draw.operation.submission), MemoryCore::Get().Pages().GpuWrittenIn(args.arguments, bytes) ? 1 : 0);
-                }
-            }
-            if (argumentCensusOn() && Downgrades::Active() && base + 8u <= copy.size()) {
-                std::uint32_t elements = 0;
-                std::uint32_t instances = 0;
-                std::memcpy(&elements, copy.data() + base, 4);
-                std::memcpy(&instances, copy.data() + base + 4, 4);
-                noteArgumentCensus(draw.stages.empty() ? 0u : draw.stages.back().program.codeAddress, elements, instances, 1u);
             }
         }
         const auto offset = ringWrite(copy, serial, completed);
@@ -14267,18 +11725,8 @@ private:
         if (hand.chain->pageTable != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder.Keep(cachedMirrorTable);
     }
 
-    DrawChain::Miss guardChainStream(Hand& hand, const Resolve::ResolvedDraw& draw) {
-        const auto& pages = MemoryCore::Get().Pages();
-        hand.chainStreams = StreamMemory::Classifying() && pages.AnyStreamOrCandidate();
-        if (!hand.chainStreams && chainReadsUnnamed(hand) && pages.AnySleeping()) {
-            const auto rounds = pages.SleepRounds();
-            static_cast<void>(wakeFor(draw));
-            checkAwake(draw, "chained draw with unnamed reads", rounds);
-        }
-        if (!hand.chainStreams) return DrawChain::Miss::None;
-        const auto generation = pages.StreamGeneration();
-        guardStream(draw, false);
-        return pages.StreamGeneration() == generation ? DrawChain::Miss::None : DrawChain::Miss::Input;
+    void wakeChained(const Hand& hand, const Resolve::ResolvedDraw& draw) {
+        if (chainReadsUnnamed(hand) && MemoryCore::Get().Pages().AnySleeping()) static_cast<void>(wakeFor(draw));
     }
 
     void clearChainRanges(Hand& hand) {
@@ -14288,14 +11736,14 @@ private:
     }
 
     void openChainRanges(Hand& hand, const Resolve::ResolvedDraw& draw, const Graphics::Recorder& recorder) {
-        const ChainScope scope{hand.chain->recorder, hand.chain->generation, hand.chain->serial, draw.operation.submission, hand.chain->breaks, hand.chain->creations, hand.chain->retirements, hand.chain->depthGeneration, hand.chain->removals, hand.chain->detaches, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), MemoryCore::Get().Pages().StreamGeneration(), passTargets.size(), draw.operation.queue, recorder.PassHoldsWrites() ? passStepOf(draw) : 0u};
+        const ChainScope scope{hand.chain->recorder, hand.chain->generation, hand.chain->serial, draw.operation.submission, hand.chain->breaks, hand.chain->creations, hand.chain->retirements, hand.chain->depthGeneration, hand.chain->removals, hand.chain->detaches, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), passTargets.size(), draw.operation.queue, recorder.PassHoldsWrites() ? passStepOf(draw) : 0u};
         hand.chainWrites.clear();
         hand.chainAsks.clear();
         hand.chainWanted.clear();
         hand.chainWantedPages.Clear();
         hand.chainPairs.clear();
         hand.chainKnown.clear();
-        hand.chainReusesCopies = DrawChain::ReusesCopies() && hand.chain->writes.empty() && !recorder.PassHoldsWrites();
+        hand.chainReusesCopies = hand.chain->writes.empty() && !recorder.PassHoldsWrites();
         if (scope == hand.chainScope) return;
         hand.chainScope = scope;
         clearChainRanges(hand);
@@ -14346,7 +11794,7 @@ private:
         wanted.bytes = size;
         wanted.level = level;
         wanted.input = input;
-        wanted.small = input && bytes <= DrawInputs::WrittenCopyLimit();
+        wanted.small = input && bytes <= DrawInputs::InputCopyLimitBytes;
         wanted.decode = decode;
         return index;
     }
@@ -14360,7 +11808,7 @@ private:
         return floor != 0u && pages.AlreadyCheckedIn(span, floor, CleanConsumePageLimit, true, reads) && core.BusyCheckFloor() == floor;
     }
 
-    static bool constantClean(std::uint64_t address, std::uint64_t bytes) { return chainClean(address, bytes, !RouteMemory::SleepsInCycles()); }
+    static bool constantClean(std::uint64_t address, std::uint64_t bytes) { return chainClean(address, bytes, false); }
 
     DrawChain::Miss findArguments(Hand& hand, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
         using DrawChain::Miss;
@@ -14371,29 +11819,28 @@ private:
         if (!parameters.indirect.has_value()) return Miss::None;
         const auto& args = *parameters.indirect;
         const auto bytes = args.RangeBytes();
-        if (args.drawIndexEnabled || args.drawIndexSgpr >= 0 || args.countIndirect || bytes == 0u || !indirectPrepatchEnabled()) return Miss::Indirect;
+        if (args.drawIndexEnabled || args.drawIndexSgpr >= 0 || args.countIndirect || bytes == 0u) return Miss::Indirect;
         const auto found = prepatchedArguments.find({draw.operation.queue, draw.operation.submission, draw.operation.packetOffset});
         const bool prepatched = found != prepatchedArguments.end() && found->second.serial == hand.chain->serial && found->second.bytes == bytes;
-        if (!prepatched && !DrawChain::CopiesArguments()) return Miss::Indirect;
         next.arguments = ring->Handle();
         if (prepatched) next.argumentOffset = found->second.ringOffset;
         else next.argumentCopy = bytes;
         return Miss::None;
     }
 
-    DrawChain::Miss placeArguments(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed) {
+    DrawChain::Miss placeArguments(Hand& hand, const Context& context, const Pm4::DrawParameters& parameters, std::uint64_t completed) {
         using DrawChain::Miss;
         auto& next = hand.chain->Next();
         if (next.argumentCopy == 0u) return Miss::None;
         if (!argumentsReadable(*context.recorder, *parameters.indirect, next.argumentCopy)) return Miss::Indirect;
-        const auto copied = snapshotArguments(draw, *parameters.indirect, next.argumentCopy, hand.chain->serial, completed);
+        const auto copied = snapshotArguments(*parameters.indirect, next.argumentCopy, hand.chain->serial, completed);
         if (!copied.has_value()) return Miss::RingFull;
         next.argumentOffset = *copied;
         return Miss::None;
     }
 
     [[nodiscard]] bool copiesChangedInput(const Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) const {
-        if (!DrawChain::CopiesInputs() || !copiesInputs() || bytes > DrawInputs::InputCopyLimitBytes) return false;
+        if (bytes > DrawInputs::InputCopyLimitBytes) return false;
         DrawChain::Served served;
         if (hand.chainRanges.Find(address, bytes, served) || constantClean(address, bytes)) return false;
         const auto& pages = MemoryCore::Get().Pages();
@@ -14456,7 +11903,7 @@ private:
             const auto address = DrawInputs::VertexAddress(attribute);
             const auto extent = Graphics::VertexBufferExtent(attribute);
             if (address == 0u || extent == 0u) return Miss::Input;
-            askInput(hand, recorder, address, DrawInputs::StreamClamped(address, address + extent, DrawInputs::UnclampedEnd(attribute, address, address + extent)) - address);
+            askInput(hand, recorder, address, DrawInputs::UnclampedEnd(attribute, address, address + extent) - address);
         }
         if (parameters.indexed) {
             const auto bytes = static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize;
@@ -14550,14 +11997,12 @@ private:
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
         auto& spans = hand.chainSpans;
-        if (servesFaultPages()) {
-            spans.clear();
-            for (const auto& wanted : hand.chainWanted) {
-                if (wanted.decode) spans.emplace_back(wanted.first, wanted.bytes);
-            }
-            if (!spans.empty()) {
-                if (const auto unmapped = ResidencyService::Get().UnmappedPagesIn(spans); !unmapped.empty()) RouteMemory::ServeFaultPages(unmapped);
-            }
+        spans.clear();
+        for (const auto& wanted : hand.chainWanted) {
+            if (wanted.decode) spans.emplace_back(wanted.first, wanted.bytes);
+        }
+        if (!spans.empty()) {
+            if (const auto unmapped = ResidencyService::Get().UnmappedPagesIn(spans); !unmapped.empty()) RouteMemory::ServeFaultPages(unmapped);
         }
         spans.clear();
         for (const auto& wanted : hand.chainWanted) {
@@ -14565,13 +12010,11 @@ private:
         }
         if (spans.empty()) return Miss::None;
         auto& dirty = dirtyDecodeReadsScratch;
-        const auto rounds = pages.SleepRounds();
         const auto floor = core.BusyCheckFloor();
         bool skippedBusy = false;
         pages.DirtyRangesIn(spans, true, dirty, totals.quietDecodeReads, totals.lockedDecodeReads, floor, &skippedBusy);
         if (skippedBusy && core.BusyCheckFloor() != floor) pages.DirtyRangesIn(spans, true, dirty, totals.quietDecodeReads, totals.lockedDecodeReads, 0u, nullptr);
         if (dirty.empty()) {
-            checkAsked(hand, spans, rounds);
             return Miss::None;
         }
         for (const auto& wanted : hand.chainWanted) {
@@ -14579,21 +12022,20 @@ private:
             if (!pages.NoGpuOwnedIn(wanted.first, wanted.bytes) || gpuPending(wanted.first, wanted.bytes) || recorder.PendingWriteOverlaps(wanted.first, static_cast<std::size_t>(wanted.bytes))) return Miss::LiveInput;
         }
         chainCounts.consumed += dirty.size();
-        static_cast<void>(RouteMemory::ConsumeIn(dirty, true, nullptr, core.BusyCheckFloor()));
-        checkAsked(hand, spans, rounds);
+        static_cast<void>(RouteMemory::ConsumeIn(dirty, nullptr, core.BusyCheckFloor()));
         return Miss::None;
     }
 
     [[nodiscard]] static bool readsUnsaved(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
         const auto& table = *Resolve::Surfaces();
         if (table.OccupiedIn(spans) && table.HasStaleOverlapping(spans)) return true;
-        return Images::DepthRecordsOn() && std::ranges::any_of(Images::Depths().OverlappingIn(spans), [](const auto& record) {
+        return std::ranges::any_of(Images::Depths().OverlappingIn(spans), [](const auto& record) {
             return record->PendingClear() || (record->Initialized() && record->Drawn() && record->UnsavedIn(record->Aspects()) != 0u);
         });
     }
 
     [[nodiscard]] bool readsBesideUnsaved(Hand& hand) {
-        if (hand.chainReader == nullptr || !DrawChain::ReadsBesideRecords()) return false;
+        if (hand.chainReader == nullptr) return false;
         hand.chainExact.clear();
         for (std::size_t index = 0; index < std::min(hand.chainReader->imageBegin, hand.chainReader->uses.size()); ++index) {
             const auto& use = hand.chainReader->uses[index];
@@ -14615,14 +12057,11 @@ private:
         if (!hand.computes && RecordPlans::PassFeedback(true, hand.chainPairs, passTargets)) return Miss::Feedback;
         if (pendingGhostsOverlap(spans)) return Miss::Ghosts;
         bool isBeside = false;
-        if (ownsImages()) {
-            refreshTapeDepth();
-            const bool isUnsaved = !RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, spans, {}) && (!DrawChain::ReadsUnderRecords() || readsUnsaved(spans));
-            isBeside = isUnsaved && DrawChain::ReadsUnderRecords() && readsBesideUnsaved(hand);
-            if (isUnsaved && !isBeside) return Miss::Records;
-        }
+        refreshTapeDepth();
+        const bool isUnsaved = !RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, spans, {}) && readsUnsaved(spans);
+        isBeside = isUnsaved && readsBesideUnsaved(hand);
+        if (isUnsaved && !isBeside) return Miss::Records;
         for (auto& wanted : hand.chainWanted) {
-            if (hand.chainStreams && MemoryCore::Get().Pages().StreamOrCandidateIn(wanted.first, wanted.bytes)) return Miss::Input;
             if (wanted.input && DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(wanted.first), static_cast<std::size_t>(wanted.bytes))) return Miss::Unmapped;
             if (wanted.small && !chainClean(wanted.first, wanted.bytes)) return Miss::SmallInput;
             if (wanted.level != Level::Served) continue;
@@ -14639,7 +12078,6 @@ private:
             if (!isBeside || !readsUnsaved(span)) hand.chainRanges.Add(wanted.first, wanted.bytes, wanted.level, wanted.at);
             if (wanted.input) recorder.NotePendingRead(wanted.first, static_cast<std::size_t>(wanted.bytes), Graphics::Recorder::ReadKind::DrawInput);
         }
-        hand.chain->verified = true;
         ++chainCounts.checkedDraws;
         chainCounts.checkedRanges += hand.chainWanted.size();
         for (auto& ask : hand.chainAsks) {
@@ -14685,12 +12123,8 @@ private:
 
     DrawChain::Miss mapChainKnown(Hand& hand, const Graphics::Recorder& recorder, ChainKnown& known) {
         using DrawChain::Miss;
-        static const bool enabled = [] {
-            const char* value = std::getenv("APS5_RECODE_CHAIN_KNOWN_MAPPED");
-            return value == nullptr || std::string_view(value) != "0";
-        }();
         const auto& pages = MemoryCore::Get().Pages();
-        if (!enabled || !pages.GpuWrittenIn(known.address, known.bytes)) return Miss::KnownCopy;
+        if (!pages.GpuWrittenIn(known.address, known.bytes)) return Miss::KnownCopy;
         auto& entry = mappedKnownCache[static_cast<std::size_t>(((known.address * 11400714819323198485ull) ^ (known.bytes * 14029467366897019727ull)) >> 51u) & (mappedKnownCache.size() - 1u)];
         auto mapped = entry.mapped != 0u && entry.address == known.address && entry.bytes == known.bytes && entry.removals == hand.chain->removals ? entry.mapped : 0u;
         if (mapped == 0u) {
@@ -14700,7 +12134,7 @@ private:
         }
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{known.address, known.bytes}}};
         if (!chainClean(known.address, known.bytes) && !pages.NoDirtyIn(span, KnownMergePageLimit) && pages.NoGpuOwnedIn(known.address, known.bytes) && !gpuPending(known.address, known.bytes) && !recorder.PendingWriteOverlaps(known.address, static_cast<std::size_t>(known.bytes))) {
-            static_cast<void>(RouteMemory::ConsumeIn(span, true, nullptr, MemoryCore::Get().BusyCheckFloor()));
+            static_cast<void>(RouteMemory::ConsumeIn(span, nullptr, MemoryCore::Get().BusyCheckFloor()));
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{known.address, known.address + known.bytes}}};
             if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(range)) return Miss::Uploads;
         }
@@ -14785,7 +12219,7 @@ private:
                 }
             }
         }
-        if (const auto miss = placeArguments(hand, context, draw, parameters, completed); miss != Miss::None) return miss;
+        if (const auto miss = placeArguments(hand, context, parameters, completed); miss != Miss::None) return miss;
         next.block.fill(std::byte{0});
         for (std::uint32_t index = 0; index < draw.stages.size(); ++index) {
             const auto& program = draw.stages[index].program;
@@ -14984,7 +12418,7 @@ private:
     }
 
     const DrawPacks::Draw* packedDraw(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source) {
-        if (source.pack == nullptr || hand.chainStreams) return nullptr;
+        if (source.pack == nullptr) return nullptr;
         const auto& pack = *source.pack;
         const auto& entry = pack.draws[source.index];
         if (!hand.chain->packs || pack.arena != packArena || entry.decodes != (hand.chain->pageTable != VK_NULL_HANDLE) || entry.layout != hand.chain->packed.key) {
@@ -15145,7 +12579,7 @@ private:
             const auto& attribute = draw.stages.front().program.vertexAttributes[index];
             const auto address = DrawInputs::VertexAddress(attribute);
             const auto end = address + Graphics::VertexBufferExtent(attribute);
-            const auto bytes = DrawInputs::StreamClamped(address, end, DrawInputs::UnclampedEnd(attribute, address, end)) - address;
+            const auto bytes = DrawInputs::UnclampedEnd(attribute, address, end) - address;
             if (!sameInput(index, {mine.vertexBuffers[index], mine.vertexOffsets[index]}, {usual.vertexBuffers[index], usual.vertexOffsets[index]}, address, bytes)) return "vertex buffer " + std::to_string(index);
         }
         if (mine.indexType != usual.indexType || !sameInput(mine.vertexCount, mine.index, usual.index, parameters.indexAddress, static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize)) return "index buffer";
@@ -15222,10 +12656,10 @@ private:
             next.indexType = last.indexType;
         }
         noteFaultToken(context, recorder, commands, draw.stages, FaultStage::graphics, parameters.indirect ? "indirect" : (parameters.indexed ? "indexed" : "draw"), parameters.indexCount, parameters.instanceCount);
-        if (countsSamples()) recorder.NoteSampledDraw(commands);
+        recorder.NoteSampledDraw(commands);
         const auto timing = recorder.BeginInPassGpuTiming(DrawTimingKey | (std::uint64_t{0x7ec} << 48u) | (hand.chain->timedProgram & 0xffffffffffffull));
         if (next.mesh.has_value()) {
-            if (!meshDrawsSkipped()) context.Function<PFN_vkCmdDrawMeshTasksEXT>("vkCmdDrawMeshTasksEXT")(commands, next.mesh->groups, parameters.instanceCount, next.mesh->layers);
+            context.Function<PFN_vkCmdDrawMeshTasksEXT>("vkCmdDrawMeshTasksEXT")(commands, next.mesh->groups, parameters.instanceCount, next.mesh->layers);
         } else if (parameters.indirect.has_value()) {
             const auto& args = *parameters.indirect;
             if (parameters.indexed) context.Resolved(&Graphics::DeviceFunctions::cmdDrawIndexedIndirect, "vkCmdDrawIndexedIndirect")(commands, next.arguments, next.argumentOffset, args.count, args.stride);
@@ -15258,7 +12692,7 @@ private:
         memo.valid = table != nullptr && (table->Retirements() == memo.surfaceRetirements || std::ranges::none_of(memo.targetRecords, [](const auto& record) { return record == nullptr || record->retired; }));
         if (!memo.valid) return;
         memo.surfaceRetirements = table->Retirements();
-        memo.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        memo.depthGeneration = Images::Depths().Generation();
     }
 
     static void followPlan(const Resolve::ResolvedDraw& draw) {
@@ -15285,8 +12719,8 @@ private:
     };
 
     static bool followsRuns() {
-        static const bool plain = !Downgrades::Active() && sourcesOfProgram() == 0u && std::ranges::none_of(std::array{"APS5_RECODE_TRACE_READS", "APS5_RECODE_TRACE_WRITERS"}, [](const char* name) { return std::getenv(name) != nullptr; });
-        return plain && DrawChain::RecordsRuns();
+        static const bool plain = !Downgrades::Active();
+        return plain;
     }
 
     [[nodiscard]] static std::uint32_t depthWritesOf(const Graphics::State& state) {
@@ -15324,7 +12758,6 @@ private:
     }
 
     [[nodiscard]] bool openInRun(Hand& hand, const Context& context, const RunDraw& item, DrawChain::Miss shape) {
-        if (!DrawChain::OpensInRuns()) return false;
         auto* const base = hand.chain;
         runMiss = openDirect(hand, context, *item.draw, *item.parameters, shape);
         if (runMiss != DrawChain::Miss::None) {
@@ -15340,8 +12773,7 @@ private:
         using DrawChain::Miss;
         const auto& draw = **item.draw;
         const auto& entry = item.pack->draws[item.packDraw];
-        const bool writes = entry.writesBegin != entry.writesEnd || entry.writtenBegin != entry.writtenEnd;
-        if ((writes && !DrawChain::FollowsWrites()) || (entry.step != follow.step && recorder.PassHoldsWrites())) return false;
+        if (entry.step != follow.step && recorder.PassHoldsWrites()) return false;
         if (draw.state == nullptr || draw.aheadPipeline.Get() == nullptr || comparesNext()) return false;
         const bool otherState = draw.state.get() != follow.state;
         if (otherState) {
@@ -15350,7 +12782,6 @@ private:
             if ((written & ~follow.allowed) != 0u) return false;
             follow.written = written;
         }
-        if (StreamMemory::Classifying() && MemoryCore::Get().Pages().AnyStreamOrCandidate()) return false;
         auto shape = Miss::None;
         if (chainCurrent(hand, context, draw, shape) != Miss::None) return false;
         auto* const base = hand.chain;
@@ -15367,7 +12798,6 @@ private:
         const auto& parameters = *item.parameters;
         const PackedDraw source{item.pack, item.packDraw};
         if (chainReadsUnnamed(hand) && wakeFor(draw)) return false;
-        hand.chainStreams = false;
         openChainRanges(hand, draw, recorder);
         const auto* const packed = packedDraw(hand, context, recorder, source);
         if (packed == nullptr || !notePackWrites(hand, *source.pack, *packed) || (opens && verifyDirect(hand, recorder) != Miss::None) || verifyUnnamed(hand, recorder) != Miss::None) return false;
@@ -15396,7 +12826,7 @@ private:
         follow.last = &draw;
         follow.writers[follow.written] = &draw;
         if (const auto notes = Events::ThreadNotes(); notes != follow.notes) {
-            takeNotes(draw, follow.notes);
+            takeNotes(follow.notes);
             follow.notes = notes;
         }
         return true;
@@ -15430,7 +12860,7 @@ private:
         auto& recorder = *context.recorder;
         const auto started = TickClock::now();
         if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Reader);
-        if (ownsImages()) refreshTapeDepth();
+        refreshTapeDepth();
         Follow follow;
         follow.notes = Events::ThreadNotes();
         follow.recorder = pass.recorder;
@@ -15452,7 +12882,7 @@ private:
         }
         leaveBase(hand);
         runStopped = done < run.size() ? run[done].draw->get() : nullptr;
-        if (Events::ThreadNotes() != follow.notes && done < run.size()) takeNotes(**run[done].draw, follow.notes);
+        if (Events::ThreadNotes() != follow.notes && done < run.size()) takeNotes(follow.notes);
         if (follow.last != nullptr) endRun(context, recorder, follow, *run[done == 0u ? 0u : done - 1u].parameters, done);
         const auto spent = elapsed(started);
         totals.nanoseconds += spent;
@@ -15501,7 +12931,6 @@ private:
         using DrawChain::Miss;
         auto shape = Miss::None;
         const bool missed = std::exchange(runMissed, nullptr) == offer.get();
-        hand.chain->verified = false;
         if (offer->state != nullptr && !DrawChain::MeshFits(*offer->state, parameters)) return Miss::Stages;
         if (const auto miss = chainCurrent(hand, context, *offer, shape); miss != Miss::None) return miss;
         if (shape == Miss::None) return recordOnChain(hand, context, *offer, parameters, source, false, emitted);
@@ -15535,7 +12964,7 @@ private:
         if (parameters.indirect.has_value() && parameters.indirect->count > 1u && !context.multiDrawIndirect) return Miss::Indirect;
         if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Reader);
         const auto notes = Events::ThreadNotes();
-        if (const auto miss = guardChainStream(hand, draw); miss != Miss::None) return miss;
+        wakeChained(hand, draw);
         openChainRanges(hand, draw, recorder);
         const auto* const packed = packedDraw(hand, context, recorder, source);
         const bool usual = packed == nullptr || (DrawPacks::Chosen() == DrawChain::Mode::Compare && packCompareTurn++ % DrawPacks::CompareEvery() == 0u);
@@ -15549,14 +12978,14 @@ private:
         if (const auto miss = usual ? buildChain(hand, context, draw, parameters, recorder.CompletedThrough()) : buildPacked(hand, context, *source.pack, *packed, parameters, hand.chain->Next(), recorder.CompletedThrough()); miss != Miss::None) return miss;
         if (!usual) {
             if (const auto miss = findArguments(hand, draw, parameters); miss != Miss::None) return miss;
-            if (const auto miss = placeArguments(hand, context, draw, parameters, recorder.CompletedThrough()); miss != Miss::None) return miss;
+            if (const auto miss = placeArguments(hand, context, parameters, recorder.CompletedThrough()); miss != Miss::None) return miss;
         }
         if (compares) comparePacked(hand, draw, parameters, source, std::move(difference));
         if (!placeTessellationLevels(*draw.state, draw.stages, hand.chain->Next().block) || !placeChainMesh(hand, context, draw, parameters)) return Miss::Layout;
         const bool noted = Events::ThreadNotes() != notes;
         const bool sparesSetups = noted && notesSpareSetups(notes);
         const bool harmless = sparesSetups && !notesReachSetup(draw, notedRanges);
-        const bool closesNoted = DrawChain::ClosesOnlyNoted() ? sparesSetups : harmless;
+        const bool closesNoted = sparesSetups;
         if (DrawChain::Chosen() == DrawChain::Mode::Compare && chainCompareTurn++ % DrawChain::CompareEvery() == 0u) {
             if (direct) keepDirect(hand, recorder, draw);
             hand.chain->expecting = true;
@@ -15588,12 +13017,11 @@ private:
     }
 
     static bool shortDispatchAllowed() {
-        static const bool allowed = DrawChain::ShortDispatches() != DrawChain::Mode::Off && DrawPacks::Chosen() != DrawChain::Mode::Off && chainAllowed() && ownsImages() && memoizesSampled() && overlapsWithinEpoch() && targetTraceList().empty() && !dumpsSampledEnabled() && !hangMarking() && !watchesBatchPrograms() &&
-            std::getenv("APS5_RECODE_CHECK_READS") == nullptr && std::getenv("APS5_RECODE_CONSUME_USES") == nullptr && std::getenv("APS5_RECODE_INDIRECT_GROUP_COUNTS") == nullptr;
-        return allowed && !Downgrades::Watching() && sourcesOfProgram() == 0u && nanCensus().draws == 0u && frameCapture().ops == 0u;
+        static const bool allowed = DrawChain::ShortDispatches() != DrawChain::Mode::Off && DrawPacks::Chosen() != DrawChain::Mode::Off && chainAllowed() && overlapsWithinEpoch() && !hangMarking() && !watchesBatchPrograms();
+        return allowed && !Downgrades::Watching() && nanCensus().draws == 0u && frameCapture().ops == 0u;
     }
 
-    [[nodiscard]] bool prepareCompute(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup& setup) {
+    [[nodiscard]] bool prepareCompute(const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup& setup) {
         const auto& dispatch = *offer;
         const auto& stage = dispatch.stages.front();
         const auto& program = stage.program;
@@ -15604,8 +13032,7 @@ private:
         held->stages.front().owners.clear();
         held->layout = dispatch.layout;
         setup.chain.opener = held;
-        const auto code = program.codeAddress;
-        if (!dispatchPrecheck(dispatch, reason) || program.result->workgroupMemoryDwords != 0u || program.result->splitStateLanes != 0u || !sharesRun(dispatch, false) || gpuImagesProgram(dispatch) != nullptr || probesOutput(code) || watchesReadsOf(code)) return true;
+        if (!dispatchPrecheck(dispatch, reason) || program.result->workgroupMemoryDwords != 0u || program.result->splitStateLanes != 0u || !sharesRun(dispatch, false) || gpuImagesProgram(dispatch) != nullptr) return true;
         setup.pipeline = builtPipelineFast(dispatch);
         if (setup.pipeline == nullptr) return false;
         auto& chain = setup.chain;
@@ -15622,7 +13049,7 @@ private:
         return true;
     }
 
-    [[nodiscard]] ComputeSetup* computeSetup(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer) {
+    [[nodiscard]] ComputeSetup* computeSetup(const std::shared_ptr<const Resolve::ResolvedDraw>& offer) {
         const auto& program = offer->stages.front().program;
         if (program.result == nullptr || program.variant == nullptr) return nullptr;
         const auto key = reinterpret_cast<std::uintptr_t>(program.variant.get()) ^ (reinterpret_cast<std::uintptr_t>(program.result.get()) >> 3u);
@@ -15632,7 +13059,7 @@ private:
             if (held.stages.front().program.variant == program.variant && held.stages.front().program.result == program.result && held.layout.keys[0] == offer->layout.keys[0] && held.stages.front().slots.size() == offer->stages.front().slots.size()) return place->usable ? place.get() : nullptr;
         }
         auto setup = std::make_unique<ComputeSetup>();
-        if (!prepareCompute(context, offer, *setup)) return nullptr;
+        if (!prepareCompute(offer, *setup)) return nullptr;
         ++computeCounts.opened;
         place = std::move(setup);
         return place->usable ? place.get() : nullptr;
@@ -15640,7 +13067,7 @@ private:
 
     void openComputeRanges(Hand& hand, const Resolve::ResolvedDraw& dispatch) {
         const auto& chain = *hand.chain;
-        const ChainScope scope{chain.recorder, 0u, chain.serial, dispatch.operation.submission, chain.breaks, chain.creations, chain.retirements, chain.depthGeneration, chain.removals, chain.detaches, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), MemoryCore::Get().Pages().StreamGeneration(), 0u, dispatch.operation.queue, dispatch.operation.barrierEpoch};
+        const ChainScope scope{chain.recorder, 0u, chain.serial, dispatch.operation.submission, chain.breaks, chain.creations, chain.retirements, chain.depthGeneration, chain.removals, chain.detaches, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), 0u, dispatch.operation.queue, dispatch.operation.barrierEpoch};
         hand.chainWrites.clear();
         hand.chainAsks.clear();
         hand.chainWanted.clear();
@@ -15648,8 +13075,7 @@ private:
         hand.chainPairs.clear();
         hand.chainOwed.clear();
         hand.chainKnown.clear();
-        hand.chainStreams = false;
-        hand.chainReusesCopies = DrawChain::ReusesCopies();
+        hand.chainReusesCopies = true;
         if (scope == hand.chainScope) return;
         if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Reader);
         hand.chainScope = scope;
@@ -15711,14 +13137,13 @@ private:
         if ((starts && !DrawChain::ShortStarts()) || device != context.device || ring == nullptr || ringAddress == 0u || table == nullptr) return Miss::NotOpen;
         if (!pendingTableStores.empty()) return Miss::Queued;
         if (table->HasWork() || table->HasEvicted() || Resolve::StorageHeapPressure()) return Miss::Work;
-        if (StreamMemory::Classifying() && MemoryCore::Get().Pages().AnyStreamOrCandidate()) return Miss::Input;
         if (dispatch.operation.barrierEpoch == 0u || !dispatch.complete) return Miss::Stages;
         const bool indirect = dispatch.operation.dispatch.indirect;
         if (indirect && dispatch.operation.dispatch.indirectAddress == 0u) return Miss::Indirect;
         for (std::uint32_t axis = 0; axis < 3u && !indirect; ++axis) {
             if (groups[axis] > context.limits.maxComputeWorkGroupCount[axis]) return Miss::Indirect;
         }
-        auto* const setup = computeSetup(context, offer);
+        auto* const setup = computeSetup(offer);
         if (setup == nullptr) return Miss::Stages;
         auto& chain = setup->chain;
         if (chain.heap != Resolve::HeapDevice()) return Miss::Surfaces;
@@ -15739,7 +13164,7 @@ private:
         chain.breaks = dispatchChainBreaks().load(std::memory_order_acquire);
         chain.creations = table->Creations();
         chain.retirements = table->Retirements();
-        chain.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : 0u;
+        chain.depthGeneration = Images::Depths().Generation();
         chain.removals = residency.Removals();
         chain.detaches = residency.Detaches();
         openComputeRanges(hand, dispatch);
@@ -15747,7 +13172,6 @@ private:
         for (std::size_t index = 0; index < std::min(dispatch.imageBegin, dispatch.uses.size()); ++index) {
             const auto& use = dispatch.uses[index];
             if (!use.write || use.size == 0u) continue;
-            if (wideWrite(use.size)) return Miss::Written;
             computeWrites.emplace_back(use.address, use.address + use.size);
         }
         if (const auto miss = computeApart(*table); miss != Miss::None) return miss;
@@ -15860,9 +13284,8 @@ private:
     void noteComputeWrites(const Resolve::ResolvedDraw& dispatch) {
         if (computeWrites.empty()) return;
         noteMetadataWrites(dispatch);
-        if (RecordPlans::RunNotesEnabled()) deferRunNotes(computeWrites, "dispatch writes");
+        if (RecordPlans::Enabled()) deferRunNotes(computeWrites, "dispatch writes");
         else Events::NoteRanges(computeWrites, 0, "dispatch writes");
-        if (!marksDispatchWrites()) return;
         for (const auto& [begin, end] : computeWrites) MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
     }
 
@@ -15881,7 +13304,7 @@ private:
             Events::NoteRanges(computeWrites, 0, "dispatch writes");
             restampOwnRecords(computeStored, computeWrites);
             for (const auto& [begin, end] : computeWrites) {
-                if (marksDispatchWrites()) MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
+                MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
             }
         }
         computeStored.clear();
@@ -16126,7 +13549,7 @@ private:
             return false;
         }
         if (!attach(context, reason) || !precheck(draw, parameters, nullptr, reason)) return false;
-        if (!prepareGpuImages(context, draw, false, reason)) return false;
+        if (!prepareGpuImages(context, draw, reason)) return false;
         const auto& state = *draw.state;
         const bool isMesh = state.stages.mesh.has_value();
         const bool meshIndirect = isMesh && parameters.indirect.has_value();
@@ -16175,7 +13598,6 @@ private:
         auto& vertexOffsets = vertexOffsetsScratch;
         auto& inputCopies = inputCopiesScratch;
         auto& inputRanges = inputRangesScratch;
-        std::optional<FrozenIndices> frozen;
         vertexBuffers.clear();
         vertexOffsets.clear();
         inputCopies.clear();
@@ -16281,16 +13703,10 @@ private:
                 const auto& attribute = attributes[index];
                 const auto address = DrawInputs::VertexAddress(attribute);
                 const auto extentEnd = address + Graphics::VertexBufferExtent(attribute);
-                inputRanges.push_back({address, DrawInputs::StreamClamped(address, extentEnd, DrawInputs::UnclampedEnd(attribute, address, extentEnd)), 0});
-                if (static const char* listed = std::getenv("APS5_RECODE_TRACE_DRAW_STATE"); listed != nullptr && *listed != '\0' && Downgrades::ListedHash(listed, Downgrades::ProgramHash(stages.front().program.codeAddress))) {
-                    static std::atomic<std::uint32_t> lines{0};
-                    if (lines.fetch_add(1, std::memory_order_relaxed) < 400u) std::fprintf(stderr, "[recode-draw-input] program %016llx submission %llu attribute %zu address 0x%llx extent 0x%llx\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stages.front().program.codeAddress)), static_cast<unsigned long long>(draw.operation.submission), index, static_cast<unsigned long long>(address), static_cast<unsigned long long>(Graphics::VertexBufferExtent(attribute)));
-                }
+                inputRanges.push_back({address, DrawInputs::UnclampedEnd(attribute, address, extentEnd), 0});
             }
             auto& unions = inputUnionsScratch;
             mergeInputsInto(inputRanges, unions);
-            if (frozenIndicesEnabled() && draw.complete && !isMesh && !state.primitiveRestart &&
-                !freezeIndices(frozen.emplace(), indexScratch, *recorder, parameters, draw.uses, *vertexInputPtr, attributes, inputRanges, unions)) frozen.reset();
             auto& unionInputs = unionInputsScratch;
             auto& unionSources = unionSourcesScratch;
             unionInputs.clear();
@@ -16299,9 +13715,8 @@ private:
                 const auto& [begin, end] = unions[index];
                 InputSource source = InputSource::Refused;
                 std::optional<DrawInput> input;
-                auto* window = frozen ? frozen->For(index) : nullptr;
-                if (!replaysInput(context, RecordPlans::Field::Vertex, static_cast<std::uint32_t>(index), begin, end - begin, draw.operation.submission, source, input, window)) {
-                    input = drawInput(context, begin, end - begin, source, draw.operation.submission, true, window);
+                if (!replaysInput(context, RecordPlans::InputKind::Vertex, static_cast<std::uint32_t>(index), begin, end - begin, source, input)) {
+                    input = drawInput(context, begin, end - begin, source, true);
                 }
                 if (!input) {
                     std::uint64_t committed = 0;
@@ -16313,12 +13728,11 @@ private:
                     if (Downgrades::Active() && inputRefusalLines.fetch_add(1, std::memory_order_relaxed) < 16u) std::fprintf(stderr, "[recode-input] vertex buffer 0x%llx+0x%llx not imported: source %d, gpu pending %d, GPU-owned pages %zu, aliased %d, program %016llx\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), static_cast<int>(source), gpuPending(begin, end - begin) ? 1 : 0, MemoryCore::Get().Pages().GpuOwnedIn(begin, end - begin).size(), DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(end - begin)) ? 1 : 0, static_cast<unsigned long long>(Downgrades::ProgramHash(stages.back().program.codeAddress)));
                     return false;
                 }
-                if (source == InputSource::Written && copiesInputs() && end - begin <= DrawInputs::WrittenCopyLimit()) inputCopies.push_back({begin, end - begin, index});
-                if (source != InputSource::Written) compareInput(context, *recorder, begin, end - begin, *input, 0, stages.front().program.codeAddress);
+                if (source == InputSource::Written && end - begin <= DrawInputs::InputCopyLimitBytes) inputCopies.push_back({begin, end - begin, index});
                 recorder->NotePendingRead(begin, end - begin, Graphics::Recorder::ReadKind::DrawInput);
                 unionInputs.push_back(*input);
                 unionSources.push_back(source);
-                if (planned.tapping) tapDecisions.Add(RecordPlans::Field::Vertex, static_cast<std::uint32_t>(index), static_cast<std::uint64_t>(source));
+                if (planned.tapping) learnedInputs.push_back({RecordPlans::InputKind::Vertex, static_cast<std::uint32_t>(index), static_cast<std::uint64_t>(source)});
             }
             for (const auto& range : inputRanges) {
                 countInput(totals, unionSources[range.merged]);
@@ -16327,7 +13741,6 @@ private:
             }
             totals.inputsMerged += inputRanges.size() - unions.size();
         }
-        if (planned.tapping) tapDecisions.Cover(RecordPlans::Field::Vertex);
         split(0);
         auto& views = viewsScratch;
         auto& owners = ownersScratch;
@@ -16349,16 +13762,14 @@ private:
         } clearDrawOwners{owners, residents, targetRecords};
         if (splitTimers) phase = TickClock::now();
         recordingProgram = stages.empty() ? 0u : stages.back().program.codeAddress;
-        traceQueue("draw", recordingProgram, static_cast<std::uint32_t>(draw.operation.queue), draw.operation.submission);
         const bool tapeDraw = planned.active && !planned.dispatch && (planned.tape || planned.tapping);
-        const bool passTracked = tapeDraw && tracksPass();
+        const bool passTracked = tapeDraw;
         const auto passBefore = passTracked ? tapePassId(*recorder) : RecordPlans::PassId{};
         const bool passOpenBefore = recorder->RenderPassOpen();
         const auto passGenBefore = passOpenBefore ? recorder->RenderPassGeneration() : std::uint64_t{0};
         const auto passSerialBefore = passOpenBefore ? recorder->OpenBatchSerial() : std::uint64_t{0};
         bool memoHit = false;
-        const bool memoUsable = std::exchange(targetMemo.valid, false) && !recordsTargets();
-        const bool recordMemoUsable = std::exchange(recordTargetMemo.valid, false) && recordsTargets() && memoizesTargets();
+        const bool recordMemoUsable = std::exchange(recordTargetMemo.valid, false);
         std::shared_ptr<Images::DepthRecord> depthRecord;
         if (!recordMemoUsable) totals.targetMemoRefusals[0]++;
         if (recordMemoUsable && recordTargetsFromMemo(*recorder, state, views, owners, targetRecords, depthRecord)) {
@@ -16368,32 +13779,18 @@ private:
             if (depthRecord != nullptr) totals.depthRecordDraws++;
         } else if (crossPassTargetsFromCache(context, *recorder, state, views, owners, targetRecords, depthRecord)) {
             totals.targetMemoHits++;
-        } else if (memoUsable && targetsFromMemo(context, *recorder, state, views, owners, residents)) {
-            totals.targetMemoHits++;
         } else {
-            if (memoizesTargets()) totals.targetMemoMisses++;
+            totals.targetMemoMisses++;
             views.clear();
             owners.clear();
             residents.clear();
-            if (recordsTargets() && !state.colors.empty()) {
+            if (!state.colors.empty()) {
                 std::vector<VkImageView> recordViews;
                 for (const auto& color : state.colors) {
-                    MetadataWatch::NoteTarget(color);
-                    if (Images::MetadataClearsOn()) {
-                        if (metadataClears == nullptr) metadataClears = std::make_unique<Images::MetadataClears>(context);
-                        metadataClears->NoteTarget(color);
-                    }
+                    if (metadataClears == nullptr) metadataClears = std::make_unique<Images::MetadataClears>(context);
+                    metadataClears->NoteTarget(color);
                     VkImageView view = VK_NULL_HANDLE;
                     auto record = targetRecord(context, color, view);
-                    if (targetDetailOn() && !stages.empty() && tracedProgram(Downgrades::ProgramHash(stages.back().program.codeAddress)) && targetDetailLines.fetch_add(1, std::memory_order_relaxed) < 200u) {
-                        const auto resource = Graphics::SurfaceForTarget(color);
-                        std::fprintf(stderr, "[recode-target-detail] program %016llx slot %zu cb 0x%llx surface 0x%llx resource 0x%llx %ux%u bytes 0x%llx format %d tile %d element %u dcc 0x%llx cmask 0x%llx mip %u slice %u -> %s 0x%llx+0x%llx\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stages.back().program.codeAddress)), static_cast<std::size_t>(&color - state.colors.data()), static_cast<unsigned long long>(color.address), static_cast<unsigned long long>(color.surfaceAddress), static_cast<unsigned long long>(resource.baseAddress), color.extent.width, color.extent.height, static_cast<unsigned long long>(color.bytes), static_cast<int>(color.format), static_cast<int>(color.tileMode), color.elementBytes, static_cast<unsigned long long>(color.dccAddress), static_cast<unsigned long long>(color.cmaskAddress), color.mip, color.arraySlice, record != nullptr ? "record" : "no record", static_cast<unsigned long long>(record != nullptr ? record->key.address : 0u), static_cast<unsigned long long>(record != nullptr ? record->key.bytes : 0u));
-                    }
-                    if (record != nullptr && !targetTraceList().empty() && !stages.empty() && tracedProgram(Downgrades::ProgramHash(stages.back().program.codeAddress)) && traceTargetRecord(record->key.address, record->key.bytes)) {
-                        const auto resource = Graphics::SurfaceForTarget(color);
-                        std::fprintf(stderr, "[recode-target] program %016llx color 0x%llx %ux%u mip %u tail %u slice %u extent %ux%u -> record 0x%llx+0x%llx %ux%u mips %u dimension %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stages.back().program.codeAddress)), static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, color.mip, color.mipTail ? 1u : 0u, color.arraySlice, color.extent.width, color.extent.height, static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.mips, record->key.dimension);
-                    }
-                    if (record != nullptr && !stages.empty()) noteFlipTraceDraw(record.get(), record->key.address, Downgrades::ProgramHash(stages.back().program.codeAddress), draw.operation.queue, draw.operation.submission);
                     if (StoryEnabled_nid_no_patch()) storyWrite(StoryWriter::Draw, draw, record != nullptr ? record->key.address : color.address, record != nullptr ? record->key.bytes : color.bytes, &color == state.colors.data());
                     if (record == nullptr) break;
                     recordViews.push_back(view);
@@ -16419,7 +13816,7 @@ private:
             }
             if (splitTimers) totals.targetColorNanoseconds += elapsed(phase);
             const auto depthStarted = splitTimers ? TickClock::now() : TickClock::time_point{};
-            if (state.depth && Images::DepthRecordsOn()) {
+            if (state.depth) {
                 std::string why;
                 depthRecord = Images::Depths().Find(context, *state.depth, why);
                 if (depthRecord == nullptr && seen.insert("depth: " + why).second) std::fprintf(stderr, "[recode-depth] first refusal: %s (0x%llx %ux%u format %d samples %u slices %u-%u)", why.c_str(), static_cast<unsigned long long>(state.depth->address), state.depth->extent.width, state.depth->extent.height, static_cast<int>(state.depth->format), state.depth->samples, state.depth->firstSlice, state.depth->lastSlice), std::fputc(10, stderr);
@@ -16433,7 +13830,7 @@ private:
                 recorder->Keep(depthRecord);
                 totals.depthRecordDraws++;
             } else if (state.depth) {
-                reason = Images::DepthRecordsOn() ? "depth target without a record" : "depth records are off";
+                reason = "depth target without a record";
                 return false;
             }
             if (splitTimers) totals.targetDepthNanoseconds += elapsed(depthStarted);
@@ -16471,7 +13868,6 @@ private:
                     passReady = onPass;
                 }
             }
-            if (planned.tapping) tapDecisions.Add(RecordPlans::Field::Targets, 0u, planned.factsValue);
         }
         if (depthRecord != nullptr && nanCensus().draws != 0u && !censusWriters().empty()) censusDepth(context, *recorder, depthRecord, Downgrades::ProgramHash(recordingProgram));
         if (!targetRecords.empty() || depthRecord != nullptr) {
@@ -16572,7 +13968,7 @@ private:
             maskedFrom = &maskedMade;
         }
         const auto& masked = *maskedFrom;
-        if (plannedCaptures()) notePlannedDraw(sets, pipeline, storeHash, vertexInput, masked, outputMask);
+        if (planned.learn) notePlannedDraw(sets, pipeline, storeHash, vertexInput, masked);
         split(1);
 
         recorder->OpenBatch();
@@ -16586,14 +13982,14 @@ private:
             if (!input && copy.merged < unionInputsScratch.size() && unionInputsScratch[copy.merged].buffer == VK_NULL_HANDLE) {
                 emitFallback(RecordPlans::EmitMiss::InputClass);
                 InputSource source = InputSource::Refused;
-                input = drawInput(context, copy.address, copy.bytes, source, draw.operation.submission, true);
+                input = drawInput(context, copy.address, copy.bytes, source, true);
                 if (!input) {
                     reason = "vertex buffer not imported after a refused input copy";
                     return false;
                 }
             }
             if (!input) {
-                StreamMemory::Demote(copy.address, copy.bytes, StreamReason::CopyRefused);
+                RouteMemory::WakeFor(copy.address, copy.bytes);
                 continue;
             }
             for (std::size_t index = 0; index < inputRanges.size(); ++index) {
@@ -16635,41 +14031,30 @@ private:
                 }
             }
             if (!emittedSet) rememberStaticSet(context, draw, stages, set, serial, completed, pageTableHandle, descriptorSets[set], reusedSet || staticSlot != nullptr);
-            if (dynamicWordsEnabled()) {
-                const auto emitDynamic = [&](const Bindings::Binding& binding) {
-                    if (setDynamicCounts[set] >= setDynamicOffsets[set].size()) {
-                        reason = "too many dynamic word bindings";
-                        return false;
-                    }
-                    if (!writeWordsToRing(context, stages, binding, serial, completed, setDynamicOffsets[set][setDynamicCounts[set]], reason)) {
-                        emitFallback(RecordPlans::EmitMiss::RingFull);
-                        return false;
-                    }
-                    noteEmitBlock(stages, binding, set * 8u + setDynamicCounts[set]);
-                    ++setDynamicCounts[set];
-                    return true;
-                };
-                if (reusedSet && !emittedSet) {
-                    for (std::uint32_t dynIdx = 0; dynIdx < dynamicBindingCount; ++dynIdx) {
-                        if (!emitDynamic(*dynamicBindings[dynIdx])) return false;
-                    }
-                } else {
-                    for (const auto& binding : draw.layout.bindings) {
-                        if (binding.set != set || !isDynamicWordsBinding(binding)) continue;
-                        if (!emitDynamic(binding)) return false;
-                    }
+            const auto emitDynamic = [&](const Bindings::Binding& binding) {
+                if (setDynamicCounts[set] >= setDynamicOffsets[set].size()) {
+                    reason = "too many dynamic word bindings";
+                    return false;
+                }
+                if (!writeWordsToRing(context, stages, binding, serial, completed, setDynamicOffsets[set][setDynamicCounts[set]], reason)) {
+                    emitFallback(RecordPlans::EmitMiss::RingFull);
+                    return false;
+                }
+                ++setDynamicCounts[set];
+                return true;
+            };
+            if (reusedSet && !emittedSet) {
+                for (std::uint32_t dynIdx = 0; dynIdx < dynamicBindingCount; ++dynIdx) {
+                    if (!emitDynamic(*dynamicBindings[dynIdx])) return false;
+                }
+            } else {
+                for (const auto& binding : draw.layout.bindings) {
+                    if (binding.set != set || !isDynamicWordsBinding(binding)) continue;
+                    if (!emitDynamic(binding)) return false;
                 }
             }
         }
         if (anyWritten && !writeSetWrites.empty()) {
-            static const bool valProbe = std::getenv("APS5_VAL_PROBE") != nullptr;
-            if (valProbe) {
-                for (const auto& w : writeSetWrites) {
-                    if (probeBoundSets.contains(w.dstSet)) {
-                        std::fprintf(stderr, "[val-probe] drawUpdate UPDATE SET %p while bound in serial=%llu (current=%llu)\n", static_cast<void*>(w.dstSet), static_cast<unsigned long long>(probeBoundSerial), static_cast<unsigned long long>(serial));
-                    }
-                }
-            }
             const auto updateFn = updateDescriptorSetsFn != nullptr ? updateDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets");
             updateFn(context.device, static_cast<std::uint32_t>(writeSetWrites.size()), writeSetWrites.data(), 0u, nullptr);
         }
@@ -16721,8 +14106,7 @@ private:
                 return false;
             }
             auto indexBytes = static_cast<std::size_t>(restartIndexCount) * parameters.indexSize;
-            static const bool clampsIndirectIndices = std::getenv("APS5_RECODE_NO_INDIRECT_INDEX_CLAMP") == nullptr;
-            if (parameters.indirect && clampsIndirectIndices && !GuestMemory::Accessible(reinterpret_cast<const std::byte*>(parameters.indexAddress), indexBytes, false)) {
+            if (parameters.indirect && !GuestMemory::Accessible(reinterpret_cast<const std::byte*>(parameters.indexAddress), indexBytes, false)) {
                 const auto committed = GuestMemory::CommittedRanges(parameters.indexAddress, indexBytes);
                 if (!committed.empty() && committed.front().first == parameters.indexAddress) {
                     const auto held = static_cast<std::size_t>(committed.front().second - committed.front().first) / parameters.indexSize * parameters.indexSize;
@@ -16782,8 +14166,7 @@ private:
             const auto bytes = static_cast<std::size_t>(args.RangeBytes());
             const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
             const auto* source = reinterpret_cast<const std::byte*>(args.arguments);
-            const bool drawsAnyCount = !indirectCountGuardEnabled();
-            if (!meshIndirect && indirectPrepatchEnabled()) {
+            if (!meshIndirect) {
                 const PrepatchedArgumentKey key{draw.operation.queue, draw.operation.submission, draw.operation.packetOffset};
                 if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end()) {
                     if (found->second.serial == serial && found->second.bytes == bytes) {
@@ -16833,7 +14216,7 @@ private:
                     meshRestartActive = true;
                 }
             } else if (argumentsReadable(*recorder, args, bytes)) {
-                const auto offset = snapshotArguments(draw, args, bytes, serial, completed);
+                const auto offset = snapshotArguments(args, bytes, serial, completed);
                 if (!offset.has_value()) {
                     reason = "ring full";
                     return false;
@@ -16853,7 +14236,7 @@ private:
                         const auto& pages = MemoryCore::Get().Pages();
                         if (!pages.GpuWrittenIn(address, size) && pages.NoGpuOwnedIn(address, size) && !gpuPending(address, size)) {
                             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> argSpan{{{address, size}}};
-                            if (!pages.NoDirtyIn(argSpan, 32768u)) static_cast<void>(RouteMemory::ConsumeIn(argSpan, true));
+                            if (!pages.NoDirtyIn(argSpan, 32768u)) static_cast<void>(RouteMemory::ConsumeIn(argSpan));
                         }
                         if (auto input = mirrorInput(address, size)) {
                             mirrored = true;
@@ -16886,7 +14269,7 @@ private:
                 else recorder->NotePendingRead(args.arguments, bytes, Graphics::Recorder::ReadKind::Indirect);
                 argumentBuffer = argumentInput->buffer;
                 argumentOffset = argumentInput->offset;
-                const bool needsGpuPatch = (rewritten || minOneInstance() || !drawsAnyCount) && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
+                const bool needsGpuPatch = rewritten && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
                 const auto mirrored = needsGpuPatch ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
                 const VkDeviceAddress sourceDevice = mirrored.has_value() && mirrored->handle == reinterpret_cast<std::uintptr_t>(argumentBuffer) && mirrored->offset == argumentOffset ? mirrored->address : 0u;
                 if ((rewritten || sourceDevice != 0u) && bytes != 0u) {
@@ -16904,11 +14287,10 @@ private:
             totals.indirect++;
         }
         planned.indirect = indirectRulesOf(parameters, indirectClass, argumentPatch.has_value() && argumentPatch->sourceDevice != 0u);
-        if (planned.plan != nullptr && ((planned.tape && planned.replay) || planned.verify) && RecordPlans::CheckIndirect(planned.plan->indirect, planned.indirect) != RecordPlans::IndirectCheck::Holds) {
-            const bool taped = planned.tape;
+        if (planned.plan != nullptr && planned.tape && planned.replay && RecordPlans::CheckIndirect(planned.plan->indirect, planned.indirect) != RecordPlans::IndirectCheck::Holds) {
             plannedMiss(RecordPlans::Miss::IndirectClass);
             passReady = false;
-            if (taped) planned.tapeMiss = RecordPlans::Miss::IndirectClass;
+            planned.tapeMiss = RecordPlans::Miss::IndirectClass;
         }
         if (isMesh && !meshIndirect && (!cpuRestartTable.empty() || gpuRestartSource != 0u)) {
             const std::size_t extraRestartBytes = !cpuRestartTable.empty() ? sizeof(std::uint32_t) * (cpuRestartTable.size() + 1u) : sizeof(std::uint32_t) * (static_cast<std::size_t>(restartIndexCount) + 1u);
@@ -16934,21 +14316,7 @@ private:
         if (parameters.indexed && !isMesh) {
             auto bytes = static_cast<std::size_t>(parameters.indexCount) * parameters.indexSize;
             InputSource source = InputSource::Refused;
-            if (frozen) {
-                indexInput = frozen->Upload(*space, ring->Handle(), ring->Bytes(), recorder->OpenBatchSerial(), completed, [&](FrozenIndices::Range full) {
-                    const std::array range{full};
-                    static_cast<void>(RouteMemory::ConsumeIn(range, true));
-                    inputConsumes().fetch_add(1, std::memory_order_relaxed);
-                    ++totals.inputsRestored;
-                });
-                if (indexInput) {
-                    source = InputSource::Frozen;
-                    frozen->CountPages(totals.frozenFullPages, totals.frozenSelectedPages);
-                } else {
-                    frozen.reset();
-                }
-            }
-            bool indexReplayed = !indexInput && bytes != 0u && replaysInput(context, RecordPlans::Field::Index, 0u, parameters.indexAddress, bytes, draw.operation.submission, source, indexInput);
+            bool indexReplayed = !indexInput && bytes != 0u && replaysInput(context, RecordPlans::InputKind::Index, 0u, parameters.indexAddress, bytes, source, indexInput);
             if (indexReplayed && source == InputSource::Written) {
                 indexInput = copiedInput(copiedInputs, parameters.indexAddress, bytes, serial, completed);
                 if (indexInput) {
@@ -16958,15 +14326,14 @@ private:
                     emitFallback(RecordPlans::EmitMiss::InputClass);
                 }
             }
-            if (!indexInput && bytes != 0u) indexInput = drawInput(context, parameters.indexAddress, bytes, source, draw.operation.submission);
-            static const bool clampsIndirectIndices = std::getenv("APS5_RECODE_NO_INDIRECT_INDEX_CLAMP") == nullptr;
-            if (!indexInput && parameters.indirect && clampsIndirectIndices && bytes != 0u && parameters.indexSize != 0u) {
+            if (!indexInput && bytes != 0u) indexInput = drawInput(context, parameters.indexAddress, bytes, source);
+            if (!indexInput && parameters.indirect && bytes != 0u && parameters.indexSize != 0u) {
                 const auto committed = GuestMemory::CommittedRanges(parameters.indexAddress, bytes);
                 if (!committed.empty() && committed.front().first == parameters.indexAddress) {
                     const auto held = static_cast<std::size_t>(committed.front().second - committed.front().first) / parameters.indexSize * parameters.indexSize;
                     if (held != 0u && held < bytes) {
                         bytes = held;
-                        indexInput = drawInput(context, parameters.indexAddress, bytes, source, draw.operation.submission);
+                        indexInput = drawInput(context, parameters.indexAddress, bytes, source);
                         if (indexInput) totals.indexRangesClamped++;
                     }
                 }
@@ -16977,19 +14344,17 @@ private:
                 return false;
             }
             countInput(totals, source);
-            if (source != InputSource::Written && source != InputSource::Frozen) compareInput(context, *recorder, parameters.indexAddress, bytes, *indexInput, 1, stages.front().program.codeAddress);
-            if (!indexReplayed && source == InputSource::Written && copiesInputs() && bytes <= DrawInputs::WrittenCopyLimit()) {
+            if (!indexReplayed && source == InputSource::Written && bytes <= DrawInputs::InputCopyLimitBytes) {
                 if (const auto copied = copiedInput(copiedInputs, parameters.indexAddress, bytes, serial, completed)) {
                     indexInput = copied;
                     totals.inputsCopied++;
                 } else {
-                    StreamMemory::Demote(parameters.indexAddress, bytes, StreamReason::CopyRefused);
+                    RouteMemory::WakeFor(parameters.indexAddress, bytes);
                 }
             }
             recorder->NotePendingRead(parameters.indexAddress, bytes, Graphics::Recorder::ReadKind::DrawInput);
-            if (planned.tapping) tapDecisions.Add(RecordPlans::Field::Index, 0u, static_cast<std::uint64_t>(source));
+            if (planned.tapping) learnedInputs.push_back({RecordPlans::InputKind::Index, 0u, static_cast<std::uint64_t>(source)});
         }
-        if (planned.tapping) tapDecisions.Cover(RecordPlans::Field::Index);
         split(4);
 
         markHangPhase(context, *recorder, 1u);
@@ -17055,11 +14420,8 @@ private:
         if (recorder->HasQueuedStores() && (drawNeedsFullFlush() || recorder->AnyQueuedStore(drawTouches))) recorder->FlushStores();
         totals.storeFlushNanoseconds += elapsed(storesStarted);
         markHangPhase(context, *recorder, 2u);
-        if (drawReadCostsEnabled() && !totals.drawReads) totals.drawReads = std::make_unique<DrawReadCosts>();
-        auto* readCosts = totals.drawReads.get();
         const auto readsStarted = TickClock::now();
-        consumeCombinedReads(pageTableHandle != VK_NULL_HANDLE ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(draw.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, stages, draw.operation.submission, splitTimers, readCosts);
-        const auto pendingStart = readCosts ? TickClock::now() : TickClock::time_point{};
+        consumeCombinedReads(pageTableHandle != VK_NULL_HANDLE ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(draw.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, stages, draw.operation.submission, splitTimers);
         bool touchesCollected = false;
         const auto collectTouches = [&] {
             if (touchesCollected) return;
@@ -17109,13 +14471,7 @@ private:
             if (drawUsesGpuImages && drawGpuTable != nullptr) {
                 gpuExtra = [drawGpuTable](std::uint64_t begin, std::uint64_t end) { return drawGpuTable->OverlapsLive(begin, end); };
             }
-            if (!readCosts) return RouteMemory::UploadsPendingNowOverlappingRanges(touchRangesScratch, gpuExtra);
-            ++readCosts->overlaps;
-            const auto start = TickClock::now();
-            const bool hit = RouteMemory::UploadsPendingNowOverlappingRanges(touchRangesScratch, gpuExtra, &readCosts->probes);
-            readCosts->overlapNs += elapsed(start);
-            readCosts->hits += hit;
-            return hit;
+            return RouteMemory::UploadsPendingNowOverlappingRanges(touchRangesScratch, gpuExtra);
         };
         if (!RouteMemory::PublishesSettled()) {
             if ((drawUsesGpuImages || drawNeedsFullFlush()) && !RouteMemory::PublishesCovered()) {
@@ -17127,11 +14483,6 @@ private:
         }
         const bool pendingUploads = RouteMemory::UploadsPendingNow();
         const bool flushUploads = pendingUploads && (!recorder->RenderPassOpen() || drawNeedsFullFlush() || pendingOverlap());
-        if (readCosts) {
-            readCosts->pendingNs += elapsed(pendingStart);
-            readCosts->pending += pendingUploads;
-            ++readCosts->draws;
-        }
         if (flushUploads) {
             main.chain->later = true;
             phase = TickClock::now();
@@ -17156,31 +14507,15 @@ private:
         const auto comparesStarted = TickClock::now();
         flushCompares(context, *recorder);
         totals.compareFlushNanoseconds += elapsed(comparesStarted);
-        if (const auto watched = std::ranges::find_if(stages, [](const Resolve::ResolvedStage& stage) { return watchesReadsOf(stage.program.codeAddress); }); watched != stages.end()) {
-            static std::set<std::uint64_t> listedStages;
-            if (listedStages.insert(watched->program.codeAddress).second) {
-                std::string text;
-                for (const auto& stage : stages) {
-                    char part[24];
-                    std::snprintf(part, sizeof(part), " %016llx", static_cast<unsigned long long>(Downgrades::ProgramHash(stage.program.codeAddress)));
-                    text += part;
-                }
-                std::fprintf(stderr, "[recode-gpu-watch] stages of a watched draw:%s\n", text.c_str());
-            }
-            watchOnGpu(context, *recorder, recorder->Commands(), Downgrades::ProgramHash(watched->program.codeAddress), draw.operation.queue, draw.operation.submission, true);
-        }
         split(5);
         std::uint64_t keyShape = 0;
         if (tapeDraw) keyShape = (passReady && planned.plan != nullptr) ? planned.plan->keyShape : Graphics::DrawRenderPassKey(context, state, {});
         planned.keyShape = keyShape;
         std::optional<std::uint64_t> passKey;
         if (passReady) passKey = tapePass.Key(keyShape);
-        else if (planned.predicted && planned.plan != nullptr && passTracked && memoHit && tapePass.Current(passBefore)) passKey = tapePass.Key(planned.plan->keyShape);
-        if (planned.predicted && passKey.has_value()) predictedDecisions.Add(RecordPlans::Field::RenderPass, 0u, *passKey);
         const bool keyFromPass = passReady && passKey.has_value();
         const auto key = keyFromPass ? *passKey : Graphics::DrawRenderPassKey(context, state, views);
         if (keyFromPass && framebufferFromPass) RecordPlans::Note(RecordPlans::Count::PassDraws);
-        if (planned.tapping) tapDecisions.Add(RecordPlans::Field::RenderPass, 0u, key);
         auto& passReads = passReadsScratch;
         auto& passWrites = passWritesScratch;
         auto& drawTargets = drawTargetsScratch;
@@ -17210,7 +14545,7 @@ private:
             if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u) passReads.emplace_back(parameters.indirect->countAddress, parameters.indirect->countAddress + sizeof(std::uint32_t));
         }
         if (!passWrites.empty()) RouteMemory::NoteGpuWrites(passWrites);
-        const bool useOptimalDepth = Images::DepthOptimalLayoutEnabled() && depthRecord != nullptr && pipeline->DynamicRendering();
+        const bool useOptimalDepth = depthRecord != nullptr && pipeline->DynamicRendering();
         const bool depthSampledExplicit = useOptimalDepth && std::ranges::any_of(passReads, [&](const auto& read) { return readsDepth(*depthRecord, read); });
         const bool depthWritable = depthWritten || stencilWritten || (depthRecord != nullptr && depthRecord->PendingClear());
         bool depthSampledBindless = false;
@@ -17223,7 +14558,7 @@ private:
         const bool depthSampled = depthSampledExplicit || depthSampledBindless;
         const VkImageLayout desiredDepthLayout = useOptimalDepth ? depthLayoutFor(*depthRecord, depthSampled, depthWritable) : VK_IMAGE_LAYOUT_GENERAL;
         const bool depthLayoutMismatch = useOptimalDepth && depthRecord->CurrentLayout() != desiredDepthLayout;
-        const bool useOptimalColor = Images::ColorOptimalLayoutEnabled() && pipeline->DynamicRendering() && !targetRecords.empty();
+        const bool useOptimalColor = pipeline->DynamicRendering() && !targetRecords.empty();
         std::array<VkImageLayout, 8> desiredColorLayouts{};
         desiredColorLayouts.fill(VK_IMAGE_LAYOUT_GENERAL);
         std::uint64_t colorLayoutBits = 0u;
@@ -17245,7 +14580,7 @@ private:
         for (const auto& resident : residents) attachments.push_back({resident->Image(), true});
         Graphics::PassAccess access{passReads, passWrites, stageStorageImages, attachments};
         const bool storesImages = std::ranges::any_of(stageStorageImages, [](const std::pair<VkImage, bool>& image) { return image.second; });
-        access.anyReads = pageTableHandle != VK_NULL_HANDLE || (GpuImages::CoalesceEnabled() && gpuImagesProgram(draw) != nullptr);
+        access.anyReads = pageTableHandle != VK_NULL_HANDLE || gpuImagesProgram(draw) != nullptr;
         access.step = passStepOf(draw);
         access.anyWrites = pageTableHandle != VK_NULL_HANDLE && std::ranges::any_of(stages, [&](const Resolve::ResolvedStage& stage) {
             return shaderStoresThroughAddresses(stage.program.result.get()) && (access.step == 0u || !draw.complete || shaderUnattributedBdaAccess(stage).stores);
@@ -17255,7 +14590,7 @@ private:
         const bool snapshotArguments = parameters.indirect && (meshArgumentOwned != nullptr || (ring != nullptr && argumentBuffer == ring->Handle())) && !argumentPatch.has_value() && !meshArgumentPatch.has_value() && !meshRestartPatch.has_value();
         const bool needsIndirectProbe = parameters.indirect && !snapshotArguments && !meshIndirect && willProbeDrawArguments(*parameters.indirect, stages.empty() ? 0u : stages.back().program.codeAddress);
         RecordPlans::PassInputs passInputs;
-        passInputs.merges = mergesPasses();
+        passInputs.merges = true;
         passInputs.complete = draw.complete;
         passInputs.feedback = feedback;
         passInputs.storesImages = storesImages;
@@ -17276,7 +14611,7 @@ private:
                 emitFallback(RecordPlans::EmitMiss::Pass);
                 RecordPlans::Note(RecordPlans::Count::PassInputsChanged);
             }
-            passDecision = RecordPlans::DecidePass(passInputs, indirectPassContinueEnabled());
+            passDecision = RecordPlans::DecidePass(passInputs);
         }
         const bool forced = passDecision.forced;
         const bool fenced = passDecision.fenced;
@@ -17284,9 +14619,6 @@ private:
         if (planned.tapping) {
             planned.passInputs = passInputs;
             planned.pass = passDecision;
-            tapDecisions.Add(RecordPlans::Field::Pass, 0u, passInputs.Value());
-            tapDecisions.Add(RecordPlans::Field::Pass, 1u, passDecision.Value());
-            tapDecisions.Add(RecordPlans::Field::Pass, 2u, planned.indirect.Value());
         }
         if (feedback && runNotes.Pending()) flushRunNotes(RecordPlans::Flush::PassFeedback);
         split(6);
@@ -17319,7 +14651,6 @@ private:
         split(7);
         if (recorder->OpenBatchSerial() != serial) {
             ++totals.batchMoves;
-            if (frozen) space->RetainLast(recorder->OpenBatchSerial());
         }
         const auto commands = start.commands;
         auto& recording = recorder->GraphicsState();
@@ -17361,7 +14692,7 @@ private:
                     patchOperand(PatchArgumentPatch, handleBits(argumentPatch->source)), patchOperand(PatchArgumentPatch + 1u, argumentPatch->sourceOffset), patchOperand(PatchArgumentPatch + 2u, argumentPatch->sourceDevice), patchOperand(PatchArgumentPatch + 3u, argumentPatch->ringOffset),
                     patchOperand(PatchArgumentPatch + 4u, args.count), patchOperand(PatchArgumentPatch + 5u, args.stride), patchOperand(PatchArgumentPatch + 6u, args.recordBytes),
                     patchOperand(PatchArgumentPatch + 7u, args.vertexRule == Rule::Constant ? 1u : 0u), patchOperand(PatchArgumentPatch + 8u, args.vertexConstant), patchOperand(PatchArgumentPatch + 9u, args.instanceRule == Rule::Constant ? 1u : 0u), patchOperand(PatchArgumentPatch + 10u, args.instanceConstant),
-                    fixedOperand(minOneInstance() ? 1u : 0u)};
+                    fixedOperand(0u)};
                 for (std::size_t index = 0; index + 1u < patchOperands.size(); ++index) emitPatch[PatchArgumentPatch + index] = patchOperands[index].value;
                 const auto issuePatch = [&](const RecordPlans::Issued& command) -> bool {
                     if (command.op != RecordPlans::Op::ArgumentPatch || command.values.size() != ArgumentPatchOperands) return false;
@@ -17379,11 +14710,10 @@ private:
                     const auto sourceOffset = static_cast<VkDeviceSize>(values[1]);
                     const auto sourceDevice = static_cast<VkDeviceAddress>(values[2]);
                     const auto ringOffset = static_cast<VkDeviceSize>(values[3]);
-                    const std::uint32_t maxWork = indirectCountGuardEnabled() ? static_cast<std::uint32_t>(RefusedIndirectDrawWork) : 0xffffffffu;
+                    const std::uint32_t maxWork = 0xffffffffu;
                     const Graphics::Recorder::DrawArgumentRules rules{patched.count, patched.stride / 4u, patched.recordBytes / 4u, maxWork, patched.vertexRule == Rule::Constant ? 1u : 0u, patched.VertexDwordOffset() / 4u, patched.vertexConstant, (patched.instanceRule == Rule::Constant ? 1u : 0u) | (minOne ? 2u : 0u), patched.InstanceDwordOffset() / 4u, patched.instanceConstant};
                     if (sourceDevice != 0u && recorder->RecordDrawArguments(commands, sourceDevice, ringAddress + ringOffset, rules)) {
                         argumentPatchBarrierEmitted = true;
-                        if (indirectCountGuardEnabled()) totals.checkedArguments++;
                     } else {
                         PatchIndirectArguments(context, commands, patched, source, sourceOffset, ring->Handle(), ringOffset);
                         if (minOne) {
@@ -17487,7 +14817,7 @@ private:
                     hasBeginOps = true;
                 }
             }
-            if (depthRecord != nullptr && Images::DepthOptimalLayoutEnabled()) {
+            if (depthRecord != nullptr) {
                 depthRecord->EnsureLayout(commands, desiredDepthLayout);
                 if (desiredDepthLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) noteDepthInAttachmentLayout(depthRecord);
                 if (desiredDepthLayout != VK_IMAGE_LAYOUT_GENERAL) {
@@ -17508,7 +14838,7 @@ private:
         }
         const auto beforeDraw = [&]() {
             noteFaultToken(context, *recorder, commands, stages, FaultStage::graphics, parameters.indirect ? "indirect" : (parameters.indexed ? "indexed" : "draw"), parameters.indexCount, parameters.instanceCount);
-            if (countsSamples()) recorder->NoteSampledDraw(commands);
+            recorder->NoteSampledDraw(commands);
             return recorder->BeginInPassGpuTiming(DrawTimingKey | (std::uint64_t{0x7ec} << 48u) | (timedProgram & 0xffffffffffffull));
         };
         const auto issueDraw = [&](const RecordPlans::Issued& command) -> bool {
@@ -17582,7 +14912,7 @@ private:
             }
         }
         std::array<RecordPlans::Operand, 3> indexOperands;
-        if (indexInput) indexOperands = IndexOperands(emitPatch, *indexInput, parameters.indexSize);
+        if (indexInput) indexOperands = indexOperandsOf(emitPatch, PatchIndexBuffer, *indexInput, parameters.indexSize);
         if (parameters.indirect) {
             emitPatch[PatchParameters] = parameters.indirect->count;
             emitPatch[PatchParameters + 1u] = parameters.indirect->stride;
@@ -17651,7 +14981,7 @@ private:
         if (!listable) {
             const auto drawTiming = beforeDraw();
             if (meshIndirect) {
-                if (!meshDrawsSkipped()) context.Function<PFN_vkCmdDrawMeshTasksIndirectEXT>("vkCmdDrawMeshTasksIndirectEXT")(commands, argumentBuffer, argumentOffset, 1, sizeof(VkDrawMeshTasksIndirectCommandEXT));
+                context.Function<PFN_vkCmdDrawMeshTasksIndirectEXT>("vkCmdDrawMeshTasksIndirectEXT")(commands, argumentBuffer, argumentOffset, 1, sizeof(VkDrawMeshTasksIndirectCommandEXT));
             } else if (meshGrid) {
                 if (Downgrades::Active() && meshTraceLines.fetch_add(1, std::memory_order_relaxed) < 40u) {
                     std::string stagesText;
@@ -17665,7 +14995,7 @@ private:
                     for (const auto& binding : draw.layout.bindings) meshBindings += binding.stage == 0u ? 1u : 0u;
                     std::fprintf(stderr, "[recode-mesh] groups %u layers %u stride %u instances %u indices %u size %u indexed %d at 0x%llx first vertex %u input %u per group %u; bindings %zu (%zu mesh), uses %zu; push stages 0x%x;%s\n", meshGrid->groups, meshGrid->layers, meshGrid->layerStride, parameters.instanceCount, parameters.indexCount, parameters.indexSize, parameters.indexed ? 1 : 0, static_cast<unsigned long long>(parameters.indexAddress), parameters.firstVertex, state.stages.mesh->inputPrimitive, state.stages.mesh->primitivesPerGroup, draw.layout.bindings.size(), meshBindings, draw.uses.size(), static_cast<unsigned>(pushStages), stagesText.c_str());
                 }
-                if (!meshDrawsSkipped()) context.Function<PFN_vkCmdDrawMeshTasksEXT>("vkCmdDrawMeshTasksEXT")(commands, meshGrid->groups, parameters.instanceCount, meshGrid->layers);
+                context.Function<PFN_vkCmdDrawMeshTasksEXT>("vkCmdDrawMeshTasksEXT")(commands, meshGrid->groups, parameters.instanceCount, meshGrid->layers);
             } else if (parameters.indirect) {
                 const auto& args = *parameters.indirect;
                 if (indirectCount) {
@@ -17690,11 +15020,6 @@ private:
         }
         split(8);
 
-        if (plannedCaptures()) {
-            plannedEmit(RecordPlans::Step::Sets, 0u, setDynamicCounts[0] + setDynamicCounts[1], setCount);
-            plannedEmit(RecordPlans::Step::Push, static_cast<std::uint64_t>(pushStages), 0u, 0u);
-            plannedEmit(RecordPlans::Step::Draw, 0u, 0u, 0u);
-        }
         recorder->LeaveRenderPassOpen(passDrawKey, Graphics::Recorder::NoTiming, fenced, access);
         const auto keepSerial = recorder->OpenBatchSerial();
         const auto pipelineHandle = reinterpret_cast<std::uintptr_t>(pipeline.get());
@@ -17705,42 +15030,13 @@ private:
             planned.plan->keptHandle = pipelineHandle;
         }
         if (!framebufferFromPass || keepSerial != passBefore.serial) recorder->Keep(framebuffer);
-        std::uint32_t keeps = 2u;
-        std::uint32_t stageOwners = 0;
-        if (meshArgumentOwned != nullptr) {
-            recorder->Keep(meshArgumentOwned);
-            ++keeps;
-        }
+        if (meshArgumentOwned != nullptr) recorder->Keep(meshArgumentOwned);
         for (std::size_t index = 0; index < stages.size(); ++index) {
             const auto& stage = stages[index];
             for (const auto& owner : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owner));
-            stageOwners += static_cast<std::uint32_t>(stage.owners.size());
-            if (const auto& tableMap = stageTableMap(index, stage); tableMap != nullptr) {
-                recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
-                ++keeps;
-            }
+            if (const auto& tableMap = stageTableMap(index, stage); tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
         }
-        keeps += stageOwners;
-        if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) {
-            recorder->Keep(cachedMirrorTable);
-            ++keeps;
-        }
-        if (planned.tapping) {
-            tapDecisions.Add(RecordPlans::Field::Layout, 0u, handleBits(sets.main));
-            tapDecisions.Add(RecordPlans::Field::Layout, 1u, sets.split ? handleBits(sets.fragment) : 0u);
-            tapDecisions.Add(RecordPlans::Field::Pipeline, 0u, handleBits(pipeline.get()));
-            tapDecisions.Add(RecordPlans::Field::Sets, 0u, static_cast<std::uint64_t>(setDynamicCounts[0] + setDynamicCounts[1]) | (static_cast<std::uint64_t>(setCount) << 8u));
-            tapDecisions.Add(RecordPlans::Field::Push, 0u, static_cast<std::uint64_t>(pushStages));
-            tapDecisions.Add(RecordPlans::Field::Barrier, 0u, (parameters.indirect || meshRestartActive) ? 2u : 0u);
-            tapDecisions.Add(RecordPlans::Field::Draw, 0u, drawValueOf(parameters));
-            tapDecisions.Add(RecordPlans::Field::Keep, 0u, keeps + static_cast<std::uint32_t>(targetRecords.size()) + (depthRecord != nullptr ? 1u : 0u));
-            tapDecisions.Cover(RecordPlans::Field::Slots);
-            for (std::size_t index = 0; index < stages.size(); ++index) {
-                if (hasStageOverrides && index < stageOverridesScratch.size() && stageOverridesScratch[index].hasWords) tapDecisions.Add(RecordPlans::Field::Slots, static_cast<std::uint32_t>(index), slotsValue(stageOverridesScratch[index].slots));
-            }
-            planned.keeps = keeps + static_cast<std::uint32_t>(targetRecords.size()) + (depthRecord != nullptr ? 1u : 0u);
-            planned.owners = stageOwners;
-        }
+        if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder->Keep(cachedMirrorTable);
         const bool continuedSamePass = memoHit && passOpenBefore && recorder->RenderPassOpen() && recorder->RenderPassGeneration() == passGenBefore && keepSerial == passSerialBefore;
         const bool sameNotedPass = continuedSamePass && lastNotedPassRecorder == recorder->Id() && lastNotedPassGen == passGenBefore && lastNotedPassSerial == keepSerial;
         chainQuiet = Events::ThreadNotes() == chainNotes;
@@ -17761,28 +15057,22 @@ private:
             if (storeNow[index]) Graphics::StorageTexture::FlushPending(residents[index]->Descriptor().baseAddress, static_cast<std::size_t>(residents[index]->GuestBytes()), nullptr, "linear target");
         }
         totals.linearStores += static_cast<std::uint64_t>(std::ranges::count(storeNow, true));
-        if (memoizesTargets()) {
-            if (recordsTargets()) {
-                auto* surfaceTable = Resolve::Surfaces();
-                bool retiredAny = false;
-                if (continuedSamePass && surfaceTable != nullptr && surfaceTable->Retirements() != recordTargetMemo.surfaceRetirements) {
-                    for (const auto& record : targetRecords) {
-                        if (record == nullptr || record->retired) {
-                            retiredAny = true;
-                            break;
-                        }
-                    }
+        auto* surfaceTable = Resolve::Surfaces();
+        bool retiredAny = false;
+        if (continuedSamePass && surfaceTable != nullptr && surfaceTable->Retirements() != recordTargetMemo.surfaceRetirements) {
+            for (const auto& record : targetRecords) {
+                if (record == nullptr || record->retired) {
+                    retiredAny = true;
+                    break;
                 }
-                if (continuedSamePass && !retiredAny && surfaceTable != nullptr && recordTargetMemo.recorder == recorder->Id() && recordTargetMemo.generation == passGenBefore) {
-                    recordTargetMemo.surfaceRetirements = surfaceTable->Retirements();
-                    recordTargetMemo.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
-                    recordTargetMemo.valid = true;
-                } else {
-                    rememberRecordTargets(*recorder, state, views, targetRecords, depthRecord);
-                }
-            } else {
-                rememberTargets(*recorder, state, views, residents);
             }
+        }
+        if (continuedSamePass && !retiredAny && surfaceTable != nullptr && recordTargetMemo.recorder == recorder->Id() && recordTargetMemo.generation == passGenBefore) {
+            recordTargetMemo.surfaceRetirements = surfaceTable->Retirements();
+            recordTargetMemo.depthGeneration = Images::Depths().Generation();
+            recordTargetMemo.valid = true;
+        } else {
+            rememberRecordTargets(*recorder, state, views, targetRecords, depthRecord);
         }
         if (passTracked) rememberPass(*recorder, onPass, passSeeded ? std::optional<std::uint64_t>(seededValue) : std::nullopt, passResult, keyShape, key, pipelineHandle, framebufferExtent, framebuffer);
         const bool knownWrites = !passWrites.empty() && stageStorageImages.empty() && !access.anyWrites && access.step != 0u && (chainQuiet || harmlessNotes) && recorder->OpenBatchSerial() == serial && apartFromImages(passWrites);
@@ -17792,7 +15082,7 @@ private:
         } else if (!passWrites.empty() || !stageStorageImages.empty() || access.anyWrites) {
             drawChainBreaks().fetch_add(1u, std::memory_order_acq_rel);
         }
-        const bool closesNoted = harmlessNotes || (sparesSetups && DrawChain::ClosesOnlyNoted());
+        const bool closesNoted = harmlessNotes || sparesSetups;
         if (closesNoted) closeNotedSetups();
         if (harmlessNotes) chainQuiet = true;
         openChain(draw, stages, *recorder, {descriptorSets, pipeline, depthRecord, pageTableHandle, pushStages, passDrawKey, timedProgram, sets.split, fenced, forced, access.anyReads, access.anyWrites, knownWrites, closesNoted});
@@ -17828,61 +15118,36 @@ private:
         };
         auto* table = Resolve::Surfaces();
         if (table == nullptr) return refuse("no surface table");
-        if (ownsImages()) {
-            if (!supportedTargetSamples(color)) return refuse("multisampled target");
-            if ((color.dccAddress != 0u || color.cmaskAddress != 0u) && !Images::MetadataRecords()) return refuse("target with DCC or CMASK metadata");
-            if (color.staged) return refuse("staged target");
-            if (color.depthSlice != 0u) return refuse("target slice of a volume");
-        } else if (color.samples != 1u || color.mipTail || color.dccAddress != 0u || color.cmaskAddress != 0u || color.staged || color.depthSlice != 0u) {
-            return refuse("target needs metadata, samples, a mip tail or a slice");
+        if (!supportedTargetSamples(color)) return refuse("multisampled target");
+        if (color.staged) return refuse("staged target");
+        if (color.depthSlice != 0u) return refuse("target slice of a volume");
+        std::string ownedWhy;
+        const auto ownedResource = targetSurfaceResource(color);
+        const auto ownedKey = Images::KeyOf(ownedResource, ownedWhy);
+        if (!ownedKey.has_value()) return refuse("target key: " + ownedWhy);
+        std::uint32_t containingLayer = 0;
+        Absorbed absorbed;
+        bool replaced = false;
+        askOrigin = "target";
+        auto owned = ownedRecord(context, *table, ownedKey->surface, &containingLayer, &absorbed, &replaced);
+        if (owned == nullptr && ownedWhy.empty()) {
+            auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy, false);
+            if ((replaced || (!holdsBlockTexels(ownedKey->surface) && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
+            owned = table->Seed(adopted);
+            absorbLayers(context, *table, owned, absorbed);
         }
-        if (ownsImages()) {
-            if (!ownsTargets()) return refuse("target records are off");
-            std::string ownedWhy;
-            const auto ownedResource = targetSurfaceResource(color);
-            const auto ownedKey = Images::KeyOf(ownedResource, ownedWhy);
-            if (!ownedKey.has_value()) return refuse("target key: " + ownedWhy);
-            if ((ownedKey->surface.mips > 1u || color.mipTail) && (!recordsMipChains() || ownedKey->surface.width < mipChainMinWidth())) return refuse("target with a mip chain");
-            std::uint32_t containingLayer = 0;
-            Absorbed absorbed;
-            bool replaced = false;
-            askOrigin = "target";
-            auto owned = ownedRecord(context, *table, ownedKey->surface, ownedWhy, &containingLayer, &absorbed, &replaced);
-            if (owned == nullptr && ownedWhy.empty()) {
-                const bool needStorage = color.samples <= 1u && !Images::ColorOptimalLayoutEnabled();
-                auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy, needStorage);
-                poisonRecord(context, adopted.get());
-                if ((replaced || (!holdsBlockTexels(ownedKey->surface) && clearsTransientWrites() && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
-                if (adopted != nullptr && (ownedKey->surface.mips > 1u || zeroesAllNewTargets()) && zeroesNewChains() && context.recorder != nullptr) zeroRecord(context, *context.recorder, *table, *adopted);
-                owned = table->Seed(adopted);
-                absorbLayers(context, *table, owned, absorbed);
-            }
-            if (owned == nullptr) return refuse("target surface: " + ownedWhy);
-            applyMetadataClear(context, owned, recordingProgram, Images::MetadataAccess::Target);
-            auto* ownedVulkan = dynamic_cast<Images::VulkanSurface*>(owned->device.get());
+        if (owned == nullptr) return refuse("target surface: " + ownedWhy);
+        applyMetadataClear(context, owned, recordingProgram, Images::MetadataAccess::Target);
+        auto* ownedVulkan = dynamic_cast<Images::VulkanSurface*>(owned->device.get());
+        if (ownedVulkan == nullptr) return refuse("target surface without a Vulkan image");
+        if (!ownedVulkan->AllowsFormat(color.format)) {
+            promoteSurfaceToStorage(context, owned, 2u);
+            ownedVulkan = dynamic_cast<Images::VulkanSurface*>(owned->device.get());
             if (ownedVulkan == nullptr) return refuse("target surface without a Vulkan image");
-            if (!ownedVulkan->AllowsFormat(color.format)) {
-                promoteSurfaceToStorage(context, owned, 2u);
-                ownedVulkan = dynamic_cast<Images::VulkanSurface*>(owned->device.get());
-                if (ownedVulkan == nullptr) return refuse("target surface without a Vulkan image");
-            }
-            view = ownedVulkan->AttachmentView(color.format, color.mip, containingLayer + ownedResource.baseArray + color.arraySlice, std::max(color.layers, 1u), ownedWhy);
-            if (view == VK_NULL_HANDLE) return refuse(ownedWhy);
-            return owned;
         }
-        std::string why;
-        const auto resource = Graphics::SurfaceForTarget(color);
-        const auto key = Images::KeyOf(resource, why);
-        if (!key.has_value()) return refuse("target key: " + why);
-        const auto found = table->FindFromResource(key->surface, resource, why);
-        if (!found.has_value()) return refuse("target surface: " + why);
-        auto record = found->surface;
-        if (record == nullptr) return refuse("target written by another owner");
-        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
-        if (vulkan == nullptr) return refuse("target surface without a Vulkan image");
-        view = vulkan->AttachmentView(color.format, color.mip, resource.baseArray + color.arraySlice, std::max(color.layers, 1u), why);
-        if (view == VK_NULL_HANDLE) return refuse(why);
-        return record;
+        view = ownedVulkan->AttachmentView(color.format, color.mip, containingLayer + ownedResource.baseArray + color.arraySlice, std::max(color.layers, 1u), ownedWhy);
+        if (view == VK_NULL_HANDLE) return refuse(ownedWhy);
+        return owned;
     }
 
     static bool layered(std::uint32_t dimension) {
@@ -17912,16 +15177,6 @@ private:
 
     using Absorbed = std::vector<std::pair<std::shared_ptr<Images::Surface>, std::uint32_t>>;
 
-    static bool keepsOverwrittenTableImages() {
-        static const bool keeps = std::getenv("APS5_RECODE_TABLE_OVERWRITTEN_REBIND") == nullptr;
-        return keeps;
-    }
-
-    static bool keepsOverwrittenAcrossTables() {
-        static const bool keeps = std::getenv("APS5_RECODE_TABLE_OVERWRITTEN_PER_TABLE") == nullptr;
-        return keeps && keepsOverwrittenTableImages();
-    }
-
     static std::uint64_t shapeHash(const Images::SurfaceKey& key) {
         std::uint64_t hash = key.address * 0x9e3779b97f4a7c15ull;
         const std::uint64_t parts[] = {key.bytes, std::uint64_t{key.width} | (std::uint64_t{key.height} << 20u) | (std::uint64_t{key.depth} << 40u), std::uint64_t{key.format} | (std::uint64_t{key.mips} << 16u) | (std::uint64_t{key.tileMode} << 32u) | (std::uint64_t{key.dimension} << 48u), std::uint64_t{key.pitch} | (std::uint64_t{key.pipeBankXor} << 32u)};
@@ -17936,17 +15191,9 @@ private:
         return (overwritten & BuriedMark) != 0u ? Events::Shared().ChangedSince(address, bytes, stamp) : Events::Shared().ChangedByCpuSince(address, bytes, stamp);
     }
 
-    static bool buriesImages() {
-        static const bool buries = [] {
-            const char* value = std::getenv("APS5_RECODE_BURY_IMAGES");
-            return (value == nullptr || std::string_view(value) != "0") && keepsOverwrittenAcrossTables() && takesTablesOver();
-        }();
-        return buries;
-    }
-
     void giveUpBuried() {
         const auto frame = ResidencyService::Get().Frame();
-        if (frame == lastBurialFrame || !buriesImages()) return;
+        if (frame == lastBurialFrame) return;
         lastBurialFrame = frame;
         auto* table = Resolve::Surfaces();
         if (table == nullptr) return;
@@ -17972,7 +15219,6 @@ private:
     }
 
     void noteOverwrittenShape(const Images::SurfaceKey& key, std::uint64_t serial) {
-        if (!keepsOverwrittenAcrossTables()) return;
         if (overwrittenShapes.size() >= 65536u) overwrittenShapes.clear();
         overwrittenShapes[shapeHash(key)] = serial;
     }
@@ -18038,15 +15284,10 @@ private:
         held.feedbackDepth = from.feedbackDepth;
         held.feedbackStencil = from.feedbackStencil;
         held.hasUnowned = from.hasUnowned;
-        if (takesTablesOver()) {
-            held.holder = from.holder;
-            held.retiredPositions = from.retiredPositions;
-            held.retiredScanAll = from.retiredScanAll;
-            return;
-        }
-        held.ClearOverwritten();
-        held.retiredPositions.clear();
-        held.retiredScanAll = true;
+        held.holder = from.holder;
+        held.retiredPositions = from.retiredPositions;
+        held.retiredScanAll = from.retiredScanAll;
+        return;
     }
 
     static void markOverwritten(TableImages& held, std::size_t position, std::uint64_t serial) {
@@ -18129,8 +15370,7 @@ private:
                 totals.shapesKeptChanged++;
                 return false;
             }
-            static const bool replacesPartial = std::getenv("APS5_RECODE_REPLACE_PARTIAL_SHAPES") != nullptr;
-            if (!replacesPartial && (record->key.address < key.address || record->key.address + record->key.bytes > key.address + key.bytes)) {
+            if (record->key.address < key.address || record->key.address + record->key.bytes > key.address + key.bytes) {
                 totals.shapesKeptPartial++;
                 return false;
             }
@@ -18139,20 +15379,11 @@ private:
         return any;
     }
 
-    static bool blockTexelsOn() {
-        static const bool on = [] {
-            const char* value = std::getenv("APS5_RECODE_BLOCK_TEXELS");
-            return value == nullptr || std::strcmp(value, "0") != 0;
-        }();
-        return on;
-    }
-
     bool holdsBlockTexels(const Images::SurfaceKey& key) const {
         return !blockTexelPlaces.empty() && blockTexelPlaces.contains({key.address, key.bytes, key.width, key.height});
     }
 
     bool keepsBlockTexels(const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key) {
-        if (!blockTexelsOn()) return false;
         for (const auto& record : overlapping) {
             if (!record->seeded || record->retired || !Images::SameBlockTexels(record->key, key)) continue;
             const auto& texels = Graphics::IsBlockCompressed(key.format) ? record->key : key;
@@ -18164,28 +15395,7 @@ private:
         return holdsBlockTexels(key);
     }
 
-    void noteNewestRecord(const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key) {
-        const Images::Surface* first = nullptr;
-        const Images::Surface* newest = nullptr;
-        std::size_t backings = 0;
-        for (const auto& record : overlapping) {
-            if (!record->seeded || record->retired) continue;
-            if (Images::SameBacking(record->key, key)) {
-                backings++;
-                if (first == nullptr) first = record.get();
-            }
-            if (record->gpuNewer && (newest == nullptr || record->imageStamp > newest->imageStamp)) newest = record.get();
-        }
-        if (backings > 1u) totals.sameBackingSeveral++;
-        if (first == nullptr || newest == nullptr || newest == first || newest->imageStamp <= first->imageStamp) return;
-        totals.newerOverlapping++;
-        if (totals.newerOverlapping > 24u) return;
-        const auto& a = first->key;
-        const auto& b = newest->key;
-        std::fprintf(stderr, "[recode-newest] %s by %016llx asked 0x%llx %ux%u fmt %u: same-backing record %ux%u fmt %u tile %u (gpu %d stamp %llu) is older than overlapping 0x%llx %ux%u fmt %u tile %u (stamp %llu)\n", askOrigin, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)), static_cast<unsigned long long>(key.address), key.width, key.height, key.format, a.width, a.height, a.format, a.tileMode, first->gpuNewer ? 1 : 0, static_cast<unsigned long long>(first->imageStamp), static_cast<unsigned long long>(b.address), b.width, b.height, b.format, b.tileMode, static_cast<unsigned long long>(newest->imageStamp));
-    }
-
-    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr, bool keepOverlapping = false, std::uint64_t* skippedStamp = nullptr) {
+    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr, bool keepOverlapping = false, std::uint64_t* skippedStamp = nullptr) {
         auto ownedMark = TickClock::now();
         auto& overlapping = ownedOverlapScratch;
         struct OverlapGuard {
@@ -18201,12 +15411,10 @@ private:
             totals.ownedCounts[part]++;
         };
         askWrites = replaced != nullptr;
-        static const bool checksNewest = std::getenv("APS5_RECODE_CHECK_NEWEST_RECORD") != nullptr;
-        if (checksNewest) noteNewestRecord(overlapping, key);
         for (const auto& record : overlapping) {
             if (!record->seeded || record->retired || !Images::SameBacking(record->key, key)) continue;
             table.Touch(*record);
-            if (refreshesRecords() && table.RefreshIfChanged(record)) {
+            if (table.RefreshIfChanged(record)) {
                 totals.recordsRefreshed++;
                 if (context.recorder != nullptr && !deferDrain) drainSurfaces(context, *context.recorder);
             }
@@ -18216,7 +15424,7 @@ private:
         if (layer != nullptr) {
             if (auto containing = layersOfRecord(overlapping, key, *layer)) {
                 table.Touch(*containing);
-                if (replaced == nullptr && refreshesRecords() && refreshesLayerReads()) {
+                if (replaced == nullptr) {
                     if (table.RefreshIfChanged(containing)) {
                         totals.recordsRefreshed++;
                         if (context.recorder != nullptr && !deferDrain) drainSurfaces(context, *context.recorder);
@@ -18229,7 +15437,7 @@ private:
         }
         if (replaced == nullptr) totals.shapesReadFirst++;
         const bool blockTexels = keepsBlockTexels(overlapping, key);
-        if (replaced != nullptr && !blockTexels && !handsOverThroughMemory() && replacesWrittenShapes(table, overlapping, key)) {
+        if (replaced != nullptr && !blockTexels && replacesWrittenShapes(table, overlapping, key)) {
             if (!pendingGhosts.empty()) {
                 const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
                 clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));
@@ -18245,7 +15453,7 @@ private:
             noteOwned(3);
             return nullptr;
         }
-        const bool willStartCleared = replaced != nullptr && !blockTexels && !handsOverThroughMemory() && clearsTransientWrites() && Events::GpuWrites().ChangedSince(key.address, key.bytes, 0u);
+        const bool willStartCleared = replaced != nullptr && !blockTexels && Events::GpuWrites().ChangedSince(key.address, key.bytes, 0u);
         if (willStartCleared && !pendingGhosts.empty()) {
             const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
             clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));
@@ -18270,7 +15478,7 @@ private:
                 totals.shapesReplaced++;
                 continue;
             }
-            if (pendingGhostsEnabled() && willStartCleared && record->gpuNewer && record->mirrorStale && context.recorder != nullptr) {
+            if (willStartCleared && record->gpuNewer && record->mirrorStale && context.recorder != nullptr) {
                 const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
                 if (deferGhost(context, table, record, std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u))) {
                     *replaced = true;
@@ -18281,17 +15489,17 @@ private:
                 totals.compressedAliases++;
                 continue;
             }
-            if (replaced == nullptr && keepsReadShapes() && !record->gpuNewer && !record->mirrorStale) {
+            if (replaced == nullptr && !record->gpuNewer && !record->mirrorStale) {
                 totals.readShapesKept++;
                 continue;
             }
-            if (replaced == nullptr && keepsWrittenSizesForReads() && record->gpuNewer && record->key.width != key.width && record->key.height != key.height && !(blockTexelsOn() && Images::SameBlockTexels(record->key, key))) {
+            if (replaced == nullptr && record->gpuNewer && record->key.width != key.width && record->key.height != key.height && !Images::SameBlockTexels(record->key, key)) {
                 totals.readSizesKeptOverWrites++;
                 if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
                 if (skippedStamp != nullptr && record->stamp > *skippedStamp) *skippedStamp = record->stamp;
                 continue;
             }
-            if (replaced == nullptr && keepsWrittenOffsetsForReads() && record->gpuNewer && unrelatedPlacement(record->key, key)) {
+            if (replaced == nullptr && record->gpuNewer && unrelatedPlacement(record->key, key)) {
                 totals.readOffsetsKeptOverWrites++;
                 if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
                 if (skippedStamp != nullptr && record->stamp > *skippedStamp) *skippedStamp = record->stamp;
@@ -18344,7 +15552,7 @@ private:
                 handOverAsk = asked;
             }
             askKey = &key;
-            const bool handed = handOverShape(context, table, record, why);
+            const bool handed = handOverShape(context, table, record);
             askKey = nullptr;
             if (!handed) {
                 noteOwned(4);
@@ -18382,8 +15590,6 @@ private:
     }
 
     bool overlapsDrawTargets(const Images::Surface& record) const {
-        static const bool handsOver = std::getenv("APS5_RECODE_READS_HAND_OVER_TARGETS") != nullptr;
-        if (handsOver) return false;
         const auto begin = record.key.address;
         const auto end = begin + record.key.bytes;
         return std::ranges::any_of(drawTargets, [&](const auto& range) { return range.first < end && range.second > begin; });
@@ -18397,22 +15603,6 @@ private:
         }
     }
 
-    static bool keepsWrittenSizesForReads() {
-        static const bool keeps = [] {
-            const char* value = std::getenv("APS5_RECODE_READS_KEEP_WRITTEN_SIZES");
-            return value == nullptr || std::strcmp(value, "0") != 0;
-        }();
-        return keeps;
-    }
-
-    static bool keepsWrittenOffsetsForReads() {
-        static const bool keeps = [] {
-            const char* value = std::getenv("APS5_RECODE_READS_KEEP_WRITTEN_OFFSETS");
-            return value == nullptr || std::strcmp(value, "0") != 0;
-        }();
-        return keeps;
-    }
-
     static bool unrelatedPlacement(const Images::SurfaceKey& held, const Images::SurfaceKey& asked) {
         if (held.address == asked.address) return false;
         if (held.width == asked.width && held.height == asked.height && held.mips == asked.mips) return true;
@@ -18421,20 +15611,11 @@ private:
         return (held.address < asked.address && heldEnd < askedEnd) || (held.address > asked.address && heldEnd > askedEnd);
     }
 
-    static bool keepsReadShapes() {
-        static const bool keeps = [] {
-            const char* value = std::getenv("APS5_RECODE_SHAPES_KEEP_READS");
-            return value == nullptr || std::strcmp(value, "0") != 0;
-        }();
-        return keeps;
-    }
-
-    bool handOverShape(const Context& context, Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, std::string& why) {
+    bool handOverShape(const Context& context, Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record) {
         Images::RaiseGeneration(*record);
         applyMetadataClear(context, record, recordingProgram);
-        static const bool dropsChangedByLive = std::getenv("APS5_RECODE_DROP_CHANGED_BY_LIVE") != nullptr;
         const bool changed = record->gpuNewer && table.ChangedSinceWrite(*record);
-        const bool writesBackAnyway = changed && !dropsChangedByLive && table.ChangedOnlyByLiveRecords(*record);
+        const bool writesBackAnyway = changed && table.ChangedOnlyByLiveRecords(*record);
         if (writesBackAnyway) totals.writtenBackUnderLive++;
         if (censusWatched().any.load(std::memory_order_acquire)) watchRecordEvent(changed && !writesBackAnyway ? "dropped at hand-over" : record->gpuNewer ? "written back at hand-over" : "retired at hand-over", *record, Downgrades::ProgramHash(recordingProgram), changed ? table.ChangeOf(*record) : std::string());
         const bool watches = Images::WatchesRecords();
@@ -18463,7 +15644,7 @@ private:
                 if (Downgrades::Watching()) Downgrades::WatchTouch(("a GPU-written record retired unwritten at a hand-over, " + reason).c_str(), record->key.address, record->key.bytes);
             } else {
                 const auto writtenAt = record->stamp;
-                noteWrittenBack(*context.recorder, record->key.address, record->key.bytes, writesBackAnyway, "hand-over write-backs");
+                noteWrittenBack(record->key.address, record->key.bytes, writesBackAnyway, "hand-over write-backs");
                 restampAfterWriteBack(table, record, writtenAt, false);
                 totals.writeBacks++;
                 totals.writeBackBytes += record->key.bytes;
@@ -18506,8 +15687,7 @@ private:
     }
 
     bool writeBackOlderFirst(const Context& context, Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record) {
-        static const bool orders = std::getenv("APS5_RECODE_WRITE_BACK_UNORDERED") == nullptr;
-        if (!orders || context.recorder == nullptr) return true;
+        if (context.recorder == nullptr) return true;
         bool complete = true;
         for (const auto& other : table.Overlapping(record->key.address, record->key.bytes)) {
             if (other.get() == record.get() || other->retired || !other->gpuNewer || !other->mirrorStale || other->stamp >= record->stamp) continue;
@@ -18519,7 +15699,7 @@ private:
                 continue;
             }
             const auto writtenAt = other->stamp;
-            noteWrittenBack(*context.recorder, other->key.address, other->key.bytes, false, "older-first write-backs");
+            noteWrittenBack(other->key.address, other->key.bytes, false, "older-first write-backs");
             restampAfterWriteBack(table, other, writtenAt, true);
             table.MarkWrittenBack(*other);
             totals.olderWrittenBackFirst++;
@@ -18528,9 +15708,8 @@ private:
     }
 
     void keepColourOver(std::uint64_t begin, std::uint64_t size) {
-        static const bool drops = std::getenv("APS5_RECODE_DEPTH_WRITE_BACK_DROPS") != nullptr;
         auto* table = Resolve::Surfaces();
-        if (drops || table == nullptr || size == 0u) return;
+        if (table == nullptr || size == 0u) return;
         for (const auto& record : table->Overlapping(begin, size)) {
             if (record->retired || !record->gpuNewer || !record->mirrorStale) continue;
             table->MarkGpuWritten(*record);
@@ -18539,8 +15718,6 @@ private:
     }
 
     void restampAfterWriteBack(Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, std::uint64_t writtenAt, bool stays) {
-        static const bool restamps = std::getenv("APS5_RECODE_WRITE_BACK_NO_RESTAMP") == nullptr;
-        if (!restamps) return;
         if (stays && !record->retired && record->gpuNewer) {
             table.MarkGpuWritten(*record);
             totals.writeBackSelfRestamps++;
@@ -18552,14 +15729,8 @@ private:
         }
     }
 
-    void noteWrittenBack(Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, bool beneathLive = false, const char* source = "record write-backs") {
-        if (!Mirror::WritesEnabled()) return;
-        if (marksWriteBacks()) MemoryCore::Get().NoteMirrorAhead(address, bytes);
-        if (notesRecordRanges()) {
-            UploadClash::NoteTracked(address, bytes);
-            const auto mark = MemoryCore::Get().NoteGpuWrite(address, bytes, recorder.OpenBatchSerial());
-            if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
-        }
+    void noteWrittenBack(std::uint64_t address, std::uint64_t bytes, bool beneathLive = false, const char* source = "record write-backs") {
+        MemoryCore::Get().NoteMirrorAhead(address, bytes);
         Downgrades::WatchTouch(beneathLive ? "a record written back beneath a live newer record" : "a record written back", address, bytes);
         if (beneathLive) return;
         const std::array written{std::pair{address, address + bytes}};
@@ -18573,7 +15744,7 @@ private:
 
     static void noteRefusedImage(std::string_view why) {
         lastRefusedImage() = why;
-        if (auto* table = Resolve::Surfaces(); table != nullptr && ownsImages()) table->NoteRefused(why);
+        if (auto* table = Resolve::Surfaces(); table != nullptr) table->NoteRefused(why);
     }
 
     void reclaimStorageSlots(const Context& context, const TableImages* activeTable = nullptr, bool allowSync = false) {
@@ -18657,7 +15828,7 @@ private:
             noteRefusedImage("unsupported 64-bit storage atomic");
             return nullptr;
         }
-        const bool memoizes = !wide && (hoist != nullptr ? (hoist->memoizes && ownsStorage()) : (memoizesSampled() && ownsStorage() && targetTraceList().empty() && !Downgrades::Watching()));
+        const bool memoizes = !wide && (hoist != nullptr ? hoist->memoizes : !Downgrades::Watching());
         const SampledMemoKey memoKey{request.kind, request.words, request.flags};
         const bool writesRaw = !speculativeTable && (request.flags & Heap::RequestFlag::Written) != 0u && Images::MetadataAccessOf(request.words) == Images::MetadataAccess::Raw;
         const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 53u) & (storageFastPtrs.size() - 1u);
@@ -18686,7 +15857,7 @@ private:
                     }
                     const auto latestShared = hoist != nullptr ? hoist->latestShared : Events::Shared().Serial();
                     const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
-                    const bool refreshes = hoist != nullptr ? hoist->refreshes : refreshesRecords();
+                    const bool refreshes = hoist != nullptr ? hoist->refreshes : true;
                     if (refreshes && !held->gpuNewer && !held->mirrorStale && memoEntry->sharedStamp != latestShared) {
                         if (memoEntry->cleanStamp != 0u && !Events::Shared().RecordChangedSince(held->key.address, held->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*held))) {
                             memoEntry->cleanStamp = currentShared;
@@ -18775,10 +15946,6 @@ private:
             return nullptr;
         }
         const auto& surface = key->surface;
-        if (!ownsStorage()) {
-            noteRefusedImage("storage records are off");
-            return nullptr;
-        }
         if (!Resolve::StorageRecordShape(request)) {
             noteRefusedImage("storage with a typed view, atomics or another shape");
             return nullptr;
@@ -18799,7 +15966,7 @@ private:
                 }
             }
         }
-        auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, directWrite ? &replaced : nullptr, false, &skippedGpuNewer, speculativeTable);
+        auto record = ownedRecord(context, *table, surface, &layer, &absorbed, directWrite ? &replaced : nullptr, false, &skippedGpuNewer, speculativeTable);
         totals.storageSplit[1] += elapsed(missMark);
         missMark = TickClock::now();
         bool created = false;
@@ -18807,12 +15974,11 @@ private:
             layer = 0;
             record = table->Create(surface, request.words, why, true);
             created = record != nullptr;
-            poisonRecord(context, record.get());
-            const bool clearNew = !wide && (replaced || (directWrite && !holdsBlockTexels(surface) && clearsTransientWrites() && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u)) || (speculativeTable && skippedGpuNewer && clearsTransientWrites()));
+            const bool clearNew = !wide && (replaced || (directWrite && !holdsBlockTexels(surface) && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u)) || (speculativeTable && skippedGpuNewer));
             if (clearNew && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record, false, !speculativeTable);
             record = table->Seed(record);
             if (record != nullptr) {
-                if (seedsStorageRecords() && context.recorder != nullptr) {
+                if (context.recorder != nullptr) {
                     drainSurfaces(context, *context.recorder);
                     totals.storageRecordsSeeded++;
                 }
@@ -18913,7 +16079,7 @@ private:
     }
 
     static bool readsClearedDepth(const std::array<std::uint32_t, 8>& words) {
-        if (!Images::DepthRecordsOn() || Images::MetadataAccessOf(words) != Images::MetadataAccess::Compressed || !Images::Depths().ClearsToZero()) return false;
+        if (Images::MetadataAccessOf(words) != Images::MetadataAccess::Compressed || !Images::Depths().ClearsToZero()) return false;
         std::string why;
         const auto key = Images::KeyOf(words, why);
         if (!key.has_value()) return false;
@@ -18932,58 +16098,53 @@ private:
             std::shared_ptr<Images::DepthRecord> depthRecord;
             bool depthStencil = false;
             const Heap::DeferredImage deferred{0u, requests.image};
-            if (ownsImages()) {
-                const bool cleared = requests.creates && readsClearedDepth(requests.image.words);
-                if (!ownedSampledSlot(context, program, deferred, out.slot, &owner, &record, hoist, requests.creates && !cleared, true, nullptr, &depthRecord, 0, 0, &depthStencil)) {
-                    refusal = cleared ? GpuImages::ClearedDepth : "no record";
-                    return false;
-                }
-                out.owner = std::move(owner);
-                if (record != nullptr) {
-                    out.slotOwner = record->SlotOwner();
-                    const auto generation = record->generation;
-                    out.current = [held = std::weak_ptr<Images::Surface>(record), generation, heap = Resolve::HeapDevice()] {
-                        const auto surface = held.lock();
-                        return surface != nullptr && Images::Current(*surface, generation) && Resolve::HeapDevice() == heap;
-                    };
-                    out.refresh = [held = std::weak_ptr<Images::Surface>(record)] {
-                        const auto surface = held.lock();
-                        auto* surfaces = Resolve::Surfaces();
-                        if (surface == nullptr || surfaces == nullptr || !refreshesRecords() || surface->retired || surface->gpuNewer || surface->mirrorStale) return false;
-                        return surfaces->RefreshIfChanged(surface);
-                    };
-                    out.source = record.get();
-                    out.address = record->key.address;
-                    out.bytes = record->key.bytes;
-                    if (record->gpuNewer) out.kind = GpuImages::ImageKind::Color;
-                    out.format = record->key.format;
-                    out.width = record->key.width;
-                    out.height = record->key.height;
-                } else if (depthRecord != nullptr) {
-                    out.current = [held = std::weak_ptr<Images::DepthRecord>(depthRecord), heap = Resolve::HeapDevice()] {
-                        const auto live = held.lock();
-                        return live != nullptr && !live->Retired() && Resolve::HeapDevice() == heap;
-                    };
-                    if (depthStencil && depthRecord->Key().stencilAddress != 0u && depthRecord->StencilBytes() != 0u) {
-                        out.address = depthRecord->Key().stencilAddress;
-                        out.bytes = depthRecord->StencilBytes();
-                    } else {
-                        out.address = depthRecord->Key().address;
-                        out.bytes = depthRecord->PlaneBytes();
-                        if (depthRecord->Key().slice == 0u && depthRecord->Key().samples <= 1u) out.kind = GpuImages::ImageKind::Depth;
-                        out.format = static_cast<std::uint32_t>(depthRecord->Key().format);
-                        out.width = depthRecord->Key().width;
-                        out.height = depthRecord->Key().height;
-                    }
-                } else if (Images::DepthRecordsOn()) {
-                    const auto depthGeneration = Images::Depths().Generation();
-                    out.current = [depthGeneration, heap = Resolve::HeapDevice()] {
-                        return Images::Depths().Generation() == depthGeneration && Resolve::HeapDevice() == heap;
-                    };
-                }
-            } else if (!Resolve::BindImageSlot(requests.image, out.slot, out.owner)) {
-                refusal = "image";
+            const bool cleared = requests.creates && readsClearedDepth(requests.image.words);
+            if (!ownedSampledSlot(context, program, deferred, out.slot, &owner, &record, hoist, requests.creates && !cleared, true, nullptr, &depthRecord, 0, 0, &depthStencil)) {
+                refusal = cleared ? GpuImages::ClearedDepth : "no record";
                 return false;
+            }
+            out.owner = std::move(owner);
+            if (record != nullptr) {
+                out.slotOwner = record->SlotOwner();
+                const auto generation = record->generation;
+                out.current = [held = std::weak_ptr<Images::Surface>(record), generation, heap = Resolve::HeapDevice()] {
+                    const auto surface = held.lock();
+                    return surface != nullptr && Images::Current(*surface, generation) && Resolve::HeapDevice() == heap;
+                };
+                out.refresh = [held = std::weak_ptr<Images::Surface>(record)] {
+                    const auto surface = held.lock();
+                    auto* surfaces = Resolve::Surfaces();
+                    if (surface == nullptr || surfaces == nullptr || surface->retired || surface->gpuNewer || surface->mirrorStale) return false;
+                    return surfaces->RefreshIfChanged(surface);
+                };
+                out.source = record.get();
+                out.address = record->key.address;
+                out.bytes = record->key.bytes;
+                if (record->gpuNewer) out.kind = GpuImages::ImageKind::Color;
+                out.format = record->key.format;
+                out.width = record->key.width;
+                out.height = record->key.height;
+            } else if (depthRecord != nullptr) {
+                out.current = [held = std::weak_ptr<Images::DepthRecord>(depthRecord), heap = Resolve::HeapDevice()] {
+                    const auto live = held.lock();
+                    return live != nullptr && !live->Retired() && Resolve::HeapDevice() == heap;
+                };
+                if (depthStencil && depthRecord->Key().stencilAddress != 0u && depthRecord->StencilBytes() != 0u) {
+                    out.address = depthRecord->Key().stencilAddress;
+                    out.bytes = depthRecord->StencilBytes();
+                } else {
+                    out.address = depthRecord->Key().address;
+                    out.bytes = depthRecord->PlaneBytes();
+                    if (depthRecord->Key().slice == 0u && depthRecord->Key().samples <= 1u) out.kind = GpuImages::ImageKind::Depth;
+                    out.format = static_cast<std::uint32_t>(depthRecord->Key().format);
+                    out.width = depthRecord->Key().width;
+                    out.height = depthRecord->Key().height;
+                }
+            } else {
+                const auto depthGeneration = Images::Depths().Generation();
+                out.current = [depthGeneration, heap = Resolve::HeapDevice()] {
+                    return Images::Depths().Generation() == depthGeneration && Resolve::HeapDevice() == heap;
+                };
             }
         }
         if (requests.sampled && !Resolve::BindSamplerSlot(requests.sampler, out.samplerSlot, out.samplerOwner)) {
@@ -18993,29 +16154,26 @@ private:
         return true;
     }
 
-    bool prepareGpuImages(const Context& context, const Resolve::ResolvedDraw& work, bool dispatch, std::string& reason) {
+    bool prepareGpuImages(const Context& context, const Resolve::ResolvedDraw& work, std::string& reason) {
         const auto* program = gpuImagesProgram(work);
         if (program == nullptr || context.recorder == nullptr) return true;
         auto* table = GpuImages::Installed();
         if (planned.tape) flushRunNotes(RecordPlans::Flush::Images);
         SampledHoist hoist;
-        const bool hasHoist = ownsImages();
-        if (hasHoist) {
-            hoist.table = Resolve::Surfaces();
-            hoist.memoizes = memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching();
-            hoist.refreshes = refreshesRecords();
-            hoist.hasSampledHooks = sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u;
-            hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
-            hoist.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
-            hoist.currentFrame = ResidencyService::Get().Frame();
-            hoist.latestShared = Events::Shared().Serial();
-            hoist.currentShared = Events::Shared().SettledSerial();
-            hoist.currentHeap = Resolve::HeapDevice();
-            hoist.batchSerial = context.recorder->OpenBatchSerial();
-            hoist.deferDrain = false;
-            hoist.colorOptimalLayout = Images::ColorOptimalLayoutEnabled();
-        }
-        const SampledHoist* hoistPtr = hasHoist ? &hoist : nullptr;
+        hoist.table = Resolve::Surfaces();
+        hoist.memoizes = !Downgrades::Watching();
+        hoist.refreshes = true;
+        hoist.hasSampledHooks = nanCensus().draws != 0u || frameCapture().ops != 0u;
+        hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
+        hoist.depthGeneration = Images::Depths().Generation();
+        hoist.currentFrame = ResidencyService::Get().Frame();
+        hoist.latestShared = Events::Shared().Serial();
+        hoist.currentShared = Events::Shared().SettledSerial();
+        hoist.currentHeap = Resolve::HeapDevice();
+        hoist.batchSerial = context.recorder->OpenBatchSerial();
+        hoist.deferDrain = false;
+        hoist.colorOptimalLayout = true;
+        const SampledHoist* hoistPtr = &hoist;
         GpuImages::PrepareNotes notes;
         const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *program, requests, out, refusal, hoistPtr); };
         std::array<GpuImages::OrderedKeys, 8> ordered{};
@@ -19028,18 +16186,15 @@ private:
         bool overflowed = false;
         const auto changed = Images::HasChangedSurfaces() ? Images::TakeChangedSurfaces(overflowed) : std::vector<const void*>{};
         std::vector<GpuImages::ReadyImage> ready;
-        if (hasHoist && Images::HasReadyImages()) {
+        if (Images::HasReadyImages()) {
             for (const auto& image : Images::TakeReadyImages()) ready.push_back({image.address, image.depth ? GpuImages::ImageKind::Depth : GpuImages::ImageKind::Color, image.format, image.width, image.height});
         }
-        if (!table->Prepare(*context.recorder, binder, std::span<const GpuImages::OrderedKeys>(ordered.data(), orderedCount), changed, overflowed, notes, reason, hasHoist ? hoist.depthGeneration : std::uint64_t{0}, hasHoist ? static_cast<const void*>(hoist.currentHeap) : nullptr, ready)) return false;
+        if (!table->Prepare(*context.recorder, binder, std::span<const GpuImages::OrderedKeys>(ordered.data(), orderedCount), changed, overflowed, notes, reason, hoist.depthGeneration, static_cast<const void*>(hoist.currentHeap), ready)) return false;
         if (notes.refreshed != 0u) drainSurfaces(context, *context.recorder);
         table->Served();
         if (notes.refused != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageRefused, 0u, "a T# the GPU table cannot bind samples zero");
         if (notes.unbound != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageUnbound, 0u, "a missed T# stays a miss until it binds");
         if (notes.full != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageTableFull, 0u, "the GPU image table is full");
-        if (!dispatch && !GpuImages::CoalesceEnabled() && !context.recorder->RenderPassOpen()) {
-            Graphics::RecordMemoryBarrier(context, context.recorder->Commands(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-        }
         return true;
     }
 
@@ -19073,7 +16228,7 @@ private:
         for (const auto& record : overlapping) {
             if (!record->seeded || record->retired || !Images::SameBacking(record->key, key)) continue;
             table.Touch(*record);
-            if (refreshesRecords() && table.RefreshIfChanged(record)) {
+            if (table.RefreshIfChanged(record)) {
                 totals.recordsRefreshed++;
                 if (context.recorder != nullptr) drainSurfaces(context, *context.recorder);
             }
@@ -19085,13 +16240,13 @@ private:
     }
 
     bool trySampledMemoHit(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr, std::shared_ptr<Images::DepthRecord>* boundDepth = nullptr, std::uint64_t feedbackDepthAddress = 0, std::uint64_t feedbackStencilAddress = 0, bool* boundDepthStencil = nullptr) {
-        const bool memoizes = hoist != nullptr ? hoist->memoizes : (memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching());
+        const bool memoizes = hoist != nullptr ? hoist->memoizes : !Downgrades::Watching();
         if (!memoizes) return false;
         auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
         if (table == nullptr) return false;
         const auto codeAddress = program.codeAddress;
         const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
-        const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0});
+        const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::Depths().Generation());
         const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 48u) & (sampledFastPtrs.size() - 1u);
         SampledMemo* memoEntry = nullptr;
         if (sampledFastPtrs[fastSlot] != nullptr && sampledFastKeys[fastSlot] == memoKey) {
@@ -19131,15 +16286,15 @@ private:
                 if (depthRecord->PendingClear() && context.recorder != nullptr) {
                     const auto clearCmd = context.recorder->Commands();
                     depthRecord->FlushPendingClear(clearCmd);
-                    if (Images::DepthOptimalLayoutEnabled()) depthRecord->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                    depthRecord->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
                 }
-                if (Images::DepthOptimalLayoutEnabled() && depthRecord->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                if (depthRecord->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
                     noteDepthInAttachmentLayout(depthRecord);
                 }
                 const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
                 std::uint32_t slot = memoEntry->slot;
                 bool boundSlotOk = false;
-                const VkImageLayout depthSampleLayout = Images::DepthOptimalLayoutEnabled() ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                const VkImageLayout depthSampleLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
                 if (slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
                     boundSlotOk = true;
                 } else if (Resolve::BindViewSlot(deferred.request, memoEntry->view, depthSampleLayout, depthRecord, slot)) {
@@ -19184,7 +16339,7 @@ private:
                 }
                 const auto latestShared = hoist != nullptr ? hoist->latestShared : Events::Shared().Serial();
                 const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
-                const bool refreshes = hoist != nullptr ? hoist->refreshes : refreshesRecords();
+                const bool refreshes = hoist != nullptr ? hoist->refreshes : true;
                 if (refreshes && !record->gpuNewer && !record->mirrorStale && memoEntry->sharedStamp != latestShared) {
                     if (memoEntry->cleanStamp != 0u && !Events::Shared().RecordChangedSince(record->key.address, record->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*record))) {
                         memoEntry->cleanStamp = currentShared;
@@ -19233,14 +16388,12 @@ private:
                         memoEntry->vulkan = memoEntry->cachedDevice != nullptr ? dynamic_cast<Images::VulkanSurface*>(record->device.get()) : nullptr;
                         vulkan = memoEntry->vulkan;
                     }
-                    const bool colorOptimal = hoist != nullptr ? hoist->colorOptimalLayout : Images::ColorOptimalLayoutEnabled();
+                    const bool colorOptimal = hoist != nullptr ? hoist->colorOptimalLayout : true;
                     if (colorOptimal && vulkan != nullptr && vulkan->OptimalLayout() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         noteColorInAttachmentLayout(record);
                     }
-                    const bool hasHooks = hoist != nullptr ? hoist->hasSampledHooks : (sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u);
+                    const bool hasHooks = hoist != nullptr ? hoist->hasSampledHooks : (nanCensus().draws != 0u || frameCapture().ops != 0u);
                     if (hasHooks) {
-                        if (sourcesOfProgram() != 0u) noteSampledSource(Downgrades::ProgramHash(codeAddress), record->key.address, record->key.bytes);
-                        if (dumpsSampledEnabled() && context.recorder != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress));
                         if (context.recorder != nullptr && nanCensus().draws != 0u && censusReadsOf(Downgrades::ProgramHash(codeAddress))) censusRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
                         if (context.recorder != nullptr && frameCapture().ops != 0u) captureRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
                     }
@@ -19272,9 +16425,9 @@ private:
         auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
         if (table == nullptr) return false;
         if (checkMemo && trySampledMemoHit(context, program, deferred, boundSlot, bound, boundRecord, hoist, boundDepth, feedbackDepthAddress, feedbackStencilAddress, boundDepthStencil)) return true;
-        const bool memoizes = hoist != nullptr ? hoist->memoizes : (memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching());
+        const bool memoizes = hoist != nullptr ? hoist->memoizes : !Downgrades::Watching();
         const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
-        const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0});
+        const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::Depths().Generation());
         const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 48u) & (sampledFastPtrs.size() - 1u);
         std::string why;
         std::optional<Images::ImageKey> decoded;
@@ -19288,10 +16441,9 @@ private:
             key = &*decoded;
         }
         const auto& surface = key->surface;
-        if (!Resolve::SampledRecordsAll() && !table->Holds(surface.address, surface.bytes)) return false;
-        if (Images::DepthRecordsOn()) {
+        {
             const auto layers = key->view.lastArray + 1u;
-            if (creates && gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u && surface.bytes != 0u && surface.bytes % layers == 0u && surface.tileMode == static_cast<std::uint32_t>(Graphics::TextureTileMode::kZ64KBX) && (surface.format == 7u || surface.format == 20u || surface.format == 22u)) {
+            if (creates && layers > 1u && key->view.baseArray == 0u && surface.bytes != 0u && surface.bytes % layers == 0u && surface.tileMode == static_cast<std::uint32_t>(Graphics::TextureTileMode::kZ64KBX) && (surface.format == 7u || surface.format == 20u || surface.format == 22u)) {
                 std::vector<std::shared_ptr<Images::DepthRecord>> sources;
                 if (auto array = Images::Depths().ArrayAt(context, surface.address, layers, surface.width, surface.height, surface.bytes / layers, sources)) {
                     std::uint32_t arraySlot = 0;
@@ -19313,7 +16465,7 @@ private:
                 const auto shape = (deferred.request.kind - ShaderRecompiler::RuntimeAbi::FirstImageBinding) % 7u;
                 if ((shape == 4u || shape == 5u) != (surface.samples > 1u)) return false;
                 const bool arrayKind = shape == 3u || shape == 5u;
-                if (creates && !stencilPlane && gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u) {
+                if (creates && !stencilPlane && layers > 1u && key->view.baseArray == 0u) {
                     std::vector<std::shared_ptr<Images::DepthRecord>> sources;
                     if (auto array = Images::Depths().ArrayAt(context, surface.address, layers, sources)) {
                         std::uint32_t arraySlot = 0;
@@ -19329,7 +16481,7 @@ private:
                         }
                     }
                 }
-                if (!stencilPlane && gathersDepthArrays() && key->view.baseArray != 0u && key->view.baseArray == key->view.lastArray) {
+                if (!stencilPlane && key->view.baseArray != 0u && key->view.baseArray == key->view.lastArray) {
                     auto layer = Images::Depths().LayerAt(surface.address, key->view.baseArray);
                     if (seen.insert("depth layer " + std::to_string(surface.address) + "/" + std::to_string(key->view.baseArray)).second) std::fprintf(stderr, "[recode-depth] layer %u of 0x%llx: %s\n", key->view.baseArray, static_cast<unsigned long long>(surface.address), layer != nullptr ? "record found" : "no record");
                     if (layer != nullptr) {
@@ -19337,15 +16489,15 @@ private:
                         totals.depthLayersSampled++;
                     }
                 }
-                const auto depthAt = key->view.baseArray == 0u ? surface.address : DrawChain::RemembersArrays() && !stencilPlane && key->view.baseArray == key->view.lastArray && depth->Key().address != surface.address ? depth->Key().address : std::uint64_t{0};
+                const auto depthAt = key->view.baseArray == 0u ? surface.address : !stencilPlane && key->view.baseArray == key->view.lastArray && depth->Key().address != surface.address ? depth->Key().address : std::uint64_t{0};
                 const bool depthFeedback = (feedbackDepthAddress != 0u && surface.address == feedbackDepthAddress) || (feedbackStencilAddress != 0u && surface.address == feedbackStencilAddress);
                 if (depth->PendingClear() && context.recorder != nullptr) {
                     const auto clearCmd = context.recorder->Commands();
                     depth->FlushPendingClear(clearCmd);
-                    if (Images::DepthOptimalLayoutEnabled() && !depthFeedback) depth->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                    if (!depthFeedback) depth->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
                 }
-                const auto depthView = !stencilPlane && arrayKind && gathersDepthArrays() ? depth->SampledArrayView() : depth->SampledView(stencilPlane);
-                const VkImageLayout depthSampleLayout = (Images::DepthOptimalLayoutEnabled() && !depthFeedback) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                const auto depthView = !stencilPlane && arrayKind ? depth->SampledArrayView() : depth->SampledView(stencilPlane);
+                const VkImageLayout depthSampleLayout = (!depthFeedback) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
                 if (depthSampleLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL && depth->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
                     noteDepthInAttachmentLayout(depth);
                 }
@@ -19384,14 +16536,12 @@ private:
         askOrigin = "sampled";
         bool skippedGpuNewer = false;
         std::uint64_t skippedStamp = 0;
-        auto record = creates ? ownedRecord(context, *table, surface, why, &layer, &absorbed, nullptr, hoist != nullptr && hoist->deferDrain, &skippedGpuNewer, false, &skippedStamp) : heldRecord(context, *table, surface, layer);
+        auto record = creates ? ownedRecord(context, *table, surface, &layer, &absorbed, nullptr, hoist != nullptr && hoist->deferDrain, &skippedGpuNewer, false, &skippedStamp) : heldRecord(context, *table, surface, layer);
         if (record == nullptr && !creates) return false;
         if (record == nullptr && why.empty()) {
             layer = 0;
-            const bool needStorage = !Images::ColorOptimalLayoutEnabled() && Graphics::BlockWidth(surface.format) == 1u;
-            record = table->Create(surface, deferred.request.words, why, needStorage);
-            poisonRecord(context, record.get());
-            if (skippedGpuNewer && clearsTransientWrites() && record != nullptr && context.recorder != nullptr) {
+            record = table->Create(surface, deferred.request.words, why, false);
+            if (skippedGpuNewer && record != nullptr && context.recorder != nullptr) {
                 const auto* vulkan = dynamic_cast<const Images::VulkanSurface*>(record->device.get());
                 if (vulkan != nullptr && !vulkan->Compressed() && isFloatingSurfaceFormat(vulkan->Format()) && !Events::Shared().ChangedByCpuSince(surface.address, surface.bytes, skippedStamp)) {
                     startCleared(context, *context.recorder, *table, *record, false, false);
@@ -19421,12 +16571,6 @@ private:
         auto viewKey = key->view;
         viewKey.baseArray += layer;
         viewKey.lastArray += layer;
-        if (record != nullptr) noteSampledSource(Downgrades::ProgramHash(codeAddress), record->key.address, record->key.bytes);
-        if (record != nullptr && context.recorder != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress));
-        if (record != nullptr && context.recorder == nullptr && dumpsSampled(Downgrades::ProgramHash(codeAddress)) && pendingSampledDumps.size() < 64u) pendingSampledDumps.emplace_back(record, Downgrades::ProgramHash(codeAddress));
-        if (record != nullptr && sourcesOfProgram() == 0 && !targetTraceList().empty() && tracedProgram(Downgrades::ProgramHash(codeAddress)) && targetTraceLines.fetch_add(1, std::memory_order_relaxed) < (targetTraceList() == "all" ? 20000u : 400u)) {
-            std::fprintf(stderr, "[recode-sampled] program %016llx slot %u kind %u 0x%llx %ux%u mips %u view levels %u-%u layers %u-%u format %u -> record 0x%llx mips %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), deferred.index, deferred.request.kind, static_cast<unsigned long long>(surface.address), surface.width, surface.height, surface.mips, viewKey.baseLevel, viewKey.lastLevel, viewKey.baseArray, viewKey.lastArray, viewKey.format, static_cast<unsigned long long>(record->key.address), record->key.mips);
-        }
         auto view = record != nullptr ? record->device->View(viewKey, deferred.request.kind, why) : std::uint64_t{0};
         if (view == 0u && record != nullptr) {
             if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get()); vulkan != nullptr && !vulkan->AllowsAllFormats()) {
@@ -19469,49 +16613,6 @@ private:
         return true;
     }
 
-    bool targetsFromMemo(const Context& context, const Graphics::Recorder& recorder, const Graphics::State& state, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Graphics::StorageTexture>>& residents) {
-        const auto& memo = targetMemo;
-        if (recorder.Id() != memo.recorder || !recorder.RenderPassOpen() || recorder.RenderPassGeneration() != memo.generation) return false;
-        if (GuestMemory::CollectEpoch() != memo.epoch || GuestMemory::ProofSerial() != memo.proof || Graphics::StorageTexture::PendingSerial() != memo.pending) return false;
-        if (state.colors.size() != memo.colors.size() || !std::equal(state.colors.begin(), state.colors.end(), memo.colors.begin())) return false;
-        if (state.depth.has_value() != memo.depth.has_value()) return false;
-        if (state.depth && (!(*state.depth == *memo.depth) || state.depthWrite != memo.depthWrite || state.stencilTest != memo.stencilTest || writesStencil(state) != memo.stencilWritten || Graphics::DepthSurfacesSerial() != memo.depthSerial || Graphics::DepthSurfacesReleased() != memo.depthReleased)) return false;
-        for (std::size_t index = 0; index < memo.residents.size(); ++index) {
-            auto resident = memo.residents[index].lock();
-            if (resident == nullptr || resident->Version() != memo.versions[index] || !Graphics::StorageImageCached(context, resident.get()) || !Graphics::StorageImageServesKeys(*resident, Graphics::SurfaceForTarget(state.colors[index]).dccAddress)) return false;
-            views.push_back(memo.views[index]);
-            owners.push_back(resident);
-            residents.push_back(std::move(resident));
-        }
-        if (state.depth) views.push_back(memo.depthView);
-        return true;
-    }
-
-    void rememberTargets(const Graphics::Recorder& recorder, const Graphics::State& state, std::span<const VkImageView> views, std::span<const std::shared_ptr<Graphics::StorageTexture>> residents) {
-        auto& memo = targetMemo;
-        const auto epoch = GuestMemory::CollectEpoch();
-        const bool eligible = epoch != 0 && recorder.RenderPassOpen() && views.size() == residents.size() + (state.depth ? 1u : 0u) && (!state.depth || state.depth->samples == 1u) && std::ranges::all_of(state.colors, [](const Graphics::ColorTarget& color) { return color.samples == 1u && !color.staged && color.partialWriteMask == 0u; }) && std::ranges::all_of(residents, [](const std::shared_ptr<Graphics::StorageTexture>& resident) { return resident->Cached() && resident->Descriptor().tileMode != Graphics::TextureTileMode::kLinear; });
-        if (!eligible) return;
-        memo.valid = true;
-        memo.recorder = recorder.Id();
-        memo.generation = recorder.RenderPassGeneration();
-        memo.epoch = epoch;
-        memo.proof = GuestMemory::ProofSerial();
-        memo.pending = Graphics::StorageTexture::PendingSerial();
-        memo.depthSerial = Graphics::DepthSurfacesSerial();
-        memo.depthReleased = Graphics::DepthSurfacesReleased();
-        memo.colors.assign(state.colors.begin(), state.colors.end());
-        memo.residents.assign(residents.begin(), residents.end());
-        memo.versions.clear();
-        for (const auto& resident : residents) memo.versions.push_back(resident->Version());
-        memo.views.assign(views.begin(), views.begin() + static_cast<std::ptrdiff_t>(residents.size()));
-        memo.depth = state.depth;
-        memo.depthWrite = state.depthWrite;
-        memo.stencilTest = state.stencilTest;
-        memo.stencilWritten = state.depth ? writesStencil(state) : false;
-        memo.depthView = state.depth ? views.back() : VK_NULL_HANDLE;
-    }
-
     bool refusesTargetMemo(std::size_t why) {
         totals.targetMemoRefusals[why]++;
         return false;
@@ -19520,7 +16621,7 @@ private:
     bool recordTargetsFromMemo(Graphics::Recorder& recorder, const Graphics::State& state, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord) {
         const auto& memo = recordTargetMemo;
         if (recorder.Id() != memo.recorder || !recorder.RenderPassOpen() || recorder.RenderPassGeneration() != memo.generation) return refusesTargetMemo(1);
-        if (targetDetailOn() || !targetTraceList().empty() || frameCapture().ops != 0u || dumpsRecords()) return refusesTargetMemo(2);
+        if (frameCapture().ops != 0u || dumpsRecords()) return refusesTargetMemo(2);
         if (metadataClears != nullptr && metadataClears->AnyPending()) {
             for (const auto& record : memo.targetRecords) {
                 if (record != nullptr && metadataClears->Pending(record->key.address, record->key.bytes)) return refusesTargetMemo(3);
@@ -19530,7 +16631,7 @@ private:
         if (table == nullptr || table->Retirements() != memo.surfaceRetirements) return refusesTargetMemo(4);
         if (state.colors.size() != memo.colors.size() || !std::equal(state.colors.begin(), state.colors.end(), memo.colors.begin())) return refusesTargetMemo(5);
         if (state.depth.has_value() != memo.depth.has_value()) return refusesTargetMemo(6);
-        if (state.depth && (!(*state.depth == *memo.depth) || state.depthWrite != memo.depthWrite || state.stencilTest != memo.stencilTest || writesStencil(state) != memo.stencilWritten || memo.depthRecord == nullptr || (Images::DepthRecordsOn() && Images::Depths().Generation() != memo.depthGeneration) || memo.depthRecord->HasPendingUpdates())) return refusesTargetMemo(6);
+        if (state.depth && (!(*state.depth == *memo.depth) || state.depthWrite != memo.depthWrite || state.stencilTest != memo.stencilTest || writesStencil(state) != memo.stencilWritten || memo.depthRecord == nullptr || Images::Depths().Generation() != memo.depthGeneration || memo.depthRecord->HasPendingUpdates())) return refusesTargetMemo(6);
         for (const auto& record : memo.targetRecords) {
             if (record == nullptr || record->retired || record->device == nullptr) return refusesTargetMemo(7);
         }
@@ -19559,7 +16660,7 @@ private:
         memo.recorder = recorder.Id();
         memo.generation = recorder.RenderPassGeneration();
         memo.surfaceRetirements = table->Retirements();
-        memo.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        memo.depthGeneration = Images::Depths().Generation();
         memo.colors.assign(state.colors.begin(), state.colors.end());
         memo.targetRecords = targetRecords;
         memo.views.assign(views.begin(), views.begin() + static_cast<std::ptrdiff_t>(targetRecords.size()));
@@ -19569,7 +16670,7 @@ private:
         memo.stencilWritten = state.depth ? writesStencil(state) : false;
         memo.depthRecord = depthRecord;
         memo.depthView = state.depth ? views.back() : VK_NULL_HANDLE;
-        if (!targetDetailOn() && targetTraceList().empty() && frameCapture().ops == 0u && !dumpsRecords() && !MetadataWatch::Active() && !tracesFlips()) {
+        if (frameCapture().ops == 0u && !dumpsRecords()) {
             const auto fp = crossPassTargetFingerprint(state);
             const auto frame = ResidencyService::Get().Frame();
             bool hasMeta = false;
@@ -19603,7 +16704,7 @@ private:
     }
 
     bool crossPassTargetsFromCache(const Context& context, Graphics::Recorder& recorder, const Graphics::State& state, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord) {
-        if (!recordsTargets() || !memoizesTargets() || targetDetailOn() || !targetTraceList().empty() || frameCapture().ops != 0u || dumpsRecords() || MetadataWatch::Active() || tracesFlips()) return false;
+        if (frameCapture().ops != 0u || dumpsRecords()) return false;
         auto* table = Resolve::Surfaces();
         if (table == nullptr) return false;
         const auto fp = crossPassTargetFingerprint(state);
@@ -19626,8 +16727,8 @@ private:
             }
             if (entry.fingerprint != fp || entry.colors.size() != state.colors.size() || entry.depth.has_value() != state.depth.has_value()) continue;
             if (!std::equal(state.colors.begin(), state.colors.end(), entry.colors.begin())) continue;
-            if (state.depth && (!(*state.depth == *entry.depth) || entry.depthRecord == nullptr || !Images::DepthRecordsOn())) continue;
-            if (entry.hasMetadata && Images::MetadataClearsOn()) {
+            if (state.depth && (!(*state.depth == *entry.depth) || entry.depthRecord == nullptr)) continue;
+            if (entry.hasMetadata) {
                 if (metadataClears == nullptr) metadataClears = std::make_unique<Images::MetadataClears>(context);
                 for (const auto& color : state.colors) metadataClears->NoteTarget(color);
             }
@@ -19639,7 +16740,7 @@ private:
                     return false;
                 }
                 if (entry.frame != frame) table->Touch(*record);
-                if (!record->gpuNewer && !record->mirrorStale && refreshesRecords() && table->RefreshIfChanged(record)) {
+                if (!record->gpuNewer && !record->mirrorStale && table->RefreshIfChanged(record)) {
                     totals.recordsRefreshed++;
                     drainSurfaces(context, recorder);
                 }
@@ -19674,7 +16775,6 @@ private:
     }
 
     SrwMutex mutex;
-    std::atomic<std::uint64_t> drawPrebuildNanoseconds{0};
     std::atomic<std::uint64_t> drawPipelinesParked{0};
     struct LargeKnown {
         std::uint64_t bytes = 0;
@@ -19694,12 +16794,6 @@ private:
         bool hasDigest = false;
     };
     std::array<CopiedKnownEntry, 8192> copiedKnownCache{};
-    struct TapCopyDigest {
-        std::uint64_t device = 0;
-        std::uint64_t length = 0;
-        std::pair<std::uint64_t, std::uint64_t> digest{};
-    };
-    std::array<TapCopyDigest, 64> tapCopyDigests{};
     struct ReadableRangeEntry {
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
@@ -19726,8 +16820,7 @@ private:
     static constexpr std::uint64_t KnownMergePageLimit = 32768u;
     std::size_t consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t submission = 0u, bool alreadyFiltered = false) {
         static_cast<void>(submission);
-        static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-        if (!alreadyFiltered && !rehashEveryDraw) {
+        if (!alreadyFiltered) {
             auto& core = MemoryCore::Get();
             const auto& pages = core.Pages();
             const auto floor = core.BusyCheckFloor();
@@ -19744,7 +16837,7 @@ private:
                 if (ranges.empty()) return 0;
             }
         }
-        return RouteMemory::ConsumeIn(ranges, true, nullptr, rehashEveryDraw ? std::uint64_t{0} : MemoryCore::Get().BusyCheckFloor());
+        return RouteMemory::ConsumeIn(ranges, nullptr, MemoryCore::Get().BusyCheckFloor());
     }
 
     struct StoresThroughAddrEntry {
@@ -19862,94 +16955,44 @@ private:
         const auto access = shaderUnattributedBdaAccess(stage);
         return access.reads || access.stores;
     }
-    void consumeCombinedReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::span<const Resolve::ResolvedStage> stages, std::uint64_t submission, bool splitTimers, DrawReadCosts* costs = nullptr) {
+    void consumeCombinedReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::span<const Resolve::ResolvedStage> stages, std::uint64_t submission, bool splitTimers) {
         auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
-        if (!decodeReads.empty() && servesFaultPages()) {
-            const auto start = costs ? TickClock::now() : TickClock::time_point{};
+        if (!decodeReads.empty()) {
             const auto unmapped = ResidencyService::Get().UnmappedPagesIn(decodeReads);
-            if (costs) costs->unmappedNs += elapsed(start);
-            if (!unmapped.empty()) {
-                const auto serveStart = costs ? TickClock::now() : TickClock::time_point{};
-                RouteMemory::ServeFaultPages(unmapped);
-                if (costs) costs->serveNs += elapsed(serveStart);
-            }
-            if (costs) {
-                costs->missing += unmapped.size();
-                costs->maxMissing = std::max<std::uint64_t>(costs->maxMissing, unmapped.size());
-                for (const auto& [address, bytes] : decodeReads) {
-                    if (address && bytes && bytes <= UINT64_MAX - address) costs->chunks += (address + bytes - 1) / ChunkBytes - address / ChunkBytes + 1;
-                }
-            }
+            if (!unmapped.empty()) RouteMemory::ServeFaultPages(unmapped);
         }
         if (splitTimers) {
             totals.hotSplit[0] += elapsed(hMark);
             hMark = TickClock::now();
         }
-        auto collectStart = costs ? TickClock::now() : TickClock::time_point{};
         collectLargeReads(decodeReads, stages, largeKnownReadsScratch);
-        if (costs) costs->collectNs += elapsed(collectStart);
         if (largeKnownReadsScratch.empty()) return;
-        std::vector<DrawReadCosts::Range> known;
-        if (costs) {
-            const auto start = TickClock::now();
-            known.assign(largeKnownReadsScratch.begin() + decodeReads.size(), largeKnownReadsScratch.end());
-            costs->accountingNs += elapsed(start);
-            collectStart = TickClock::now();
-        }
         DrawChain::SortReads(largeKnownReadsScratch, decodeReads.size());
-        static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-        static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
-        if (costs) {
-            costs->uniqueRanges += largeKnownReadsScratch.size();
-            costs->collectNs += elapsed(collectStart);
-        }
-        const auto filterStart = costs ? TickClock::now() : TickClock::time_point{};
         const auto quietBefore = totals.quietDecodeReads;
         const auto lockedBefore = totals.lockedDecodeReads;
-        const auto busyFloor = !rehashEveryDraw && quietFirst ? core.BusyCheckFloor() : std::uint64_t{0};
+        const auto busyFloor = core.BusyCheckFloor();
         bool skippedBusy = false;
-        pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads, busyFloor, &skippedBusy);
+        pages.DirtyRangesIn(largeKnownReadsScratch, true, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads, busyFloor, &skippedBusy);
         bool filteredInScan = busyFloor != 0u;
         if (skippedBusy && core.BusyCheckFloor() != busyFloor) {
             totals.quietDecodeReads = quietBefore;
             totals.lockedDecodeReads = lockedBefore;
-            pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads, 0u, nullptr);
+            pages.DirtyRangesIn(largeKnownReadsScratch, true, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads, 0u, nullptr);
             filteredInScan = false;
-        }
-        if (costs) {
-            costs->filterNs += elapsed(filterStart);
-            const auto start = TickClock::now();
-            costs->measure(decodeReads, known, dirtyDecodeReadsScratch);
-            costs->accountingNs += elapsed(start);
         }
         if (splitTimers) totals.hotSplit[1] += elapsed(hMark);
         if (!dirtyDecodeReadsScratch.empty()) {
             if (splitTimers) hMark = TickClock::now();
-            if (costs) {
-                DrawReadScope scope(*costs);
-                ++costs->consumes;
-                const auto start = TickClock::now();
-                costs->changedRanges += consumeDirtyReads(dirtyDecodeReadsScratch, submission, filteredInScan);
-                costs->consumeNs += elapsed(start);
-            } else {
-                consumeDirtyReads(dirtyDecodeReadsScratch, submission, filteredInScan);
-            }
+            consumeDirtyReads(dirtyDecodeReadsScratch, submission, filteredInScan);
             if (splitTimers) totals.hotSplit[2] += elapsed(hMark);
         }
     }
     std::array<StoresThroughAddrEntry, 2048> storesThroughAddrCache{};
     std::array<StoresThroughAddrEntry, 2048> hasBdaPagetableCache{};
     std::array<UnattributedBdaEntry, 4096> unattributedBdaCache{};
-    std::unordered_map<std::uint64_t, LineageMap> lineageMaps;
-    std::vector<VkBufferCopy> deltaRunsScratch;
-    std::vector<std::uint32_t> deltaWordsScratch;
-    std::uint64_t keptMirrorTableRecorder = 0;
-    std::uint64_t keptMirrorTableSerial = 0;
     std::shared_ptr<void> keptMirrorTable;
-    std::uint64_t keptTableMapRecorder = 0;
-    std::uint64_t keptTableMapSerial = 0;
     const Tables::Mirror* keptTableMap = nullptr;
     std::array<std::pair<std::uint64_t, std::uint32_t>, 512> knownNullNotedCache{};
     std::array<MappedKnownEntry, 8192> mappedKnownCache{};
@@ -19989,22 +17032,6 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenRangesScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writerRangesScratch;
 
-    struct ShadowGhost {
-        std::uint64_t begin = 0;
-        std::uint64_t bytes = 0;
-        std::uint64_t frame = 0;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> live;
-    };
-    std::vector<ShadowGhost> shadowGhosts;
-    std::uint64_t shadowFrame = 0;
-    std::size_t shadowPeak = 0;
-    std::uint64_t shadowPeakBytes = 0;
-
-    static bool shadowsGhosts() {
-        static const bool enabled = std::getenv("APS5_RECODE_GHOST_SHADOW") != nullptr;
-        return enabled;
-    }
-
     static void subtractRange(std::vector<std::pair<std::uint64_t, std::uint64_t>>& live, std::uint64_t begin, std::uint64_t end) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
         kept.reserve(live.size() + 1u);
@@ -20019,103 +17046,17 @@ private:
         live = std::move(kept);
     }
 
-    static std::uint64_t liveBytesOf(const ShadowGhost& ghost) {
-        std::uint64_t bytes = 0;
-        for (const auto& [begin, end] : ghost.live) bytes += end - begin;
-        return bytes;
-    }
-
-    void flushShadow(std::size_t index, std::size_t kind) {
-        totals.shadowFlushes[kind]++;
-        totals.shadowFlushRecordBytes[kind] += shadowGhosts[index].bytes;
-        totals.shadowFlushLiveBytes[kind] += liveBytesOf(shadowGhosts[index]);
-        shadowGhosts[index] = std::move(shadowGhosts.back());
-        shadowGhosts.pop_back();
-    }
-
-    void ageShadows() {
-        const auto frame = ResidencyService::Get().Frame();
-        if (frame == shadowFrame) return;
-        shadowFrame = frame;
-        for (std::size_t index = 0; index < shadowGhosts.size();) {
-            if (shadowGhosts[index].frame + 2u < frame) {
-                flushShadow(index, 2u);
-                continue;
-            }
-            ++index;
-        }
-    }
-
-    void clobberShadows(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
-        if (!shadowsGhosts() || shadowGhosts.empty()) return;
-        ageShadows();
-        for (std::size_t index = 0; index < shadowGhosts.size();) {
-            auto& ghost = shadowGhosts[index];
-            for (const auto& [address, size] : ranges) {
-                if (address < ghost.begin + ghost.bytes && ghost.begin < address + size) subtractRange(ghost.live, address, address + size);
-            }
-            if (ghost.live.empty()) {
-                totals.shadowsClobbered++;
-                totals.shadowClobberedBytes += ghost.bytes;
-                shadowGhosts[index] = std::move(shadowGhosts.back());
-                shadowGhosts.pop_back();
-                continue;
-            }
-            ++index;
-        }
-    }
-
-    void triggerShadows(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::size_t kind) {
-        if (!shadowsGhosts() || shadowGhosts.empty()) return;
-        ageShadows();
-        for (std::size_t index = 0; index < shadowGhosts.size();) {
-            bool hit = false;
-            for (const auto& [liveBegin, liveEnd] : shadowGhosts[index].live) {
-                for (const auto& [address, size] : ranges) {
-                    if (address < liveEnd && liveBegin < address + size) {
-                        hit = true;
-                        break;
-                    }
-                }
-                if (hit) break;
-            }
-            if (hit) {
-                flushShadow(index, kind);
-                continue;
-            }
-            ++index;
-        }
-    }
-
-    void makeShadow(const Images::Surface& record, std::span<const std::pair<std::uint64_t, std::uint64_t>> writers) {
-        ShadowGhost ghost{record.key.address, record.key.bytes, ResidencyService::Get().Frame(), {{record.key.address, record.key.address + record.key.bytes}}};
-        for (const auto& [address, size] : writers) subtractRange(ghost.live, address, address + size);
-        const auto live = liveBytesOf(ghost);
-        totals.shadowsMade++;
-        totals.shadowRecordBytes += ghost.bytes;
-        totals.shadowOverlapBytes += ghost.bytes - live;
-        if (ghost.live.empty()) {
-            totals.shadowsWhole++;
-            return;
-        }
-        shadowGhosts.push_back(std::move(ghost));
-        shadowPeak = std::max(shadowPeak, shadowGhosts.size());
-        std::uint64_t held = 0;
-        for (const auto& each : shadowGhosts) held += each.bytes;
-        shadowPeakBytes = std::max(shadowPeakBytes, held);
-    }
-
     std::vector<std::shared_ptr<Images::DepthRecord>> depthsInAttachmentLayout;
 
     void noteDepthInAttachmentLayout(const std::shared_ptr<Images::DepthRecord>& record) {
-        if (record == nullptr || !Images::DepthOptimalLayoutEnabled()) return;
+        if (record == nullptr) return;
         if (std::ranges::find(depthsInAttachmentLayout, record) == depthsInAttachmentLayout.end()) {
             depthsInAttachmentLayout.push_back(record);
         }
     }
 
     void transitionDepthsForSamplingCommands(VkCommandBuffer commands, Graphics::Recorder* recorder, const Images::DepthRecord* keepWritable = nullptr) {
-        if (!Images::DepthOptimalLayoutEnabled() || depthsInAttachmentLayout.empty()) return;
+        if (depthsInAttachmentLayout.empty()) return;
         std::size_t kept = 0;
         for (std::size_t index = 0; index < depthsInAttachmentLayout.size(); ++index) {
             auto& record = depthsInAttachmentLayout[index];
@@ -20134,7 +17075,7 @@ private:
     }
 
     void transitionDepthsForSampling(Graphics::Recorder& recorder, const Images::DepthRecord* keepWritable = nullptr) {
-        if (!Images::DepthOptimalLayoutEnabled() || depthsInAttachmentLayout.empty()) return;
+        if (depthsInAttachmentLayout.empty()) return;
         VkCommandBuffer commands = VK_NULL_HANDLE;
         std::size_t kept = 0;
         for (std::size_t index = 0; index < depthsInAttachmentLayout.size(); ++index) {
@@ -20157,14 +17098,14 @@ private:
     std::vector<std::shared_ptr<Images::Surface>> colorsInAttachmentLayout;
 
     void noteColorInAttachmentLayout(const std::shared_ptr<Images::Surface>& record) {
-        if (record == nullptr || !Images::ColorOptimalLayoutEnabled()) return;
+        if (record == nullptr) return;
         if (std::ranges::find(colorsInAttachmentLayout, record) == colorsInAttachmentLayout.end()) {
             colorsInAttachmentLayout.push_back(record);
         }
     }
 
     void transitionColorsForSamplingCommands(const Context& context, VkCommandBuffer commands, std::span<const std::shared_ptr<Images::Surface>> keepAttached = {}) {
-        if (!Images::ColorOptimalLayoutEnabled() || colorsInAttachmentLayout.empty()) return;
+        if (colorsInAttachmentLayout.empty()) return;
         std::vector<VkImageMemoryBarrier> barriers;
         barriers.reserve(colorsInAttachmentLayout.size());
         VkPipelineStageFlags srcStages = 0u;
@@ -20231,7 +17172,7 @@ private:
     }
 
     void transitionColorsForSampling(const Context& context, Graphics::Recorder& recorder) {
-        if (!Images::ColorOptimalLayoutEnabled() || colorsInAttachmentLayout.empty()) return;
+        if (colorsInAttachmentLayout.empty()) return;
         bool anyTransition = false;
         for (const auto& record : colorsInAttachmentLayout) {
             if (record == nullptr || record->retired || record->device == nullptr) continue;
@@ -20303,7 +17244,6 @@ private:
                 }
             }
         };
-        static const bool sweepsAll = std::getenv("APS5_RECODE_TABLE_RETIREMENTS_EVERY_DRAW") != nullptr || std::getenv("APS5_RECODE_TABLE_RETIREMENTS_SWEEP") != nullptr;
         if (const auto rt = recordTables.find(record.get()); rt != recordTables.end()) {
             std::vector<std::uint64_t> groups = rt->second;
             std::sort(groups.begin(), groups.end());
@@ -20318,10 +17258,6 @@ private:
                 }
             }
             recordTables.erase(rt);
-        } else if (sweepsAll) {
-            for (auto& [lineage, held] : tableImages) {
-                for (std::size_t pos = 0; pos < held.records.size(); ++pos) invalidateTablePos(held, pos);
-            }
         }
         totals.surfacesPromoted++;
         if (cause < totals.surfacesPromotedBy.size()) totals.surfacesPromotedBy[cause]++;
@@ -20371,22 +17307,6 @@ private:
     std::uint64_t pendingGhostFrame = 0;
     std::atomic<std::size_t> pendingGhostCount{0};
 
-    static bool pendingGhostsEnabled() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("APS5_RECODE_PENDING_GHOSTS");
-            return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-        }();
-        return enabled;
-    }
-
-    static bool ghostBlocksEnabled() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("APS5_RECODE_GHOST_BLOCKS");
-            return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-        }();
-        return enabled;
-    }
-
     void dropPendingGhost(const PendingGhost& ghost) {
         totals.pendingGhostsDropped++;
         totals.pendingGhostsSavedBytes += ghost.bytes - std::min(ghost.bytes, ghost.written);
@@ -20406,7 +17326,6 @@ private:
                 const auto end = address + size;
                 for (const auto& ghost : pendingGhosts) {
                     if (address >= ghost.begin + ghost.bytes || ghost.begin >= end) continue;
-                    if (!ghostBlocksEnabled()) return true;
                     for (const auto& [liveBegin, liveEnd] : ghost.live) {
                         if (address < liveEnd && liveBegin < end) return true;
                     }
@@ -20493,15 +17412,13 @@ private:
             }
             if (ghost.live.empty()) return false;
         }
-        if (Images::DepthRecordsOn()) {
-            std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{ghost.begin, ghost.bytes}}};
-            for (const auto& depth : Images::Depths().OverlappingIn(span)) {
-                if (depth == nullptr || depth->Retired() || !depth->Initialized() || !depth->Drawn()) continue;
-                if (depth->PlaneBytes() != 0u) subtractRange(ghost.live, depth->Key().address, depth->Key().address + depth->PlaneBytes());
-                if (depth->Key().stencilAddress != 0u && depth->StencilBytes() != 0u) subtractRange(ghost.live, depth->Key().stencilAddress, depth->Key().stencilAddress + depth->StencilBytes());
-            }
-            if (ghost.live.empty()) return false;
+        std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{ghost.begin, ghost.bytes}}};
+        for (const auto& depth : Images::Depths().OverlappingIn(span)) {
+            if (depth == nullptr || depth->Retired() || !depth->Initialized() || !depth->Drawn()) continue;
+            if (depth->PlaneBytes() != 0u) subtractRange(ghost.live, depth->Key().address, depth->Key().address + depth->PlaneBytes());
+            if (depth->Key().stencilAddress != 0u && depth->StencilBytes() != 0u) subtractRange(ghost.live, depth->Key().stencilAddress, depth->Key().stencilAddress + depth->StencilBytes());
         }
+        if (ghost.live.empty()) return false;
         return true;
     }
 
@@ -20514,7 +17431,7 @@ private:
             return false;
         }
         std::vector<std::pair<std::uint64_t, std::uint64_t>> rest;
-        if (!asked.empty() && ghostBlocksEnabled()) {
+        if (!asked.empty()) {
             auto left = ghost.live;
             auto taken = Images::TakeAskedBlocks(left, asked);
             if (left.size() <= PendingGhostMaxPieces) {
@@ -20537,7 +17454,7 @@ private:
         for (const auto& [liveBegin, liveEnd] : ghost.live) {
             const auto len = liveEnd - liveBegin;
             liveBytes += len;
-            noteWrittenBack(recorder, liveBegin, len, ghost.writesBackAnyway, "ghost write-backs");
+            noteWrittenBack(liveBegin, len, ghost.writesBackAnyway, "ghost write-backs");
         }
         if (auto* table = Resolve::Surfaces(); table != nullptr) {
             for (const auto& [liveBegin, liveEnd] : ghost.live) {
@@ -20652,9 +17569,8 @@ private:
         if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Fallback);
         Images::RaiseGeneration(*record);
         applyMetadataClear(context, record, recordingProgram);
-        static const bool dropsChangedByLive = std::getenv("APS5_RECODE_DROP_CHANGED_BY_LIVE") != nullptr;
         const bool changed = record->gpuNewer && table.ChangedSinceWrite(*record);
-        const bool writesBackAnyway = changed && !dropsChangedByLive && table.ChangedOnlyByLiveRecords(*record);
+        const bool writesBackAnyway = changed && table.ChangedOnlyByLiveRecords(*record);
         if (writesBackAnyway) totals.writtenBackUnderLive++;
         if (changed && !writesBackAnyway) {
             totals.staleShapes++;
@@ -20707,9 +17623,8 @@ private:
         if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Fallback);
         Images::RaiseGeneration(*record);
         applyMetadataClear(context, record, recordingProgram);
-        static const bool dropsChangedByLive = std::getenv("APS5_RECODE_DROP_CHANGED_BY_LIVE") != nullptr;
         const bool changed = record->gpuNewer && table.ChangedSinceWrite(*record);
-        const bool writesBackAnyway = changed && !dropsChangedByLive && table.ChangedOnlyByLiveRecords(*record);
+        const bool writesBackAnyway = changed && table.ChangedOnlyByLiveRecords(*record);
         if (writesBackAnyway) totals.writtenBackUnderLive++;
         if (changed && !writesBackAnyway) {
             totals.staleShapes++;
@@ -20736,7 +17651,7 @@ private:
         for (const auto& [lo, hi] : overlapIntervals) {
             const auto len = hi - lo;
             writtenBytes += len;
-            noteWrittenBack(*context.recorder, lo, len, writesBackAnyway, "partial writer hand-over");
+            noteWrittenBack(lo, len, writesBackAnyway, "partial writer hand-over");
             for (const auto& other : table.Overlapping(lo, len)) {
                 if (other.get() == record.get() || other->retired || !other->gpuNewer || other->stamp <= writtenStamp) continue;
                 table.MarkGpuWritten(*other);
@@ -20784,12 +17699,12 @@ public:
     bool ImagesBesideCopy(const Context& context, const Pm4::MemoryCopy& copy) {
         std::lock_guard lock(mutex);
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || context.recorder == nullptr || device != context.device || !ownsImages()) return false;
+        if (table == nullptr || context.recorder == nullptr || device != context.device) return false;
         if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Reader);
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> ranges{{{copy.source, copy.bytes}, {copy.destination, copy.bytes}}};
         const std::span both(ranges);
         if (table->HasStaleOverlapping(both.first(1)) || table->HasGpuNewerOverlapping(both.last(1)) || pendingGhostsOverlap(both)) return true;
-        return Images::DepthRecordsOn() && !Images::Depths().OverlappingIn(both).empty();
+        return !Images::Depths().OverlappingIn(both).empty();
     }
 
     void YieldToCopy(const Context& context, const Pm4::MemoryCopy& copy) {
@@ -20819,8 +17734,6 @@ private:
     std::vector<VkBuffer> vertexBuffersScratch;
     std::vector<VkDeviceSize> vertexOffsetsScratch;
     std::vector<InputCopy> inputCopiesScratch;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> streamAllowedScratch;
-    std::vector<std::uint64_t> streamPointedScratch;
     struct StreamScan {
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
@@ -20828,7 +17741,6 @@ private:
         std::uint64_t generation = 0;
         std::uint64_t submission = 0;
     };
-    std::array<StreamScan, 512> streamScans{};
     std::array<StreamScan, 512> sleepScans{};
     std::vector<std::uint64_t> sleepingHalves;
     std::vector<std::uint64_t> describedStarts;
@@ -20850,7 +17762,6 @@ private:
     };
     std::array<VertexInputCacheEntry, 512> vertexInputCache{};
     std::vector<InputRange> inputRangesScratch;
-    std::vector<std::byte> indexScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> inputUnionsScratch;
     std::vector<DrawInput> unionInputsScratch;
     std::vector<InputSource> unionSourcesScratch;
@@ -20900,7 +17811,6 @@ private:
         bool active = false;
         bool replay = false;
         bool learn = false;
-        bool verify = false;
         bool dispatch = false;
         RecordPlans::Miss miss = RecordPlans::Miss::None;
         RecordPlans::Key key;
@@ -20913,7 +17823,6 @@ private:
         std::uint64_t pipelineHash = 0;
         std::uint64_t mainLayout = 0;
         std::uint64_t fragmentLayout = 0;
-        std::uint64_t vertexHash = 0;
         std::shared_ptr<const void> vertexInput;
         std::array<std::uint8_t, 16> vertexAlignments{};
         std::uint8_t vertexAlignmentCount = 0;
@@ -20924,11 +17833,8 @@ private:
         bool tape = false;
         bool partial = false;
         bool tapping = false;
-        bool predicted = false;
         RecordPlans::Miss tapeMiss = RecordPlans::Miss::None;
         std::vector<RecordPlans::LearnedRecord> records;
-        std::uint32_t keeps = 0;
-        std::uint32_t owners = 0;
         const RecordPlans::PassFacts* facts = nullptr;
         std::uint64_t factsValue = 0;
         std::uint64_t keyShape = 0;
@@ -20950,6 +17856,7 @@ private:
     static constexpr std::uint16_t PatchVertexBuffer = 16;
     static constexpr std::uint16_t PatchVertexOffset = 48;
     static constexpr std::uint32_t EmitVertexBuffers = 32;
+    static constexpr std::uint16_t PatchIndexBuffer = 80;
     static constexpr std::uint16_t PatchParameters = PatchIndexBuffer + 3;
     static constexpr std::uint16_t PatchArguments = 88;
     static constexpr std::uint16_t PatchArgumentPatch = 90;
@@ -20959,26 +17866,9 @@ private:
     std::vector<RecordPlans::Operand> emitOperands;
     std::array<std::uint64_t, BatchSlots> emitBatch{};
     std::array<std::uint64_t, PatchSlots> emitPatch{};
-    std::array<std::uint64_t, PatchSlots> emitDry{};
     std::array<std::uint64_t, RecordPlans::EmitOperands> emitValues{};
-    RecordPlans::IssuedLog emitExpected;
-    RecordPlans::IssuedLog emitActual;
-    std::array<std::uint64_t, 16> emitRingNormals{};
-    std::array<std::uint64_t, 16> emitDryNormals{};
-    std::array<std::uint64_t, PatchSlots> emitVerifyPatch{};
-    std::vector<std::byte> emitScratch;
     std::array<VkBuffer, EmitVertexBuffers> emitBuffers{};
     std::array<VkDeviceSize, EmitVertexBuffers> emitOffsets{};
-    struct RunStream {
-        std::uint32_t queue = ~std::uint32_t{0};
-        std::uint64_t run = ~std::uint64_t{0};
-        std::uint64_t serial = ~std::uint64_t{0};
-        bool built = false;
-        std::uint64_t base = 0;
-        RecordPlans::Batch batch;
-        std::vector<RecordPlans::StreamRange> ranges;
-    };
-    static constexpr std::size_t RunStreamRanges = 4096;
     struct TapeRun {
         bool open = false;
         std::uint32_t queue = 0;
@@ -20988,12 +17878,9 @@ private:
         RecordPlans::SpanIndex depth;
     };
     PlannedOperation planned;
-    RecordPlans::Capture plannedCapture;
-    RunStream runStream;
     TapeRun tapeRun;
     RecordPlans::RunNotes runNotes;
-    RecordPlans::Decisions tapDecisions;
-    RecordPlans::Decisions predictedDecisions;
+    std::vector<RecordPlans::LearnedInput> learnedInputs;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeReadersScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeWritersScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeDepthScratch;
@@ -21001,7 +17888,6 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeInputsScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeTargetsScratch;
     std::vector<const Images::Surface*> tapeOwnScratch;
-    std::vector<RecordPlans::KnownSpan> tapeKnownSpans;
     RecordPlans::PassFacts tapeFactsScratch;
     RecordPlans::PassTargets tapePass;
     std::uint64_t recordEpoch = 0;
@@ -21049,7 +17935,6 @@ private:
     std::unordered_map<PrepatchedArgumentKey, PrepatchedArgument, PrepatchedArgumentHash> prepatchedArguments;
     std::uint64_t prepatchedSerial = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passTargets;
-    TargetMemo targetMemo;
     RecordTargetMemo recordTargetMemo;
     std::uint64_t lastNotedPassRecorder = 0;
     std::uint64_t lastNotedPassGen = 0;
@@ -21132,9 +18017,6 @@ private:
     std::optional<RingSpace> space;
     std::map<std::vector<std::uint32_t>, VkDescriptorSetLayout> layouts;
     std::deque<std::pair<VkDescriptorPool, std::uint64_t>> pools;
-    std::unordered_set<VkDescriptorSet> probeBoundSets;
-    std::uint64_t probeBoundSerial = 0;
-    std::unordered_map<VkDescriptorSet, VkDescriptorPool> probeSetPool;
     std::vector<VkDescriptorPool> spare;
     std::vector<VkDescriptorPool> staticPools;
     std::vector<VkDescriptorPool> tableMapStaticPools;
@@ -21149,7 +18031,6 @@ private:
     std::unordered_map<std::uint64_t, MapBuffer> maps;
     std::vector<MapBuffer> retiredMaps;
     std::vector<std::uint32_t> mapUploadScratch;
-    Tables::MapTail mapTailScratch;
     MapBuffer* lastMapEntry = nullptr;
     std::uint64_t mapUseClock = 0;
     std::uint64_t mapBytes = 0;
@@ -21181,7 +18062,6 @@ private:
     std::uint8_t colorPromoteCount = 0;
     std::array<ColorPromoteKey, 8> colorPromoteKeys{};
     std::vector<Graphics::Recorder::DrawArgumentBatchItem> gpuBatchScratch;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> candidateUpdatesScratch;
     std::vector<std::byte> argumentCopyScratch;
     std::string chainForcedBy;
     bool chainKeepsGeneral = false;
@@ -21233,13 +18113,6 @@ private:
         }
         depthPrimaryGeneration = generation;
     }
-    bool isPrimaryDepthAddress(std::uint64_t address, std::uint64_t generation) {
-        ensureDepthSnapshot(generation);
-        for (const auto candidate : depthPrimaryAddresses) {
-            if (candidate == address) return true;
-        }
-        return false;
-    }
     struct NotedWriteEntry {
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
@@ -21283,7 +18156,6 @@ private:
     std::shared_ptr<Graphics::Buffer> inputCompares;
     std::vector<PendingCompare> pendingCompares;
     std::uint32_t nextInputCompare = 0;
-    std::uint64_t inputCompareTick = 0;
     std::shared_ptr<Graphics::Buffer> hangArguments;
     std::uint32_t nextHangArgument = 0;
     const std::byte* lastHangArguments = nullptr;
@@ -21300,7 +18172,6 @@ private:
     std::uint32_t depthSampledLines = 0;
     TickClock::time_point dumpClock = processStart();
     std::set<std::uint64_t> dumpedRecords;
-    std::set<std::uint64_t> sampledDumps;
     std::uint32_t depthDumps = 0;
     std::uint32_t depthSeen = 0;
     std::uint64_t traceAddress = 0;
@@ -21334,9 +18205,6 @@ private:
     std::unique_ptr<Images::SurfaceDetiler> surfaceDetiler;
     std::uint64_t drawingDepth = 0;
     std::set<std::pair<std::uint64_t, std::uint64_t>> writersSeen;
-    std::map<std::pair<std::uint64_t, std::uint32_t>, std::uint32_t> knownDumps;
-    std::uint32_t depthArrayDumps = 0;
-    std::vector<std::pair<std::shared_ptr<Images::Surface>, std::uint64_t>> pendingSampledDumps;
     std::unique_ptr<Images::MetadataClears> metadataClears;
     std::unique_ptr<Images::HtileClears> htileClears;
     std::map<std::pair<VkFormat, std::uint32_t>, VkRenderPass> resolvePasses;
@@ -21355,11 +18223,6 @@ private:
     std::uint64_t unsavedBuildNanoseconds = 0;
     BuildBudget::Running runningBuilds;
     std::uint32_t framesWaiting = 0;
-    std::uint32_t listedJobs = 0;
-    std::atomic<bool> listReplayStarted{false};
-    std::atomic<bool> listReplaying{false};
-    std::atomic<bool> listReplayStops{false};
-    std::atomic<std::uint64_t> pipelinesReplayed{0};
     std::uint32_t mostBuildsAtOnce = 0;
     SrwMutex pipelineMutex;
     SrwMutex layoutMutex;
@@ -21400,20 +18263,7 @@ bool ConsumeWatchedForTest(std::span<std::byte> bytes, bool replace, bool valida
 #endif
 
 bool RecordActive() {
-    static const bool enabled = [] {
-        const auto* value = RouteValue("APS5_RECODE_DRAW");
-        return value != nullptr && std::string_view(value) == "record";
-    }();
-    return enabled;
-}
-
-bool DropsUnrecorded() {
-    return RecordActive() && Downgrades::ExistingPathMode() == Downgrades::ExistingPath::Drop;
-}
-
-bool RecordsKernels(std::uint32_t queue) {
-    static const bool records = std::getenv("APS5_RECODE_NO_KERNEL_RECORD") == nullptr;
-    return records && RecordActive() && Resolve::DispatchesRoutedOn(queue);
+    return RouteOn();
 }
 
 bool LandingsPending() {
@@ -21468,14 +18318,6 @@ bool usesHostCopyThread() {
     return uses;
 }
 
-bool inlineReadBackEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_INLINE_READBACK");
-        return value == nullptr || *value == '\0' || std::string_view(value) != "0";
-    }();
-    return enabled;
-}
-
 void hostCopyLoop() {
     AgcDriver::DriverDetail::NameDriverThread("rc host copy");
     onHostCopyThreadTls.Get() = 1u;
@@ -21505,8 +18347,6 @@ void hostCopyLoop() {
             if (waitOne && !waitAll) break;
         }
     };
-    static const bool coalesceWrites = std::getenv("APS5_RECODE_NO_COALESCE_LANDINGS") == nullptr;
-    static const bool asyncReadBack = std::getenv("APS5_RECODE_NO_ASYNC_READBACK") == nullptr;
     std::unique_lock lock(copies.mutex);
     for (;;) {
         copies.wake.wait(lock, [&] { return !copies.queue.empty() || !inFlight.empty(); });
@@ -21563,71 +18403,55 @@ void hostCopyLoop() {
                     ++i;
                     continue;
                 }
-                if (coalesceWrites) {
-                    std::size_t j = i;
-                    std::vector<KnownWrite> merged;
-                    while (j < batch.size() && batch[j].writes != nullptr) {
-                        {
-                            std::lock_guard heldLock(batch[j].writes->mutex);
-                            if (batch[j].writes->inlineRecorded) break;
-                            for (auto& written : batch[j].writes->writes) merged.push_back(std::move(written));
-                            batch[j].writes->writes.clear();
-                        }
-                        batch[j].writes.reset();
-                        ++j;
+                std::size_t j = i;
+                std::vector<KnownWrite> merged;
+                while (j < batch.size() && batch[j].writes != nullptr) {
+                    {
+                        std::lock_guard heldLock(batch[j].writes->mutex);
+                        if (batch[j].writes->inlineRecorded) break;
+                        for (auto& written : batch[j].writes->writes) merged.push_back(std::move(written));
+                        batch[j].writes->writes.clear();
                     }
-                    const auto groupCount = j - i;
-                    if (asyncReadBack && ResidencyService::Get().ReadsOffGpuMutex()) {
-                        if (inFlight.size() >= 8u) drainInFlight(false, true);
-                        auto ahead = MemoryCore::Get().TakeLandAheadPages();
-                        const auto ranges = buildLandingRanges(merged, ahead);
-                        if (auto ticket = ResidencyService::Get().SubmitReadBack(ranges)) {
-                            if (ticket->slot == ~std::uint32_t{0}) {
-                                try {
-                                    applyLandedPieces(merged, ahead, ticket->pieces);
-                                } catch (const std::exception& error) {
-                                    std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
-                                }
-                                if (groupCount > 1u) batchLandings().ran.fetch_add(groupCount - 1u, std::memory_order_relaxed);
-                                retiredNow += groupCount;
-                            } else {
-                                inFlight.push_back({std::move(*ticket), std::move(merged), std::move(ahead), groupCount});
-                            }
-                        } else {
-                            drainInFlight(false, false);
+                    batch[j].writes.reset();
+                    ++j;
+                }
+                const auto groupCount = j - i;
+                if (ResidencyService::Get().ReadsOffGpuMutex()) {
+                    if (inFlight.size() >= 8u) drainInFlight(false, true);
+                    auto ahead = MemoryCore::Get().TakeLandAheadPages();
+                    const auto ranges = buildLandingRanges(merged, ahead);
+                    if (auto ticket = ResidencyService::Get().SubmitReadBack(ranges)) {
+                        if (ticket->slot == ~std::uint32_t{0}) {
                             try {
-                                landInCompletionWith(merged, ahead, ranges);
+                                applyLandedPieces(merged, ahead, ticket->pieces);
                             } catch (const std::exception& error) {
                                 std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
                             }
                             if (groupCount > 1u) batchLandings().ran.fetch_add(groupCount - 1u, std::memory_order_relaxed);
                             retiredNow += groupCount;
+                        } else {
+                            inFlight.push_back({std::move(*ticket), std::move(merged), std::move(ahead), groupCount});
                         }
                     } else {
+                        drainInFlight(false, false);
                         try {
-                            landInCompletion(merged);
+                            landInCompletionWith(merged, ahead, ranges);
                         } catch (const std::exception& error) {
                             std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
                         }
                         if (groupCount > 1u) batchLandings().ran.fetch_add(groupCount - 1u, std::memory_order_relaxed);
                         retiredNow += groupCount;
                     }
-                    i = j;
                 } else {
-                    auto held = std::move(batch[i].writes);
-                    std::vector<KnownWrite> writes;
-                    {
-                        std::lock_guard heldLock(held->mutex);
-                        writes = std::move(held->writes);
-                    }
                     try {
-                        landInCompletion(writes);
+                        landInCompletion(merged);
                     } catch (const std::exception& error) {
                         std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
                     }
-                    retiredNow += 1u;
-                    ++i;
+                    if (groupCount > 1u) batchLandings().ran.fetch_add(groupCount - 1u, std::memory_order_relaxed);
+                    retiredNow += groupCount;
                 }
+                i = j;
             } else {
                 drainInFlight(true, false);
                 try {
@@ -21690,7 +18514,7 @@ void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedW
     auto& landings = batchLandings();
     landings.pending.fetch_add(1, std::memory_order_acq_rel);
     landings.scheduled.fetch_add(1, std::memory_order_relaxed);
-    if (inlineReadBackEnabled()) {
+    {
         const auto batchSerial = recorder.OpenBatchSerial();
         recorder.OnBeforeSubmit([held, batchSerial](const Graphics::Context& ctx, VkCommandBuffer commands) {
             std::lock_guard lock(held->mutex);
@@ -21786,10 +18610,6 @@ void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedW
 
 }
 
-bool RecordsHtileClears() {
-    return Images::DepthRecordsOn() && Images::HtileClearsOn();
-}
-
 bool CapturesLoopEvents() {
     return frameCapture().ops != 0u;
 }
@@ -21841,21 +18661,14 @@ void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing)
 
 std::optional<DisplaySource> DisplayRecord(std::uint64_t address, std::uint64_t bytes) {
     auto* table = Resolve::Surfaces();
-    if (table == nullptr || !RecordActive() || !presentsRecords()) return std::nullopt;
-    static const long catchUp = [] {
-        const char* value = std::getenv("APS5_RECODE_PRESENT_CATCH_UP_MS");
-        return value != nullptr ? std::strtol(value, nullptr, 10) : 0l;
-    }();
-    if (catchUp > 0 && !Loop::WaitCaughtUp(std::chrono::milliseconds(catchUp))) presentCatchUpTimeouts.fetch_add(1, std::memory_order_relaxed);
+    if (table == nullptr || !RecordActive()) return std::nullopt;
     for (const auto& record : table->Overlapping(address, bytes)) {
         if (!record->gpuNewer || record->retired || record->key.address != address) continue;
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         if (vulkan == nullptr || vulkan->Compressed() || vulkan->Geometry().mips.size() > 1u || vulkan->Geometry().imageLayers > 1u) continue;
         if (flipsPresentedFromRecords.fetch_add(1, std::memory_order_relaxed) < 6u && Downgrades::Active()) std::fprintf(stderr, "[recode-flip] presented from record 0x%llx+0x%llx %ux%u format %u at %.2f s\n", static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.format, static_cast<double>(elapsed(processStart())) / 1e9);
-        noteFlipTracePresent(record.get(), address);
         return DisplaySource{vulkan->Image(), vulkan->Format(), vulkan->Resource(), record};
     }
-    if (tracesFlips()) noteFlipTracePresent(nullptr, address);
     return std::nullopt;
 }
 
@@ -21903,21 +18716,6 @@ bool DumpSamplesToMirror(const Context& context, Graphics::Recorder& recorder, s
     LandAfterBatch(recorder, [buffer, offset, address, bytes] {
         buffer->Invalidate();
         MemoryCore::Get().LandGpuWrite(address, std::span<const std::byte>(buffer->Bytes().data() + offset, static_cast<std::size_t>(bytes)));
-        static const long traced = [] {
-            const char* value = std::getenv("APS5_RECODE_TRACE_DUMP_VALUES");
-            return value != nullptr ? std::strtol(value, nullptr, 0) : 0L;
-        }();
-        static std::atomic<long> lines{0};
-        if (traced > 0 && elapsed(processStart()) > 60'000'000'000ull && lines.fetch_add(1, std::memory_order_relaxed) < traced) {
-            std::string line;
-            const auto* values = reinterpret_cast<const std::uint64_t*>(buffer->Bytes().data() + offset);
-            for (std::uint64_t db = 0; db < bytes / 16u + 1u && db < 16u; ++db) {
-                char text[24];
-                std::snprintf(text, sizeof(text), " %llx", static_cast<unsigned long long>(values[db * 2u]));
-                line += text;
-            }
-            std::fprintf(stderr, "[recode-dump-values] 0x%llx per DB:%s\n", static_cast<unsigned long long>(address), line.c_str());
-        }
     });
     sampleDumpsLanded.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -21952,7 +18750,7 @@ int StoreToMirror(const Context& context, Graphics::Recorder& recorder, std::uin
         return 1;
     }
     const auto span = ResidencyService::Get().MirrorSpan(address, bytes.size());
-    const auto imported = LabelImports::Enabled() ? LabelImports::For(context, address, bytes.size()) : std::nullopt;
+    const auto imported = LabelImports::For(context, address, bytes.size());
     if (imported) {
         if (span && span->handle != 0u) {
             shared().ClobberPendingGhosts(address, bytes.size());
@@ -21973,22 +18771,6 @@ int StoreToMirror(const Context& context, Graphics::Recorder& recorder, std::uin
         recorder.RecordStore(imported->buffer, imported->offset, bytes, address);
         recorder.NoteLabel(address, bytes, stamp, queue);
         storesThroughImports.fetch_add(1, std::memory_order_relaxed);
-        static const std::pair<std::uint64_t, std::uint64_t> tracedRange = [] {
-            const char* value = std::getenv("APS5_RECODE_TRACE_STORE_RANGE");
-            if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
-            const char* colon = std::strchr(value, ':');
-            return std::pair<std::uint64_t, std::uint64_t>{std::strtoull(value, nullptr, 16), colon != nullptr ? std::strtoull(colon + 1, nullptr, 16) : ~0ull};
-        }();
-        if (address >= tracedRange.first && address < tracedRange.second) {
-            static std::atomic<std::uint32_t> lines{0};
-            if (lines.fetch_add(1, std::memory_order_relaxed) < 20000u) {
-                std::uint64_t value = 0;
-                std::uint64_t previous = 0;
-                std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
-                if (Protector::Readable(address)) std::memcpy(&previous, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), std::min<std::size_t>(bytes.size(), sizeof(previous)));
-                std::fprintf(stderr, "[recode-store] %.3f s q%u 0x%llx+0x%llx value %llx over guest %llx\n", static_cast<double>(elapsed(processStart())) / 1e9, queue, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes.size()), static_cast<unsigned long long>(value), static_cast<unsigned long long>(previous));
-            }
-        }
         return 0;
     }
     if (!span || span->handle == 0u) {
@@ -21997,35 +18779,13 @@ int StoreToMirror(const Context& context, Graphics::Recorder& recorder, std::uin
         LandAfterBatch(recorder, [address, stored = std::vector<std::byte>(bytes.begin(), bytes.end())] { MemoryCore::Get().LandGpuWrite(address, stored); });
         return 0;
     }
-    static const char* tracing = std::getenv("APS5_RECODE_TRACE_MIRROR_STORES");
-    static const bool traced = tracing != nullptr;
-    static const bool everyAddress = traced && std::strcmp(tracing, "all") == 0;
-    if (everyAddress) {
-        static std::mutex seenMutex;
-        static std::set<std::uint64_t> seen;
-        std::lock_guard seenLock(seenMutex);
-        if (seen.size() < 50000u && seen.insert(address).second) {
-            std::uint64_t value = 0;
-            std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
-            std::fprintf(stderr, "[recode-mirror-store] %.2f s q%u 0x%llx+0x%llx first value 0x%llx\n", static_cast<double>(elapsed(processStart())) / 1e9, queue, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes.size()), static_cast<unsigned long long>(value));
-        }
-    } else if (traced && bytes.size() >= 16u) {
-        static std::atomic<std::uint32_t> lines{0};
-        if (lines.fetch_add(1, std::memory_order_relaxed) < 300u) {
-            std::uint32_t words[4] = {};
-            std::memcpy(words, bytes.data(), sizeof(words));
-            std::fprintf(stderr, "[recode-mirror-store] %.2f s q%u 0x%llx+0x%llx words %08x %08x %08x %08x\n", static_cast<double>(elapsed(processStart())) / 1e9, queue, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes.size()), words[0], words[1], words[2], words[3]);
-        }
-    }
     shared().ClobberPendingGhosts(address, bytes.size());
     recorder.RecordStore(reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle)), static_cast<VkDeviceSize>(span->offset), bytes, address);
     const std::array written{std::pair{address, address + bytes.size()}};
-    static const bool unmarked = std::getenv("APS5_RECODE_MIRROR_STORES_UNMARKED") != nullptr;
     std::uint64_t sequence = 0;
-    if (!unmarked) {
+    {
         RouteMemory::NoteGpuWrites(written);
-        static const bool takesDirty = std::getenv("APS5_RECODE_MIRROR_STORES_KEEP_DIRTY") == nullptr;
-        const auto mark = MemoryCore::Get().NoteGpuWrite(address, bytes.size(), recorder.OpenBatchSerial(), takesDirty);
+        const auto mark = MemoryCore::Get().NoteGpuWrite(address, bytes.size(), recorder.OpenBatchSerial(), true);
         if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
         sequence = mark.sequence;
     }
@@ -22047,23 +18807,6 @@ int StoreToMirror(const Context& context, Graphics::Recorder& recorder, std::uin
     return 0;
 }
 
-std::optional<Pm4::MemoryCopy> MirrorCopyOf(std::span<const std::uint32_t> packet) {
-    if (packet.empty() || !StoresToMirror(0, 0)) return std::nullopt;
-    const auto opcode = (packet[0] >> 8u) & 0xffu;
-    if (opcode == 0x50) {
-        const auto copy = Pm4::DecodeMemoryCopy(packet);
-        if (!copy || !StoresToMirror(copy->bytes, copy->destination)) return std::nullopt;
-        return copy;
-    }
-    if (opcode != 0x40 || packet.size() < 6 || Pm4::CopyDataToRegister(packet)) return std::nullopt;
-    const auto source = Pm4::CopyDataSource(packet);
-    const auto destination = Pm4::CopyDataDestination(packet);
-    if ((source != 2 && source != 4) || (destination != 2 && destination != 4)) return std::nullopt;
-    const Pm4::MemoryCopy copy{packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u), packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u), Pm4::CopyDataBytes(packet)};
-    if (!StoresToMirror(copy.bytes, copy.destination)) return std::nullopt;
-    return copy;
-}
-
 std::shared_ptr<Graphics::Buffer> ReadMirrorAfterBatch(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) {
     shared().FlushPendingGhosts(context, recorder, address, bytes);
     const auto from = ResidencyService::Get().MirrorSpan(address, bytes);
@@ -22082,7 +18825,7 @@ static void bringCopySource(const Context& context, Graphics::Recorder& recorder
     if (recorder.HasQueuedKeyStores()) recorder.FlushKeyStores();
     if (recorder.HasQueuedStores()) recorder.FlushStores();
     const std::array read{std::pair{copy.source, static_cast<std::uint64_t>(copy.bytes)}};
-    static_cast<void>(RouteMemory::ConsumeIn(read, true, nullptr, MemoryCore::Get().BusyCheckFloor()));
+    static_cast<void>(RouteMemory::ConsumeIn(read, nullptr, MemoryCore::Get().BusyCheckFloor()));
     shared().YieldToCopy(context, copy);
 }
 
@@ -22116,14 +18859,11 @@ bool CopyInMirror(const Context& context, Graphics::Recorder& recorder, const Pm
     bringCopySource(context, recorder, copy);
     shared().FlushPendingGhosts(context, recorder, copy.source, copy.bytes);
     shared().ClobberPendingGhosts(copy.destination, copy.bytes);
-    static const bool marksFirst = std::getenv("APS5_RECODE_COPY_MARKS_AFTER") == nullptr;
     const std::array written{std::pair{copy.destination, copy.destination + copy.bytes}};
     GpuWriteMark mark;
-    if (marksFirst) {
-        RouteMemory::NoteGpuWrites(written);
-        mark = MemoryCore::Get().NoteGpuWrite(copy.destination, copy.bytes, recorder.OpenBatchSerial());
-        if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
-    }
+    RouteMemory::NoteGpuWrites(written);
+    mark = MemoryCore::Get().NoteGpuWrite(copy.destination, copy.bytes, recorder.OpenBatchSerial());
+    if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
     recordCopyUploads(recorder, std::array{std::pair{copy.source, copy.source + copy.bytes}, written.front()});
     auto landing = std::make_shared<Graphics::Buffer>(context, copy.bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     const auto commands = recorder.Commands();
@@ -22137,11 +18877,6 @@ bool CopyInMirror(const Context& context, Graphics::Recorder& recorder, const Pm
     record(commands, source, landing->Handle(), 1, &toLanding);
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
     recorder.Keep(landing);
-    if (!marksFirst) {
-        RouteMemory::NoteGpuWrites(written);
-        mark = MemoryCore::Get().NoteGpuWrite(copy.destination, copy.bytes, recorder.OpenBatchSerial());
-        if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
-    }
     static_cast<void>(Events::Shared().NoteCpu(copy.destination, copy.bytes, "packet copies"));
     const auto copySerial = recorder.OpenBatchSerial();
     LandAfterBatch(recorder, [landing, sequence = mark.sequence, copySerial, address = copy.destination, bytes = copy.bytes] {
@@ -22187,8 +18922,7 @@ std::string GdsTransferLine() {
 }
 
 bool TransferGds(const Context& context, Graphics::Recorder& recorder, std::span<const std::uint32_t> packet, const GdsTransferHooks& hooks) {
-    static const bool enabled = std::getenv("APS5_RECODE_GDS_ON_CPU") == nullptr;
-    if (!enabled || packet.size() != 7u || ((packet[0] >> 8u) & 0xffu) != 0x50u || (recorder.Idle() && !Gds::InVideoMemory())) return false;
+    if (packet.size() != 7u || ((packet[0] >> 8u) & 0xffu) != 0x50u) return false;
     const auto sourceSelect = Pm4::DmaSource(packet);
     const auto destinationSelect = Pm4::DmaDestination(packet);
     const std::uint64_t bytes = Pm4::DmaBytes(packet);
@@ -22350,83 +19084,10 @@ bool TransferGds(const Context& context, Graphics::Recorder& recorder, std::span
     return true;
 }
 
-bool StoresToMirror(std::size_t bytes, std::uint64_t address) {
-    static const bool stores = RecordActive() && std::getenv("APS5_RECODE_MIRROR_STORES") != nullptr;
-    static const std::size_t smallest = [] {
-        const char* value = std::getenv("APS5_RECODE_MIRROR_STORES_FROM");
-        return value != nullptr ? static_cast<std::size_t>(std::strtoull(value, nullptr, 0)) : std::size_t{0};
-    }();
-    static const std::pair<std::uint64_t, std::uint64_t> range = [] {
-        const char* value = std::getenv("APS5_RECODE_MIRROR_STORES_RANGE");
-        if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0u, ~0ull};
-        const char* colon = std::strchr(value, ':');
-        return std::pair<std::uint64_t, std::uint64_t>{std::strtoull(value, nullptr, 16), colon != nullptr ? std::strtoull(colon + 1, nullptr, 16) : ~0ull};
-    }();
-    static const std::pair<std::uint64_t, std::uint64_t> skipped = [] {
-        const char* value = std::getenv("APS5_RECODE_MIRROR_STORES_SKIP");
-        if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
-        const char* colon = std::strchr(value, ':');
-        return std::pair<std::uint64_t, std::uint64_t>{std::strtoull(value, nullptr, 16), colon != nullptr ? std::strtoull(colon + 1, nullptr, 16) : ~0ull};
-    }();
-    const bool skip = address != 0u && address >= skipped.first && address < skipped.second;
-    return stores && !skip && bytes >= smallest && (address == 0u || (address >= range.first && address < range.second));
-}
-
-static void censusMemoryPacket(std::span<const std::uint32_t> packet, std::uint32_t queue, std::uint32_t opcode) {
-    static const char* filter = std::getenv("APS5_RECODE_PACKET_CENSUS");
-    if (filter == nullptr) return;
-    std::uint64_t source = 0;
-    std::uint64_t destination = 0;
-    std::uint64_t bytes = 0;
-    std::uint32_t sourceSelect = 0;
-    std::uint32_t destinationSelect = 0;
-    if (opcode == 0x40 && packet.size() >= 6) {
-        sourceSelect = Pm4::CopyDataSource(packet);
-        destinationSelect = Pm4::CopyDataDestination(packet);
-        if (Pm4::CopyDataToRegister(packet)) return;
-        source = packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u);
-        destination = packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u);
-        bytes = Pm4::CopyDataBytes(packet);
-    } else if (opcode == 0x37 && packet.size() >= 5) {
-        destinationSelect = (packet[1] >> 8u) & 0xfu;
-        destination = packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u);
-        bytes = (packet.size() - 4u) * 4u;
-    } else if (opcode == 0x50 && packet.size() >= 7) {
-        sourceSelect = (packet[1] >> 29u) & 3u;
-        destinationSelect = (packet[1] >> 20u) & 3u;
-        source = packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u);
-        destination = packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u);
-        bytes = packet[6] & 0x3ffffffu;
-    } else {
-        return;
-    }
-    if (*filter != '\0') {
-        const auto low = std::strtoull(filter, nullptr, 16);
-        const char* colon = std::strchr(filter, ':');
-        const auto high = colon != nullptr ? std::strtoull(colon + 1, nullptr, 16) : low + 0x100000u;
-        const bool touches = (destination < high && destination + bytes > low) || (source != 0 && source < high && source + bytes > low);
-        if (!touches) return;
-    }
-    static std::mutex mutex;
-    static std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t, std::uint64_t>, std::uint64_t> seen;
-    static std::uint64_t lines = 0;
-    const auto key = std::tuple{opcode, sourceSelect, destinationSelect, source >> 8u, destination >> 8u};
-    std::lock_guard lock(mutex);
-    if (seen[key]++ != 0 || lines >= 400) return;
-    ++lines;
-    const auto& pages = MemoryCore::Get().Pages();
-    const bool sourceGpu = source != 0 && bytes != 0 && pages.GpuWrittenIn(source, bytes);
-    const bool destinationGpu = destination != 0 && bytes != 0 && pages.GpuWrittenIn(destination, bytes);
-    std::uint64_t sourceValue = 0;
-    if (source != 0 && GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(source)), 8, false)) std::memcpy(&sourceValue, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(source)), 8);
-    std::fprintf(stderr, "[recode-packet-census] q%u %s src sel %u 0x%llx (gpu-written %d, guest 0x%016llx) dst sel %u 0x%llx+0x%llx (gpu-written %d) word1 0x%08x data0 0x%08x\n", queue, opcode == 0x40 ? "COPY_DATA" : opcode == 0x37 ? "WRITE_DATA" : "DMA_DATA", sourceSelect, static_cast<unsigned long long>(source), sourceGpu ? 1 : 0, static_cast<unsigned long long>(sourceValue), destinationSelect, static_cast<unsigned long long>(destination), static_cast<unsigned long long>(bytes), destinationGpu ? 1 : 0, packet[1], packet.size() > 4 ? packet[4] : 0u);
-}
-
 void NoteExistingPacket(std::span<const std::uint32_t> packet, std::uint32_t queue) {
-    if (!RecordActive() || packet.empty()) return;
+    if (packet.empty()) return;
     const auto header = packet[0];
     const auto opcode = (header >> 8u) & 0xffu;
-    censusMemoryPacket(packet, queue, opcode);
     if (!Downgrades::Active()) return;
     const auto key = (static_cast<std::uint64_t>(queue) << 32u) | (header & 0x0000ff00u);
     const char* served = nullptr;
@@ -22444,24 +19105,6 @@ void NoteExistingPacket(std::span<const std::uint32_t> packet, std::uint32_t que
     if (served != nullptr) Downgrades::NoteHashed(0u, Downgrades::Kind::ExistingPacket, opcode | (queue << 8u), served);
     std::lock_guard lock(existingPacketMutex);
     existingPackets[key]++;
-}
-
-void NoteSampleDumpBefore(std::uint64_t address) {
-    static const bool traced = std::getenv("APS5_RECODE_TRACE_SAMPLE_DUMPS") != nullptr;
-    if (!traced) return;
-    static std::atomic<std::uint64_t> seen{0};
-    static std::atomic<std::uint64_t> zero{0};
-    static std::atomic<std::uint64_t> notReady{0};
-    static std::atomic<std::uint64_t> counted{0};
-    std::uint64_t value = 0;
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), sizeof(value), false)) return;
-    std::memcpy(&value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), sizeof(value));
-    const auto samples = value & ~(1ull << 63u);
-    if ((value >> 63u) == 0u) notReady.fetch_add(1, std::memory_order_relaxed);
-    else if (samples == 0u) zero.fetch_add(1, std::memory_order_relaxed);
-    else counted.fetch_add(1, std::memory_order_relaxed);
-    const auto total = seen.fetch_add(1, std::memory_order_relaxed) + 1u;
-    if (total % 2000u == 0u) std::fprintf(stderr, "[recode-sample-values] %llu dumps: block held before the dump: not ready %llu, ready with 0 samples %llu, ready with samples %llu; last 0x%llx = 0x%016llx\n", static_cast<unsigned long long>(total), static_cast<unsigned long long>(notReady.load()), static_cast<unsigned long long>(zero.load()), static_cast<unsigned long long>(counted.load()), static_cast<unsigned long long>(address), static_cast<unsigned long long>(value));
 }
 
 bool PresentsExistingResidents() {
@@ -22498,12 +19141,8 @@ void FlipSource(const Graphics::Context& context, std::uint64_t address, std::ui
     static_cast<void>(context);
 }
 
-void NoteKernel(Kernel kernel) {
-    (kernel == Kernel::Fill ? recordedFills : recordedCopies).fetch_add(1, std::memory_order_relaxed);
-}
-
 bool IdleStores() {
-    static const bool idle = !RecordActive() || std::getenv("APS5_RECODE_IDLE_STORE") != nullptr;
+    static const bool idle = !RecordActive();
     return idle;
 }
 
@@ -22512,12 +19151,10 @@ bool DrawHasNonTargetWrite(const Resolve::ResolvedDraw& draw) {
 }
 
 bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
-    if (!RecordActive()) return false;
     return shared().NeedsIndirectPrepatch(context, draw, parameters);
 }
 
 void PrepatchIndirectArguments(const Context& context, std::span<const IndirectPrepatchItem> items) {
-    if (!RecordActive()) return;
     shared().PrepatchIndirectArguments(context, items);
 }
 
@@ -22531,14 +19168,6 @@ bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters
 
 bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters, const DrawPacks::Pack* pack, std::uint32_t packDraw) {
     return shared().RecordChained(context, draw, parameters, {pack, packDraw});
-}
-
-bool RecordsRuns() {
-    return DrawChain::RecordsRuns();
-}
-
-bool RunsCrossPacks() {
-    return DrawChain::RunsCrossPacks();
 }
 
 std::uint64_t FollowedDraws() {
@@ -22576,35 +19205,12 @@ bool RecordShortDispatch(const Context& context, const std::shared_ptr<const Res
     return true;
 }
 
-static bool recordResolved(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason, const std::shared_ptr<const Resolve::ResolvedDraw>* offer) {
-    const auto costStarted = Downgrades::CostStart();
-    std::array<std::uint64_t, 12> parts{};
-    if (costStarted != 0) std::copy(shared().RecordSplits().begin(), shared().RecordSplits().end(), parts.begin());
-    const auto passesBefore = costStarted != 0 ? shared().PassCounts() : std::pair<std::uint64_t, std::uint64_t>{};
-    const bool recorded = shared().Record(context, draw, parameters, reason, offer);
-    if (costStarted != 0 && !draw.stages.empty()) {
-        std::uint64_t inside = 0;
-        for (std::size_t part = 0; part < 9; ++part) {
-            const auto now = shared().RecordSplits()[part];
-            parts[part] = now >= parts[part] ? now - parts[part] : 0;
-            inside += parts[part];
-        }
-        const auto whole = Downgrades::CostStart() - costStarted;
-        parts[9] = whole > inside ? whole - inside : 0;
-        const auto passesAfter = shared().PassCounts();
-        parts[10] = passesAfter.first >= passesBefore.first ? passesAfter.first - passesBefore.first : 0;
-        parts[11] = passesAfter.second >= passesBefore.second ? passesAfter.second - passesBefore.second : 0;
-        Downgrades::NoteCost(draw.stages.back().program.codeAddress, Downgrades::Cost::Record, costStarted, parts.data(), parts.size());
-    }
-    return recorded;
-}
-
 bool RecordResolved(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
-    return recordResolved(context, draw, parameters, reason, nullptr);
+    return shared().Record(context, draw, parameters, reason, nullptr);
 }
 
 bool RecordResolved(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
-    return recordResolved(context, *draw, parameters, reason, &draw);
+    return shared().Record(context, *draw, parameters, reason, &draw);
 }
 
 bool RecordColorMetadataPass(const Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason) {
@@ -22635,17 +19241,14 @@ void FlushRunNotes() {
 }
 
 void PrebuildDraw(const Context& context, const Resolve::ResolvedDraw& draw) {
-    if (!RecordActive()) return;
     shared().PrebuildDraw(context, draw);
 }
 
 bool RecordDrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw, bool prioritize) {
-    if (!RecordActive()) return false;
     return shared().DrawPipelinePending(context, draw, prioritize);
 }
 
 RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool again) {
-    if (!RecordActive()) return {};
     RecordAhead::Prepared prepared;
     prepared.ranges = DrawRecorder::ConsumeReadsAhead(work, submission, prepared.busy);
     if (again || !IsDraw(work.operation.kind)) return prepared;
@@ -22677,7 +19280,6 @@ void EndDispatchPipelineWait() {
 
 bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason, const DispatchesAhead& ahead) {
     const auto started = TickClock::now();
-    const auto costStarted = Downgrades::CostStart();
     const bool recorded = shared().RecordDispatch(context, dispatch, groups, reason, ahead);
     if (recorded && StoryEnabled_nid_no_patch()) {
         bool counts = true;
@@ -22689,19 +19291,15 @@ bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatc
         }
         if (counts) storyWrite(StoryWriter::Dispatch, dispatch, 0, 0, true);
     }
-    if (costStarted != 0 && !dispatch.stages.empty()) Downgrades::NoteCost(dispatch.stages.back().program.codeAddress, Downgrades::Cost::Record, costStarted);
     StageCosts::Note(StageCosts::Stage::Record, elapsed(started));
     return recorded;
 }
 
 void PrebuildDispatch(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch) {
-    static const bool prebuilds = std::getenv("APS5_RECODE_NO_PIPELINE_PREBUILD") == nullptr;
-    if (!prebuilds || !RecordActive()) return;
     shared().Prebuild(context, owner, dispatch);
 }
 
 void RefuseUnrecorded(std::string_view work, std::uint64_t codeAddress, std::string_view reason) {
-    if (!RecordActive()) return;
     StorySkipped_nid_no_patch(work == "dispatch" ? "recode refused a dispatch" : "recode refused a draw", true);
     if (!reason.empty()) {
         Downgrades::RefuseExistingPath(codeAddress, work, reason);
@@ -22710,41 +19308,6 @@ void RefuseUnrecorded(std::string_view work, std::uint64_t codeAddress, std::str
     const auto refusal = Resolve::TakeRefusal();
     if (refusal == "no device" || (refusal.empty() && Resolve::Surfaces() == nullptr)) return;
     Downgrades::RefuseExistingPath(codeAddress, work, refusal.empty() ? std::string("not resolved in time") : "resolve refused it: " + refusal);
-}
-
-void ProbeExistingWrites(Graphics::Recorder& recorder, std::uint64_t codeAddress, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const std::pair<std::uint64_t, std::uint64_t>> reads) {
-    if (RecordActive() || writes.empty() || !probesOutput(codeAddress) || !outputProbeDue(codeAddress)) return;
-    const auto print = [&](std::uint64_t begin, std::uint64_t end, const char* where) {
-        if (end <= begin || end - begin > OutputProbeLimitBytes) return;
-        recorder.OnComplete([codeAddress, address = begin, size = end - begin, where] {
-            if (!GuestMemory::Accessible(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(size), false)) return;
-            printOutput(codeAddress, where, address, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(size)));
-        });
-    };
-    for (const auto& [begin, end] : writes) print(begin, end, "old-path");
-    if (!probesInputs()) return;
-    for (const auto& [begin, end] : reads) {
-        if (std::ranges::any_of(writes, [&](const auto& write) { return write.first < end && begin < write.second; })) continue;
-        print(begin, end, "old-path-input");
-    }
-}
-
-void NoteExistingDraw(std::uint64_t firstCode, std::uint64_t lastCode, const Pm4::DrawParameters& parameters) {
-    Downgrades::NoteDrawWork(firstCode, lastCode, static_cast<std::uint64_t>(parameters.indexCount) * std::max(parameters.instanceCount, 1u), static_cast<bool>(parameters.indirect));
-}
-
-void NoteExistingDispatch(std::uint64_t codeAddress, std::uint64_t arguments, std::uint64_t groups) {
-    if (!Downgrades::Active()) return;
-    Downgrades::Note(codeAddress, Downgrades::Kind::ExistingPath, 0, "dispatch on the existing path");
-    if (arguments == 0u) {
-        Downgrades::NoteWork(codeAddress, Downgrades::Work::Dispatch, groups);
-        return;
-    }
-    if (!GuestMemory::Accessible(reinterpret_cast<const std::byte*>(arguments), 3u * sizeof(std::uint32_t), false)) return;
-    std::uint32_t counts[3] = {};
-    std::memcpy(counts, reinterpret_cast<const void*>(arguments), sizeof(counts));
-    Downgrades::NoteWork(codeAddress, Downgrades::Work::IndirectDispatch, 0);
-    Downgrades::NoteGroups(codeAddress, static_cast<std::uint64_t>(counts[0]) * counts[1] * counts[2]);
 }
 
 std::string RecordLine() {

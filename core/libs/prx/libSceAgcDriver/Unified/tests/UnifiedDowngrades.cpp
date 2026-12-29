@@ -53,7 +53,7 @@ void testSevereRowsComeFirst() {
     ledger.Note(3u, Kind::KnownNull, 0u, {});
     const auto rows = ledger.Rows();
     Expect(rows.size() == 3u && rows[0].hash == 2u && rows[1].hash == 1u && rows[2].hash == 3u, "rows sort severe, then fallback to the existing path, then warnings");
-    Expect(SeverityOf(Kind::UpstreamTarget) == Severity::Fallback && SeverityOf(Kind::ExistingPath) == Severity::Fallback, "existing-path pieces are fallbacks");
+    Expect(SeverityOf(Kind::UpstreamStorage) == Severity::Fallback && SeverityOf(Kind::ExistingPath) == Severity::Fallback, "existing-path pieces are fallbacks");
     Expect(Ledger::Format(rows[1]).find(" fallback ") != std::string::npos, "a fallback row is labelled fallback");
     const auto line = Ledger::Format(rows[0]);
     Expect(line.find("0000000000000002 severe") == 0u, "a row starts with the hash and its severity");

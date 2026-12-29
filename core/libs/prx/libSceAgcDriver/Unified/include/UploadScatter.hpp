@@ -27,7 +27,6 @@ public:
     static constexpr std::size_t ScratchBytes = std::size_t{16} << 20u;
     static constexpr std::uint32_t FewestBlocks = 8u;
 
-    [[nodiscard]] static bool Enabled();
     [[nodiscard]] static bool Fits(const FlatUpload& upload);
     [[nodiscard]] static std::uint32_t BlocksOf(const FlatUpload& upload);
     [[nodiscard]] static std::size_t TableOffset(std::size_t gathered);

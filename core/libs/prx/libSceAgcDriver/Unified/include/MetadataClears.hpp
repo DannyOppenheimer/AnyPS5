@@ -104,7 +104,6 @@ private:
         std::array<std::uint32_t, 2> clearWords{};
         bool dccPending = false;
         bool cmaskPending = false;
-        std::uint64_t checkedEarlySerial = 0;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingWrites;
     };
 
@@ -218,9 +217,6 @@ private:
     std::atomic<std::uint64_t> lastEarlyBegin{0};
     std::atomic<std::uint64_t> lastEarlyEnd{0};
 };
-
-[[nodiscard]] bool MetadataClearsOn();
-[[nodiscard]] bool OptimalMetadataClearsOn();
 
 }
 

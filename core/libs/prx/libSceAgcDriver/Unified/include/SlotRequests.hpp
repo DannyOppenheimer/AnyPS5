@@ -37,7 +37,6 @@ struct SlotRequest {
 struct SlotStatistics {
     std::uint64_t images = 0;
     std::uint64_t samplers = 0;
-    std::uint64_t inactiveImages = 0;
 };
 
 [[nodiscard]] inline bool NullImageWords(const std::array<std::uint32_t, 8>& words) {

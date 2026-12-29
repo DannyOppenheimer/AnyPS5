@@ -29,18 +29,10 @@ std::uint64_t freeMemory() {
 #endif
 }
 
-std::uint32_t fixedBuilds() {
-    static const std::uint32_t fixed = [] {
-        const char* value = std::getenv("APS5_RECODE_PIPELINE_BUILDERS");
-        return value != nullptr && std::atoi(value) > 0 ? static_cast<std::uint32_t>(std::atoi(value)) : 0u;
-    }();
-    return fixed;
-}
-
 }
 
 Machine Host() {
-    return Machine{std::max(1u, UsableProcessors()), freeMemory(), fixedBuilds()};
+    return Machine{std::max(1u, UsableProcessors()), freeMemory()};
 }
 
 std::uint64_t TotalMemoryBytes() {
@@ -56,12 +48,10 @@ std::uint64_t TotalMemoryBytes() {
 }
 
 std::uint32_t Threads(const Machine& machine) {
-    if (machine.fixedBuilds != 0u) return machine.fixedBuilds;
     return machine.processors > 1u ? machine.processors - 1u : 1u;
 }
 
 std::uint32_t Share(const Machine& machine, bool frameWaits) {
-    if (machine.fixedBuilds != 0u) return machine.fixedBuilds;
     return frameWaits ? Threads(machine) : std::max(1u, machine.processors / PlayShareDivisor);
 }
 

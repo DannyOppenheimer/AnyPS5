@@ -283,34 +283,6 @@ std::uint64_t shapeKey(std::span<const std::uint32_t> map) {
     return hash;
 }
 
-bool refillsInPlace() {
-    static const bool inPlace = std::getenv("APS5_RECODE_FULL_MIRROR_REFILL") == nullptr;
-    return inPlace;
-}
-
-bool refillsWholeSpans() {
-    static const bool whole = std::getenv("APS5_RECODE_REFILL_WHOLE_SPANS") != nullptr;
-    return whole;
-}
-
-bool preparesUploads() {
-    static const bool prepares = std::getenv("APS5_RECODE_TABLE_UPLOAD_AT_RECORD") == nullptr;
-    return prepares;
-}
-
-bool boundsUses() {
-    static const bool bounds = std::getenv("APS5_RECODE_EXACT_TABLE_USES") == nullptr;
-    return bounds;
-}
-
-bool keepsPositions() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_TABLE_POSITIONS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return on;
-}
-
 bool sameRequest(const Heap::SlotRequest& left, const Heap::SlotRequest& right) {
     return left.kind == right.kind && left.flags == right.flags && left.words == right.words;
 }
@@ -424,7 +396,7 @@ std::shared_ptr<PreparedTables> PrepareTables(const ShaderRecompiler::ResolvedIm
     prepared->shape = shapeKey(tables.map);
     prepared->map.reserve(tables.map.size() + prepared->requests.size());
     prepared->map.assign(tables.map.begin(), tables.map.end());
-    if (preparesUploads() && tables.map.size() >= PreparedUploadWords) {
+    if (tables.map.size() >= PreparedUploadWords) {
         prepared->upload = Uploads::Get().Prepare(tables.map, prepared->requests.size(), ShaderRecompiler::ImageTableAbi::HeaderElementBase, static_cast<std::uint32_t>(tables.map.size()));
     }
     return prepared;
@@ -498,7 +470,7 @@ void TableMirror::index(Cached& out) {
     }
     const auto allSpans = CoalescedSpans(out.uses);
     out.uses.clear();
-    for (const auto& [begin, end] : boundsUses() ? BoundedSpans(allSpans, TableUseSpans) : allSpans) out.uses.push_back({{begin, end - begin}, false});
+    for (const auto& [begin, end] : BoundedSpans(allSpans, TableUseSpans)) out.uses.push_back({{begin, end - begin}, false});
     std::vector<Heap::ImageUse> written;
     for (std::size_t element = 0; element < count; ++element) {
         if (out.memory[element].bytes != 0u && (out.requests[element].flags & Heap::RequestFlag::Written) != 0u) written.push_back({out.memory[element], true});
@@ -586,7 +558,7 @@ bool TableMirror::refillInPlace(Cached& entry, const SpanScan& scan, std::string
         for (auto position = entry.spanStarts[span]; position < entry.spanStarts[span + 1u]; ++position) {
             const auto element = entry.spanElements[position];
             const auto& memory = entry.memory[element];
-            if (!refillsWholeSpans() && !shared.ChangedSince(memory.address, memory.bytes, entry.sharedStamp) && !images.ChangedSince(memory.address, memory.bytes, entry.imagesStamp)) continue;
+            if (!shared.ChangedSince(memory.address, memory.bytes, entry.sharedStamp) && !images.ChangedSince(memory.address, memory.bytes, entry.imagesStamp)) continue;
             targets.push_back(element);
         }
     }
@@ -637,7 +609,7 @@ std::shared_ptr<const Mirror> TableMirror::Build(const std::shared_ptr<const Sha
     }
     auto found = cache.find(tables.get());
     const bool same = found != cache.end() && found->second.tables.lock() == tables;
-    if (same && refillsInPlace()) {
+    if (same) {
         auto& entry = found->second;
         const auto scan = scanSpans(entry);
         if (scan.spans.empty() && entry.complete) {
@@ -665,7 +637,7 @@ std::shared_ptr<const Mirror> TableMirror::Build(const std::shared_ptr<const Sha
     } release{prepared};
     const auto key = prepared != nullptr ? prepared->key : mapKey(tables->map);
     const auto shape = prepared != nullptr ? prepared->shape : shapeKey(tables->map);
-    if (!same && refillsInPlace()) {
+    if (!same) {
         std::shared_ptr<const Mirror> inherited;
         if (inherit(tables, key, shape, reason, inherited, uses, prepared)) return inherited;
     }
@@ -819,7 +791,7 @@ bool TableMirror::keepsTail(const Cached& entry, const Mirror& previous, std::sp
 
 void TableMirror::placeElements(const Cached& entry, const Mirror* previous, Mirror& mirror, const std::vector<std::uint32_t>* touched) {
     std::vector<Heap::DeferredImage> placed;
-    if (previous == nullptr || !keepsPositions()) {
+    if (previous == nullptr) {
         for (std::uint32_t element = 0; element < entry.deferred.size(); ++element) {
             if (entry.deferred[element]) placed.push_back({element, entry.requests[element]});
         }
@@ -859,7 +831,7 @@ void TableMirror::placeElements(const Cached& entry, const Mirror* previous, Mir
 
 bool TableMirror::followUses(Cached& entry, std::span<const std::uint32_t> moved) {
     constexpr std::uint32_t looseLimit = 256u;
-    if (!deferredStable || !boundsUses() || !keepsPositions() || entry.looseVersions >= looseLimit) return false;
+    if (!deferredStable || entry.looseVersions >= looseLimit) return false;
     for (const auto element : moved) {
         const auto& memory = entry.memory[element];
         if (memory.bytes == 0u) continue;
@@ -874,7 +846,7 @@ bool TableMirror::followUses(Cached& entry, std::span<const std::uint32_t> moved
 }
 
 auto TableMirror::listedParent(const PreparedTables* prepared, const ShaderRecompiler::ResolvedImageTables& tables, std::vector<std::uint32_t>& differing) -> std::unordered_map<const void*, Cached>::iterator {
-    if (prepared == nullptr || !keepsPositions()) return cache.end();
+    if (prepared == nullptr) return cache.end();
     const auto parent = prepared->parent.lock();
     if (parent == nullptr) return cache.end();
     const auto found = cache.find(parent.get());
@@ -975,7 +947,7 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
         }
         entry.tables = tables;
         entry.requests = std::move(requests);
-        entry.opensLineage = keepsPositions() && !listed && entry.chain != 0u && entry.chain != chain;
+        entry.opensLineage = !listed && entry.chain != 0u && entry.chain != chain;
         entry.chain = chain;
         if (newCount < oldCount) {
             entry.slots.resize(newCount);
@@ -1076,7 +1048,7 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
     next.deferred.assign(newCount, false);
     next.mirror = base->second.mirror;
     next.chain = chain;
-    next.opensLineage = keepsPositions() && base->second.chain != 0u && base->second.chain != chain;
+    next.opensLineage = base->second.chain != 0u && base->second.chain != chain;
     next.complete = true;
     for (std::size_t newIdx = 0; newIdx < newCount; ++newIdx) {
         const auto oldIdx = matchScratch[newIdx];

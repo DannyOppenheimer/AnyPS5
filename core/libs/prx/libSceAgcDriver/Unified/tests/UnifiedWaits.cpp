@@ -52,14 +52,6 @@ double processCpuSeconds() {
 #endif
 }
 
-void setEnvironment(const char* name, const char* value) {
-#ifdef _WIN32
-    _putenv_s(name, value);
-#else
-    setenv(name, value, 1);
-#endif
-}
-
 struct Percentiles {
     double median = 0.0;
     double p99 = 0.0;
@@ -139,7 +131,6 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fakeProc(VkDevice, const char* name) {
 PFN_vkCmdDraw encoderDraw = nullptr;
 
 void startEncoder() {
-    setEnvironment("APS5_RECODE_ENCODER", "1");
     const auto device = reinterpret_cast<VkDevice>(std::uintptr_t{0x2000});
     const auto proc = CommandEncoder::Install(device, &fakeProc, 0u);
     Expect(proc != &fakeProc && proc != nullptr, "the encoder installs over a device");

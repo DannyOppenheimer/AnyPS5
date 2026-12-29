@@ -16,13 +16,11 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
-#include "prx/libSceAgcDriver/Unified/include/RecordTape.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
-#include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
@@ -68,74 +66,15 @@ namespace {
 constexpr std::size_t GpuStoreLimit = 65536;
 constexpr std::size_t GpuCopyLimit = std::size_t{16} << 20u;
 constexpr auto WaitReport = std::chrono::seconds(5);
-std::chrono::microseconds waitSubmitInterval() {
-    static const auto interval = [] {
-        const char* value = std::getenv("APS5_RECODE_WAIT_SUBMIT_US");
-        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 8000u);
-    }();
-    return interval;
-}
+constexpr auto WaitSubmitInterval = std::chrono::microseconds(8000);
 constexpr auto WaitLongest = std::chrono::microseconds(1000);
-std::chrono::microseconds urgentLabelDeadline() {
-    static const auto deadline = [] {
-        const char* value = std::getenv("APS5_RECODE_URGENT_LABEL_DEADLINE_US");
-        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 250u);
-    }();
-    return deadline;
-}
-std::chrono::microseconds urgentInterval() {
-    static const auto interval = [] {
-        const char* value = std::getenv("APS5_RECODE_URGENT_INTERVAL_US");
-        return std::chrono::microseconds(value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 10) : 4000u);
-    }();
-    return interval;
-}
-bool switchedOn(const char* name) {
-    const char* value = std::getenv(name);
-    return value == nullptr || std::string_view(value) != "0";
-}
-bool landsTogether() {
-    static const bool together = switchedOn("APS5_RECODE_LAND_TOGETHER");
-    return together;
-}
-bool stampsInPass() {
-    static const bool inside = switchedOn("APS5_RECODE_STAMPS_IN_PASS");
-    return inside;
-}
-std::chrono::microseconds recorderLabelDeadline() {
-    static const auto deadline = [] {
-        const char* value = std::getenv("APS5_RECODE_LABEL_DEADLINE_US");
-        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 3000u);
-    }();
-    return deadline;
-}
-std::chrono::microseconds passLabelDeadline() {
-    static const auto deadline = [] {
-        const char* value = std::getenv("APS5_RECODE_PASS_LABEL_DEADLINE_US");
-        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 8000u);
-    }();
-    return deadline;
-}
-std::chrono::microseconds earlierWorkLimit() {
-    static const auto limit = [] {
-        const char* value = std::getenv("APS5_RECODE_EARLIER_WORK_US");
-        return std::chrono::microseconds(value != nullptr ? std::strtoull(value, nullptr, 10) : 1000u);
-    }();
-    return limit;
-}
+constexpr auto UrgentLabelDeadline = std::chrono::microseconds(250);
+constexpr auto UrgentInterval = std::chrono::microseconds(4000);
+constexpr auto RecorderLabelDeadline = std::chrono::microseconds(3000);
+constexpr auto PassLabelDeadline = std::chrono::microseconds(8000);
+constexpr auto EarlierWorkLimit = std::chrono::microseconds(1000);
 
-std::chrono::microseconds idleSubmitDelay() {
-    static const auto delay = [] {
-        const char* value = std::getenv("APS5_RECODE_IDLE_SUBMIT_US");
-        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 1500u);
-    }();
-    return delay;
-}
+constexpr auto IdleSubmitDelay = std::chrono::microseconds(1500);
 
 std::atomic<std::int64_t>& sharedLastWorkTicks() {
     static std::atomic<std::int64_t> ticks{0};
@@ -161,10 +100,6 @@ TickClock::time_point loadSharedWork() {
 
 TickClock::time_point loadSharedSubmit() {
     return TickClock::time_point(TickClock::duration(sharedLastSubmitTicks().load(std::memory_order_relaxed)));
-}
-bool syncReadbackAhead() {
-    static const bool enabled = std::getenv("APS5_RECODE_READBACK_AHEAD_SYNC") != nullptr;
-    return enabled;
 }
 constexpr auto RecorderReapInterval = std::chrono::microseconds(1000);
 constexpr std::uint64_t RecorderBatchCap = 2048;
@@ -221,59 +156,8 @@ Totals& totals() {
     return held;
 }
 
-bool tracksLabelLatency() {
-    static const bool enabled = std::getenv("APS5_RECODE_LABEL_LATENCY") != nullptr;
-    return enabled;
-}
-
-struct LabelLatency {
-    struct Row {
-        std::uint64_t count = 0;
-        std::uint64_t steps = 0;
-        std::uint64_t lastValue = 0;
-        std::uint64_t sumMicroseconds = 0;
-        std::uint64_t maxMicroseconds = 0;
-        std::uint32_t bytes = 0;
-    };
-    std::mutex mutex;
-    std::unordered_map<std::uint64_t, Row> rows;
-    TickClock::time_point reported = TickClock::now();
-};
-
-LabelLatency& labelLatency() {
-    static auto& held = *new LabelLatency();
-    return held;
-}
-
-void noteLabelLanded(std::uint64_t address, std::span<const std::byte> bytes, TickClock::time_point stored) {
+void noteLabelLanded(std::uint64_t address) {
     FrameTimeline::Trace(FrameTimeline::Event::LabelStored, address);
-    if (stored == TickClock::time_point{}) return;
-    const auto now = TickClock::now();
-    const auto microseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - stored).count());
-    std::uint64_t value = 0;
-    std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
-    auto& shared = labelLatency();
-    std::lock_guard lock(shared.mutex);
-    auto& row = shared.rows[address];
-    if (row.count != 0u && value == row.lastValue + 1u) row.steps++;
-    row.count++;
-    row.lastValue = value;
-    row.bytes = static_cast<std::uint32_t>(bytes.size());
-    row.sumMicroseconds += microseconds;
-    row.maxMicroseconds = std::max(row.maxMicroseconds, microseconds);
-    if (now - shared.reported < std::chrono::seconds(10)) return;
-    shared.reported = now;
-    std::vector<std::pair<std::uint64_t, LabelLatency::Row>> sorted(shared.rows.begin(), shared.rows.end());
-    std::ranges::sort(sorted, [](const auto& left, const auto& right) { return left.second.steps > right.second.steps || (left.second.steps == right.second.steps && left.second.count > right.second.count); });
-    std::string line = "[recode-label-latency] (10 s) stores from record to guest memory, by address, most +1 steps first:";
-    for (std::size_t index = 0; index < sorted.size() && index < 8u; ++index) {
-        const auto& [at, entry] = sorted[index];
-        char text[192];
-        std::snprintf(text, sizeof(text), " 0x%llx %u bytes: %llu stores (%llu +1 steps, last 0x%llx), mean %.2f ms, max %.2f ms;", static_cast<unsigned long long>(at), entry.bytes, static_cast<unsigned long long>(entry.count), static_cast<unsigned long long>(entry.steps), static_cast<unsigned long long>(entry.lastValue), static_cast<double>(entry.sumMicroseconds) / 1000.0 / static_cast<double>(std::max<std::uint64_t>(entry.count, 1u)), static_cast<double>(entry.maxMicroseconds) / 1000.0);
-        line += text;
-    }
-    std::fprintf(stderr, "%s\n", line.c_str());
-    shared.rows.clear();
 }
 
 std::uint64_t longFrameNanoseconds() {
@@ -303,19 +187,6 @@ struct GapStages {
 GapStages& gapStages() {
     static FastTls<GapStages> held;
     return held.Get();
-}
-
-std::uint64_t tracedStoreAddress() {
-    static const std::uint64_t address = [] {
-        const char* text = std::getenv("APS5_RECODE_TRACE_STORE");
-        return text != nullptr ? static_cast<std::uint64_t>(std::strtoull(text, nullptr, 16)) : std::uint64_t{0};
-    }();
-    return address;
-}
-
-std::atomic<int>& stallsOpen() {
-    static std::atomic<int> open{0};
-    return open;
 }
 
 TickClock::duration waitReport() {
@@ -442,8 +313,7 @@ LabelChanges& labelChanges() {
 void noteLabelChange() {
     auto& changes = labelChanges();
     changes.serial.fetch_add(1);
-    static const bool wakesShared = std::getenv("APS5_RECODE_SHARED_WAKE_ON_WORK_ONLY") == nullptr;
-    if (wakesShared || Waits::Enabled()) Wake();
+    Wake();
     if (changes.waiters.load() == 0u) return;
     {
         std::lock_guard lock(changes.mutex);
@@ -512,23 +382,6 @@ void deliverInterrupt(std::uint32_t queue, std::uint32_t context) {
     if (held == nullptr || held->hook == nullptr) return;
     held->hook(held->owner, queue, context);
     totals().interrupts.fetch_add(1, std::memory_order_relaxed);
-}
-
-bool earlierWorkElsewhere(std::uint32_t self, std::uint64_t submission) {
-    std::vector<std::pair<std::uint32_t, Progress*>> others;
-    {
-        std::lock_guard lock(progressMutex);
-        for (const auto& [queue, progress] : progresses) {
-            if (queue != self) others.emplace_back(queue, progress.get());
-        }
-    }
-    for (const auto& [queue, progress] : others) {
-        const std::string_view stage = progress->stage.load(std::memory_order_relaxed);
-        if (stage == "waiting on memory") continue;
-        if (progress->busySince.load(std::memory_order_acquire) != 0 && progress->busySubmission.load(std::memory_order_relaxed) < submission) return true;
-        if (const auto front = QueueFor(queue).FrontSubmission(); front && *front < submission) return true;
-    }
-    return false;
 }
 
 std::atomic<std::uint64_t>& submitRequest() {
@@ -628,14 +481,6 @@ bool runGpuSectionOnLoop(void (*run)(void*), void* context) {
     return true;
 }
 
-bool presentsOnLoop() {
-    static const bool enabled = [] {
-        const char* value = RouteValue("APS5_RECODE_LOOP_PRESENT");
-        return value != nullptr && std::string_view(value) == "1";
-    }();
-    return enabled;
-}
-
 struct WaitNote {
     std::uint64_t submission = 0;
     std::uint32_t offset = 0;
@@ -654,80 +499,13 @@ struct WaitHistory {
     std::map<std::uint32_t, std::pair<std::array<WaitNote, 64>, std::size_t>> rings;
 };
 
-bool notesParkSites() {
-    static const bool on = std::getenv("APS5_RECODE_PARK_SITES") != nullptr;
-    return on;
-}
-
 struct ParkSite {
     std::uint64_t parks = 0;
     std::uint64_t nanoseconds = 0;
     std::uint64_t late = 0;
-    std::int64_t lateNanoseconds = 0;
-    std::uint64_t laterSubmission = 0;
     std::uint64_t missed = 0;
     std::uint32_t function = 0;
 };
-
-struct ParkSites {
-    std::mutex mutex;
-    std::map<std::tuple<std::uint32_t, std::uint64_t, std::uint32_t, bool>, ParkSite> sites;
-    std::unordered_map<std::uint64_t, std::uint64_t> storeSubmissions;
-    std::uint64_t parks = 0;
-    std::uint64_t nanoseconds = 0;
-    TickClock::time_point printed = TickClock::now();
-};
-
-ParkSites& parkSites() {
-    static ParkSites sites;
-    return sites;
-}
-
-void noteStoreSubmission(std::uint64_t address, std::uint64_t submission) {
-    auto& state = parkSites();
-    std::lock_guard lock(state.mutex);
-    state.storeSubmissions[address] = submission;
-}
-
-void noteParkSite(std::uint32_t queue, std::uint64_t address, std::uint32_t producer, bool pendingAtPark, std::uint64_t nanoseconds, std::uint64_t waiterSubmission, std::int64_t parkedAt, bool missedAtPark, std::uint32_t function) {
-    auto& state = parkSites();
-    std::lock_guard lock(state.mutex);
-    auto& entry = state.sites[{queue, address, producer, pendingAtPark}];
-    entry.parks++;
-    entry.nanoseconds += nanoseconds;
-    if (missedAtPark) entry.missed++;
-    entry.function = function;
-    if (const auto found = state.storeSubmissions.find(address); found != state.storeSubmissions.end() && address != 0u) {
-        if (found->second > waiterSubmission) entry.laterSubmission++;
-        if (const auto submitted = FrameTimeline::SubmittedAt(found->second); submitted != 0 && submitted > parkedAt) {
-            entry.late++;
-            entry.lateNanoseconds += submitted - parkedAt;
-        }
-    }
-    state.parks++;
-    state.nanoseconds += nanoseconds;
-    const auto now = TickClock::now();
-    if (now - state.printed < std::chrono::seconds(10)) return;
-    state.printed = now;
-    std::vector<std::pair<std::tuple<std::uint32_t, std::uint64_t, std::uint32_t, bool>, ParkSite>> sorted(state.sites.begin(), state.sites.end());
-    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) { return left.second.nanoseconds > right.second.nanoseconds; });
-    std::string line;
-    char text[160];
-    char tail[128];
-    for (std::size_t index = 0; index < sorted.size() && index < 8u; ++index) {
-        const auto& [key, value] = sorted[index];
-        const auto& [waiter, at, from, pending] = key;
-        if (from == ~0u) std::snprintf(text, sizeof(text), "; q0x%x 0x%llx from guest%s: %llu parks %.1f ms", waiter, static_cast<unsigned long long>(at), pending ? " pending" : "", static_cast<unsigned long long>(value.parks), static_cast<double>(value.nanoseconds) / 1e6);
-        else std::snprintf(text, sizeof(text), "; q0x%x 0x%llx from q0x%x%s: %llu parks %.1f ms", waiter, static_cast<unsigned long long>(at), from, pending ? " pending" : "", static_cast<unsigned long long>(value.parks), static_cast<double>(value.nanoseconds) / 1e6);
-        std::snprintf(tail, sizeof(tail), " (function %u, an older recorded value passed it at the park %llu, store from a later submission %llu, submitted after the park %llu, %.1f ms after on average)", value.function, static_cast<unsigned long long>(value.missed), static_cast<unsigned long long>(value.laterSubmission), static_cast<unsigned long long>(value.late), value.late != 0u ? static_cast<double>(value.lateNanoseconds) / 1e6 / static_cast<double>(value.late) : 0.0);
-        line += text;
-        line += tail;
-    }
-    std::fprintf(stderr, "[recode-park-sites] 10 s: %llu parks %.1f ms%s\n", static_cast<unsigned long long>(state.parks), static_cast<double>(state.nanoseconds) / 1e6, line.c_str());
-    state.sites.clear();
-    state.parks = 0;
-    state.nanoseconds = 0;
-}
 
 WaitHistory& waitHistory() {
     static WaitHistory history;
@@ -843,33 +621,6 @@ public:
     Runner(const Runner&) = delete;
     Runner& operator=(const Runner&) = delete;
 
-    void Run() {
-        char name[16];
-        std::snprintf(name, sizeof(name), "rc runner %x", static_cast<unsigned>(queue));
-        AgcDriver::DriverDetail::NameDriverThread(name);
-        HostStall::MarkGuestBlockingThread();
-        StartLoopSampler(queue);
-        auto& items = QueueFor(queue);
-        Attach();
-        for (;;) {
-            stage("waiting for operations");
-            auto item = items.Pop(std::chrono::milliseconds(1));
-            Report();
-            if (!item) {
-                stage("reaping while idle");
-                settleIdle();
-                continue;
-            }
-            static const bool keepsSubmissionOrder = std::getenv("APS5_RECODE_SUBMISSION_ORDER") != nullptr;
-            if (keepsSubmissionOrder && (item->operation.kind == OpKind::Dispatch || item->operation.kind == OpKind::DispatchIndirect || IsDraw(item->operation.kind))) {
-                stage("yielding to earlier submissions");
-                const auto yieldStarted = TickClock::now();
-                while (earlierWorkElsewhere(queue, item->operation.submission) && TickClock::now() - yieldStarted < std::chrono::milliseconds(5)) std::this_thread::sleep_for(std::chrono::microseconds(50));
-            }
-            Step(std::move(*item));
-        }
-    }
-
     void Attach(bool sharedThread = false) {
         busy = &progressFor(queue);
         parkable = sharedThread;
@@ -880,7 +631,6 @@ public:
         reported = TickClock::now();
         std::fprintf(stderr, "[recode-loop] queue 0x%x: %s%s\n[recode-loop] queue 0x%x stages (10 s): %s\n", queue, Line().c_str(), stuckLine().c_str(), queue, stageLine().c_str());
         if (CommandEncoder::Enabled()) std::fprintf(stderr, "%s\n", CommandEncoder::Line().c_str());
-        if (queue == 0u && RecordTape::CensusActive()) std::fprintf(stderr, "%s\n", RecordTape::CensusLine().c_str());
     }
 
     void Step(Item&& item, bool inPlace = false) {
@@ -914,7 +664,6 @@ public:
             if (!item.guards.empty()) stage("checking guards");
             if (item.guards.empty() || guardsPass(item)) handle(item);
             else if (item.operation.kind == OpKind::Flip) releaseFlip(item);
-            else trace(item, "skip");
             if (renderingStopped) {
                 progress.busySince.store(0, std::memory_order_release);
                 return;
@@ -922,14 +671,8 @@ public:
             requireResidency(item.operation.submission);
             if (parkNext) {
                 parkNext = false;
-                parkedPending = notesParkSites() && item.operation.kind == OpKind::Wait && LabelsPending(item.operation.address, static_cast<std::size_t>(item.operation.size));
-                if (notesParkSites()) {
-                    parkedSteady = FrameTimeline::SteadyNow();
-                    const auto& waited = item.operation;
-                    parkedMissed = waited.kind == OpKind::Wait && Labels::Table().IssuedAfter(waited.address, static_cast<std::size_t>(waited.size), 0u, [&](std::uint64_t value) { return Pm4::WaitCompares(waited.function, waited.value, waited.mask, value); }).has_value();
-                }
                 parked = std::move(item);
-                if (!parkedForPipeline && (parked->operation.kind == OpKind::RenderingWait || !RecordAhead::PassesWaits())) QueueFor(queue).HoldAhead(true);
+                if (!parkedForPipeline && parked->operation.kind == OpKind::RenderingWait) QueueFor(queue).HoldAhead(true);
                 if (parkedForPipeline) {
                     setPipelineHostStall(true);
                     setPipelineClockPause(true);
@@ -978,15 +721,13 @@ public:
     bool Resume() {
         if (!parked) return false;
         static const bool gatesThreads = std::getenv("APS5_SAMPLE_THREADS_GATED") != nullptr;
-        if ((gatesThreads || tracedStoreAddress() != 0u) && !stallGateOpen && TickClock::now() - parkedSince > std::chrono::milliseconds(300)) {
-            if (gatesThreads) GateThreadsSampler(true);
-            stallsOpen().fetch_add(1, std::memory_order_relaxed);
+        if (gatesThreads && !stallGateOpen && TickClock::now() - parkedSince > std::chrono::milliseconds(300)) {
+            GateThreadsSampler(true);
             stallGateOpen = true;
         }
         const bool resumed = resumeParked();
         if (resumed && stallGateOpen) {
-            if (gatesThreads) GateThreadsSampler(false);
-            stallsOpen().fetch_sub(1, std::memory_order_relaxed);
+            GateThreadsSampler(false);
             stallGateOpen = false;
         }
         return resumed;
@@ -1048,10 +789,6 @@ public:
             return false;
         }
         if (longFrameNanoseconds() != 0u) noteGapWait(*parked);
-        if (notesParkSites()) {
-            const auto latest = operation.kind == OpKind::RenderingWait ? std::nullopt : Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size));
-            noteParkSite(queue, operation.kind == OpKind::RenderingWait ? 0u : operation.address, latest ? latest->queue : ~0u, parkedPending, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(TickClock::now() - parkedSince).count()), operation.submission, parkedSteady, parkedMissed, operation.function);
-        }
         auto item = std::move(*parked);
         parked.reset();
         if (item.operation.kind == OpKind::RenderingWait) raiseCheckFloor();
@@ -1186,16 +923,15 @@ private:
     }
 
     void keepRecorderMoving() {
-        if (!KeepsRecorder()) return;
         const auto now = TickClock::now();
         const auto urgentPending = Graphics::Recorder::PendingUrgentSince();
         const auto pending = Graphics::Recorder::PendingLabelSince();
         bool labelDue = false;
-        const bool urgentAllowed = now - lastUrgentSubmit >= urgentInterval();
+        const bool urgentAllowed = now - lastUrgentSubmit >= UrgentInterval;
         if (urgentPending.has_value() || pending.has_value()) {
             const auto steadyNow = std::chrono::steady_clock::now();
-            if (urgentAllowed && urgentPending.has_value() && steadyNow - *urgentPending >= urgentLabelDeadline()) labelDue = true;
-            else if (pending.has_value() && steadyNow - *pending >= recorderLabelDeadline()) labelDue = true;
+            if (urgentAllowed && urgentPending.has_value() && steadyNow - *urgentPending >= UrgentLabelDeadline) labelDue = true;
+            else if (pending.has_value() && steadyNow - *pending >= RecorderLabelDeadline) labelDue = true;
         }
         const bool capped = Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap;
         const bool completed = Graphics::Recorder::HasCompletedInFlight();
@@ -1213,12 +949,12 @@ private:
         bool submitForLabel = false;
         if (liveUrgent.has_value() || livePending.has_value()) {
             const auto steadyNow = std::chrono::steady_clock::now();
-            if (urgentAllowed && liveUrgent.has_value() && steadyNow - *liveUrgent >= urgentLabelDeadline()) {
+            if (urgentAllowed && liveUrgent.has_value() && steadyNow - *liveUrgent >= UrgentLabelDeadline) {
                 submitForLabel = true;
                 lastUrgentSubmit = now;
             }
             else if (livePending.has_value()) {
-                const auto effectiveDeadline = recorder->RenderPassOpen() ? std::max(recorderLabelDeadline(), passLabelDeadline()) : recorderLabelDeadline();
+                const auto effectiveDeadline = recorder->RenderPassOpen() ? std::max(RecorderLabelDeadline, PassLabelDeadline) : RecorderLabelDeadline;
                 submitForLabel = steadyNow - *livePending >= effectiveDeadline;
             }
         }
@@ -1257,27 +993,12 @@ private:
         if (recorder == nullptr || recorder->Idle()) return;
         const auto recentWork = loadSharedWork();
         const auto now = TickClock::now();
-        const bool deferIdleSubmit = !Graphics::Recorder::PendingUrgentSince().has_value() && recentWork.time_since_epoch().count() != 0 && now - recentWork < idleSubmitDelay();
+        const bool deferIdleSubmit = !Graphics::Recorder::PendingUrgentSince().has_value() && recentWork.time_since_epoch().count() != 0 && now - recentWork < IdleSubmitDelay;
         if (!deferIdleSubmit) {
             submitRecorder(*recorder);
             noteSharedSubmit(now);
         }
         if (recorder->Reap()) totals().idleReaps.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    void trace(const Item& item, const char* stage) const {
-        static const bool traced = std::getenv("APS5_RECODE_TRACE_LOOP") != nullptr;
-        static const std::uint64_t watched = [] {
-            const char* value = std::getenv("APS5_RECODE_TRACE_LOOP_ADDRESS");
-            return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
-        }();
-        static std::atomic<std::uint32_t> lines{0};
-        const auto& operation = item.operation;
-        if (watched != 0u && (operation.address > watched || operation.address + std::max<std::uint64_t>(operation.size, 1u) <= watched)) return;
-        if ((!traced && watched == 0u) || lines.fetch_add(1, std::memory_order_relaxed) >= (watched != 0u ? 4000u : 400u)) return;
-        const auto select = item.words.size() >= 8u && operation.opcode == 0x49u ? (item.words[2] >> 24u) & 7u : 0u;
-        const auto context = item.words.size() >= 8u && operation.opcode == 0x49u ? item.words[7] : 0u;
-        std::fprintf(stderr, "[recode-loop-trace] %s runner 0x%x q%u kind %u submission %llu offset %u opcode 0x%x address 0x%llx size %llu value 0x%llx function %u words %zu interrupt %u context 0x%x\n", stage, queue, operation.queue, static_cast<unsigned>(operation.kind), static_cast<unsigned long long>(operation.submission), operation.packetOffset, operation.opcode, static_cast<unsigned long long>(operation.address), static_cast<unsigned long long>(operation.size), static_cast<unsigned long long>(operation.value), static_cast<unsigned>(operation.function), item.words.size(), select, context);
     }
 
     bool renderingReady(const Item& item) {
@@ -1316,12 +1037,11 @@ private:
     }
 
     void handle(const Item& item) {
-        trace(item, "take");
         if (item.operation.submission != tracedSubmission) {
             tracedSubmission = item.operation.submission;
             FrameTimeline::Trace(FrameTimeline::Event::RecordBegins, tracedSubmission, queue);
         }
-        if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker && !(landsTogether() && item.operation.function == 0u && Pm4::PlainRelease(item.words))) {
+        if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker && !(item.operation.function == 0u && Pm4::PlainRelease(item.words))) {
             Record::BreakDrawChain();
             if (!IsDispatch(item.operation.kind)) Record::BreakDispatchChain();
         }
@@ -1419,7 +1139,6 @@ private:
 
     void settle(VulkanDevice& device, const char* why = "settling recorded work") {
         stage(why);
-        static const bool polls = std::getenv("APS5_RECODE_SETTLE_POLLS") != nullptr;
         for (;;) {
             bool idle = true;
             std::uint64_t submitted = 0;
@@ -1435,7 +1154,7 @@ private:
                 }
             }
             if (idle) break;
-            if (polls || recorder == nullptr || submitted == 0u || recorder->TimelineValue() == 0u) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            if (recorder == nullptr || submitted == 0u || recorder->TimelineValue() == 0u) std::this_thread::sleep_for(std::chrono::microseconds(50));
             else recorder->WaitSerial(submitted);
         }
         Record::DrainHostCopies();
@@ -1455,16 +1174,13 @@ private:
         totals().conditionsRead.fetch_add(1, std::memory_order_relaxed);
         const auto conditionAddress = guard.condition ? (static_cast<std::uint64_t>(guard.words[1]) | (static_cast<std::uint64_t>(guard.words[2]) << 32u)) : guard.predication.address;
         const auto conditionBytes = guard.condition ? 4u : Pm4::PredicationBytes(guard.predication);
-        static const bool settlesEveryCondition = std::getenv("APS5_RECODE_SETTLE_CONDITIONS") != nullptr;
-        if (const auto device = Resolve::AttachedDevice(); device != nullptr && settlesEveryCondition) settle(*device, "settling for every condition");
-        else if (const auto device = Resolve::AttachedDevice(); device != nullptr && (guard.predication.operation == 1u || MemoryCore::Get().GpuWritesPending(conditionAddress, conditionBytes) || LabelsPending(conditionAddress, conditionBytes))) settle(*device, guard.predication.operation == 1u ? "settling for a Z-pass condition" : MemoryCore::Get().GpuWritesPending(conditionAddress, conditionBytes) ? "settling for a GPU-written condition" : "settling for a label condition");
+        if (const auto device = Resolve::AttachedDevice(); device != nullptr && (guard.predication.operation == 1u || MemoryCore::Get().GpuWritesPending(conditionAddress, conditionBytes) || LabelsPending(conditionAddress, conditionBytes))) settle(*device, guard.predication.operation == 1u ? "settling for a Z-pass condition" : MemoryCore::Get().GpuWritesPending(conditionAddress, conditionBytes) ? "settling for a GPU-written condition" : "settling for a label condition");
         else if (device != nullptr) awaitLandings(*device, conditionAddress, conditionBytes);
         stage("reading a condition");
         if (guard.condition) {
             const auto address = static_cast<std::uint64_t>(guard.words[1]) | (static_cast<std::uint64_t>(guard.words[2]) << 32u);
             MemoryCore::Get().FlushGpuWrites(address, 4u);
             const auto value = Pm4::ReadCondition(guard.words);
-            traceGuard(guard, address, value, value != 0u);
             return value != 0u;
         }
         static FastTls<QueueState> probeTls;
@@ -1475,15 +1191,7 @@ private:
         const bool passes = Pm4::PredicationPasses(probe);
         std::uint64_t first = 0;
         if (GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(guard.predication.address)), 16u)) std::memcpy(&first, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(guard.predication.address + 8u)), 8u);
-        traceGuard(guard, guard.predication.address, first, passes);
         return passes;
-    }
-
-    void traceGuard(const OperationGuard& guard, std::uint64_t address, std::uint64_t value, bool passes) const {
-        static const bool traced = std::getenv("APS5_RECODE_TRACE_LOOP") != nullptr;
-        static std::atomic<std::uint32_t> lines{0};
-        if (!traced || lines.fetch_add(1, std::memory_order_relaxed) >= 300u) return;
-        std::fprintf(stderr, "[recode-loop-trace] guard q%u submission %llu range %zu-%zu %s operation %u blocks 0x%x when-set %d at 0x%llx value 0x%llx: %s\n", queue, static_cast<unsigned long long>(guard.submission), guard.start, guard.end, guard.condition ? "COND_EXEC" : "predication", guard.predication.operation, guard.sampleDumpBlocks, guard.predication.executeWhenSet ? 1 : 0, static_cast<unsigned long long>(address), static_cast<unsigned long long>(value), passes ? "runs" : "skips");
     }
 
     void releaseFlip(const Item& item) {
@@ -1491,13 +1199,10 @@ private:
         stage("releasing a flip");
         FrameTimeline::Note(FrameTimeline::Point::RecordFlip);
         FrameTimeline::Trace(FrameTimeline::Event::FlipRecorded, item.operation.submission);
-        if (RecordTape::CensusActive()) RecordTape::NoteFrame();
         Record::NoteRecordFrame();
         totals().flips.fetch_add(1, std::memory_order_relaxed);
         auto& shared = flipHandOver();
         const FlipKey key{item.operation.queue, item.operation.submission, item.operation.packetOffset};
-        static const bool traced = std::getenv("APS5_RECODE_TRACE_LOOP") != nullptr;
-        if (traced) std::fprintf(stderr, "[recode-loop-trace] flip reached q%u submission %llu offset %u\n", item.operation.queue, static_cast<unsigned long long>(item.operation.submission), item.operation.packetOffset);
         std::function<void()> release;
         {
             std::lock_guard lock(shared.mutex);
@@ -1519,14 +1224,6 @@ private:
         return item.resolved != nullptr && !item.resolved->stages.empty() ? item.resolved->stages.back().program.codeAddress : 0u;
     }
 
-    static bool prebuildsAhead() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("APS5_RECODE_PREBUILD_AHEAD");
-            return value == nullptr || std::string_view(value) != "0";
-        }();
-        return enabled;
-    }
-
     void startAhead(VulkanDevice& device) {
         aheadScanned = 0;
         aheadPending = 0;
@@ -1534,7 +1231,6 @@ private:
     }
 
     void prebuildDrawsAhead(VulkanDevice& device) {
-        if (!prebuildsAhead()) return;
         constexpr std::size_t aheadLimit = 512;
         static FastTls<std::vector<std::pair<bool, std::shared_ptr<const Resolve::ResolvedDraw>>>> aheadTls;
         auto& ahead = aheadTls.Get();
@@ -1559,10 +1255,10 @@ private:
 
     bool drawChained(VulkanDevice& device, const Item& item) {
         const auto& context = device.graphicsContextRef();
-        if (!Record::DrawChainOpen() || context.recorder == nullptr || item.offsetRefusal || RecordTape::CensusActive() || (!context.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*item.parameters))) return false;
+        if (!Record::DrawChainOpen() || context.recorder == nullptr || item.offsetRefusal || (!context.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*item.parameters))) return false;
         auto& waiting = QueueFor(queue);
         std::array<const Item*, Record::MostRunDraws> items{&item};
-        const auto count = 1u + (Record::RecordsRuns() && item.pack != nullptr && item.guards.empty() ? waiting.Following(item, std::span(items).subspan(1u), Record::RunsCrossPacks()) : std::size_t{0});
+        const auto count = 1u + (item.pack != nullptr && item.guards.empty() ? waiting.Following(item, std::span(items).subspan(1u), true) : std::size_t{0});
         std::array<Record::RunDraw, Record::MostRunDraws> run;
         for (std::size_t index = 0; index < count; ++index) run[index] = {&items[index]->resolved, &*items[index]->parameters, items[index]->pack.get(), items[index]->packDraw};
         const auto prefetches = [&waiting](std::size_t index) {
@@ -1622,7 +1318,6 @@ private:
             totals().refused.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (RecordTape::CensusActive()) RecordTape::NoteOperation(*item.resolved, false);
         if (drawChained(device, item)) return;
         std::string reason;
         stage("draw precheck");
@@ -1634,8 +1329,7 @@ private:
             return;
         }
         stage("building a draw pipeline");
-        static const bool buildsInline = std::getenv("APS5_RECODE_DRAW_PIPELINES_INLINE") != nullptr;
-        if (parkable && !buildsInline) {
+        if (parkable) {
             if (item.resolved->aheadPipeline.Get() == nullptr && Record::RecordDrawPipelinePending(device.graphicsContextRef(), *item.resolved, true)) {
                 parkNext = true;
                 parkedForPipeline = true;
@@ -1770,7 +1464,6 @@ private:
             totals().refused.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (RecordTape::CensusActive()) RecordTape::NoteOperation(*item.resolved, true);
         const auto& context = device.graphicsContextRef();
         std::string reason;
         if (!item.resolved->readHashes.empty()) {
@@ -1808,7 +1501,6 @@ private:
     }
 
     void storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream = false, std::unique_lock<RecordMutexType>* heldLock = nullptr) {
-        if (const auto traced = tracedStoreAddress(); traced != 0u && traced >= address && traced < address + bytes.size() && stallsOpen().load(std::memory_order_relaxed) > 0) traceStore(address, bytes);
         notePendingLabel(address, bytes.size());
         const auto stamp = Labels::Table().Note(address, bytes, queue);
         noteLabelChange();
@@ -1818,8 +1510,7 @@ private:
             recent[recentNext++ % recent.size()] = {address, std::min<std::size_t>(bytes.size(), 8u), value};
         }
         totals().labels.fetch_add(1, std::memory_order_relaxed);
-        static const bool mirrorLabels = std::getenv("APS5_RECODE_LOOP_MIRROR_LABELS") != nullptr;
-        if ((mirrorLabels || inStream) && bytes.size() <= GpuStoreLimit && address % 4u == 0u && bytes.size() % 4u == 0u && !bytes.empty()) {
+        if (inStream && bytes.size() <= GpuStoreLimit && address % 4u == 0u && bytes.size() % 4u == 0u && !bytes.empty()) {
             if (Record::StoreToMirror(context, *context.recorder, address, bytes, stamp, queue) == 0) {
                 dropPendingLabel(address, bytes.size());
                 return;
@@ -1834,18 +1525,16 @@ private:
             std::array<std::byte, 8> inlineBytes{};
             const auto len = static_cast<std::uint8_t>(bytes.size());
             if (len != 0u) std::memcpy(inlineBytes.data(), bytes.data(), len);
-            const auto stored = tracksLabelLatency() ? TickClock::now() : TickClock::time_point{};
             if (auto* const held = landingBatch(context, false); held != nullptr) {
                 std::lock_guard lock(held->mutex);
-                held->entries.push_back({address, inlineBytes, len, LandingKind::Label, stored, storeOpcode});
+                held->entries.push_back({address, inlineBytes, len, LandingKind::Label, {}, storeOpcode});
                 return;
             }
-            Record::AfterLandings([address, inlineBytes, len, stored, opcode = storeOpcode] {
+            Record::AfterLandings([address, inlineBytes, len, opcode = storeOpcode] {
                 const auto fence = labelFence(address, std::span<const std::byte>(inlineBytes.data(), len), opcode);
-                if (syncReadbackAhead()) ReadbackAhead::BeforeRelease(std::span(&fence, 1));
                 GuestMemory::Write(address, std::span<const std::byte>(inlineBytes.data(), len), 1);
                 dropPendingLabel(address, len);
-                noteLabelLanded(address, std::span<const std::byte>(inlineBytes.data(), len), stored);
+                noteLabelLanded(address);
                 ReadbackAhead::Released(fence);
             });
             return;
@@ -1854,7 +1543,6 @@ private:
         auto held = std::make_shared<std::vector<std::byte>>(bytes.begin(), bytes.end());
         auto land = [address, held = std::move(held), opcode = storeOpcode] {
             const auto fence = labelFence(address, *held, opcode);
-            if (syncReadbackAhead()) ReadbackAhead::BeforeRelease(std::span(&fence, 1));
             GuestMemory::Write(address, *held, 1);
             dropPendingLabel(address, held->size());
             ReadbackAhead::Released(fence);
@@ -1862,14 +1550,6 @@ private:
         if (context.recorder->AfterRecordedWork([land] { Record::AfterLandings(land); })) return;
         Record::AfterLandings(std::move(land));
         totals().labelsAtOnce.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    void traceStore(std::uint64_t address, std::span<const std::byte> bytes) {
-        static const auto started = TickClock::now();
-        std::uint64_t value = 0;
-        std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
-        const auto submission = busy != nullptr ? busy->busySubmission.load(std::memory_order_relaxed) : 0u;
-        std::fprintf(stderr, "[recode-store-trace] queue 0x%x submission %llu stores 0x%llx at 0x%llx (%zu bytes) at %.3f s during a stall\n", queue, static_cast<unsigned long long>(submission), static_cast<unsigned long long>(value), static_cast<unsigned long long>(address), bytes.size(), std::chrono::duration<double>(TickClock::now() - started).count());
     }
 
     static std::optional<Pm4::MemoryCopy> memoryCopyOf(std::span<const std::uint32_t> words) {
@@ -1887,7 +1567,7 @@ private:
     void submitSoon(Graphics::Recorder& recorder) {
         const auto now = TickClock::now();
         const auto recentSubmit = loadSharedSubmit();
-        if (recentSubmit.time_since_epoch().count() != 0 && now - recentSubmit < waitSubmitInterval()) {
+        if (recentSubmit.time_since_epoch().count() != 0 && now - recentSubmit < WaitSubmitInterval) {
             totals().submitsDeferred.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -1941,7 +1621,7 @@ private:
     }
 
     void landNow(VulkanDevice& device, std::span<const std::uint32_t> words) {
-        if (Gds::InVideoMemory() && Gds::Touches(words)) settle(device, "settling for a GDS packet");
+        if (Gds::Touches(words)) settle(device, "settling for a GDS packet");
         auto copy = memoryCopyOf(words);
         const bool plainCopy = copy.has_value();
         if (!copy && words.size() == 7u && ((words[0] >> 8u) & 0xffu) == 0x50u) {
@@ -2024,10 +1704,9 @@ private:
         entry.address = write.address;
         entry.length = static_cast<std::uint8_t>(write.bytes);
         entry.kind = LandingKind::Timestamp;
-        entry.stored = tracksLabelLatency() ? TickClock::now() : TickClock::time_point{};
         entry.opcode = storeOpcode;
         entry.clock = device.GuestClock(write.systemCounter);
-        const auto place = recorder.Stamp(stage, !stampsInPass());
+        const auto place = recorder.Stamp(stage, false);
         entry.pool = place.pool;
         entry.query = place.index;
         auto* const held = landingBatch(context, false);
@@ -2074,7 +1753,6 @@ private:
     }
 
     void store(VulkanDevice& device, const Item& item) {
-        if (notesParkSites() && item.operation.address != 0u) noteStoreSubmission(item.operation.address, item.operation.submission);
         if (item.words.empty()) return;
         const auto opcode = (item.words[0] >> 8u) & 0xffu;
         storeOpcode = opcode;
@@ -2132,7 +1810,7 @@ private:
                 return;
             }
         }
-        const bool gdsOnHost = Gds::InVideoMemory() && Gds::Touches(item.words);
+        const bool gdsOnHost = Gds::Touches(item.words);
         if (gdsOnHost) Gds::ForHost(context, *context.recorder);
         const auto pieces = Pm4::DecodeStores(item.words);
         bool onCpu = pieces.empty() && opcode == 0x50u && item.words.size() == 7u && Pm4::DmaDestination(item.words) == Pm4::DmaSelectGds;
@@ -2150,18 +1828,13 @@ private:
             }
             const auto copy = memoryCopyOf(item.words);
             if (copy) {
-                StreamMemory::Demote(copy->source, copy->bytes, StreamReason::MirrorCopy);
-                StreamMemory::Demote(copy->destination, copy->bytes, StreamReason::GpuWrite);
+                RouteMemory::WakeFor(copy->source, copy->bytes);
+                RouteMemory::WakeFor(copy->destination, copy->bytes);
                 totals().copies.fetch_add(1, std::memory_order_relaxed);
-                if (Record::StoresToMirror(copy->bytes, copy->destination) && Record::CopyInMirror(context, *context.recorder, *copy)) {
-                    totals().copiesOnGpu.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
             } else {
                 totals().runTimeStores.fetch_add(1, std::memory_order_relaxed);
-                static const bool atOnce = std::getenv("APS5_RECODE_RUNTIME_STORES_AT_ONCE") != nullptr;
                 static const QueueState unwritten{};
-                if (!atOnce && !gdsOnHost && pieces.size() == 1u) {
+                if (!gdsOnHost && pieces.size() == 1u) {
                     if (const auto resolved = Pm4::ResolveStore(item.words, unwritten, std::numeric_limits<std::size_t>::max())) {
                         const auto bytes = resolved->Bytes();
                         if (!bytes.empty()) {
@@ -2193,12 +1866,11 @@ private:
         }
         const StoryWaitScope story("WaitRegMem", reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), "gpu label");
         auto warned = started;
-        static const bool polls = std::getenv("APS5_RECODE_WAITS_POLL") != nullptr;
         for (;;) {
             const auto seen = labelChanges().serial.load();
             if (probeWait(operation, started)) return;
             totals().waitPolls.fetch_add(1, std::memory_order_relaxed);
-            if (const auto now = TickClock::now(); now - lastWaitSubmit >= waitSubmitInterval()) {
+            if (const auto now = TickClock::now(); now - lastWaitSubmit >= WaitSubmitInterval) {
                 lastWaitSubmit = now;
                 std::lock_guard lock(RecordMutex());
                 auto* recorder = device.graphicsContextRef().recorder;
@@ -2212,8 +1884,7 @@ private:
                 const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size));
                 std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx; guest 0x%llx, label table %s0x%llx, pending %d, submission %llu)\n", queue, std::chrono::duration<double>(now - started).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask), static_cast<unsigned long long>(guestValue(operation)), latest ? "" : "none ", latest ? static_cast<unsigned long long>(latest->value) : 0ull, LabelsPending(operation.address, static_cast<std::size_t>(operation.size)) ? 1 : 0, static_cast<unsigned long long>(operation.submission));
             }
-            if (polls) std::this_thread::sleep_for(std::chrono::microseconds(100));
-            else awaitLabelChange(seen, WaitLongest);
+            awaitLabelChange(seen, WaitLongest);
         }
     }
 
@@ -2234,8 +1905,7 @@ private:
                 honourSubmitRequest();
                 return false;
             }
-            static const bool skipsOwnStores = std::getenv("APS5_RECODE_OWN_LABEL_CHECKS") == nullptr;
-            const auto latest = skipsOwnStores ? Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)) : std::nullopt;
+            const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size));
             const auto guest = Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size));
             if (!compares(guest)) {
                 waitSources.Blocked(operation.address, guest, latest);
@@ -2254,8 +1924,6 @@ private:
             noteWait(operation, 'g', guest, started);
             return true;
         }
-        static const bool guestOnly = std::getenv("APS5_RECODE_WAITS_FROM_GUEST") != nullptr;
-        if (guestOnly) return false;
         if (const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)); latest && compares(latest->value)) {
             totals().waitsFromTable.fetch_add(1, std::memory_order_relaxed);
             MemoryCore::Get().BumpStateEpoch();
@@ -2421,14 +2089,6 @@ private:
         }
 
         void Land(TickClock::time_point done) {
-            if (syncReadbackAhead() && ReadbackAhead::Enabled()) {
-                std::vector<ReadbackAhead::Fence> fences;
-                fences.reserve(entries.size());
-                for (const auto& entry : entries) {
-                    if (entry.kind != LandingKind::Gone) fences.push_back(entry.Fence());
-                }
-                ReadbackAhead::BeforeRelease(fences);
-            }
             for (auto& entry : entries) {
                 const auto kind = entry.kind;
                 if (kind == LandingKind::Gone) continue;
@@ -2447,7 +2107,7 @@ private:
                     } else {
                         dropPendingLabel(entry.address, entry.length);
                     }
-                    noteLabelLanded(entry.address, entry.Bytes(), entry.stored);
+                    noteLabelLanded(entry.address);
                 }
                 const auto fence = entry.Fence();
                 entry.kind = LandingKind::Gone;
@@ -2459,7 +2119,7 @@ private:
     LabelLandingBatch* landingBatch(const Graphics::Context& context, bool urgent) {
         auto& recorder = *context.recorder;
         const auto tail = recorder.OpenCompletionTail();
-        if (landsTogether() && openLabelBatch != nullptr && openLabelRecorder == recorder.Id() && openLabelTail == tail && tail.first != 0u) {
+        if (openLabelBatch != nullptr && openLabelRecorder == recorder.Id() && openLabelTail == tail && tail.first != 0u) {
             if (urgent) recorder.NoteUrgent();
             return openLabelBatch.get();
         }
@@ -2493,10 +2153,7 @@ private:
     bool parkable = false;
     bool lockMissed = false;
     bool parkNext = false;
-    bool parkedPending = false;
     bool burstNeedsFence = false;
-    std::int64_t parkedSteady = 0;
-    bool parkedMissed = false;
     std::optional<Item> parked;
     std::future<void> renderingDone;
     bool renderingStopped = false;
@@ -2538,19 +2195,6 @@ private:
 std::mutex runnersMutex;
 std::map<std::uint32_t, std::thread> runners;
 
-bool oneRecordThread() {
-    static const bool enabled = [] {
-        const char* value = RouteValue("APS5_RECODE_ONE_RECORD_THREAD");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return enabled;
-}
-
-bool holdsToken() {
-    static const bool holds = std::getenv("APS5_RECODE_RECORD_THREAD_TOKEN") != nullptr;
-    return holds;
-}
-
 constexpr auto TokenHoldLimit = std::chrono::milliseconds(2);
 constexpr auto ParkedProbeInterval = std::chrono::microseconds(250);
 constexpr auto ParkedStallLimit = std::chrono::milliseconds(20);
@@ -2578,11 +2222,6 @@ SharedThread& sharedThread() {
 
 std::atomic<void (*)(bool)> parkedStallHook{nullptr};
 
-bool submitsOnPark() {
-    static const bool submits = std::getenv("APS5_RECODE_SHARED_WAKE_ON_WORK_ONLY") == nullptr;
-    return submits;
-}
-
 std::chrono::microseconds blockingSleep(const std::vector<Runner*>& held, bool anyParked, bool anyAwaitsOwn, bool anyGuest, TickClock::time_point now, TickClock::time_point lastParkedSubmit) {
     auto limit = SafetySleep;
     auto reason = Waits::Timed::Safety;
@@ -2593,16 +2232,16 @@ std::chrono::microseconds blockingSleep(const std::vector<Runner*>& held, bool a
     };
     if (anyGuest) pick(std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval), Waits::Timed::GuestLabel);
     if (anyParked) {
-        const auto interval = anyAwaitsOwn ? std::min(waitSubmitInterval(), std::chrono::microseconds(1500)) : waitSubmitInterval();
+        const auto interval = anyAwaitsOwn ? std::min(WaitSubmitInterval, std::chrono::microseconds(1500)) : WaitSubmitInterval;
         const auto since = std::chrono::duration_cast<std::chrono::microseconds>(now - lastParkedSubmit);
         pick(since < interval ? interval - since : ShortestSleep, Waits::Timed::ParkedSubmit);
     }
     for (const auto* runner : held) {
         if (!runner->Parked() && runner->LockMissed()) pick(std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval), Waits::Timed::LockBusy);
     }
-    if (Graphics::Recorder::PendingUrgentSince().has_value()) pick(urgentLabelDeadline(), Waits::Timed::ParkedSubmit);
-    else if (Graphics::Recorder::PendingLabelSince().has_value()) pick(recorderLabelDeadline(), Waits::Timed::ParkedSubmit);
-    else if (Graphics::Recorder::RecordedWorkSinceSubmit() != 0u) pick(idleSubmitDelay(), Waits::Timed::ParkedSubmit);
+    if (Graphics::Recorder::PendingUrgentSince().has_value()) pick(UrgentLabelDeadline, Waits::Timed::ParkedSubmit);
+    else if (Graphics::Recorder::PendingLabelSince().has_value()) pick(RecorderLabelDeadline, Waits::Timed::ParkedSubmit);
+    else if (Graphics::Recorder::RecordedWorkSinceSubmit() != 0u) pick(IdleSubmitDelay, Waits::Timed::ParkedSubmit);
     if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
         if (const auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && !recorder->HasTimeline()) pick(IdleSleep, Waits::Timed::NoTimeline);
     }
@@ -2614,7 +2253,7 @@ void runSharedThread() {
     AgcDriver::DriverDetail::NameDriverThread("rc record");
     HostStall::MarkGuestBlockingThread();
     CpuCacheProfile::PinStageThread(CpuCacheProfile::StageThread::Record, "rc record");
-    if (CpuCacheProfile::RecordCoreReserved() && switchedOn("APS5_RECODE_RECORDER_FIRST")) Waits::MarkOwnCore();
+    if (CpuCacheProfile::RecordCoreReserved()) Waits::MarkOwnCore();
     CommandEncoder::AttachThisThread();
     auto& shared = sharedThread();
     StartLoopSampler(0);
@@ -2634,7 +2273,7 @@ void runSharedThread() {
     };
     auto now = TickClock::now();
     std::uint32_t opsSinceClock = 0;
-    EarlierWork earlier(earlierWorkLimit());
+    EarlierWork earlier(EarlierWorkLimit);
     const bool blocks = Waits::Enabled();
     if (blocks) Graphics::Recorder::SetProgressHook(&Wake);
     for (;;) {
@@ -2753,10 +2392,6 @@ void runSharedThread() {
                     closeBurstBatch();
                     if (maySettle) releaseToken();
                 }
-                if (!maySettle && holdsToken() && !token.owns_lock()) {
-                    token.lock();
-                    tokenSince = TickClock::now();
-                }
                 chosen->Step(std::move(*item), true);
                 ++stepped;
                 ran = true;
@@ -2788,7 +2423,7 @@ void runSharedThread() {
         }
         if (!anyParked) {
             newlyParked = false;
-        } else if (newlyParked && submitsOnPark()) {
+        } else if (newlyParked) {
             if (!anyRunnable && (anyAwaitsOwn || Graphics::Recorder::PendingUrgentSince().has_value())) {
                 lastParkedSubmit = TickClock::time_point{};
                 newlyParked = false;
@@ -2802,14 +2437,14 @@ void runSharedThread() {
         }
         const auto lastSubmitAt = std::max(lastParkedSubmit, loadSharedSubmit());
         const bool urgentPending = Graphics::Recorder::PendingUrgentSince().has_value();
-        const auto parkedInterval = (!ran && !anyRunnable && (anyAwaitsOwn || urgentPending)) ? std::min(waitSubmitInterval(), std::chrono::microseconds(1500)) : (!anyRunnable ? waitSubmitInterval() : std::max(waitSubmitInterval(), std::chrono::microseconds(16000)));
+        const auto parkedInterval = (!ran && !anyRunnable && (anyAwaitsOwn || urgentPending)) ? std::min(WaitSubmitInterval, std::chrono::microseconds(1500)) : (!anyRunnable ? WaitSubmitInterval : std::max(WaitSubmitInterval, std::chrono::microseconds(16000)));
         if (anyParked && now - lastSubmitAt >= parkedInterval) {
             requireResidency();
             lastParkedSubmit = now;
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
                 std::lock_guard lock(RecordMutex());
                 if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && !recorder->Idle()) {
-                    if (!recorder->RenderPassOpen() || !anyRunnable || urgentPending || now - lastSubmitAt >= passLabelDeadline()) {
+                    if (!recorder->RenderPassOpen() || !anyRunnable || urgentPending || now - lastSubmitAt >= PassLabelDeadline) {
                         submitRecorder(*recorder);
                         noteSharedSubmit(now);
                         static_cast<void>(recorder->Reap());
@@ -2881,7 +2516,7 @@ void ensureShared(std::uint32_t queue) {
     if (!RecordAhead::Enabled()) return;
     std::thread([] {
         AgcDriver::DriverDetail::NameDriverThread("rc ahead");
-        RecordAhead::Run(&Record::PrepareAhead, RecordAhead::PassesWaits() ? RecordAhead::Floor{[] { return MemoryCore::Get().BusyFloorEpoch(); }} : nullptr);
+        RecordAhead::Run(&Record::PrepareAhead, RecordAhead::Floor{[] { return MemoryCore::Get().BusyFloorEpoch(); }});
     }).detach();
 }
 
@@ -2917,31 +2552,13 @@ void SetCompletionHook(CompletionHook hook, void* owner) {
     completionHook.store(&held, std::memory_order_release);
 }
 
-void TraceKept(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, std::uint64_t submission, std::size_t offset, bool flip) {
-    static const bool traced = std::getenv("APS5_RECODE_TRACE_LOOP") != nullptr;
-    static std::atomic<std::uint32_t> lines{0};
-    const bool memoryPacket = opcode == 0x37u || opcode == 0x3cu || opcode == 0x40u || opcode == 0x46u || opcode == 0x49u || opcode == 0x50u || opcode == 0x58u || opcode == 0x83u || opcode == 0x93u;
-    if (!traced || packet.empty() || (!memoryPacket && !flip) || lines.fetch_add(1, std::memory_order_relaxed) >= 400u) return;
-    const auto word = [&](std::size_t at) { return at < packet.size() ? packet[at] : 0u; };
-    std::fprintf(stderr, "[recode-loop-trace] kept q%u submission %llu offset %zu opcode 0x%x%s words %zu: %08x %08x %08x %08x %08x %08x %08x\n", queue, static_cast<unsigned long long>(submission), offset, opcode, flip ? " flip" : "", packet.size(), word(1), word(2), word(3), word(4), word(5), word(6), word(7));
-}
-
-void TraceInterrupt(std::uint32_t queue, std::uint32_t context) {
-    static const bool traced = std::getenv("APS5_RECODE_TRACE_LOOP") != nullptr;
-    static const auto started = TickClock::now();
-    if (traced) std::fprintf(stderr, "[recode-loop-trace] interrupt queue 0x%x context 0x%x at %.3f s\n", queue, context, std::chrono::duration<double>(TickClock::now() - started).count());
-}
-
 void SetParkedStallHook(void (*hook)(bool stalled)) {
-    static const bool releases = std::getenv("APS5_RECODE_KEEP_FLIPS_HELD") == nullptr;
-    if (releases) parkedStallHook.store(hook, std::memory_order_release);
+    parkedStallHook.store(hook, std::memory_order_release);
 }
 
 void HandFlip(std::uint32_t queue, std::uint64_t submission, std::uint32_t packetOffset, std::function<void()> release) {
     auto& shared = flipHandOver();
     const FlipKey key{queue, submission, packetOffset};
-    static const bool traced = std::getenv("APS5_RECODE_TRACE_LOOP") != nullptr;
-    if (traced) std::fprintf(stderr, "[recode-loop-trace] flip handed over q%u submission %llu offset %u\n", queue, static_cast<unsigned long long>(submission), packetOffset);
     {
         std::lock_guard lock(shared.mutex);
         if (shared.reached.erase(key) == 0u) {
@@ -2961,15 +2578,10 @@ void NoteRefreshedSegment(std::uint32_t queue, std::uint64_t submission, std::si
 void Ensure(std::uint32_t queue) {
     std::lock_guard lock(runnersMutex);
     if (runners.contains(queue)) return;
-    if (oneRecordThread()) {
-        runners.emplace(queue, std::thread());
-        ensureShared(queue);
-        if (presentsOnLoop()) GuestMemory::SetGpuSectionRunner(&runGpuSectionOnLoop);
-        return;
-    }
-    runners.emplace(queue, std::thread([queue] { runRecordWorker([queue] { Runner(queue).Run(); }); }));
-    runners[queue].detach();
-    if (presentsOnLoop()) GuestMemory::SetGpuSectionRunner(&runGpuSectionOnLoop);
+    runners.emplace(queue, std::thread());
+    ensureShared(queue);
+    GuestMemory::SetGpuSectionRunner(&runGpuSectionOnLoop);
+    return;
 }
 
 bool Takes(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue) {
@@ -2977,7 +2589,7 @@ bool Takes(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uin
     try {
         if (Pm4::DrawOpcode(opcode)) return true;
         switch (opcode) {
-            case 0x15: case 0x16: return Resolve::DispatchesRoutedOn(queue);
+            case 0x15: case 0x16: return true;
             case 0x3c: case 0x93:
                 static_cast<void>(Pm4::DecodeWait(packet));
                 return true;
@@ -3059,16 +2671,8 @@ LoopCounts Counts() {
     return {held.draws.load(), held.dispatches.load(), held.refused.load(), held.labels.load(), held.labelsAtOnce.load(), held.interrupts.load(), held.waits.load(), held.waitsFromTable.load(), held.waitsFromGuest.load(), held.waitPolls.load(), held.copies.load(), held.copiesOnCpu.load(), held.flips.load(), held.waitsFromOwnStores.load()};
 }
 
-bool OneRecordThread() {
-    return oneRecordThread();
-}
-
 bool KeepsRecorder() {
-    static const bool keeps = [] {
-        const char* value = RouteValue("APS5_RECODE_LOOP_KEEPS_RECORDER");
-        return value != nullptr && std::string_view(value) == "1";
-    }();
-    return keeps && OwnsLoop();
+    return RouteOn();
 }
 
 void RequestSubmit(std::uint64_t serial) {

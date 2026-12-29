@@ -1414,16 +1414,6 @@ void EmitUniformSelectRegion(SpirvValueEmitContext& ctx, const UniformSelectRegi
     }
 }
 
-bool laneFoldEnabled() {
-    static const bool enabled = std::getenv("APS5_NO_SPANNED_LANE_FOLD") == nullptr;
-    return enabled;
-}
-
-bool laneFoldPhiEnabled() {
-    static const bool enabled = std::getenv("APS5_NO_SPANNED_LANE_PHI_FOLD") == nullptr;
-    return enabled;
-}
-
 bool foldImmediate(const IrValue* value, std::uint32_t immediate) {
     return value->HasImmediate() && value->Type() == IrType::U32 && value->ImmediateU32() == immediate;
 }
@@ -1515,7 +1505,7 @@ bool laneWords(const IrValue* low, const IrValue* high, std::vector<const IrValu
             chain.insert(chain.end(), {low, high});
             return laneWords(low->Argument(1)->Resolve(), high->Argument(1)->Resolve(), chain, visited, phiPairs, nodePairs, locations, depth + 1u) && laneWords(low->Argument(2)->Resolve(), high->Argument(2)->Resolve(), chain, visited, phiPairs, nodePairs, locations, depth + 1u);
         case IrOpcode::Phi: {
-            if (!laneFoldPhiEnabled() || low->ArgumentCount() == 0u || low->ArgumentCount() != high->ArgumentCount()) return false;
+            if (low->ArgumentCount() == 0u || low->ArgumentCount() != high->ArgumentCount()) return false;
             const auto locLow = locations.find(low);
             const auto locHigh = locations.find(high);
             if (locLow == locations.end() || locHigh == locations.end() || locLow->second.block != locHigh->second.block) return false;
@@ -1571,7 +1561,7 @@ void prepareLaneFold(SpirvEmitterState& state) {
     state.laneFoldPhiPair.clear();
     state.laneFoldNodes.clear();
     state.laneFoldBoolIds.clear();
-    if ((!state.spannedWave && !state.independentLane) || state.laneCount != 1u || state.program.WaveSize() != 64u || !laneFoldEnabled()) return;
+    if ((!state.spannedWave && !state.independentLane) || state.laneCount != 1u || state.program.WaveSize() != 64u) return;
     LaneFoldLocations locations;
     for (const IrBlock* block : state.program.BlockOrder()) {
         if (block == nullptr) continue;
@@ -1613,8 +1603,7 @@ void prepareLaneFold(SpirvEmitterState& state) {
             pendingRoots.push_back(std::move(pending));
         }
     }
-    const bool allowPhi = laneFoldPhiEnabled();
-    std::erase_if(candidates, [allowPhi](const IrValue* value) { return value->HasImmediate() || (!allowPhi && value->Opcode() == IrOpcode::Phi); });
+    std::erase_if(candidates, [](const IrValue* value) { return value->HasImmediate(); });
     for (bool changed = true; changed;) {
         changed = false;
         for (auto it = candidates.begin(); it != candidates.end();) {
@@ -2925,12 +2914,10 @@ private:
 
 void PlanWaveLdsBarriers(SpirvEmitterState& state) {
     state.waveLdsBarriers.clear();
-    static const bool acrossBlocks = std::getenv("APS5_NO_WAVE_LDS_FLOW") == nullptr;
     if (state.program.Resources().stage != IrShaderStage::Compute) return;
     const auto& blocks = state.program.BlockOrder();
     std::unordered_map<const IrBlock*, WaveLdsPending> left;
     const auto entered = [&](const IrBlock* block) {
-        if (!acrossBlocks) return WaveLdsPending{true, false};
         WaveLdsPending pending;
         if (block->Predecessors().empty() && block != blocks.front()) pending.written = true;
         for (const IrBlock* from : block->Predecessors()) {

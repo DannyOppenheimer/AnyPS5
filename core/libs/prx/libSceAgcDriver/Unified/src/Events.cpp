@@ -27,24 +27,17 @@ bool isSwitchedOn(const char* name) {
     return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
 }
 
-bool fastChangelogEnabled() {
-    static const bool on = isSwitchedOn("APS5_RECODE_FAST_CHANGELOG");
-    return on;
-}
-
 std::atomic<std::uint16_t>& heldSlot(std::uint64_t address) {
     return windowSlots[address / WindowBytes % WindowNumbers];
 }
 
 std::size_t takeWindow(std::uint64_t address) {
-    constexpr std::uint64_t FoldedWindows = WidestLook / WindowBytes;
-    static const bool separate = isSwitchedOn("APS5_RECODE_CHANGE_WINDOWS");
     static std::mutex taking;
     static std::size_t taken = 0;
     auto& held = heldSlot(address);
     std::lock_guard lock(taking);
     if (const auto slot = held.load(std::memory_order_relaxed); slot != 0u) return slot - 1u;
-    const auto slot = separate ? std::min(taken++, WindowCount - 1u) : static_cast<std::size_t>(address / WindowBytes % FoldedWindows);
+    const auto slot = std::min(taken++, WindowCount - 1u);
     held.store(static_cast<std::uint16_t>(slot + 1u), std::memory_order_release);
     return slot;
 }
@@ -91,15 +84,14 @@ std::uint64_t StripedCount::Sum() const noexcept {
 
 ChangeLog::ChangeLog(bool answersExactly) : regions(new std::atomic<std::uint64_t>[RegionCount]) {
     for (std::size_t region = 0; region < RegionCount; ++region) regions[region].store(0, std::memory_order_relaxed);
-    static const bool precise = std::getenv("APS5_RECODE_COARSE_CHANGES") == nullptr;
-    if (precise) recent.reset(new Recent[RecentCount]);
+    recent.reset(new Recent[RecentCount]);
     static const auto mode = [] {
         if (!isSwitchedOn("APS5_RECODE_CHANGE_PARTS")) return PartsMode::Off;
         const char* value = std::getenv("APS5_RECODE_CHANGE_PARTS");
         return value != nullptr && std::strcmp(value, "compare") == 0 ? PartsMode::Compare : PartsMode::On;
     }();
-    if (precise && answersExactly) partsMode = mode;
-    tracksSources = std::getenv("APS5_RECODE_NOTE_SOURCES") != nullptr;
+    if (answersExactly) partsMode = mode;
+    tracksSources = false;
 }
 
 ChangeLog::~ChangeLog() {
@@ -151,7 +143,7 @@ ChangeLog::Walk ChangeLog::walkNotes(std::uint64_t next, std::uint64_t stamp, Vi
         if (read == RecentRead::Busy) continue;
         if (read == RecentRead::Overwritten) return Walk::Lost;
         if (entry.epoch <= stamp) {
-            if (++older == (fastChangelogEnabled() ? 16u : 64u)) return Walk::Ended;
+            if (++older == 16u) return Walk::Ended;
             continue;
         }
         older = 0;
@@ -163,11 +155,6 @@ ChangeLog::Walk ChangeLog::walkNotes(std::uint64_t next, std::uint64_t stamp, Vi
 bool ChangeLog::sleptIn(std::uint64_t address, std::uint64_t bytes) const noexcept {
     const auto* pages = sleepers.load(std::memory_order_acquire);
     return pages != nullptr && !isWide(address, bytes) && pages->AskedAsleep(address, bytes);
-}
-
-bool ChangeLog::SleepsIn(std::uint64_t address, std::uint64_t bytes) const noexcept {
-    const auto* pages = sleepers.load(std::memory_order_acquire);
-    return pages != nullptr && !isWide(address, bytes) && pages->SleepingIn(address, bytes);
 }
 
 void ChangeLog::Watch(std::uint64_t address, std::uint64_t bytes) const noexcept {
@@ -340,14 +327,9 @@ void ChangeLog::raise(std::atomic<std::uint64_t>& held, std::uint64_t epoch) {
 }
 
 void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu, bool found, Parts* parts, const Part& part) {
-    const bool fast = fastChangelogEnabled();
     const auto version = bucket.version.load(std::memory_order_relaxed);
-    if (fast) {
-        bucket.version.store(version + 1u, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_release);
-    } else {
-        bucket.version.fetch_add(1, std::memory_order_acq_rel);
-    }
+    bucket.version.store(version + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     const auto advance = [epoch](std::atomic<std::uint64_t>& held) {
         if (held.load(std::memory_order_relaxed) < epoch) held.store(epoch, std::memory_order_release);
     };
@@ -366,11 +348,7 @@ void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t o
     if (isCpu) advance(bucket.epochCpu);
     if (!found) advance(bucket.epochStored);
     if (parts != nullptr) keepPart(*parts, part, found);
-    if (fast) {
-        bucket.version.store(version + 2u, std::memory_order_release);
-    } else {
-        bucket.version.fetch_add(1, std::memory_order_release);
-    }
+    bucket.version.store(version + 2u, std::memory_order_release);
 }
 
 bool ChangeLog::moved(const Seen& seen, std::uint64_t stamp, std::uintptr_t owner, bool& exempted) {
@@ -555,12 +533,8 @@ std::uint64_t ChangeLog::NoteCpuFound(std::uint64_t address, std::uint64_t bytes
 }
 
 bool ChangeLog::storedIn(const Mark& mark, const Wanted& wanted, std::uint64_t stamp) {
-    static const bool looksAtPages = [] {
-        const char* value = std::getenv("APS5_RECODE_STORED_PAGES");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
     if (mark.bucket.epochStored.load(std::memory_order_acquire) <= stamp) return false;
-    if (mark.isBlock || mark.window.parts == nullptr || !looksAtPages) return true;
+    if (mark.isBlock || mark.window.parts == nullptr) return true;
     constexpr int Tries = 4;
     const auto& held = mark.window.parts[mark.index % WindowBuckets];
     for (int attempt = 0; attempt < Tries; ++attempt) {
@@ -647,13 +621,6 @@ ChangeLog& Images() {
 ChangeLog& GpuWrites() {
     static ChangeLog& log = *new ChangeLog();
     return log;
-}
-
-void NoteImage(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner) {
-    if (owner == 0u) Downgrades::WatchTouch("an existing-cache image note", address, bytes);
-    Shared().Note(address, bytes, owner, "existing-cache image");
-    Images().Note(address, bytes, owner);
-    if (owner != ImageSetOwner) GpuWrites().Note(address, bytes, owner);
 }
 
 void NoteRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uintptr_t owner, const char* source) {

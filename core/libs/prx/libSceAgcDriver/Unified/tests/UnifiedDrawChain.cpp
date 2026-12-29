@@ -280,7 +280,6 @@ void testSamePass() {
         open.depthWrite = false;
         next.depthWrite = true;
     });
-    Expect(DrawChain::DirectOf(nullptr) && DrawChain::DirectOf("1") && !DrawChain::DirectOf("0"), "a first draw opens its setup itself unless the switch says no");
 }
 
 void testStagesOfTheShortPath() {

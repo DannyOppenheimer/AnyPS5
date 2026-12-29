@@ -54,7 +54,7 @@ private:
         int pid = 0;
     };
 #ifndef _WIN32
-    static bool probe(std::uint64_t address, ProbeWalk* walk, std::uint64_t* pidCalls);
+    static bool probe(std::uint64_t address, ProbeWalk* walk);
 #endif
 
     std::size_t applyLocked(std::span<const ProtectionChange> changes, bool* held = nullptr);

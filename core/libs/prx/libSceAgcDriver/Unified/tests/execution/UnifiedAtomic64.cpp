@@ -142,7 +142,6 @@ void Check() {
 
 int main() {
     try {
-        Require(AgcDriver::Unified::Record::RecordsKernels(0) && AgcDriver::Unified::Images::OwnersEnabled() && AgcDriver::Unified::Images::OwnsClass("storage"), "Unified storage recording required");
         Check();
         AgcDriverShutdown_nid_postfix();
         std::puts("Unified Atomic64 prior values, carry, image and buffer reads passed");

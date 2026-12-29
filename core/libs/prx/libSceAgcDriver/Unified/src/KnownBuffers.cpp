@@ -184,11 +184,6 @@ std::uint64_t ShaderKnownBufferWriteOnlyMask(const ShaderRecompiler::SharedSpirv
     return analyzeKnownBuffersCached(spirv, knownBufferDword, knownBufferCount, guestBases).writeOnlyMask;
 }
 
-std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases) {
-    if (knownBufferCount == 0u) return 0ull;
-    return SpirvAnalyzeKnownBuffers(words, knownBufferDword, knownBufferCount, guestBases).writeOnlyMask;
-}
-
 SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases) {
     if (words.size() < 5u || words[0] != spv::MagicNumber) return {0ull, true, true, 0ull, 0ull, true};
     const auto count = std::min<std::uint32_t>(knownBufferCount, 64u);
@@ -643,11 +638,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
             if (!changed) break;
         }
     };
-    static const bool interprocWriteOnly = [] {
-        const char* value = std::getenv("APS5_RECODE_INTERPROC_WRITE_ONLY");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    for (int round = 0; interprocWriteOnly && round < 8; ++round) {
+    for (int round = 0; round < 8; ++round) {
         bool helperChanged = false;
         for (const auto& fn : functions) {
             if (entryFuncs.contains(fn.id)) continue;
@@ -976,7 +967,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     };
     for (const auto& fn : functions) {
         if (!entryFuncs.contains(fn.id)) continue;
-        propagateMask(fn.insts, originMask, internalIds, true, interprocWriteOnly);
+        propagateMask(fn.insts, originMask, internalIds, true, true);
         const auto knownAnchorOriginMask = buildKnownAnchorMask(fn.insts);
         std::unordered_map<std::uint32_t, std::uint64_t> anchorNeZero;
         std::unordered_map<std::uint32_t, std::uint64_t> anchorEqZero;
@@ -1088,10 +1079,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                     }
                     break;
                 case spv::OpFunctionCall:
-                    if (!interprocWriteOnly) {
-                        unattributedRead = true;
-                        unattributedStore = true;
-                    } else if (inst.size() >= 4u) {
+                    if (inst.size() >= 4u) {
                         const auto hit = helpers.find(inst[3]);
                         if (hit == helpers.end()) {
                             if (activeFallbackMask != 0ull) {

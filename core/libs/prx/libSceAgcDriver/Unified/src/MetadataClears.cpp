@@ -322,40 +322,11 @@ bool unpackAttachmentColor(VkFormat attachFormat, std::span<const std::byte> tex
     }
 }
 
-bool keepsEarlyWrites() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_METADATA_EARLY_WRITES");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    return on;
-}
-
 constexpr std::size_t EarlyWrites = 256;
 constexpr std::size_t PendingWrites = 32;
 
 bool couldClearMetadata(std::uint64_t address, std::uint64_t size) {
     return (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u);
-}
-
-bool followsPlaces() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_METADATA_PLACES");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    return on;
-}
-
-bool findsPlaces() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_METADATA_PLACES");
-        return value == nullptr || (std::strcmp(value, "0") != 0 && std::strcmp(value, "known") != 0);
-    }();
-    return on;
-}
-
-bool sliceClears() {
-    static const bool on = std::getenv("APS5_RECODE_NO_SLICE_CLEARS") == nullptr;
-    return on;
 }
 
 }
@@ -449,22 +420,6 @@ bool pack(std::span<const std::byte> bytes, std::uint32_t (&pattern)[4]) {
 
 }
 
-bool MetadataClearsOn() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_METADATA_CLEARS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return on;
-}
-
-bool OptimalMetadataClearsOn() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_OPTIMAL_METADATA_CLEARS");
-        return value == nullptr || *value == '\0' || std::string_view(value) != "0";
-    }();
-    return on;
-}
-
 MetadataClears::MetadataClears(const Graphics::Context& context) : context(context), detiler(std::make_unique<Graphics::TextureDetiler>(context)) {
     poolCache = std::make_shared<PoolCache>();
     poolCache->device = context.device;
@@ -512,15 +467,9 @@ MetadataClears::~MetadataClears() {
 
 namespace {
 
-bool dropsStaleTargets() {
-    static const bool on = std::getenv("APS5_RECODE_METADATA_KEEP_STALE_TARGETS") == nullptr;
-    return on;
-}
-
 }
 
 void MetadataClears::Forget(std::uint64_t target) {
-    if (!dropsStaleTargets()) return;
     std::lock_guard lock(mutex);
     forgetLocked(target);
 }
@@ -565,7 +514,6 @@ bool MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin
             other.dccKeys = 0u;
             setPending(found->first, other, false, other.cmaskPending);
         }
-        if (other.dcc == 0u && other.cmask == 0u && !followsPlaces()) targets.erase(found);
     }
     return !stale.empty();
 }
@@ -586,16 +534,13 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
             current.elementBytes = color.elementBytes;
             current.alphaOnMsb = color.dccAlphaOnMsb;
             current.clearWords = color.clearWords;
-            current.checkedEarlySerial = earlyWriteSerial;
             return;
         }
     }
     dropPlaceLocked(color.address);
     bool erasedSpan = false;
-    if (dropsStaleTargets()) {
-        if (detachOthersLocked(color.address, color.dccAddress, dccKeys)) erasedSpan = true;
-        if (color.cmaskFastClear && detachOthersLocked(color.address, color.cmaskAddress, cmaskBytes)) erasedSpan = true;
-    }
+    if (detachOthersLocked(color.address, color.dccAddress, dccKeys)) erasedSpan = true;
+    if (color.cmaskFastClear && detachOthersLocked(color.address, color.cmaskAddress, cmaskBytes)) erasedSpan = true;
     auto& target = targets[color.address];
     carryPendingLocked(target);
     if (target.dcc != 0u) {
@@ -622,8 +567,7 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
 }
 
 bool MetadataClears::consumeEarlyLocked(std::uint64_t address, Target& target) {
-    target.checkedEarlySerial = earlyWriteSerial;
-    if (!keepsEarlyWrites() || earlyWrites.empty()) return false;
+    if (earlyWrites.empty()) return false;
     const auto covers = [](const auto& write, std::uint64_t begin, std::uint64_t bytes) { return begin != 0u && bytes != 0u && write.first < begin + bytes && begin < write.second; };
     const auto covered = [&](std::uint64_t begin, std::uint64_t bytes) { return std::ranges::any_of(earlyWrites, [&](const auto& write) { return covers(write, begin, bytes); }); };
     bool claimed = false;
@@ -659,7 +603,7 @@ void MetadataClears::publishSpansLocked(const Target& target, bool erasedSpan) {
 }
 
 bool MetadataClears::PlaceIsSettled(std::uint64_t address, std::uint64_t bytes, std::uint64_t metadata) const noexcept {
-    if (metadata == 0u || !followsPlaces()) return true;
+    if (metadata == 0u) return true;
     const auto tag = placeTag(address, bytes, metadata);
     const auto held = knownPlaces[placeSlot(address)].load(std::memory_order_acquire);
     return held == tag || held == waitingTag(tag, earlyWriteSerial.load(std::memory_order_acquire));
@@ -671,7 +615,7 @@ bool MetadataClears::NotePlace(std::uint64_t address, std::uint64_t bytes, std::
     const auto tag = placeTag(address, bytes, metadata);
     std::lock_guard lock(mutex);
     auto found = targets.find(address);
-    if (found == targets.end() && findsPlaces()) {
+    if (found == targets.end()) {
         const auto keys = Graphics::DccKeyBytes(bytes);
         const bool cleared = shape.format != VK_FORMAT_UNDEFINED && std::ranges::any_of(earlyWrites, [&](const auto& write) { return write.first < metadata + keys && metadata < write.second; });
         if (!cleared) {
@@ -880,7 +824,7 @@ bool MetadataClears::mayOverlapSpans(std::uint64_t address, std::uint64_t size) 
 void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0u) return;
     const bool mayOverlap = mayOverlapSpans(address, size);
-    const bool plausibleEarly = keepsEarlyWrites() && couldClearMetadata(address, size);
+    const bool plausibleEarly = couldClearMetadata(address, size);
     if (!plausibleEarly && !mayOverlap) return;
     if (!mayOverlap && matchesLastEarlyFast(address, address + size)) return;
     std::lock_guard lock(mutex);
@@ -893,11 +837,10 @@ void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
 
 void MetadataClears::NoteWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (ranges.empty()) return;
-    const bool trackEarly = keepsEarlyWrites();
     bool anyWork = false;
     for (const auto& [address, size] : ranges) {
         if (size == 0u) continue;
-        if (mayOverlapSpans(address, size) || (trackEarly && couldClearMetadata(address, size))) {
+        if (mayOverlapSpans(address, size) || couldClearMetadata(address, size)) {
             anyWork = true;
             break;
         }
@@ -908,7 +851,7 @@ void MetadataClears::NoteWrites(std::span<const std::pair<std::uint64_t, std::ui
         if (size == 0u) continue;
         if (mayOverlapSpans(address, size)) {
             noteWriteLocked(address, size);
-        } else if (trackEarly && couldClearMetadata(address, size)) {
+        } else if (couldClearMetadata(address, size)) {
             addEarlyLocked(address, address + size);
         }
     }
@@ -929,7 +872,6 @@ void MetadataClears::addEarlyLocked(std::uint64_t begin, std::uint64_t end) {
 }
 
 void MetadataClears::carryPendingLocked(const Target& target) {
-    if (!keepsEarlyWrites()) return;
     for (const auto& [begin, end] : target.pendingWrites) addEarlyLocked(begin, end);
 }
 
@@ -946,43 +888,28 @@ void MetadataClears::addPendingWrite(Target& target, std::uint64_t begin, std::u
 }
 
 void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) {
-    static const bool scans = std::getenv("APS5_RECODE_METADATA_WRITE_SCAN") != nullptr;
-    if (!scans) {
-        bool matched = false;
-        const auto end = address <= std::numeric_limits<std::uint64_t>::max() - size ? address + size : std::numeric_limits<std::uint64_t>::max();
-        for (const auto& span : spansNearLocked(address, end)) {
-            if (span.end <= address || span.target == nullptr) continue;
-            matched = true;
-            const auto owner = span.owner / 2u;
-            auto& target = *span.target;
-            addPendingWrite(target, address, end);
-            if ((span.owner & 1u) != 0u) {
-                if (target.cmaskPending) continue;
-                counts.pendingCmask++;
-                setPending(owner, target, target.dccPending, true);
-            } else {
-                if (target.dccPending) continue;
-                counts.pendingDcc++;
-                setPending(owner, target, true, target.cmaskPending);
-            }
-        }
-        if (!matched && keepsEarlyWrites() && couldClearMetadata(address, size)) {
-            addEarlyLocked(address, address + size);
-        }
-        return;
-    }
-    for (auto& [at, target] : targets) {
-        if (target.dcc != 0u && address < target.dcc + target.dccKeys && target.dcc < address + size) {
-            if (!target.dccPending) counts.pendingDcc++;
-            addPendingWrite(target, address, address + size);
-            setPending(at, target, true, target.cmaskPending);
-        }
-        if (target.cmask != 0u && address < target.cmask + target.cmaskBytes && target.cmask < address + size) {
-            if (!target.cmaskPending) counts.pendingCmask++;
-            addPendingWrite(target, address, address + size);
-            setPending(at, target, target.dccPending, true);
+    bool matched = false;
+    const auto end = address <= std::numeric_limits<std::uint64_t>::max() - size ? address + size : std::numeric_limits<std::uint64_t>::max();
+    for (const auto& span : spansNearLocked(address, end)) {
+        if (span.end <= address || span.target == nullptr) continue;
+        matched = true;
+        const auto owner = span.owner / 2u;
+        auto& target = *span.target;
+        addPendingWrite(target, address, end);
+        if ((span.owner & 1u) != 0u) {
+            if (target.cmaskPending) continue;
+            counts.pendingCmask++;
+            setPending(owner, target, target.dccPending, true);
+        } else {
+            if (target.dccPending) continue;
+            counts.pendingDcc++;
+            setPending(owner, target, true, target.cmaskPending);
         }
     }
+    if (!matched && couldClearMetadata(address, size)) {
+        addEarlyLocked(address, address + size);
+    }
+    return;
 }
 
 void MetadataClears::setPending(std::uint64_t address, Target& target, bool dcc, bool cmask) {
@@ -1012,7 +939,7 @@ bool MetadataClears::Pending(std::uint64_t target, std::uint64_t bytes) const {
 }
 
 bool MetadataClears::CanApplyOptimal(std::uint64_t address, const VulkanSurface& surface) const {
-    if (!OptimalMetadataClearsOn() || surface.Volume() || surface.Compressed() || !surface.Attachable() || !surface.OptimalLayout()) return false;
+    if (surface.Volume() || surface.Compressed() || !surface.Attachable() || !surface.OptimalLayout()) return false;
     const VkFormat attachFormat = linearAttachFormat(surface.Format());
     if (!surface.AllowsFormat(attachFormat)) return false;
     const auto elementBytes = Graphics::BytesPerElement(surface.Resource().format);
@@ -1058,7 +985,7 @@ bool MetadataClears::Apply(Graphics::Recorder& recorder, std::uint64_t address, 
         setPending(address, found->second, false, false);
     }
     const bool slices = surface.Volume() || std::max(surface.Geometry().imageLayers, 1u) != 1u;
-    if (surface.Compressed() || (slices && (target.cmaskPending || !sliceClears()))) {
+    if (surface.Compressed() || (slices && target.cmaskPending)) {
         reason = surface.Compressed() ? "record is compressed" : target.cmaskPending ? "CMASK clear of a layered or volume record" : "record is layered or a volume";
         std::lock_guard lock(mutex);
         counts.refused++;
@@ -1103,12 +1030,8 @@ bool MetadataClears::applyCmask(Graphics::Recorder& recorder, const Target& targ
 }
 
 void MetadataClears::expand(Graphics::Recorder& recorder, VkBuffer buffer, std::uint64_t address, std::uint64_t offset, std::uint64_t bytes) {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_METADATA_EXPAND");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
     const auto whole = bytes & ~std::uint64_t{3u};
-    if (!on || whole == 0u || (offset & 3u) != 0u) return;
+    if (whole == 0u || (offset & 3u) != 0u) return;
     const auto commands = recorder.Commands();
     Graphics::RecordMemoryBarrier(context, commands, GuestShaderStages(context), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, buffer, offset, whole, 0xffffffffu);
@@ -1503,9 +1426,8 @@ bool MetadataClears::applyDccOptimal(Graphics::Recorder& recorder, const Target&
     }
     const auto commands = recorder.Commands();
     surface.EnsureLayout(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    static const bool overExpanded = std::getenv("APS5_RECODE_DCC_CLEAR_OVER_EXPANDED") != nullptr;
     const bool diag = Images::WatchesRecords();
-    const VkDeviceSize clearBytes = (diag || overExpanded) ? ResultBytes : 16u;
+    const VkDeviceSize clearBytes = diag ? ResultBytes : 16u;
     context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, resultRing->Handle(), resultOffset, clearBytes, 0u);
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     context.BindComputePipeline(commands, dccScanPipeline);
@@ -1513,7 +1435,7 @@ bool MetadataClears::applyDccOptimal(Graphics::Recorder& recorder, const Target&
     DccScanPush scanPush{};
     scanPush.base = static_cast<std::uint32_t>(base);
     scanPush.count = static_cast<std::uint32_t>(target.dccKeys);
-    scanPush.overExpanded = overExpanded ? 1u : 0u;
+    scanPush.overExpanded = 0u;
     scanPush.diag = diag ? 1u : 0u;
     context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, dccScanLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scanPush), &scanPush);
     std::uint32_t x = 0;
@@ -1655,9 +1577,8 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     writes[1].pBufferInfo = &resultInfo;
     writes[2].pImageInfo = &imageInfo;
     context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    static const bool overExpanded = std::getenv("APS5_RECODE_DCC_CLEAR_OVER_EXPANDED") != nullptr;
     const bool diag = Images::WatchesRecords();
-    const VkDeviceSize clearBytes = (diag || overExpanded) ? ResultBytes : 16u;
+    const VkDeviceSize clearBytes = diag ? ResultBytes : 16u;
     context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, resultRing->Handle(), resultOffset, clearBytes, 0u);
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     context.BindComputePipeline(commands, surface.Volume() ? volumePipeline : pipeline);
@@ -1670,7 +1591,7 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     std::uint32_t x = 0;
     std::uint32_t y = 0;
     push.mode = 0u;
-    push.overExpanded = overExpanded ? 1u : 0u;
+    push.overExpanded = 0u;
     push.reserved = diag ? 1u : 0u;
     context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     groups((target.dccKeys + 3u) / 4u, x, y);

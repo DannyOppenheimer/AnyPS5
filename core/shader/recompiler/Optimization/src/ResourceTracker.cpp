@@ -3322,10 +3322,8 @@ private:
         }
         memory.gpuDescriptor = true;
         memory.knownBuffer = NoKnownBuffer;
-        static const bool knownBuffers = std::getenv("APS5_RECODE_NO_KNOWN_BUFFERS") == nullptr;
-        static const bool knownWrites = std::getenv("APS5_RECODE_NO_KNOWN_WRITES") == nullptr;
-        const bool known = access == BufferAccess::Read || (knownWrites && (access == BufferAccess::Write || access == BufferAccess::Atomic));
-        const bool valid = knownBuffers && m_program.Metadata().directResources && ValidateSource(descriptor, badDword);
+        const bool known = access == BufferAccess::Read || (access == BufferAccess::Write || access == BufferAccess::Atomic);
+        const bool valid = m_program.Metadata().directResources && ValidateSource(descriptor, badDword);
         if (valid && known) {
             memory.knownBuffer = AddKnownBuffer(InternSource(descriptor), 0u, access != BufferAccess::Read);
             if (access != BufferAccess::Read) NoteKnownWriteExtent(memory.knownBuffer, inst, memory);
@@ -3421,10 +3419,9 @@ private:
     }
 
     void TakeKnownPointer(IrValue& inst, std::uint32_t memoryIndex) {
-        static const bool knownBuffers = std::getenv("APS5_RECODE_NO_KNOWN_BUFFERS") == nullptr;
         auto& memory = m_program.Resources().memoryInfo[memoryIndex];
         memory.knownBuffer = NoKnownBuffer;
-        if (!knownBuffers || !m_program.Metadata().directResources || memory.addressIsFull) return;
+        if (!m_program.Metadata().directResources || memory.addressIsFull) return;
         if ((memory.kind != ResourceKind::ScalarAddress && memory.kind != ResourceKind::Global) || inst.ArgumentCount() < 2u) return;
         const IrValue* handle = inst.Argument(0)->Resolve();
         const IrValue* low = inst.Argument(1)->Resolve();

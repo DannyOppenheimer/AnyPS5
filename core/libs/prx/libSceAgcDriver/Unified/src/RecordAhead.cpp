@@ -226,32 +226,17 @@ void Run(Prepare prepare, Floor floor) {
 }
 
 bool Enabled() {
-    static const bool enabled = [] {
-        const char* value = RouteValue("APS5_RECODE_RECORD_AHEAD");
-        if (value != nullptr && value[0] != '\0') return value[0] != '0';
-        return std::thread::hardware_concurrency() >= FewestThreads;
-    }();
+    static const bool enabled = std::thread::hardware_concurrency() >= FewestThreads;
     return enabled;
 }
 
-bool PassesWaits() {
-    static const bool passes = [] {
-        const char* value = RouteValue("APS5_RECODE_AHEAD_PAST_WAITS");
-        return value == nullptr || value[0] != '0';
-    }();
-    return passes;
-}
-
 bool OnBuilders() {
-    static const bool prepares = [] {
-        const char* value = RouteValue("APS5_RECODE_PREPARE_ON_BUILDERS");
-        return Enabled() && (value == nullptr || value[0] != '0');
-    }();
+    static const bool prepares = Enabled();
     return prepares;
 }
 
 void FloorRaised() noexcept {
-    if (Enabled() && PassesWaits()) wake();
+    if (Enabled()) wake();
 }
 
 Feed* Attach() {

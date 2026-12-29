@@ -153,7 +153,7 @@ Writer& threadWriter() {
 }
 
 DrawChain::Mode Chosen() {
-    static const auto mode = DrawChain::Chosen() == DrawChain::Mode::Off || !DrawChain::AsksPages() ? DrawChain::Mode::Off : DrawChain::ModeOf(std::getenv("APS5_RECODE_DRAW_PACK"));
+    static const auto mode = DrawChain::Chosen() == DrawChain::Mode::Off ? DrawChain::Mode::Off : DrawChain::ModeOf(std::getenv("APS5_RECODE_DRAW_PACK"));
     return mode;
 }
 
@@ -343,17 +343,12 @@ std::size_t Arena::Lowest() const {
     return lowest;
 }
 
-bool PacksIndirect() {
-    static const bool packs = DrawChain::DirectOf(std::getenv("APS5_RECODE_DRAW_PACK_INDIRECT"));
-    return packs;
-}
-
 namespace {
 
 bool packsArguments(const Pm4::DrawParameters& parameters) {
     if (!parameters.indirect.has_value()) return true;
     const auto& args = *parameters.indirect;
-    return PacksIndirect() && !args.drawIndexEnabled && args.drawIndexSgpr < 0 && !args.countIndirect && args.arguments != 0u && args.RangeBytes() != 0u;
+    return !args.drawIndexEnabled && args.drawIndexSgpr < 0 && !args.countIndirect && args.arguments != 0u && args.RangeBytes() != 0u;
 }
 
 }
@@ -442,7 +437,7 @@ Refusal Writer::inputsOf(const Resolve::ResolvedDraw& draw, const Pm4::DrawParam
             const auto address = DrawInputs::VertexAddress(attribute);
             const auto end = address + Graphics::VertexBufferExtent(attribute);
             const auto extended = DrawInputs::UnclampedEnd(attribute, address, end);
-            if (DrawInputs::StreamClamped(address, end, extended) != extended || !add(address, extended)) return Refusal::Inputs;
+            if (!add(address, extended)) return Refusal::Inputs;
         }
     } catch (const std::exception&) {
         return Refusal::Inputs;
@@ -511,7 +506,7 @@ std::uint32_t Writer::spanFor(std::uint64_t first, std::uint64_t last) {
 }
 
 void Writer::addInputs(Draw& entry) {
-    const auto limit = DrawInputs::WrittenCopyLimit();
+    constexpr auto limit = DrawInputs::InputCopyLimitBytes;
     const auto wide = [&](const Wanted& input) { return input.end - input.begin > limit; };
     std::array<std::uint8_t, MaxInputs> order;
     std::iota(order.begin(), order.begin() + wantedCount, std::uint8_t{0});

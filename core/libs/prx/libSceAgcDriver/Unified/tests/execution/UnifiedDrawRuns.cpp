@@ -228,9 +228,8 @@ int main() {
             followed += behind[round];
         }
         AgcDriverShutdown_nid_postfix();
-        const bool runs = Record::RecordsRuns();
-        if (runs != (followed != 0u)) {
-            std::printf("blocks are %s, yet %llu draws were recorded in one\n", runs ? "on" : "off", static_cast<unsigned long long>(followed));
+        if (followed == 0u) {
+            std::puts("no draw was recorded in a block behind another");
             return 1;
         }
         std::puts("unified draw run tests passed");

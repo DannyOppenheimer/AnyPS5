@@ -2241,15 +2241,12 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->fusedExactArithmetic = driver.driverID == VK_DRIVER_ID_MOLTENVK;
 #if ANYPS5_UNIFIED
         const bool exactF32 = ShaderRecompiler::ExactF32Arithmetic();
-        const char* fusedFma = std::getenv("APS5_RECODE_FUSED_FMA");
-        const bool fusedFmaOn = exactF32 ? (fusedFma != nullptr && *fusedFma != '\0' && std::strcmp(fusedFma, "0") != 0) : (fusedFma == nullptr || *fusedFma == '\0' || std::strcmp(fusedFma, "0") != 0);
+        const bool fusedFmaOn = !exactF32;
         state->fusedFma = (driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY) && fusedFmaOn;
-        const char* vectorLoads = std::getenv("APS5_RECODE_VECTOR_LOADS");
-        state->vectorLoads = vectorLoads == nullptr || *vectorLoads == '\0' || std::strcmp(vectorLoads, "0") != 0;
+        state->vectorLoads = true;
         const char* exactFp = std::getenv("APS5_SHADER_EXACT_FP");
         state->fastMath = !exactF32 && (exactFp == nullptr || *exactFp == '\0' || std::strcmp(exactFp, "0") == 0);
-        const char* trackBdaWrites = std::getenv("APS5_RECODE_TRACK_BDA_WRITES");
-        state->skipBdaWriteTracking = trackBdaWrites == nullptr || *trackBdaWrites == '\0' || std::strcmp(trackBdaWrites, "0") == 0;
+        state->skipBdaWriteTracking = true;
 #endif
         state->tessellationPipelineCache = TessellationPipelineCacheUsable(driver.driverID);
         state->orderedInterlockEpilogs = OrderedInterlockEpilogs(driver.driverID, state->properties.driverVersion);
@@ -2657,7 +2654,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     maintenance8Features.maintenance8 = VK_TRUE;
 #if ANYPS5_UNIFIED
     VkPhysicalDeviceMaintenance6FeaturesKHR maintenance6Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR};
-    if (const char* blockStores = std::getenv("APS5_RECODE_BLOCK_STORES"); (blockStores == nullptr || *blockStores == '\0' || std::strcmp(blockStores, "0") != 0) && hasExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME)) {
+    if (hasExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance6Features};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
         VkPhysicalDeviceMaintenance6PropertiesKHR maintenance6Properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR};
@@ -3258,7 +3255,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
 #if ANYPS5_UNIFIED
     VkPhysicalDeviceSynchronization2FeaturesKHR sync2Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
-    if (hasExtension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME) && std::getenv("APS5_NO_SYNC2") == nullptr) {
+    if (hasExtension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &sync2Features};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
         state->synchronization2 = sync2Features.synchronization2 == VK_TRUE;
@@ -4567,12 +4564,6 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     };
     const bool needReap = !recorder.Recording() || hasCopiedWriters() || Graphics::Recorder::PendingCompletionStores() != 0 || (gateAll && recorder.HasCompletions());
     const bool reap = reapFirst && needReap && (queue == 0 || reapAllQueues) && OpportunisticReap();
-#if ANYPS5_UNIFIED
-    if (Unified::Record::StoresToMirror(bytes.size(), address)) {
-        if (reap) recorder.Reap();
-        return Unified::Record::StoreToMirror(graphicsContext(), recorder, address, bytes, stamp, queue);
-    }
-#endif
     static const bool drain = std::getenv("APS5_DRAIN_COMPLETION_LABELS") != nullptr;
     const auto context = graphicsContext();
     const bool syncUnimported = queue == 0 && !recorder.SubmitHeld();
@@ -4700,7 +4691,6 @@ bool VulkanDevice::DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks)
     if (state->CopiedWriterOverlaps(address, bytes) || (Graphics::Recorder::PendingCompletionLabels() != 0 && recorder.CompletionLabelIn(address, bytes))) return false;
     const auto context = graphicsContext();
 #if ANYPS5_UNIFIED
-    Unified::Record::NoteSampleDumpBefore(address);
     if (Unified::Record::RecordActive()) return Unified::Record::DumpSamplesToMirror(context, recorder, address, bytes, blocks);
 #endif
     Graphics::StorageTexture::FlushPending(address, bytes, nullptr, "occlusion counter dump", Graphics::PublishScope::PartialUnits);

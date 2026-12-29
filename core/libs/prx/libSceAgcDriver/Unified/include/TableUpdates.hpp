@@ -179,7 +179,6 @@ private:
     std::array<Lane, Queues> lanes;
 };
 
-[[nodiscard]] bool Enabled();
 [[nodiscard]] bool Tracks(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] Cover Read(std::uint64_t address, std::uint64_t bytes, std::span<std::byte> out);
 [[nodiscard]] std::uint64_t Stamp(std::uint64_t address, std::uint64_t bytes);

@@ -64,25 +64,11 @@ struct Front::Lane {
     std::mutex publishedMutex;
     LaneTotals published;
     std::thread thread;
-    std::uint64_t lagNanoseconds = 0;
-    std::uint64_t lagLongest = 0;
-    std::uint64_t lagCount = 0;
-    std::uint64_t lagBusyNanoseconds = 0;
-    std::atomic<std::uint64_t> throttledShared{0};
     bool timesDecode = StructKey::Enabled();
     std::uint64_t consumerNanoseconds = 0;
-    std::chrono::steady_clock::time_point lagReported = std::chrono::steady_clock::now();
 };
 
 namespace {
-
-std::uint64_t laneMaxPending() {
-    static const std::uint64_t limit = [] {
-        const char* text = std::getenv("APS5_RECODE_LANE_MAX_PENDING");
-        return text != nullptr ? static_cast<std::uint64_t>(std::strtoull(text, nullptr, 10)) : std::uint64_t{0};
-    }();
-    return limit;
-}
 
 void waitDecoded(std::atomic<std::uint64_t>& decoded, std::atomic<std::uint32_t>& waiters, bool blocks, const auto& done) {
     if (!blocks) {
@@ -136,16 +122,7 @@ Front::Lane& Front::laneFor(std::uint32_t queue) {
 void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, std::uint64_t ticket, bool frameEnd) {
     Lane& lane = laneFor(submission->queue);
     const bool reset = submission->queue == 0 && graphicsReset.exchange(false, std::memory_order_relaxed);
-    if (const auto limit = laneMaxPending(); limit != 0u) {
-        bool waited = false;
-        waitDecoded(lane.decoded, lane.decodedWaiters, lane.blocks, [&](std::uint64_t done) {
-            if (lane.pushed.load(std::memory_order_acquire) - done < limit) return true;
-            waited = true;
-            return false;
-        });
-        if (waited) lane.throttledShared.fetch_add(1, std::memory_order_relaxed);
-    }
-    Input item{std::move(submission), reset, ticket, frameEnd, std::chrono::steady_clock::now()};
+    Input item{std::move(submission), reset, ticket, frameEnd};
     if (lane.blocks) {
         while (!lane.input.TryPush(item)) {
             if (Waits::Spin(Waits::Kind::LaneRoom, [&] { return lane.input.TryPush(item); })) break;
@@ -205,21 +182,6 @@ void Front::run(Lane& lane) {
         }
         const auto start = std::chrono::steady_clock::now();
         FrameTimeline::Trace(FrameTimeline::Event::LaneTakes, next->submission->serial, next->submission->queue);
-        static const bool reportsLag = std::getenv("APS5_RECODE_LANE_LAG") != nullptr;
-        if (reportsLag) {
-            const auto lag = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(start - next->pushedAt).count());
-            lane.lagNanoseconds += lag;
-            lane.lagLongest = std::max(lane.lagLongest, lag);
-            lane.lagCount++;
-            if (start - lane.lagReported >= std::chrono::seconds(10)) {
-                std::fprintf(stderr, "[recode-lane-lag] queue 0x%x: %llu submissions, push to decode mean %.1f ms, longest %.1f ms; %llu submits throttled; busy %.0f ms; stages: %s\n", lane.state.Queue(), static_cast<unsigned long long>(lane.lagCount), lane.lagCount != 0u ? static_cast<double>(lane.lagNanoseconds) / 1e6 / static_cast<double>(lane.lagCount) : 0.0, static_cast<double>(lane.lagLongest) / 1e6, static_cast<unsigned long long>(lane.throttledShared.exchange(0, std::memory_order_relaxed)), static_cast<double>(lane.lagBusyNanoseconds) / 1e6, Resolve::LaneStageLine(lane.state.Queue()).c_str());
-                lane.lagBusyNanoseconds = 0;
-                lane.lagNanoseconds = 0;
-                lane.lagLongest = 0;
-                lane.lagCount = 0;
-                lane.lagReported = start;
-            }
-        }
         if (next->reset) lane.state.ResetQueueState();
         if (next->ticket != 0u) {
             Prepare callback;
@@ -251,7 +213,6 @@ void Front::run(Lane& lane) {
         }
         const auto spent = std::chrono::duration_cast<std::chrono::nanoseconds>(finished - start).count();
         lane.decodeNanoseconds.fetch_add(static_cast<std::uint64_t>(spent), std::memory_order_relaxed);
-        lane.lagBusyNanoseconds += static_cast<std::uint64_t>(spent);
         next->submission.reset();
         {
             std::lock_guard lock(lane.publishedMutex);

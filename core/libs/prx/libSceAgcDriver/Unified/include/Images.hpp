@@ -76,8 +76,6 @@ struct ImageKey {
 [[nodiscard]] bool SameBacking(const SurfaceKey& left, const SurfaceKey& right);
 [[nodiscard]] bool SameBlockTexels(const SurfaceKey& left, const SurfaceKey& right);
 [[nodiscard]] bool CompressedSiblings(std::uint32_t left, std::uint32_t right);
-[[nodiscard]] bool OwnersEnabled();
-[[nodiscard]] bool OwnsClass(std::string_view name);
 
 enum class State : std::uint8_t { Pending, Ready, Stale };
 
@@ -287,8 +285,6 @@ private:
     mutable SrwMutex highMutex;
 };
 
-[[nodiscard]] bool MetadataRecords();
-
 [[nodiscard]] inline std::uintptr_t OwnerOf(const Surface& surface) {
     return Events::ResourceOwner(&surface);
 }
@@ -312,7 +308,6 @@ struct TableCounts {
     std::uint64_t evictionsKept = 0;
     std::uint64_t ownWrites = 0;
     std::uint64_t ownServed = 0;
-    std::uint64_t aliasServed = 0;
     std::uint64_t retired = 0;
     std::uint64_t revived = 0;
     std::uint64_t revivedElsewhere = 0;
@@ -324,7 +319,6 @@ struct TableCounts {
 
 [[nodiscard]] bool WatchesRecords();
 void WatchRecord(const char* event, const Surface& surface, const std::string& detail);
-void PrintLifeOver(std::uint64_t address, std::uint64_t bytes, std::size_t limit);
 
 [[nodiscard]] bool Buries(const SurfaceKey& newer, const SurfaceKey& older);
 
@@ -358,7 +352,6 @@ public:
     void Touch(Surface& surface);
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> Overlapping(std::uint64_t address, std::uint64_t bytes) const;
     void OverlappingInto(std::uint64_t address, std::uint64_t bytes, std::vector<std::shared_ptr<Surface>>& out) const;
-    void Requeue(const std::shared_ptr<Surface>& surface);
     [[nodiscard]] bool Holds(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool HoldsSeededBacking(const SurfaceKey& key) const;
     void NoteRefused(std::string_view reason);
@@ -395,7 +388,6 @@ public:
     bool CreatedSince(std::uint64_t& cursor, std::vector<std::uint64_t>& addresses) const;
     [[nodiscard]] bool Occupied(std::uint64_t address, std::uint64_t bytes) const { return occupancy.Occupied(address, bytes); }
     [[nodiscard]] bool OccupiedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
-    [[nodiscard]] std::uint64_t OccupiedBlocks() const { return occupancy.Blocks(); }
     [[nodiscard]] bool HasEvicted() const noexcept { return hasEvicted.load(std::memory_order_acquire); }
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> TakeEvicted();
     void NoteStorageShape(const SurfaceKey& key);
@@ -470,11 +462,7 @@ private:
     mutable SrwMutex mutex;
     std::unordered_map<SurfaceKey, std::shared_ptr<Surface>, KeyHash> surfaces;
     std::unordered_map<SurfaceKey, std::weak_ptr<DeviceSurface>, KeyHash> recentlyRetired;
-    std::unordered_map<SurfaceKey, std::string, KeyHash> recentlyRetiredWhy;
-    static bool talliesRecreations();
     void noteCreatedLocked(std::uint64_t address);
-    std::unordered_map<std::string, std::uint64_t> recreatedWhy;
-    std::chrono::steady_clock::time_point recreatedReported = std::chrono::steady_clock::now();
     static constexpr std::uint64_t AddressBucketShift = 18u;
     static constexpr std::uint64_t AddressBucketSpanLimit = 17u;
     std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<Surface>>> addressBuckets;

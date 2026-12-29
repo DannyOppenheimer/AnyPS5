@@ -29,19 +29,6 @@ VkBuffer bufferOf(std::uint64_t handle) {
     return reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(handle));
 }
 
-bool lockFreeMapped() {
-    static const bool on = std::getenv("APS5_RECODE_LOCKED_MAPPED") == nullptr;
-    return on;
-}
-
-bool evictsMirrorOnBudget() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_MIRROR_EVICT");
-        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
-}
-
 namespace Abi = ShaderRecompiler::BdaAbi;
 
 constexpr std::uint64_t UploadTimingKey = 0x7ec0de02;
@@ -75,8 +62,7 @@ ResidencyService& ResidencyService::Get() {
 }
 
 bool ResidencyService::Enabled() {
-    static const bool enabled = RouteValue("APS5_RECODE_MEMORY") != nullptr && std::getenv("APS5_RECODE_NO_RESIDENCY") == nullptr;
-    return enabled;
+    return RouteOn();
 }
 
 bool ResidencyService::MirrorAddressing() {
@@ -87,8 +73,6 @@ bool ResidencyService::MirrorAddressing() {
 VkMemoryPropertyFlags ResidencyService::ShaderReadMemory(const Graphics::Context& context, VkDeviceSize bytes) {
     constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     constexpr VkMemoryPropertyFlags device = host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    static const bool hostOnly = std::getenv("APS5_RECODE_HOST_SHADER_DATA") != nullptr;
-    if (hostOnly) return host;
     for (std::uint32_t i = 0; i < context.memory.memoryTypeCount; ++i) {
         const auto& type = context.memory.memoryTypes[i];
         const auto& heap = context.memory.memoryHeaps[type.heapIndex];
@@ -247,7 +231,7 @@ bool ResidencyService::Attached() const {
 }
 
 void ResidencyService::Add(std::uint64_t address, std::uint64_t size) {
-    if (!Enabled() || size == 0) return;
+    if (size == 0) return;
     std::lock_guard lock(mutex);
     if (ledger) ledger->Add(address, size);
     else if (!refused.load(std::memory_order_relaxed)) queued.emplace_back(address, size);
@@ -485,9 +469,8 @@ std::shared_ptr<Graphics::Buffer> ResidencyService::MirrorTable() const {
 }
 
 std::unique_ptr<Graphics::Buffer> ResidencyService::acquireReadBackStaging(std::size_t total) {
-    static const bool poolEnabled = std::getenv("APS5_RECODE_NO_READBACK_POOL") == nullptr;
     std::unique_ptr<Graphics::Buffer> staging;
-    if (poolEnabled) {
+    {
         std::lock_guard poolLock(readBackStagingMutex);
         std::size_t bestIndex = readBackStagingPool.size();
         for (std::size_t i = 0; i < readBackStagingPool.size(); ++i) {
@@ -502,15 +485,14 @@ std::unique_ptr<Graphics::Buffer> ResidencyService::acquireReadBackStaging(std::
         }
     }
     if (staging == nullptr) {
-        const auto allocBytes = poolEnabled ? std::bit_ceil(std::max<std::size_t>(total, std::size_t{65536})) : total;
+        const auto allocBytes = std::bit_ceil(std::max<std::size_t>(total, std::size_t{65536}));
         staging = std::make_unique<Graphics::Buffer>(*context, allocBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     }
     return staging;
 }
 
 void ResidencyService::releaseReadBackStaging(std::unique_ptr<Graphics::Buffer> buffer) {
-    static const bool poolEnabled = std::getenv("APS5_RECODE_NO_READBACK_POOL") == nullptr;
-    if (poolEnabled && buffer != nullptr && buffer->Size() <= (std::size_t{16} << 20u) && attached.load(std::memory_order_acquire)) {
+    if (buffer != nullptr && buffer->Size() <= (std::size_t{16} << 20u) && attached.load(std::memory_order_acquire)) {
         std::lock_guard poolLock(readBackStagingMutex);
         if (readBackStagingPool.size() < 8u) readBackStagingPool.push_back(std::move(buffer));
     }
@@ -715,8 +697,7 @@ std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<
         }
     }
     if (pieces.empty()) return pieces;
-    static const bool stagingLocked = std::getenv("APS5_RECODE_READBACK_STAGING_LOCKED") != nullptr;
-    if (!stagingLocked && ReadsOffGpuMutex()) {
+    if (ReadsOffGpuMutex()) {
         lock.unlock();
         auto staging = acquireReadBackStaging(total);
         bool read = readOnSettleQueue(pieces, staging->Handle());
@@ -963,48 +944,6 @@ std::vector<GuestSpan> ResidencyService::UseSpans(std::uint64_t idleFrames, bool
     return spans;
 }
 
-std::uint64_t ResidencyService::ReleaseIdle(std::uint64_t idleFrames, std::vector<GuestSpan> excluded, const std::function<bool(std::uint64_t, std::uint64_t)>& keeps) {
-    if (!Attached() || idleFrames == 0u || useGranules == 0u) return 0;
-    const auto start = MirrorGuestBase();
-    const auto bytes = std::uint64_t{1} << UseGranuleShift;
-    std::sort(excluded.begin(), excluded.end(), [](const GuestSpan& left, const GuestSpan& right) { return left.address < right.address; });
-    std::vector<GuestSpan> merged;
-    for (const auto& span : excluded) {
-        if (!merged.empty() && span.address <= merged.back().address + merged.back().size) merged.back().size = std::max(merged.back().size, span.address + span.size - merged.back().address);
-        else merged.push_back(span);
-    }
-    const auto now = frame.load(std::memory_order_relaxed);
-    std::vector<std::pair<std::size_t, std::uint32_t>> found;
-    for (std::size_t granule = 0; granule < useGranules; ++granule) {
-        const auto stamp = useStamps[granule].load(std::memory_order_relaxed);
-        if (stamp == 0u || stamp + idleFrames >= now) continue;
-        if (!keeps(start + (static_cast<std::uint64_t>(granule) << UseGranuleShift), bytes)) found.emplace_back(granule, stamp);
-    }
-    if (found.empty()) return 0;
-    BindLock lock(*this, BindLock::Work::Submit);
-    if (!Attached()) return 0;
-    if (bindBlocked.load(std::memory_order_acquire)) return 0;
-    std::vector<GuestSpan> idle;
-    for (auto [granule, stamp] : found) {
-        if (!useStamps[granule].compare_exchange_strong(stamp, 0u, std::memory_order_relaxed)) continue;
-        const auto address = start + (static_cast<std::uint64_t>(granule) << UseGranuleShift);
-        if (!idle.empty() && idle.back().address + idle.back().size == address) idle.back().size += bytes;
-        else idle.push_back({address, bytes});
-    }
-    if (idle.empty()) return 0;
-    const auto released = uploads->Release(idle, merged);
-    if (released.empty()) {
-        refreshPendingLocked();
-        return 0;
-    }
-    std::uint64_t total = 0;
-    for (const auto& span : released) total += span.size;
-    ++idleReleases;
-    idleReleasedBytes += total;
-    refreshPendingLocked();
-    return total;
-}
-
 std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std::uint64_t size) const {
     if (!Attached()) return std::nullopt;
     NoteUse(address, size);
@@ -1022,7 +961,7 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
     if (!Attached() || size == 0) return {0u, 0u};
     const auto windowStart = MirrorGuestBase();
     if (address < windowStart || address + size > MirrorWindowEnd()) return {0u, 0u};
-    if (lockFreeMapped() && !bindBlocked.load(std::memory_order_acquire)) {
+    if (!bindBlocked.load(std::memory_order_acquire)) {
         const auto unbinds = Residency::Unbinds();
         const auto detachGen = detaches.load(std::memory_order_acquire);
         const auto device = windowDevice.load(std::memory_order_acquire);
@@ -1047,7 +986,7 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
     const auto held = ledger->HeldPrefix(address, size);
     if (held == 0u) return {0u, 0u};
     const auto mirror = ledger->MirrorAddress(address);
-    if (lockFreeMapped() && held == size && mirror != 0u) {
+    if (held == size && mirror != 0u) {
         const auto curUnbinds = Residency::Unbinds();
         const auto curDetaches = detaches.load(std::memory_order_acquire);
         if (curUnbinds != mappedCacheUnbinds.load(std::memory_order_relaxed) || curDetaches != mappedCacheDetaches.load(std::memory_order_relaxed)) {
@@ -1123,7 +1062,7 @@ bool ResidencyService::PendingOverlaps(const std::function<bool(std::uint64_t, s
 
 bool ResidencyService::PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) const {
     if (!Pending()) return false;
-    if (!extra && PendingFilter::Enabled() && !bindsQueued.load(std::memory_order_acquire) && !pendingFilter.MayOverlap(ranges)) return false;
+    if (!extra && !bindsQueued.load(std::memory_order_acquire) && !pendingFilter.MayOverlap(ranges)) return false;
     std::shared_lock lock(mutex);
     if (device != nullptr && device->Queued()) return true;
     return uploads != nullptr && uploads->PendingOverlapsRanges(ranges, extra, probes);
@@ -1137,7 +1076,7 @@ void ResidencyService::SetBatchedBinds(bool enabled) {
 }
 
 bool ResidencyService::scattersLocked(std::vector<FlatUpload>& taken) {
-    if (taken.size() < UploadScatter::FewestBlocks || !UploadScatter::Enabled()) return false;
+    if (taken.size() < UploadScatter::FewestBlocks) return false;
     if (!std::exchange(scatterMade, true)) scatter = UploadScatter::Make(*context);
     if (scatter == nullptr) return false;
     if (UploadScatter::KeepNewest(taken)) ++scatterOverlaps;
@@ -1286,14 +1225,13 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
 }
 
 void ResidencyService::AdvanceFrame() {
-    const auto now = frame.fetch_add(1, std::memory_order_relaxed) + 1;
+    frame.fetch_add(1, std::memory_order_relaxed);
     if (!Attached()) return;
     BindLock lock(*this, BindLock::Work::Submit);
     if (!Attached()) return;
     if (bindBlocked.load(std::memory_order_acquire)) return;
     ledger->SetBudget(device->BudgetBytes());
-    if (!MirrorAddressing() || evictsMirrorOnBudget()) uploads->Evict(now);
-    else uploads->PromoteDeferred();
+    uploads->PromoteDeferred();
     refreshPendingLocked();
 }
 
@@ -1309,9 +1247,6 @@ bool ResidencyService::claim(std::uint64_t address, std::uint64_t size, const ch
     if (ledger->Owns(address, size) || !ledger->Covering(address, size).empty()) return true;
     ledger->RemoveUnboundInside(address, size);
     if (ledger->Add(address, size)) return true;
-    static const char* const chosen = std::getenv("APS5_RECODE_COVER");
-    static const std::string covered = chosen != nullptr ? chosen : "all";
-    if (covered != "all" && covered.find(user) == std::string::npos) return false;
     std::vector<GuestSpan> gaps;
     if (!ledger->Cover(address, size, &gaps)) return false;
     if (++coveredSpans <= 16) {

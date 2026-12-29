@@ -75,7 +75,6 @@ private:
     std::shared_ptr<Tally> tally = std::make_shared<Tally>();
 };
 
-[[nodiscard]] bool HtileClearsOn();
 [[nodiscard]] std::uint32_t ExpandedHtileWord(bool stencilInTiles);
 
 }

@@ -67,35 +67,26 @@ public:
     void notePlainUserWords() {
         const auto bit = [](std::uint64_t word) { return word < SrtUserDataUse::TrackedWords ? std::uint64_t {1} << word : ~std::uint64_t {0}; };
         const auto userWord = [&](std::uint32_t node) { return node != SrtTape::NoNode && node < tape.nodes.size() && tape.nodes[node].op == SrtTape::Op::UserData; };
-        static const bool everyArgument = std::getenv("APS5_SRT_NESTED_BASE_WORDS") != nullptr;
-        if (everyArgument) {
-            for (const auto& node : tape.nodes) {
-                for (std::uint8_t index = 0; index < node.argumentCount; ++index) {
-                    if (userWord(node.arguments[index])) tape.nestedUserWords |= bit(tape.nodes[node.arguments[index]].immediate);
-                }
+        std::vector<std::uint8_t> visited(tape.nodes.size(), 0u);
+        std::vector<std::uint32_t> pending;
+        const auto visit = [&](std::uint32_t node) {
+            if (node != SrtTape::NoNode && node < tape.nodes.size() && visited[node] == 0u) {
+                visited[node] = 1u;
+                pending.push_back(node);
             }
-        } else {
-            std::vector<std::uint8_t> visited(tape.nodes.size(), 0u);
-            std::vector<std::uint32_t> pending;
-            const auto visit = [&](std::uint32_t node) {
-                if (node != SrtTape::NoNode && node < tape.nodes.size() && visited[node] == 0u) {
-                    visited[node] = 1u;
-                    pending.push_back(node);
-                }
-            };
-            for (const auto& dwords : tape.sourceDwords) {
-                for (const auto node : dwords) visit(node);
-            }
-            for (const auto node : tape.flatRoots) visit(node);
-            for (const auto node : tape.conditionRoots) visit(node);
-            while (!pending.empty()) {
-                const auto& node = tape.nodes[pending.back()];
-                pending.pop_back();
-                for (std::uint8_t index = 0; index < node.argumentCount; ++index) {
-                    if (index == 0u && node.baseWord >= 0) continue;
-                    if (userWord(node.arguments[index])) tape.nestedUserWords |= bit(tape.nodes[node.arguments[index]].immediate);
-                    visit(node.arguments[index]);
-                }
+        };
+        for (const auto& dwords : tape.sourceDwords) {
+            for (const auto node : dwords) visit(node);
+        }
+        for (const auto node : tape.flatRoots) visit(node);
+        for (const auto node : tape.conditionRoots) visit(node);
+        while (!pending.empty()) {
+            const auto& node = tape.nodes[pending.back()];
+            pending.pop_back();
+            for (std::uint8_t index = 0; index < node.argumentCount; ++index) {
+                if (index == 0u && node.baseWord >= 0) continue;
+                if (userWord(node.arguments[index])) tape.nestedUserWords |= bit(tape.nodes[node.arguments[index]].immediate);
+                visit(node.arguments[index]);
             }
         }
         for (const auto node : tape.flatRoots) {
@@ -567,11 +558,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
                 if (!AddSignedAddress(base & ~std::uint64_t {3}, relative, address)) return false;
             }
             if (base == 0u && !node.loaded) {
-                static const bool handlesNullRoot = [] {
-                    const char* value = std::getenv("APS5_NO_SRT_TAPE_NULL_ROOT");
-                    return value == nullptr || std::strcmp(value, "0") == 0;
-                }();
-                if (frame.nullRoots != nullptr && handlesNullRoot) {
+                if (frame.nullRoots != nullptr) {
                     ++(*frame.nullRoots);
                     result = 0;
                     return true;

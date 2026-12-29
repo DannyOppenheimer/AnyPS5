@@ -76,17 +76,8 @@ PressureRelief TakePressureRelief() {
 
 ImagePool::ImagePool(const Graphics::Context& context) : device(context.device), allocateMemory(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")), freeMemory(context.Function<PFN_vkFreeMemory>("vkFreeMemory")) {
     if (Graphics::MemoryAccounting::Enabled()) accountingContext = std::make_shared<const Graphics::Context>(context);
-    if (std::getenv("APS5_RECODE_POOL_NO_BUFFER_RECLAIM") == nullptr) buffers = context.bufferPool;
-    if (buffers != nullptr && std::getenv("APS5_RECODE_POOL_NO_PRESSURE_RELIEF") == nullptr) budgetContext = std::make_shared<const Graphics::Context>(context);
-    if (const char* value = std::getenv("APS5_RECODE_POOL_BLOCK_MB"); value != nullptr) {
-        const auto megabytes = std::strtoull(value, nullptr, 10);
-        if (megabytes >= 16u && megabytes <= 256u) blockBytes = static_cast<VkDeviceSize>(megabytes) << 20u;
-    }
-    if (const char* value = std::getenv("APS5_RECODE_POOL_SPARE_BLOCKS"); value != nullptr) spareLimit = std::min<std::uint64_t>(std::strtoull(value, nullptr, 10), 64u);
-    if (const char* value = std::getenv("APS5_RECODE_POOL_DEDICATED_SPARE_MB"); value != nullptr) {
-        const auto megabytes = std::min<std::uint64_t>(std::strtoull(value, nullptr, 10), 1024u);
-        dedicatedSpareLimit = static_cast<VkDeviceSize>(megabytes) << 20u;
-    }
+    buffers = context.bufferPool;
+    if (buffers != nullptr) budgetContext = std::make_shared<const Graphics::Context>(context);
 }
 
 ImagePool::~ImagePool() {
@@ -274,7 +265,6 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
         return VK_SUCCESS;
     }
     std::lock_guard lock(mutex);
-    static const bool firstFit = std::getenv("APS5_RECODE_POOL_FIRST_FIT") != nullptr;
     thread_local std::vector<std::size_t> candidates;
     candidates.clear();
     for (std::size_t index = 0; index < blocks.size(); ++index) {
@@ -282,7 +272,7 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
         if (block == nullptr || block->memoryType != memoryType || block->largestFree < requirements.size) continue;
         candidates.push_back(index);
     }
-    if (!firstFit) std::ranges::stable_sort(candidates, [&](std::size_t left, std::size_t right) { return blocks[left]->used > blocks[right]->used; });
+    std::ranges::stable_sort(candidates, [&](std::size_t left, std::size_t right) { return blocks[left]->used > blocks[right]->used; });
     for (const auto index : candidates) {
         auto& block = blocks[index];
         VkDeviceSize offset = 0;
@@ -338,11 +328,6 @@ DeferredFrees& deferredFrees() {
     return shared;
 }
 
-bool freesInline() {
-    static const bool inlineFrees = std::getenv("APS5_RECODE_IMAGE_FREES_INLINE") != nullptr;
-    return inlineFrees;
-}
-
 void runDeferredFrees() {
     AgcDriver::DriverDetail::NameDriverThread("rc image frees");
     auto& shared = deferredFrees();
@@ -355,14 +340,7 @@ void runDeferredFrees() {
             shared.pending.pop_front();
         }
         const auto& [device, memory, free] = next;
-        static const bool unserialized = std::getenv("APS5_RECODE_IMAGE_FREES_UNSERIALIZED") != nullptr;
-        static const bool underGpuMutex = std::getenv("APS5_RECODE_FREES_UNDER_GPU_MUTEX") != nullptr;
-        if (unserialized) {
-            free(device, memory, nullptr);
-        } else if (underGpuMutex) {
-            std::lock_guard gpu(GuestMemory::GpuMutex());
-            free(device, memory, nullptr);
-        } else {
+        {
             std::unique_lock gate(GuestMemory::SubmitGate());
             free(device, memory, nullptr);
         }
@@ -375,7 +353,7 @@ void releaseMemory(VkDevice device, VkDeviceMemory memory, PFN_vkFreeMemory free
         Graphics::MemoryAccounting::Free(free, device, memory, nullptr);
         return;
     }
-    if (synchronous || freesInline()) {
+    if (synchronous) {
         free(device, memory, nullptr);
         return;
     }
@@ -529,11 +507,6 @@ std::shared_ptr<ImagePool> PoolFor(const Graphics::Context& context) {
     auto pool = std::make_shared<ImagePool>(context);
     pools[context.device] = pool;
     return pool;
-}
-
-bool PoolsImages() {
-    static const bool pooled = std::getenv("APS5_RECODE_NO_IMAGE_POOL") == nullptr;
-    return pooled;
 }
 
 void RelievePoolsInPlay() {

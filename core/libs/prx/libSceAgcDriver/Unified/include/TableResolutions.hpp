@@ -50,7 +50,6 @@ struct ResolutionCounts {
 struct PreparedTables;
 
 [[nodiscard]] bool SameColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& left, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& right, bool byContent);
-[[nodiscard]] std::vector<ShaderRecompiler::DescriptorValue> DirectSamplers(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot);
 
 class TableResolutions {
 public:

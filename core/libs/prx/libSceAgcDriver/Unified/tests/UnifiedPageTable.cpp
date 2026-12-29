@@ -24,6 +24,13 @@ void Expect(bool condition, const char* what) {
     ++failures;
 }
 
+std::vector<DirtyRange> consumeIn(PageTable& pages, std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const PageTable::WriteCheck& written = {}) {
+    PageTable::ConsumeCallbacks callbacks;
+    callbacks.context = const_cast<PageTable::WriteCheck*>(&written);
+    if (written) callbacks.written = [](void* context, std::uint64_t page, bool proven, std::size_t) { return (*static_cast<const PageTable::WriteCheck*>(context))(page, proven); };
+    return pages.ConsumeDirtyIn(spans, changes, callbacks);
+}
+
 constexpr std::uint64_t Base = 0x200000000ull;
 
 void testRegisteredPagesUploadOnceThenArm() {
@@ -238,7 +245,7 @@ void testOperationConsumesKeepFramePacedPagesOpen() {
         if (table.StateOf(Base) == PageState::CpuClean && table.HandleWrite(Base, changes)) ++faults;
         for (int draw = 0; draw < 4; ++draw) {
             changes.clear();
-            const auto ranges = table.ConsumeDirtyIn(span, changes, written);
+            const auto ranges = consumeIn(table, span, changes, written);
             Expect(draw != 0 || ranges.size() == 1, "the first operation of a frame uploads the written page");
             changed = table.StateOf(Base) != PageState::CpuDirty;
         }
@@ -251,7 +258,7 @@ void testOperationConsumesKeepFramePacedPagesOpen() {
     Expect(table.StateOf(Base + PageBytes) == PageState::CpuClean, "the page beside it stays armed");
     changed = false;
     changes.clear();
-    Expect(table.ConsumeDirtyIn(span, changes, written).empty() && changes.empty(), "an unchanged busy page is neither uploaded nor protected by an operation's consume");
+    Expect(consumeIn(table, span, changes, written).empty() && changes.empty(), "an unchanged busy page is neither uploaded nor protected by an operation's consume");
 }
 
 void testUnchangedBusyPagesAreNotReported() {
@@ -653,7 +660,7 @@ void testBusyPagesAreHashedOncePerFrame() {
     changed = true;
     Expect(table.ConsumeDirty(changes, written).empty() && checks == 1 && table.Counts().busyLeftForFrame == 1, "a later consume of the frame leaves the busy page unhashed and open");
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> span{{Base, PageBytes}};
-    Expect(table.ConsumeDirtyIn(span, changes, written).size() == 1 && checks == 2, "an operation's consume still hashes the busy page it reads");
+    Expect(consumeIn(table, span, changes, written).size() == 1 && checks == 2, "an operation's consume still hashes the busy page it reads");
     table.AdvanceFrame();
     Expect(table.ConsumeDirty(changes, written).size() == 1 && checks == 3, "the next frame's first consume reports the change");
     Expect(table.StateOf(Base) == PageState::CpuDirty, "the busy page stays open");
@@ -673,7 +680,7 @@ void testNoFaultsInChecksOnlyTheTargetRange() {
     Expect(!table.NoFaultsIn(Base + 2 * PageBytes, PageBytes), "faulted bit stays set until consumed");
     changes.clear();
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> span{{Base + 2 * PageBytes, PageBytes}};
-    Expect(table.ConsumeDirtyIn(span, changes).size() == 1, "ranged consume drains the fault");
+    Expect(consumeIn(table, span, changes).size() == 1, "ranged consume drains the fault");
     Expect(table.NoFaultsIn(Base, 4 * PageBytes), "all pages are fault-free again after consume");
 }
 
@@ -986,7 +993,7 @@ void testSlicesTakeEveryPageOnce() {
     Expect(table.StateOf(Base + 4u * PageBytes) == PageState::CpuDirty && table.StateOf(Base) == PageState::CpuClean, "pages of a later slice stay open");
     Expect(table.HandleWrite(Base + PageBytes, changes), "a page behind the cursor is written again");
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> taken{{Base + 5u * PageBytes, PageBytes}};
-    Expect(table.ConsumeDirtyIn(taken, changes) == std::vector<DirtyRange>{{Base + 5u * PageBytes, PageBytes}}, "an operation takes a page the walk has not reached");
+    Expect(consumeIn(table, taken, changes) == std::vector<DirtyRange>{{Base + 5u * PageBytes, PageBytes}}, "an operation takes a page the walk has not reached");
     Expect(table.ConsumeDirty(changes, {}, {}, &slice) == std::vector<DirtyRange>{{Base + 4u * PageBytes, 4u * PageBytes}} && slice.more, "the second slice passes over the page taken in between");
     Expect(table.ConsumeDirty(changes, {}, {}, &slice) == std::vector<DirtyRange>{{Base + 8u * PageBytes, 2u * PageBytes}} && !slice.more, "the last slice returns the rest");
     Expect(table.Counts().consumes == consumes + 1u, "the slices count as one consume");
@@ -1070,7 +1077,7 @@ struct SleepBench {
         const Spans span{{Base + page * PageBytes, pages * PageBytes}};
         if (table.NoDirtyIn(span, 1024u)) return {};
         changes.clear();
-        return table.ConsumeDirtyIn(span, changes, written);
+        return consumeIn(table, span, changes, written);
     }
 
     void Frames(std::uint32_t count) {
@@ -1171,7 +1178,7 @@ void testAskedPagesStayAwake() {
 void testRegionsKeptAwake() {
     SleepBench bench(2);
     bench.Frames(PageTable::UnreadFrames * 3u);
-    Expect(bench.table.SleepingHalf(Base + 0x123456u) == Base && bench.table.SleepingHalf(Base + StreamRegionBytes) == 0u, "a pointer finds the 2 MiB with sleeping pages it points into");
+    Expect(bench.table.SleepingHalf(Base + 0x123456u) == Base && bench.table.SleepingHalf(Base + HalfRegionBytes) == 0u, "a pointer finds the 2 MiB with sleeping pages it points into");
     bench.table.KeepAwake(Base + 0x123456u);
     static_cast<void>(bench.Read(0));
     bench.Frames(PageTable::UnreadFrames * 3u);
@@ -1234,10 +1241,10 @@ void testFilterNeverHidesASleeper() {
         static_cast<void>(table.ConsumeDirty(changes, written));
     }
     Expect(table.SleepingIn(Base, PageBytes) && table.SleepingIn(Far, PageBytes) && table.SleepingCount() == 2u, "two pages that share a place in the filter both sleep");
-    Expect(table.SleepingIn(Base, std::uint64_t{16384} << 21u) && !table.SleepingIn(Base + StreamRegionBytes, StreamRegionBytes), "a range wider than the filter is searched, a block without a sleeper is not");
+    Expect(table.SleepingIn(Base, std::uint64_t{16384} << 21u) && !table.SleepingIn(Base + HalfRegionBytes, HalfRegionBytes), "a range wider than the filter is searched, a block without a sleeper is not");
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> span{{Base, PageBytes}};
     changes.clear();
-    static_cast<void>(table.ConsumeDirtyIn(span, changes, written));
+    static_cast<void>(consumeIn(table, span, changes, written));
     Expect(!table.SleepingIn(Base, PageBytes) && table.SleepingIn(Far, PageBytes) && table.SleepingHalf(Far) == Far && table.SleepingHalf(Base) == 0u, "waking one leaves the other asleep");
 }
 
@@ -1366,7 +1373,7 @@ void testReadersNeverMissAWrite() {
         asleep += table.SleepingIn(span.front().first, PageBytes) ? 1u : 0u;
         if (!table.NoDirtyIn(span, 16u)) {
             std::vector<ProtectionChange> changes;
-            upload(table.ConsumeDirtyIn(span, changes, written));
+            upload(consumeIn(table, span, changes, written));
         }
         if (mirror[wanted].load(std::memory_order_acquire) != memory[wanted].load(std::memory_order_acquire)) ++stale;
     }

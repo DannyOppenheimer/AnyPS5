@@ -109,7 +109,6 @@ private:
 
 [[nodiscard]] std::shared_ptr<ImagePool> PoolFor(const Graphics::Context& context);
 [[nodiscard]] PoolCounts TotalPoolCounts();
-[[nodiscard]] bool PoolsImages();
 [[nodiscard]] VkDeviceSize ReliefNeeded(VkDeviceSize budget, VkDeviceSize usage, VkDeviceSize limit);
 [[nodiscard]] VkDeviceSize VideoLimitBytes();
 [[nodiscard]] VkDeviceSize VideoLimitFor(VkDeviceSize card, VkDeviceSize limit);

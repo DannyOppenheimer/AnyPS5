@@ -129,24 +129,15 @@ struct ResolvedDraw {
 [[nodiscard]] bool NeedsIndirectFirstInstance(const Pm4::DrawParameters& parameters);
 
 [[nodiscard]] std::uint64_t HashGuestRange(std::uint64_t address, std::uint64_t bytes);
-[[nodiscard]] bool ChecksReads(std::uint64_t codeAddress);
 [[nodiscard]] bool EarlyHolds(const Loop::Item& item);
 [[nodiscard]] bool TakeRenewed(Loop::Item& item);
 
 [[nodiscard]] bool Active();
-[[nodiscard]] bool DispatchesActive();
-[[nodiscard]] bool DispatchesRoutedOn(std::uint32_t queue);
 void Attach(const std::shared_ptr<VulkanDevice>& device);
 void Consume(const Operation& operation, const DecodeState& state);
-void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes);
-[[nodiscard]] std::pair<std::uint64_t, std::uint64_t> ResolvedWriterWaits();
 [[nodiscard]] std::string Line();
 [[nodiscard]] std::string LaneLine();
-[[nodiscard]] std::string LaneStageLine(std::uint32_t queue);
 [[nodiscard]] std::string TakeRefusal();
-[[nodiscard]] std::chrono::milliseconds HandoffWait();
-[[nodiscard]] PacketTable<ResolvedDraw>& ResolvedDraws();
-[[nodiscard]] PacketTable<ResolvedDraw>& ResolvedDispatches();
 [[nodiscard]] const Heap::VulkanHeapDevice* HeapDevice();
 [[nodiscard]] std::shared_ptr<VulkanDevice> AttachedDevice();
 struct SurfaceAccess {
@@ -164,8 +155,6 @@ struct SurfaceAccess {
 std::size_t SweepStorageHeap();
 void NoteStorageHeapFull();
 [[nodiscard]] bool StorageRecordShape(const Heap::SlotRequest& request);
-[[nodiscard]] bool SampledRecordsAll();
-[[nodiscard]] bool SampledRecordFor(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot, std::shared_ptr<const void> viewOwner = {});
 [[nodiscard]] bool BindImageSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner);
 [[nodiscard]] bool BindSamplerSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner);

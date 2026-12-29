@@ -1,9 +1,12 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_DATARING_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_DATARING_HPP
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <optional>
+#include <span>
 
 namespace AgcDriver::Unified {
 
@@ -20,9 +23,6 @@ public:
     RingSpace(std::uint64_t capacity, std::uint64_t alignment);
 
     std::optional<std::uint64_t> Allocate(std::uint64_t bytes, std::uint64_t serial, std::uint64_t completedThrough);
-    void RetainLast(std::uint64_t serial) {
-        if (!regions.empty() && regions.back().serial < serial) regions.back().serial = serial;
-    }
     [[nodiscard]] std::uint64_t Capacity() const { return capacity; }
     [[nodiscard]] std::uint64_t Used() const;
     RingCounts TakeCounts();
@@ -44,6 +44,13 @@ private:
     std::deque<Region> regions;
     RingCounts counts;
 };
+
+inline std::optional<std::uint64_t> WriteRing(RingSpace& space, std::span<std::byte> ring, std::span<const std::byte> bytes, std::uint64_t serial, std::uint64_t completed) {
+    if (ring.size() < space.Capacity()) return std::nullopt;
+    const auto offset = space.Allocate(bytes.size(), serial, completed);
+    if (offset) std::memcpy(ring.data() + *offset, bytes.data(), bytes.size());
+    return offset;
+}
 
 }
 

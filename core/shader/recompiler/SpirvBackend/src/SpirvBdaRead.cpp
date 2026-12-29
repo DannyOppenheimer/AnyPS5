@@ -698,14 +698,6 @@ std::array<std::uint32_t, 4> EmitAnchoredBdaRead(SpirvEmitterState& state, const
 
 namespace {
 
-bool BdaKnownReadsBranch() {
-    static const bool branch = [] {
-        const char* value = std::getenv("APS5_BDA_KNOWN_BRANCH");
-        return value != nullptr && value[0] == '1';
-    }();
-    return branch;
-}
-
 std::uint32_t LoadBdaVector(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t base, std::uint32_t count) {
     const auto type = TypeU32Vector(state, count);
     const auto pointer = state.module.AllocateId();
@@ -809,7 +801,7 @@ std::uint32_t LoadKnownBdaVector(SpirvEmitterState& state, const SpirvEmitterSta
 }
 
 bool KnownBdaBuffer(const SpirvEmitterState& state, const MemoryInfo& memory) {
-    return memory.knownBuffer < state.program.Metadata().bindings.knownBufferCount && !BdaByteReadsForced() && !BdaKnownReadsBranch();
+    return memory.knownBuffer < state.program.Metadata().bindings.knownBufferCount && !BdaByteReadsForced();
 }
 
 bool StraightKnownBdaRead(const SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& memory, std::uint32_t bits) {
@@ -818,8 +810,7 @@ bool StraightKnownBdaRead(const SpirvEmitterState& state, const IrValue& inst, c
 }
 
 bool FixedKnownReads(const SpirvEmitterState& state) {
-    static const bool off = std::getenv("APS5_NO_FIXED_KNOWN_READS") != nullptr;
-    return !off && state.vectorLoads && state.program.Metadata().directResources;
+    return state.vectorLoads && state.program.Metadata().directResources;
 }
 
 std::optional<std::array<std::uint32_t, 4>> EmitFixedKnownRead(SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& memory, std::uint32_t used) {
@@ -854,11 +845,6 @@ std::optional<std::array<std::uint32_t, 4>> EmitFixedKnownRead(SpirvEmitterState
 
 namespace {
 
-bool knownAnchorsPerRead() {
-    static const bool perRead = std::getenv("APS5_RECODE_KNOWN_ANCHOR_PER_READ") != nullptr;
-    return perRead;
-}
-
 SpirvEmitterState::BdaAnchor emitKnownAnchor(SpirvEmitterState& state, std::uint32_t knownBuffer) {
     const auto& layout = state.program.Metadata().bindings;
     const auto u64 = TypeScalarU64(state);
@@ -883,7 +869,7 @@ SpirvEmitterState::BdaAnchor emitKnownAnchor(SpirvEmitterState& state, std::uint
 
 void EmitKnownBdaAnchors(SpirvEmitterState& state) {
     state.knownAnchors.clear();
-    if (knownAnchorsPerRead() || BdaByteReadsForced() || state.module.InHelperFunction()) return;
+    if (BdaByteReadsForced() || state.module.InHelperFunction()) return;
     const auto count = state.program.Metadata().bindings.knownBufferCount;
     for (std::uint32_t knownBuffer = 0; knownBuffer < count; ++knownBuffer) state.knownAnchors.push_back(emitKnownAnchor(state, knownBuffer));
 }
@@ -896,9 +882,7 @@ std::optional<SpirvEmitterState::BdaAnchor> KnownBdaAnchor(SpirvEmitterState& st
 }
 
 bool KnownLookupFallback(const SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor) {
-    static const bool off = std::getenv("APS5_RECODE_NO_KNOWN_FALLBACK") != nullptr;
-    static const bool everyRead = std::getenv("APS5_RECODE_KNOWN_READ_FALLBACK") != nullptr;
-    return !off && state.program.Metadata().directResources && (everyRead || !anchor.alwaysServed);
+    return state.program.Metadata().directResources && !anchor.alwaysServed;
 }
 
 std::array<std::uint32_t, 4> EmitKnownOrLookup(SpirvEmitterState& state, const IrValue& inst, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t low, std::int32_t immediate, std::uint32_t bits, std::uint32_t dwords, std::uint32_t usedDwords, const std::function<std::array<std::uint32_t, 4>()>& lookup) {
@@ -950,11 +934,10 @@ std::array<std::uint32_t, 4> EmitBoundedBdaRead(SpirvEmitterState& state, const 
     std::uint32_t translated = 0;
     std::uint32_t offset = 0;
     const auto inside = BdaAnchorHolds(state, anchor, low, static_cast<std::int32_t>(static_cast<std::uint32_t>(immediate) + first * 4u), bytes, translated, &offset);
-    if (bits == 32u && !volatileRead && !BdaKnownReadsBranch()) {
-        static const bool scalarAligned = std::getenv("APS5_NO_SCALAR_ALIGNED_READS") == nullptr;
+    if (bits == 32u && !volatileRead) {
         const auto& memories = state.program.Resources().memoryInfo;
         const auto memoryIndex = inst.Flags<MemoryFlags>().index;
-        const bool aligned = scalarAligned && memoryIndex < memories.size() && (memories[memoryIndex].kind == ResourceKind::ScalarAddress || memories[memoryIndex].kind == ResourceKind::ScalarBuffer);
+        const bool aligned = memoryIndex < memories.size() && (memories[memoryIndex].kind == ResourceKind::ScalarAddress || memories[memoryIndex].kind == ResourceKind::ScalarBuffer);
         return EmitStraightBdaRead(state, anchor, inside, offset, first, last, used, values, aligned);
     }
     const auto outsideExit = state.currentLabel;

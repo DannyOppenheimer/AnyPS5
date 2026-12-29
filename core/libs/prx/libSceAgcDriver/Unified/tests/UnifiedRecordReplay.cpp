@@ -33,30 +33,14 @@ void Expect(bool condition, const std::string& what) {
     ++failures;
 }
 
-class Tape final : public Sink {
-public:
-    void Emit(const Command& command) override {
-        commands.push_back(command);
-        ++emitted;
-    }
-
-    std::vector<Command> commands;
-    std::uint64_t emitted = 0;
-};
-
 struct Lane {
     int id = 0;
 };
-
-std::vector<Command> drawCommands(std::uint64_t pipeline, std::uint64_t layout) {
-    return {{Step::Layout, layout, 0u, 0u}, {Step::Layout, 0u, 1u, 0u}, {Step::Vertex, 0x1234u, 1u, 2u}, {Step::Pipeline, pipeline, 0u, 0u}, {Step::Masked, 3u, 0u, 0u}, {Step::Sets, 0u, 0u, 1u}, {Step::Push, 0x11u, 0u, 0u}, {Step::Draw, 0u, 0u, 0u}};
-}
 
 Plan makePlan(const std::shared_ptr<const Lane>& lane, std::uint32_t position, const Generations& generations, std::uint64_t pipeline = 0xabc0u) {
     Plan plan;
     plan.key = {reinterpret_cast<std::uintptr_t>(lane.get()), 0u, 0u, position};
     plan.lanePlan = lane;
-    plan.commands = drawCommands(pipeline, 0x500u + position);
     plan.generations = generations;
     plan.pipelineHash = pipeline;
     return plan;
@@ -68,17 +52,13 @@ void testLearnThenReplay() {
     const Generations generations{2u, 7u};
     auto learned = makePlan(lane, 3u, generations);
     const auto key = learned.key;
-    const auto commands = learned.commands;
     store.Learn(std::move(learned), 1u);
     Expect(store.Size() == 1u, "one plan is live after learning");
     auto* found = store.Find(key, 2u);
     Expect(found != nullptr, "the learned plan is found on the next frame");
     if (found == nullptr) return;
     Expect(Check(*found, generations) == Miss::None, "an unchanged plan passes its checks");
-    Tape tape;
-    Emit(*found, tape);
-    Expect(tape.commands == commands, "a replayed plan emits the learned commands");
-    Expect(Difference(found->commands, tape.commands) == nullptr, "replayed and learned commands do not differ");
+    Expect(found->pipelineHash == 0xabc0u && found->generations == generations, "it holds what was learned");
     Expect(found->used == 2u, "finding a plan stamps its use");
     Expect(store.Find({key.lanePlan, 1u, key.prefix, key.position}, 2u) == nullptr, "another queue has no plan");
 }
@@ -136,44 +116,6 @@ void testPassOrTargetChange() {
     Expect(store.Size() == 0u, "the dropped plan is no longer live");
 }
 
-void testStreamBatch() {
-    std::mt19937_64 random(5u);
-    std::vector<std::byte> guest(1u << 20u);
-    for (auto& value : guest) value = static_cast<std::byte>(random() & 0xffu);
-    const std::uint64_t base = 0x200000000ull;
-    std::vector<StreamRange> ranges;
-    for (int index = 0; index < 200; ++index) {
-        const auto offset = (random() % ((1u << 20u) - 0x4000u)) & ~std::uint64_t{3};
-        ranges.push_back({base + offset, 4u + (random() % 0x3000u)});
-    }
-    ranges.push_back(ranges[5]);
-    ranges.push_back({ranges[7].address + 4u, 8u});
-    const auto batch = PlanBatch(ranges);
-    Expect(batch.ranges == ranges.size(), "the batch counts every range");
-    Expect(batch.spans.size() < ranges.size(), "overlapping ranges share spans");
-    std::vector<std::byte> ring(batch.bytes);
-    for (std::size_t index = 0; index < batch.spans.size(); ++index) {
-        const auto& span = batch.spans[index];
-        Expect(batch.offsets[index] % BatchAlignment == span.address % BatchAlignment, "a span keeps its address phase");
-        if (index > 0u) Expect(batch.offsets[index] >= batch.offsets[index - 1u] + batch.spans[index - 1u].bytes, "spans do not overlap in the batch");
-        std::memcpy(ring.data() + batch.offsets[index], guest.data() + (span.address - base), static_cast<std::size_t>(span.bytes));
-    }
-    bool covered = true;
-    bool equal = true;
-    for (const auto& range : ranges) {
-        const auto offset = Locate(batch, range.address, range.bytes);
-        if (!offset.has_value()) {
-            covered = false;
-            continue;
-        }
-        if (std::memcmp(ring.data() + *offset, guest.data() + (range.address - base), static_cast<std::size_t>(range.bytes)) != 0) equal = false;
-    }
-    Expect(covered, "the stream batch covers every range");
-    Expect(equal, "every range reads the same bytes from the batch as from guest memory");
-    Expect(!Locate(batch, base + (1u << 20u) + 0x1000u, 4u).has_value(), "an address outside the batch is not located");
-    Expect(PlanBatch({}).bytes == 0u && PlanBatch({{base, 0u}}).spans.empty(), "empty ranges make an empty batch");
-}
-
 void testMergedNotes() {
     std::mt19937_64 random(11u);
     static const char* sources[] = {"draw writes", "dispatch writes"};
@@ -206,52 +148,6 @@ void testMergedNotes() {
     Expect(!Overlaps(merged, 0x900000u, 16u), "an unnoted range does not overlap");
 }
 
-void testVerifyPoisons() {
-    Store store;
-    auto lane = std::make_shared<const Lane>();
-    auto plan = makePlan(lane, 1u, {});
-    const auto key = plan.key;
-    const auto learned = plan.commands;
-    store.Learn(std::move(plan), 1u);
-    auto emitted = learned;
-    emitted[0].handle ^= 0x40u;
-    const auto* field = Difference(learned, emitted);
-    Expect(field != nullptr && std::string_view(field) == "set layout", "a different layout is named");
-    emitted = learned;
-    emitted[3].handle = 0xdead0u;
-    field = Difference(learned, emitted);
-    Expect(field != nullptr && std::string_view(field) == "pipeline", "a different pipeline is named");
-    emitted = learned;
-    emitted[4].first = 1u;
-    field = Difference(learned, emitted);
-    Expect(field != nullptr && std::string_view(field) == "masked outputs", "a different masked state is named");
-    store.Poison(key, 5u);
-    Expect(store.Poisoned(key, 5u) && store.Poisoned(key, 5u + PoisonFrames - 1u), "a mismatch poisons the plan for 30 frames");
-    Expect(store.Find(key, 6u) == nullptr, "a poisoned plan is not replayed");
-    Expect(!store.Poisoned(key, 5u + PoisonFrames), "the poison ends after 30 frames");
-    store.Learn(makePlan(lane, 1u, {}), 5u + PoisonFrames);
-    Expect(store.Find(key, 6u + PoisonFrames) != nullptr, "the plan is learned again after the poison");
-}
-
-void testOrder() {
-    auto lane = std::make_shared<const Lane>();
-    auto plan = makePlan(lane, 0u, {});
-    Tape tape;
-    Emit(plan, tape);
-    Emit(plan, tape);
-    bool ordered = tape.commands.size() == plan.commands.size() * 2u;
-    for (std::size_t index = 0; ordered && index < tape.commands.size(); ++index) ordered = tape.commands[index] == plan.commands[index % plan.commands.size()];
-    Expect(ordered, "replay emits commands in the learned order, one operation after another");
-    auto swapped = plan.commands;
-    std::swap(swapped[2], swapped[3]);
-    const auto* field = Difference(plan.commands, swapped);
-    Expect(field != nullptr && std::string_view(field) == "command order", "a reordered command stream is a mismatch");
-    auto shorter = plan.commands;
-    shorter.pop_back();
-    field = Difference(plan.commands, shorter);
-    Expect(field != nullptr && std::string_view(field) == "command count", "a missing command is a mismatch");
-}
-
 void testLifetime() {
     Store store;
     auto lane = std::make_shared<const Lane>();
@@ -260,54 +156,6 @@ void testLifetime() {
     Expect(store.EndFrame(1u + IdleFrames) == 0u, "a plan used within the idle window stays");
     Expect(store.EndFrame(2u + IdleFrames) == 1u, "an idle plan is dropped");
     Expect(store.Find(key, 3u + IdleFrames) == nullptr, "a dropped plan is gone");
-}
-
-void microBenchmark() {
-    constexpr std::uint32_t Operations = 2000;
-    constexpr int Frames = 200;
-    Store store;
-    Runs runs;
-    std::vector<std::shared_ptr<const Lane>> lanes;
-    for (std::uint32_t index = 0; index < Operations; ++index) lanes.push_back(std::make_shared<const Lane>(Lane{static_cast<int>(index)}));
-    const Generations generations{1u, 1u};
-    for (std::uint32_t index = 0; index < Operations; ++index) {
-        auto plan = makePlan(lanes[index], index % 50u, generations);
-        plan.key.prefix = index / 50u;
-        store.Learn(std::move(plan), 1u);
-    }
-    Tape tape;
-    std::uint64_t replayed = 0;
-    std::vector<StreamRange> ranges;
-    for (int index = 0; index < 50; ++index) ranges.push_back({0x100000u + static_cast<std::uint64_t>(index) * 0x300u, 0x100u + static_cast<std::uint64_t>(index % 7) * 0x40u});
-    const auto started = std::chrono::steady_clock::now();
-    std::uint64_t located = 0;
-    for (int frame = 0; frame < Frames; ++frame) {
-        const auto now = static_cast<std::uint64_t>(frame) + 2u;
-        for (std::uint32_t index = 0; index < Operations; ++index) {
-            tape.commands.clear();
-            const Key key{reinterpret_cast<std::uintptr_t>(lanes[index].get()), 0u, index / 50u, index % 50u};
-            const auto place = runs.Note(0u, static_cast<std::uint64_t>(frame) * 100u + index / 50u, index / 50u, index % 50u, KeyHash{}(key));
-            auto* plan = store.Find(key, now);
-            const auto miss = plan == nullptr ? Miss::NoRecordPlan : Check(*plan, generations);
-            if (plan != nullptr && miss == Miss::None && (place.matches || frame == 0)) {
-                Emit(*plan, tape);
-                ++replayed;
-            }
-            runs.Outcome(0u, miss);
-            if (index % 50u == 0u) {
-                const auto batch = PlanBatch(ranges);
-                for (const auto& range : ranges) located += Locate(batch, range.address, range.bytes).has_value() ? 1u : 0u;
-            }
-        }
-        runs.Close();
-        static_cast<void>(store.EndFrame(now));
-    }
-    const auto spent = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count();
-    const auto operations = static_cast<double>(Operations) * Frames;
-    const auto perRun = spent / (static_cast<double>(Operations / 50u) * Frames);
-    std::printf("record replay micro-benchmark: %.3f us an operation (plan lookup, checks, run match, emit), %.2f us a run including a 50-range batch plan, %llu of %.0f replayed, %llu ranges located\n", spent / operations, perRun, static_cast<unsigned long long>(replayed), operations, static_cast<unsigned long long>(located));
-    Expect(replayed + Operations >= static_cast<std::uint64_t>(operations), "the benchmark replays every operation after the first frame");
-    Expect(located == static_cast<std::uint64_t>(ranges.size()) * (Operations / 50u) * Frames, "every benchmark range is located");
 }
 
 class FakeSurface final : public Images::DeviceSurface {
@@ -536,187 +384,20 @@ void testRunChecks() {
     Expect(CheckRun(learned, now) == RunCheck::Diagnostics && RunCheckName(RunCheck::Diagnostics) == "diagnostics", "any diagnostic turns the tape off");
     now = learned;
     now.heap = 0x2000u;
-    Expect(CheckRun(learned, now) == RunCheck::Heap && RunCut(learned, now), "a rebuilt heap fails the run and cuts it");
+    Expect(CheckRun(learned, now) == RunCheck::Heap, "a rebuilt heap fails the run and cuts it");
     now = learned;
     now.tapeEpoch = 4u;
-    Expect(CheckRun(learned, now) == RunCheck::TapeEpoch && RunCut(learned, now), "a replaced device or cleared pipeline cache fails the run");
-    now = learned;
-    now.removals = 9u;
-    Expect(CheckRun(learned, now) == RunCheck::None && !KnownPathsCurrent(learned, now), "a residency removal invalidates the learned known-buffer paths");
-    now = learned;
-    now.allocations = 9u;
-    Expect(!KnownPathsCurrent(learned, now), "a guest allocation invalidates the learned known-buffer paths");
-    now = learned;
-    now.mapRetireEpoch = 9u;
-    Expect(!KnownPathsCurrent(learned, now), "a retired mapping invalidates the learned known-buffer paths");
+    Expect(CheckRun(learned, now) == RunCheck::TapeEpoch, "a replaced device or cleared pipeline cache fails the run");
     now = learned;
     now.consumeEpoch = 8u;
-    Expect(RunCut(learned, now) && KnownPathsCurrent(learned, now), "a consume inside a run cuts the run");
-    now = learned;
     now.residencyFrame = 7u;
-    Expect(RunCut(learned, now), "a new residency frame cuts the run");
-    Expect(!RunCut(learned, learned), "an unchanged run is not cut");
+    Expect(CheckRun(learned, now) == RunCheck::None, "a new frame does not fail the run");
     const auto heapBefore = Counted(RunCheck::Heap);
     const auto epochBefore = Counted(RunCheck::TapeEpoch);
     NoteRunCheck(RunCheck::Heap);
     NoteRunCheck(RunCheck::Heap);
     Expect(Counted(RunCheck::Heap) == heapBefore + 2u && Counted(RunCheck::TapeEpoch) == epochBefore, "failed run checks are counted by cause");
     Expect(RunCheckName(RunCheck::Heap) == "heap" && RunCheckName(RunCheck::TapeEpoch) == "tape epoch", "run check causes are named for the census");
-}
-
-Decisions tappedDispatch(const std::array<std::pair<std::uint64_t, std::uint64_t>, 3>& known, const std::array<std::uint32_t, 3>& groups, std::uint64_t pipeline) {
-    Decisions tap;
-    tap.Add(Field::Pre, 0u, 0u);
-    tap.Add(Field::Layout, 0u, 0x77u);
-    tap.Add(Field::Pipeline, 0u, pipeline);
-    tap.Add(Field::Sets, 0u, 0x102u);
-    tap.Add(Field::Push, 0u, 32u);
-    for (std::uint32_t index = 0; index < known.size(); ++index) tap.Add(Field::Known, index, SpanValue(known[index].first, known[index].second));
-    tap.Cover(Field::Copies);
-    tap.Add(Field::Barrier, 0u, 1u);
-    tap.Add(Field::Dispatch, 0u, DispatchValue(false, groups));
-    tap.Add(Field::Keep, 0u, 3u);
-    tap.Add(Field::Slots, 0u, 0xabcdu);
-    tap.Add(Field::Records, 0u, 0u);
-    tap.Add(Field::Notes, 0u, NotesValue({{0x5000u, 0x6000u, 0u, nullptr}, {0x5800u, 0x7000u, 0u, nullptr}}));
-    return tap;
-}
-
-DispatchPatch patchFor(std::span<const std::pair<std::uint64_t, std::uint64_t>> known, const std::array<std::uint32_t, 3>& groups) {
-    DispatchPatch patch;
-    patch.preClear = true;
-    patch.dispatch = DispatchValue(false, groups);
-    patch.knownPredicted = true;
-    patch.known = known;
-    patch.keeps = 3u;
-    patch.records = 0u;
-    patch.notes = NotesValue({{0x5000u, 0x7000u, 0u, nullptr}});
-    return patch;
-}
-
-void testDecisionVerify() {
-    const std::array<std::pair<std::uint64_t, std::uint64_t>, 3> first{{{0x1000u, 0x100u}, {0x8000u, 0x40u}, {0x20000u, 0x1000u}}};
-    const auto learned = tappedDispatch(first, {8u, 4u, 1u}, 0xaaa0u);
-    const std::array<std::pair<std::uint64_t, std::uint64_t>, 3> moved{{{0x3000u, 0x100u}, {0x9000u, 0x40u}, {0x24000u, 0x1000u}}};
-    const std::array<std::uint32_t, 3> groups{16u, 2u, 1u};
-    Decisions predicted;
-    PredictDispatch(learned, patchFor(moved, groups), predicted);
-    auto actual = tappedDispatch(moved, groups, 0xaaa0u);
-    Expect(Compare(predicted, actual) == nullptr, "a replayed dispatch predicts the full path's decisions with moved known buffers and new group counts");
-    std::ranges::reverse(actual.items);
-    Expect(Compare(predicted, actual) == nullptr, "decisions compare regardless of order");
-    const auto named = [&](const Decisions& tap) {
-        const auto* field = Compare(predicted, tap);
-        return field == nullptr ? std::string_view{} : std::string_view(field);
-    };
-    Expect(named(tappedDispatch(moved, groups, 0xbbb0u)) == "pipeline", "a different pipeline is named");
-    auto other = moved;
-    other[1].second = 0x80u;
-    Expect(named(tappedDispatch(other, groups, 0xaaa0u)) == "known buffers", "a different known buffer span is named");
-    Expect(named(tappedDispatch(moved, {16u, 3u, 1u}, 0xaaa0u)) == "dispatch", "different group counts are named");
-    actual = tappedDispatch(moved, groups, 0xaaa0u);
-    actual.Add(Field::Copies, 2u, SpanValue(moved[2].first, moved[2].second));
-    Expect(named(actual) == "copied bytes", "a stale stream copy is named");
-    actual = tappedDispatch(moved, groups, 0xaaa0u);
-    std::ranges::find_if(actual.items, [](const Decision& item) { return item.field == Field::Pre; })->value = 1u;
-    Expect(named(actual) == "write-back and hand-over", "a pre-phase the replay would skip but the full path ran is named");
-    actual = tappedDispatch(moved, groups, 0xaaa0u);
-    actual.Add(Field::Records, 0u, 1u);
-    Expect(named(actual) == "own records", "a different own-record count is named");
-    auto unpredicted = patchFor(moved, groups);
-    unpredicted.knownPredicted = false;
-    PredictDispatch(learned, unpredicted, predicted);
-    Expect(Compare(predicted, tappedDispatch(other, groups, 0xaaa0u)) == nullptr, "an unpredicted field is not compared");
-    Expect(DispatchValue(true, groups) == DispatchValue(true, {1u, 1u, 1u}) && DispatchValue(false, groups) != DispatchValue(true, groups), "indirect dispatches compare without their group counts");
-    Store store;
-    auto lane = std::make_shared<const Lane>();
-    auto plan = makePlan(lane, 2u, {});
-    plan.dispatch = true;
-    plan.taped = true;
-    plan.decisions = learned;
-    const auto key = plan.key;
-    store.Learn(std::move(plan), 1u);
-    PredictDispatch(store.Find(key, 2u)->decisions, patchFor(moved, groups), predicted);
-    if (Compare(predicted, tappedDispatch(moved, groups, 0xbbb0u)) != nullptr) store.Poison(key, 2u);
-    Expect(store.Poisoned(key, 2u + PoisonFrames - 1u) && store.Find(key, 3u) == nullptr, "a decision mismatch poisons the dispatch plan for 30 frames");
-    Expect(!store.Poisoned(key, 2u + PoisonFrames), "the decision poison ends after 30 frames");
-}
-
-void tapeBenchmark() {
-    constexpr int Operations = 20000;
-    constexpr int RunLength = 50;
-    TableFixture fixture;
-    std::mt19937_64 random(41u);
-    std::vector<std::shared_ptr<Images::Surface>> records;
-    for (std::uint32_t index = 0; index < 400u; ++index) {
-        auto record = fixture.Make(0x100000000ull + static_cast<std::uint64_t>(index) * 0x400000u, 0x80000u + (random() % 8u) * 0x10000u, 10u + index);
-        if (record == nullptr) continue;
-        static_cast<void>(fixture.table.Seed(record));
-        if (index % 3u == 0u) fixture.table.MarkGpuWritten(*record);
-        records.push_back(record);
-    }
-    SpanIndex depth;
-    depth.Assign({{0x100000000ull, 0x100100000ull}, {0x180000000ull, 0x180400000ull}});
-    const std::vector<LearnedRecord> learnedRecords{LearnedRecord{records[1], records[1]->generation}, LearnedRecord{records[2], records[2]->generation}};
-    RunStamp stamp;
-    stamp.heap = 1u;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> clearReaders;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> clearWriters;
-    for (int index = 0; index < 6; ++index) clearReaders.emplace_back(0x100000000ull + static_cast<std::uint64_t>(index) * 0x400000u + 0x200000u, 0x1000u);
-    clearWriters.emplace_back(0x100000000ull + 7u * 0x400000u + 0x300000u, 0x2000u);
-    auto hitReaders = clearReaders;
-    hitReaders[2].first = records[3]->key.address + 0x100u;
-    auto hitWriters = clearWriters;
-    hitWriters[0].first = records[6]->key.address + 0x100u;
-    Events::ChangeLog log;
-    RunNotes notes;
-    std::uint64_t outcomes = 0;
-    auto started = std::chrono::steady_clock::now();
-    notes.Open(0u, 0u);
-    for (int operation = 0; operation < Operations; ++operation) {
-        outcomes += CheckRun(stamp, stamp) == RunCheck::None ? 1u : 0u;
-        outcomes += RecordsCurrent(learnedRecords) ? 1u : 0u;
-        notes.NoteOperation();
-        outcomes += notes.TouchesAny(clearReaders) ? 0u : 1u;
-        outcomes += PreClear(fixture.table, depth, clearReaders, clearWriters) ? 1u : 0u;
-        notes.Add(clearWriters[0].first, clearWriters[0].first + clearWriters[0].second, 0u, "dispatch writes");
-        if (operation % RunLength == RunLength - 1) static_cast<void>(notes.Drain(Flush::RunEnd, log));
-    }
-    const auto full = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / Operations;
-    Expect(outcomes == static_cast<std::uint64_t>(Operations) * 4u, "every benchmark full hit passes its checks");
-    outcomes = 0;
-    started = std::chrono::steady_clock::now();
-    for (int operation = 0; operation < Operations; ++operation) {
-        outcomes += CheckRun(stamp, stamp) == RunCheck::None ? 1u : 0u;
-        outcomes += RecordsCurrent(learnedRecords) ? 1u : 0u;
-        if (PreClear(fixture.table, depth, hitReaders, hitWriters)) continue;
-        if (notes.Pending()) static_cast<void>(notes.Drain(Flush::Partial, log));
-        outcomes += fixture.table.StaleOverlappingIn(hitReaders).size();
-        outcomes += fixture.table.GpuNewerOverlappingIn(hitWriters).size();
-        for (const auto& [address, bytes] : hitReaders) outcomes += depth.Overlaps(address, bytes) ? 1u : 0u;
-    }
-    const auto partial = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / Operations;
-    Expect(outcomes >= static_cast<std::uint64_t>(Operations) * 3u, "every benchmark partial hit finds the records its uses touch");
-    std::vector<StreamRange> ranges;
-    for (int index = 0; index < 50; ++index) ranges.push_back({0x100000u + static_cast<std::uint64_t>(index) * 0x300u, 0x100u + static_cast<std::uint64_t>(index % 7) * 0x40u});
-    std::vector<std::byte> guest(0x20000u, std::byte{3});
-    std::vector<std::byte> ring(0x20000u);
-    constexpr int RunCount = 2000;
-    std::uint64_t flushed = 0;
-    started = std::chrono::steady_clock::now();
-    for (int run = 0; run < RunCount; ++run) {
-        RunStamp opened = stamp;
-        outcomes += RunCut(opened, stamp) ? 0u : 1u;
-        notes.Open(0u, static_cast<std::uint64_t>(run) + 1u);
-        const auto batch = PlanBatch(ranges);
-        for (std::size_t index = 0; index < batch.spans.size(); ++index) std::memcpy(ring.data() + batch.offsets[index], guest.data() + (batch.spans[index].address - 0x100000u), static_cast<std::size_t>(batch.spans[index].bytes));
-        for (int operation = 0; operation < RunLength; ++operation) notes.Add(0x200000000ull + static_cast<std::uint64_t>(operation % 10) * 0x1000u, 0x200000000ull + static_cast<std::uint64_t>(operation % 10) * 0x1000u + 0x800u, 0u, "dispatch writes");
-        flushed += notes.Drain(Flush::RunEnd, log);
-    }
-    const auto spent = std::chrono::steady_clock::now() - started;
-    const auto prologue = std::chrono::duration<double, std::micro>(spent).count() / RunCount;
-    std::printf("record tape micro-benchmark: %.3f us a dispatch full hit (run and record checks, occupancy pre-check, deferred note), %.3f us a partial hit (scans and flush), %.2f us a run prologue and epilogue (50-range batch, 50 notes merged into %.1f)\n", full, partial, prologue, static_cast<double>(flushed) / RunCount);
-    Expect(flushed == static_cast<std::uint64_t>(RunCount) * 10u, "each benchmark run merges its notes to one range per written block");
 }
 
 PassFacts passFacts(std::uint32_t colors, std::uint32_t format, std::uint32_t samples) {
@@ -736,107 +417,25 @@ PassInputs cleanInputs() {
     return inputs;
 }
 
-Decisions tappedDraw(std::span<const KnownSpan> known, std::uint64_t draw, std::uint64_t renderPass, const PassFacts& facts, const PassInputs& inputs, const PassDecision& decision) {
-    Decisions tap;
-    tap.Add(Field::Pre, 0u, 0u);
-    tap.Add(Field::Vertex, 0u, 0x31u);
-    tap.Add(Field::Vertex, 1u, 0x32u);
-    tap.Add(Field::Index, 0u, 2u);
-    tap.Add(Field::Targets, 0u, FactsValue(facts));
-    tap.Add(Field::RenderPass, 0u, renderPass);
-    tap.Add(Field::Pass, 0u, inputs.Value());
-    tap.Add(Field::Pass, 1u, decision.Value());
-    tap.Add(Field::Layout, 0u, 0x88u);
-    tap.Add(Field::Layout, 1u, 0x89u);
-    tap.Add(Field::Pipeline, 0u, 0xcc0u);
-    tap.Add(Field::Sets, 0u, 0x201u);
-    tap.Add(Field::Push, 0u, 64u);
-    for (const auto& span : known) tap.Add(Field::Known, span.index, SpanValue(span.address, span.bytes));
-    tap.Cover(Field::Copies);
-    tap.Add(Field::Barrier, 0u, 0u);
-    tap.Add(Field::Draw, 0u, draw);
-    tap.Add(Field::Keep, 0u, 4u);
-    tap.Add(Field::Slots, 0u, 0x1234u);
-    tap.Add(Field::Slots, 1u << 16u, 0x5678u);
-    tap.Add(Field::Records, 0u, 0u);
-    tap.Add(Field::Notes, 0u, 0u);
-    return tap;
-}
-
-void testDrawVerify() {
-    const auto facts = passFacts(2u, 10u, 1u);
-    const auto inputs = cleanInputs();
-    const auto decision = DecidePass(inputs, false);
-    const std::array<KnownSpan, 2> first{{{0u, 0x1000u, 0x100u}, {(1u << 16u) | 1u, 0x8000u, 0x40u}}};
-    const auto learned = tappedDraw(first, DrawValue(true, false, 2u, 300u, 1u, 0u, 0u), 0x77770u, facts, inputs, decision);
-    const std::array<KnownSpan, 2> moved{{{0u, 0x3000u, 0x100u}, {(1u << 16u) | 1u, 0x9000u, 0x40u}}};
-    const auto draw = DrawValue(true, false, 2u, 612u, 2u, 0u, 0u);
-    DrawPatch patch;
-    patch.preClear = true;
-    patch.draw = draw;
-    patch.knownPredicted = true;
-    patch.known = moved;
-    patch.keeps = 4u;
-    patch.renderPassPredicted = true;
-    patch.renderPass = 0x99990u;
-    Decisions predicted;
-    PredictDraw(learned, patch, predicted);
-    const auto replayed = DecidePass(inputs, false);
-    Expect(replayed == decision, "a learned draw with unchanged pass inputs replays the full path's pass decision");
-    auto actual = tappedDraw(moved, draw, 0x99990u, facts, inputs, replayed);
-    Expect(Compare(predicted, actual) == nullptr, "a replayed draw predicts the full path's decisions with moved known buffers, new counts and a new render pass key");
-    const auto named = [&](const Decisions& tap) {
-        const auto* field = Compare(predicted, tap);
-        return field == nullptr ? std::string_view{} : std::string_view(field);
-    };
-    Expect(named(tappedDraw(moved, draw, 0x99991u, facts, inputs, replayed)) == "render pass", "a different render pass key is named");
-    auto forcedInputs = inputs;
-    forcedInputs.feedback = true;
-    Expect(named(tappedDraw(moved, draw, 0x99990u, facts, forcedInputs, DecidePass(forcedInputs, false))) == "pass decisions", "different pass inputs and decision are named");
-    Expect(named(tappedDraw(moved, DrawValue(true, false, 4u, 612u, 2u, 0u, 0u), 0x99990u, facts, inputs, replayed)) == "draw", "a different index size is named");
-    Expect(named(tappedDraw(moved, draw, 0x99990u, passFacts(2u, 11u, 1u), inputs, replayed)) == "pass targets", "different target facts are named");
-    actual = tappedDraw(moved, draw, 0x99990u, facts, inputs, replayed);
-    std::ranges::find_if(actual.items, [](const Decision& item) { return item.field == Field::Vertex; })->value = 0x41u;
-    Expect(named(actual) == "vertex inputs", "a different vertex input class is named");
-    Store store;
-    auto lane = std::make_shared<const Lane>();
-    auto plan = makePlan(lane, 4u, {});
-    plan.taped = true;
-    plan.decisions = learned;
-    plan.targets = facts;
-    plan.targetsValue = FactsValue(facts);
-    plan.passInputs = inputs;
-    plan.pass = decision;
-    const auto key = plan.key;
-    store.Learn(std::move(plan), 1u);
-    PredictDraw(store.Find(key, 2u)->decisions, patch, predicted);
-    if (Compare(predicted, tappedDraw(moved, draw, 0x99991u, facts, inputs, replayed)) != nullptr) store.Poison(key, 2u);
-    Expect(store.Poisoned(key, 2u + PoisonFrames - 1u) && store.Find(key, 3u) == nullptr, "a draw decision mismatch poisons the draw plan for 30 frames");
-    Expect(!store.Poisoned(key, 2u + PoisonFrames), "the draw poison ends after 30 frames");
-}
-
 void testDecidePass() {
     const auto inputs = cleanInputs();
-    Expect(!DecidePass(inputs, false).forced && DecidePass(inputs, false).fenced, "a complete merged pass with depth is fenced and not forced");
+    Expect(!DecidePass(inputs).forced && DecidePass(inputs).fenced, "a complete merged pass with depth is fenced and not forced");
     const auto with = [&](auto change) {
         auto changed = inputs;
         change(changed);
         return changed;
     };
-    Expect(DecidePass(with([](PassInputs& value) { value.complete = false; }), false).forced, "an incomplete merge forces the pass");
-    Expect(DecidePass(with([](PassInputs& value) { value.storesImages = true; }), false).forced, "storage image writes force the pass");
-    Expect(DecidePass(with([](PassInputs& value) { value.indirect = true; }), false).forced, "an unsnapshotted indirect draw forces the pass");
+    Expect(DecidePass(with([](PassInputs& value) { value.complete = false; })).forced, "an incomplete merge forces the pass");
+    Expect(DecidePass(with([](PassInputs& value) { value.storesImages = true; })).forced, "storage image writes force the pass");
+    Expect(!DecidePass(with([](PassInputs& value) { value.indirect = true; })).forced, "an indirect draw continues the pass");
     const auto snapshot = DecidePass(with([](PassInputs& value) {
         value.indirect = true;
         value.snapshot = true;
         value.indirectClass = Indirect::Snapshot;
-    }), false);
+    }));
     Expect(!snapshot.forced && snapshot.snapshot && snapshot.indirect == Indirect::Snapshot, "a snapshotted indirect draw continues the pass");
-    Expect(DecidePass(with([](PassInputs& value) { value.argumentPatch = true; }), true).forced && !DecidePass(with([](PassInputs& value) { value.argumentPatch = true; }), false).forced, "an argument patch forces the pass only when indirect draws continue it");
-    Expect(TapesIndirect(Indirect::None, false) && TapesIndirect(Indirect::Snapshot, false) && !TapesIndirect(Indirect::Patched, false) && !TapesIndirect(Indirect::Mirror, false) && !TapesIndirect(Indirect::Mesh, false), "with indirect plans off only direct and snapshotted draws go on the tape");
-    Expect(TapesIndirect(Indirect::Patched, true) && TapesIndirect(Indirect::Mirror, true) && TapesIndirect(Indirect::Prepatched, true) && TapesIndirect(Indirect::Snapshot, true) && !TapesIndirect(Indirect::Count, true) && !TapesIndirect(Indirect::Mesh, true), "with indirect plans and precise checks on, patched, mirror, prepatched and snapshot arguments go on the tape");
-    Expect(TapesIndirect(Indirect::Mirror) == IndirectTapeEnabled() && IndirectTapeEnabled(), "indirect plans are on by default");
-    Expect(with([](PassInputs& value) { value.depth = false; }).Value() != inputs.Value(), "pass inputs values differ per input");
+    Expect(DecidePass(with([](PassInputs& value) { value.argumentPatch = true; })).forced && DecidePass(with([](PassInputs& value) { value.indirectProbe = true; })).forced, "an argument patch and a probe force the pass");
+    Expect(TapesIndirect(Indirect::None) && TapesIndirect(Indirect::Snapshot) && TapesIndirect(Indirect::Patched) && TapesIndirect(Indirect::Mirror) && TapesIndirect(Indirect::Prepatched) && !TapesIndirect(Indirect::Count) && !TapesIndirect(Indirect::Mesh), "every kind of argument but counts and mesh draws goes on the tape");
 }
 
 void testPassTargets() {
@@ -970,69 +569,6 @@ void testTargetsClear() {
     Expect(pass.TargetsClearFor(table, Ranges{{0xe0000000u, 0x28000u}}, own), "retiring the stranger clears the target blocks again");
 }
 
-void drawBenchmark() {
-    constexpr int Draws = 20000;
-    constexpr int DrawsPerPass = 40;
-    TableFixture fixture;
-    std::vector<std::shared_ptr<Images::Surface>> targets;
-    for (std::uint32_t index = 0; index < 4u; ++index) targets.push_back(fixture.Make(0x140000000ull + index * 0x1000000u, 0x800000u, 10u + index));
-    for (std::uint32_t index = 0; index < 200u; ++index) static_cast<void>(fixture.Make(0x180000000ull + static_cast<std::uint64_t>(index) * 0x400000u, 0x80000u, 100u + index));
-    const std::vector<const Images::Surface*> own{targets[0].get(), targets[1].get(), targets[2].get(), targets[3].get()};
-    Ranges targetRanges;
-    for (const auto& target : targets) targetRanges.emplace_back(target->key.address, target->key.bytes);
-    SpanIndex depth;
-    depth.Assign({{0x143000000ull, 0x143800000ull}});
-    const std::vector<LearnedRecord> learnedRecords{LearnedRecord{targets[0], targets[0]->generation}, LearnedRecord{targets[3], targets[3]->generation}};
-    const auto learned = passFacts(3u, 10u, 1u);
-    const auto learnedValue = FactsValue(learned);
-    const auto learnedInputs = cleanInputs();
-    const auto learnedDecision = DecidePass(learnedInputs, false);
-    RunStamp stamp;
-    stamp.heap = 1u;
-    Ranges readers{{0x1c0000000ull, 0x1000u}, {0x1c0100000ull, 0x400u}};
-    Ranges writers{{0x1c1000000ull, 0x2000u}};
-    Ranges inputs{{0x1c2000000ull, 0x8000u}, {0x1c2100000ull, 0x2000u}};
-    PassTargets pass;
-    Events::ChangeLog log;
-    RunNotes notes;
-    notes.Open(0u, 0u);
-    auto framebuffer = std::make_shared<int>(1);
-    std::uint64_t outcomes = 0;
-    auto started = std::chrono::steady_clock::now();
-    for (int draw = 0; draw < Draws; ++draw) {
-        if (draw % DrawsPerPass == 0) {
-            pass.Open(PassId{1u, static_cast<std::uint64_t>(draw), 1u, 0u, 0u, 0u}, learned);
-            pass.RememberKey(0x5150u, 0xfeedu);
-            pass.RememberFramebuffer(0x40u, 0x0780'0438u, framebuffer);
-        }
-        outcomes += CheckRun(stamp, stamp) == RunCheck::None ? 1u : 0u;
-        outcomes += RecordsCurrent(learnedRecords) ? 1u : 0u;
-        OperationReads reads{readers, writers, {}, {}, inputs};
-        outcomes += ReadsPending(notes, reads) ? 0u : 1u;
-        outcomes += pass.Check(learned, learnedValue) == PassCheck::None ? 1u : 0u;
-        outcomes += pass.TargetsClearFor(fixture.table, targetRanges, own) && PreClear(fixture.table, depth, readers, writers) ? 1u : 0u;
-        outcomes += pass.Framebuffer(0x40u, 0x0780'0438u) != nullptr && pass.Key(0x5150u).has_value() ? 1u : 0u;
-        outcomes += cleanInputs() == learnedInputs && learnedDecision.fenced ? 1u : 0u;
-        notes.Add(0x1c3000000ull, 0x1c3002000ull, 0u, "draw writes");
-        notes.NoteOperation();
-        if (draw % 50 == 49) static_cast<void>(notes.Drain(Flush::RunEnd, log));
-    }
-    const auto full = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / Draws;
-    Expect(outcomes == static_cast<std::uint64_t>(Draws) * 7u, "every benchmark draw full hit passes its checks");
-    constexpr int Passes = 20000;
-    std::uint64_t failed = 0;
-    started = std::chrono::steady_clock::now();
-    for (int index = 0; index < Passes; ++index) {
-        auto resolved = passFacts(3u, 10u + static_cast<std::uint32_t>(index & 1), 1u);
-        pass.Open(PassId{1u, 100000u + static_cast<std::uint64_t>(index), 1u, 0u, 0u, 0u}, std::move(resolved));
-        failed += pass.Check(learned, learnedValue) == PassCheck::None ? 0u : 1u;
-        failed += pass.TargetsClearFor(fixture.table, targetRanges, own) ? 0u : 1u;
-    }
-    const auto check = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / Passes;
-    Expect(failed == static_cast<std::uint64_t>(Passes) / 2u, "half the benchmark passes fail their format check");
-    std::printf("draw tape micro-benchmark: %.3f us a draw full hit (run, record, pending-read, pass and target checks, cached key and framebuffer, pass decision, deferred note), %.3f us a pass check (facts, open, check, target blocks)\n", full, check);
-}
-
 constexpr std::uint16_t SetSlot = 0;
 constexpr std::uint16_t HeapSlot = 2;
 constexpr std::uint16_t DynamicSlot = 0;
@@ -1060,6 +596,29 @@ struct DrawFrame {
     std::uint32_t firstVertex = 0u;
     std::uint32_t firstInstance = 0u;
     std::array<std::byte, 128> block{};
+};
+
+class IssuedLog final : public CommandSink {
+public:
+    struct Entry {
+        Op op = Op::Pass;
+        std::size_t first = 0;
+        std::size_t count = 0;
+        std::vector<std::byte> bytes;
+
+        bool operator==(const Entry&) const = default;
+    };
+
+    bool Issue(const Issued& command) override {
+        entries.push_back({command.op, values.size(), command.values.size(), {command.bytes.begin(), command.bytes.end()}});
+        values.insert(values.end(), command.values.begin(), command.values.end());
+        return true;
+    }
+
+    bool operator==(const IssuedLog& other) const { return entries == other.entries && values == other.values; }
+
+    std::vector<Entry> entries;
+    std::vector<std::uint64_t> values;
 };
 
 struct Emitted {
@@ -1159,8 +718,8 @@ bool fullDispatch(const DispatchFrame& frame, CommandList* list, CommandSink& si
 }
 
 void writeKnown(std::array<std::byte, 128>& block, std::uint32_t dword, std::uint64_t device, std::uint64_t bytes) {
-    const std::array known{KnownWord{dword, device, bytes}};
-    PatchKnownWords(block, known);
+    std::memcpy(block.data() + dword * sizeof(std::uint32_t), &device, sizeof(device));
+    std::memcpy(block.data() + dword * sizeof(std::uint32_t) + sizeof(device), &bytes, sizeof(bytes));
 }
 
 void testEmitMatchesFullPath() {
@@ -1170,8 +729,7 @@ void testEmitMatchesFullPath() {
     IssuedLog learning;
     Emitted unused;
     Expect(fullDraw(learnedFrame, &list, learning, unused), "the full path issues and learns a draw");
-    Expect(list.Size() == 6u && list.Uses(Op::DrawIndexed) && list.Uses(Op::Vertex) && list.Uses(Op::Index), "the learned draw list holds sets, push, vertex, index and the indexed draw");
-    Expect(list.BatchSlots() == HeapSlot + 1u && list.PatchSlots() == ParameterSlot + 4u, "the learned list names its batch and patched slots");
+    Expect(list.Size() == 6u, "the learned draw list holds sets, push, vertex, index and the indexed draw");
     DrawFrame moved = learnedFrame;
     moved.set = 0x9a00u;
     moved.dynamic = {0x2000u, 0x2340u};
@@ -1189,7 +747,7 @@ void testEmitMatchesFullPath() {
     IssuedLog emitted;
     const auto stop = EmitList(list, {values.batch, values.patch, moved.block}, emitted);
     Expect(stop == EmitStop::None, "the learned draw list emits");
-    Expect(DifferenceIn(full, emitted) == nullptr, "the emitted draw equals the full path with moved words, known buffers, counts and targets");
+    Expect(full == emitted, "the emitted draw equals the full path with moved words, known buffers, counts and targets");
     Expect(emitted.values.size() > 6u && emitted.values[3] == 0x9a00u && emitted.values[5] == 0x2000u, "the emitted set and dynamic offsets come from the batch and patch");
     DispatchFrame dispatch;
     CommandList dispatchList;
@@ -1205,7 +763,7 @@ void testEmitMatchesFullPath() {
     Expect(fullDispatch(movedDispatch, nullptr, dispatchFull, dispatchValues), "the full path issues the moved dispatch");
     IssuedLog dispatchEmitted;
     Expect(EmitList(dispatchList, {dispatchValues.batch, dispatchValues.patch, movedDispatch.block}, dispatchEmitted) == EmitStop::None, "the learned dispatch list emits");
-    Expect(DifferenceIn(dispatchFull, dispatchEmitted) == nullptr, "the emitted dispatch equals the full path with moved words, groups and known buffers");
+    Expect(dispatchFull == dispatchEmitted, "the emitted dispatch equals the full path with moved words, groups and known buffers");
     DispatchFrame indirect = dispatch;
     indirect.indirect = true;
     CommandList indirectList;
@@ -1216,7 +774,7 @@ void testEmitMatchesFullPath() {
     Emitted indirectValues;
     static_cast<void>(fullDispatch(indirect, nullptr, indirectFull, indirectValues));
     IssuedLog indirectEmitted;
-    Expect(EmitList(indirectList, {indirectValues.batch, indirectValues.patch, indirect.block}, indirectEmitted) == EmitStop::None && DifferenceIn(indirectFull, indirectEmitted) == nullptr, "an indirect dispatch emits its moved argument offset");
+    Expect(EmitList(indirectList, {indirectValues.batch, indirectValues.patch, indirect.block}, indirectEmitted) == EmitStop::None && indirectFull == indirectEmitted, "an indirect dispatch emits its moved argument offset");
 }
 
 void testEmitStops() {
@@ -1235,53 +793,6 @@ void testEmitStops() {
     Expect(EmitList(list, {wide, wide, {}}, refusing) == EmitStop::Sink, "a refused command stops the emit");
     std::vector<Operand> many(EmitOperands + 1u, fixed(0u));
     Expect(!list.Add(Op::Vertex, many), "a command past the operand limit is not learned");
-}
-
-void testEmitVerify() {
-    DrawFrame frame;
-    CommandList list;
-    IssuedLog learning;
-    Emitted values;
-    static_cast<void>(fullDraw(frame, &list, learning, values));
-    IssuedLog expected;
-    static_cast<void>(EmitList(list, {values.batch, values.patch, frame.block}, expected));
-    DrawFrame changed = frame;
-    changed.indexOffset = 0x210u;
-    IssuedLog actual;
-    Emitted unused;
-    static_cast<void>(fullDraw(changed, nullptr, actual, unused));
-    const auto* differs = DifferenceIn(expected, actual);
-    Expect(differs != nullptr && std::string_view(differs) == "command 4 (index buffer) operand 1", "verify names the index command and its offset operand");
-    changed = frame;
-    changed.block[8] = std::byte{1};
-    actual.Clear();
-    static_cast<void>(fullDraw(changed, nullptr, actual, unused));
-    differs = DifferenceIn(expected, actual);
-    Expect(differs != nullptr && std::string_view(differs) == "command 2 (push constants) bytes", "verify names a push block that differs");
-    changed = frame;
-    changed.buffers.push_back(0xb100u);
-    changed.offsets.push_back(0u);
-    actual.Clear();
-    static_cast<void>(fullDraw(changed, nullptr, actual, unused));
-    differs = DifferenceIn(expected, actual);
-    Expect(differs != nullptr && std::string_view(differs) == "command 3 (vertex buffers): 7 operands where 5 were emitted", "verify names a vertex command with another buffer count");
-    DispatchFrame dispatch;
-    IssuedLog dispatchLog;
-    static_cast<void>(fullDispatch(dispatch, nullptr, dispatchLog, unused));
-    differs = DifferenceIn(expected, dispatchLog);
-    Expect(differs != nullptr && std::string_view(differs) == "command 0: pipeline where descriptor sets was emitted", "verify names a command of another kind");
-    IssuedLog shorter = expected;
-    shorter.entries.pop_back();
-    differs = DifferenceIn(expected, shorter);
-    Expect(differs != nullptr && std::string_view(differs) == "command count 5 where 6 were emitted", "verify names a missing command");
-    Store store;
-    auto lane = std::make_shared<const Lane>();
-    auto plan = makePlan(lane, 3u, {});
-    const auto key = plan.key;
-    plan.list = list;
-    store.Learn(std::move(plan), 1u);
-    if (DifferenceIn(expected, actual) != nullptr) store.Poison(key, 2u);
-    Expect(store.Find(key, 3u) == nullptr && store.Poisoned(key, 2u + PoisonFrames - 1u) && !store.Poisoned(key, 2u + PoisonFrames), "an emit mismatch poisons the plan for 30 frames");
 }
 
 struct IndirectFrame {
@@ -1387,8 +898,7 @@ void testIndirectTape() {
     IssuedLog learnIn;
     Emitted unused;
     Expect(fullIndirectDraw(learnedFrame, &list, learnPre, learnIn, unused), "indirect: the full path issues and learns a patched indirect draw");
-    Expect(list.Leading(Op::ArgumentPatch) == 1u && list.Uses(Op::DrawIndexedIndirect) && list.Size() == 6u, "indirect: the learned list opens with the argument patch and ends with the indexed indirect draw");
-    Expect(list.PatchSlots() == ArgumentPatchSlot + 11u, "indirect: the argument patch's operands are patched slots");
+    Expect(list.Leading(Op::ArgumentPatch) == 1u && list.Size() == 6u, "indirect: the learned list opens with the argument patch and ends with the indexed indirect draw");
     Plan plan;
     plan.list = list;
     plan.indirect = rulesOf(learnedFrame);
@@ -1407,7 +917,7 @@ void testIndirectTape() {
     Expect(CheckIndirect(plan.indirect, rulesOf(moved)) == IndirectCheck::Holds, "indirect: moved arguments, ring offset and constants keep the class and rules");
     auto taped = emitIndirect(plan, values, moved);
     Expect(taped.pre == EmitStop::None && taped.draw == EmitStop::None, "indirect: the taped patch pass and draw emit");
-    Expect(DifferenceIn(fullPre, taped.prePass) == nullptr && DifferenceIn(fullIn, taped.inPass) == nullptr, "indirect: the taped patch pass and draw equal the full path with moved arguments, ring offset and constants");
+    Expect(fullPre == taped.prePass && fullIn == taped.inPass, "indirect: the taped patch pass and draw equal the full path with moved arguments, ring offset and constants");
     Expect(taped.prePass.entries.size() == 1u && taped.prePass.values[1] == 0x9a40u && taped.prePass.values[3] == 0x1c80u && taped.inPass.values[taped.inPass.entries.back().first + 1u] == 0x1c80u, "indirect: the patch pass reads the moved source and the draw reads the new ring offset");
     IndirectFrame mirror = learnedFrame;
     mirror.indirect = Indirect::Mirror;
@@ -1426,7 +936,7 @@ void testIndirectTape() {
     Emitted mirrorValues;
     static_cast<void>(fullIndirectDraw(mirrorMoved, nullptr, mirrorFullPre, mirrorFullIn, mirrorValues));
     const auto mirrorTaped = emitIndirect(mirrorPlan, mirrorValues, mirrorMoved);
-    Expect(mirrorTaped.prePass.entries.empty() && mirrorTaped.draw == EmitStop::None && DifferenceIn(mirrorFullIn, mirrorTaped.inPass) == nullptr, "indirect: a taped in-place draw reads its moved mirror buffer and offset");
+    Expect(mirrorTaped.prePass.entries.empty() && mirrorTaped.draw == EmitStop::None && mirrorFullIn == mirrorTaped.inPass, "indirect: a taped in-place draw reads its moved mirror buffer and offset");
     Expect(CheckIndirect(plan.indirect, rulesOf(mirror)) == IndirectCheck::Class, "indirect: patched to in-place is a class change");
     auto copied = learnedFrame;
     copied.sourceDevice = 0u;
@@ -1436,8 +946,7 @@ void testIndirectTape() {
     Expect(CheckIndirect(plan.indirect, rulesOf(inPlace)) == IndirectCheck::Rules, "indirect: another vertex rule changes the rules");
     IssuedLog expectedPatched;
     static_cast<void>(EmitList(plan.list, {mirrorValues.batch, mirrorValues.patch, mirrorMoved.block}, expectedPatched));
-    const auto* differs = DifferenceIn(expectedPatched, mirrorFullIn);
-    Expect(differs != nullptr && std::string_view(differs) == "command 0: descriptor sets where argument patch was emitted", std::string("indirect: verify names the missing patch pass, got ") + (differs != nullptr ? differs : "nothing"));
+    Expect(!(expectedPatched == mirrorFullIn), "indirect: a list without its patch pass is not the same work");
     Store store;
     auto lane = std::make_shared<const Lane>();
     Plan* held = nullptr;
@@ -1445,7 +954,7 @@ void testIndirectTape() {
     Expect(!relearnIfMoved(store, held, moved, lane, 5u, 2u), "indirect: a moved patched draw keeps its plan");
     Expect(relearnIfMoved(store, held, mirrorMoved, lane, 5u, 3u) && held != nullptr && held->indirect.indirect == Indirect::Mirror && held->list.Leading(Op::ArgumentPatch) == 0u, "indirect: a class change falls back and relearns the in-place list");
     const auto relearned = emitIndirect(*held, mirrorValues, mirrorMoved);
-    Expect(relearned.draw == EmitStop::None && DifferenceIn(mirrorFullIn, relearned.inPass) == nullptr, "indirect: the relearned plan emits the in-place draw as the full path does");
+    Expect(relearned.draw == EmitStop::None && mirrorFullIn == relearned.inPass, "indirect: the relearned plan emits the in-place draw as the full path does");
     Expect(store.Find(held->key, 4u) == held, "indirect: the relearned plan replaces the old one under the same key");
     const auto mirrorFull = CountedIndirect(Indirect::Mirror, Hit::Full);
     const auto patchedPartial = CountedIndirect(Indirect::Patched, Hit::Partial);
@@ -1461,26 +970,12 @@ void testIndirectTape() {
 }
 
 void testEmitFallbacks() {
-    EmitState state;
-    Expect(CheckEmit(state) == EmitMiss::None, "a full hit with every check holding emits");
-    const std::array<std::pair<bool EmitState::*, EmitMiss>, 8> checks{{{&EmitState::listLearned, EmitMiss::NoList}, {&EmitState::recordsCurrent, EmitMiss::Records}, {&EmitState::objectsLive, EmitMiss::Objects}, {&EmitState::staticSetCurrent, EmitMiss::StaticSet}, {&EmitState::inputClassesHold, EmitMiss::InputClass}, {&EmitState::knownPathsHold, EmitMiss::KnownPath}, {&EmitState::ringSpace, EmitMiss::RingFull}, {&EmitState::passInputsHold, EmitMiss::Pass}}};
-    for (const auto& [field, miss] : checks) {
-        EmitState failed;
-        failed.*field = false;
-        Expect(CheckEmit(failed) == miss, std::string("a failed check falls back as ") + std::string(EmitMissName(miss)));
-    }
     KnownNow now;
     now.address = 0x1000u;
     now.bytes = 0x100u;
     now.noGpuOwned = true;
     now.copyLimit = 0x1000u;
-    now.streamLimit = 0x400u;
     Expect(ReplayKnown(KnownPath::Copied, now) == KnownReplay::Copy, "a quiet copied buffer is copied again");
-    now.stream = true;
-    Expect(ReplayKnown(KnownPath::Stream, now) == KnownReplay::Stream, "a stream buffer is served from the stream batch");
-    now.bytes = 0x800u;
-    Expect(ReplayKnown(KnownPath::Stream, now) == KnownReplay::Copy, "a stream buffer past the stream limit is a ring copy");
-    now.bytes = 0x100u;
     now.gpuPending = true;
     Expect(ReplayKnown(KnownPath::Copied, now) == KnownReplay::Derive, "a GPU-pending buffer is derived");
     now.gpuPending = false;
@@ -1502,8 +997,7 @@ void testEmitFallbacks() {
     Expect(!ReplaysInput(1u, 2u, input), "a mirrored input stays derived");
     input.gpuWritten = true;
     Expect(!ReplaysInput(2u, 2u, input), "a GPU-written input falls back");
-    input.stream = true;
-    Expect(ReplaysInput(2u, 2u, input), "a GPU-written stream input is still copied");
+    input.gpuWritten = false;
     input.gpuPending = true;
     Expect(!ReplaysInput(2u, 2u, input), "a GPU-pending input falls back");
     input.gpuPending = false;
@@ -1533,31 +1027,14 @@ void testEmitFallbacks() {
     Plan plan;
     plan.knownPaths = {{0x10002u, KnownPath::Copied}, {0x20000u, KnownPath::Owned}};
     Expect(LearnedKnownPath(plan, 0x10002u) == KnownPath::Copied && LearnedKnownPath(plan, 0x20000u) == KnownPath::Owned && !LearnedKnownPath(plan, 0x10001u).has_value(), "learned known paths are found by stage and index");
-    std::array<std::byte, 16> block{};
-    const std::array words{KnownWord{1u, 0x1122334455667788ull, 0x1'0000'0000ull}};
-    PatchKnownWords(block, words);
-    std::array<std::uint32_t, 4> read{};
-    std::memcpy(read.data(), block.data(), sizeof(read));
-    Expect(read[0] == 0u && read[1] == 0x55667788u && read[2] == 0x11223344u && read[3] == 0xffffffffu, "known words hold the address halves and the clamped size");
     const auto draws = CountedEmit(Kind::Draw);
     const auto staticMisses = Counted(EmitMiss::StaticSet);
     const auto known = Counted(Piece::Known);
-    std::array<EmitState, 5> run{};
-    run[2].staticSetCurrent = false;
-    for (const auto& operation : run) {
-        const auto miss = CheckEmit(operation);
-        if (miss == EmitMiss::None) NoteEmit(Kind::Draw);
-        else NoteEmitMiss(miss);
-    }
+    NoteEmit(Kind::Draw);
+    NoteEmitMiss(EmitMiss::StaticSet);
     NoteDerived(Piece::Known);
-    Expect(CountedEmit(Kind::Draw) == draws + 4u && Counted(EmitMiss::StaticSet) == staticMisses + 1u, "a failed check falls back for that operation alone and the rest of the run emits");
+    Expect(CountedEmit(Kind::Draw) == draws + 1u && Counted(EmitMiss::StaticSet) == staticMisses + 1u, "emitted draws and fallbacks are counted");
     Expect(Counted(Piece::Known) == known + 1u, "a derived piece on an emitted operation is counted");
-}
-
-void testEmitOff() {
-    Expect(TapeEnabled() && !EmitEnabled(), "APS5_RECODE_RECORD_EMIT=0 keeps the tape and turns the emit off");
-    const auto line = CensusLine();
-    Expect(line.find("; tape") != std::string::npos && line.find("emitted draws") == std::string::npos, "with the emit off the census is the tape's alone");
 }
 
 struct CountingSink final : CommandSink {
@@ -1568,60 +1045,8 @@ struct CountingSink final : CommandSink {
     std::uint64_t issued = 0;
 };
 
-void emitBenchmark() {
-    constexpr int Operations = 200000;
-    DrawFrame frame;
-    CommandList drawList;
-    IssuedLog learning;
-    Emitted values;
-    static_cast<void>(fullDraw(frame, &drawList, learning, values));
-    DispatchFrame dispatch;
-    CommandList dispatchList;
-    Emitted dispatchValues;
-    static_cast<void>(fullDispatch(dispatch, &dispatchList, learning, dispatchValues));
-    Plan plan;
-    plan.knownPaths = {{0x10000u, KnownPath::Copied}, {0x10001u, KnownPath::Stream}, {0x20000u, KnownPath::Zero}};
-    std::array<std::byte, 256> words{};
-    for (std::size_t index = 0; index < words.size(); ++index) words[index] = static_cast<std::byte>(index);
-    std::array<std::byte, 256> ring{};
-    CountingSink sink;
-    std::uint64_t checks = 0;
-    const auto emitOne = [&](const CommandList& list, Emitted& emitted, std::uint64_t serial) {
-        EmitState state;
-        checks += CheckEmit(state) == EmitMiss::None ? 1u : 0u;
-        const LearnedSet set{0x9000u, 0x100u, 0x200u, 0x300u + (serial & 3u), 1u, SetPageTable | SetFault};
-        const LearnedSet setNow{0u, 0x100u, 0x200u, 0x300u + (serial & 3u), 1u, SetPageTable | SetFault};
-        checks += LearnedSetCurrent(set, setNow) ? 1u : 0u;
-        std::array<KnownWord, 3> known{};
-        for (std::uint32_t index = 0; index < 3u; ++index) {
-            const auto path = LearnedKnownPath(plan, index < 2u ? 0x10000u | index : 0x20000u);
-            KnownNow now{index < 2u ? 0x1000u + index * 0x100u : 0u, index < 2u ? 0x100u : 0u, false, index == 1u, true, false, 0x1000u, 0x400u};
-            const auto replay = ReplayKnown(path.value_or(KnownPath::Refused), now);
-            known[index] = {16u + index * 3u, replay == KnownReplay::Zero ? 0u : 0x7f0000000000ull + serial * 0x100u + index, now.bytes};
-        }
-        InputNow input{0x200u, false, true, false, false, 0x1000u};
-        checks += ReplaysInput(2u, 2u, input) ? 1u : 0u;
-        std::memcpy(ring.data(), words.data(), words.size());
-        PatchKnownWords(ring, known);
-        emitted.batch[SetSlot] = 0x9000u + (serial & 7u);
-        emitted.patch[DynamicSlot] = serial * 0x100u;
-        emitted.patch[ParameterSlot] = 36u + (serial & 3u);
-        return EmitList(list, {emitted.batch, emitted.patch, std::span<const std::byte>(frame.block)}, sink) == EmitStop::None;
-    };
-    std::uint64_t emittedDraws = 0;
-    auto started = std::chrono::steady_clock::now();
-    for (int index = 0; index < Operations; ++index) emittedDraws += emitOne(drawList, values, static_cast<std::uint64_t>(index)) ? 1u : 0u;
-    const auto draw = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / Operations;
-    std::uint64_t emittedDispatches = 0;
-    started = std::chrono::steady_clock::now();
-    for (int index = 0; index < Operations; ++index) emittedDispatches += emitOne(dispatchList, dispatchValues, static_cast<std::uint64_t>(index)) ? 1u : 0u;
-    const auto dispatchCost = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / Operations;
-    Expect(emittedDraws == Operations && emittedDispatches == Operations && checks == static_cast<std::uint64_t>(Operations) * 6u && sink.issued != 0u, "every benchmark operation emits");
-    std::printf("record emit micro-benchmark: %.3f us a whole emitted draw, %.3f us a whole emitted dispatch (checks, static set memo, known-path replay, word block and known words, list emit; Vulkan calls excluded)\n", draw, dispatchCost);
-}
-
 void testContentShiftReplays() {
-    Runs runs(true);
+    Runs runs;
     Store store;
     const auto l0 = std::make_shared<const Lane>(Lane{1});
     const auto l1 = std::make_shared<const Lane>(Lane{2});
@@ -1661,7 +1086,7 @@ void testContentShiftReplays() {
 }
 
 void testContentChangeAtK() {
-    Runs runs(true);
+    Runs runs;
     Store store;
     const auto l0 = std::make_shared<const Lane>(Lane{10});
     const auto l1 = std::make_shared<const Lane>(Lane{11});
@@ -1686,7 +1111,7 @@ void testContentChangeAtK() {
 }
 
 void testFollowedOperationsCount() {
-    Runs runs(true);
+    Runs runs;
     constexpr std::uint32_t Operations = 12;
     const auto frame = [&](std::uint64_t run, std::uint32_t changed) {
         std::vector<bool> matches;
@@ -1704,7 +1129,7 @@ void testFollowedOperationsCount() {
 }
 
 void testContentAlternatingRuns() {
-    Runs runs(true);
+    Runs runs;
     Store store;
     const auto lane = std::make_shared<const Lane>(Lane{20});
     const Generations generations{1u, 1u};
@@ -1718,11 +1143,10 @@ void testContentAlternatingRuns() {
     Expect(!again.matches && again.prefix == odd.prefix, "alternate: a run of two frames before is not in the frame before");
     const auto* held = store.Find({reinterpret_cast<std::uintptr_t>(lane.get()), 0u, again.prefix, 0u}, 3u);
     Expect(held != nullptr, "alternate: the plan of two frames before is held");
-    Expect(Admit(held, dispatch, again.matches, true, generations) == Miss::None, "alternate: a plan keyed by content replays without the frame before");
-    Expect(Admit(held, dispatch, again.matches, false, generations) == Miss::RunChanged, "alternate: a plan keyed by ordinal needs the frame before");
-    Expect(Admit(held, !dispatch, again.matches, true, generations) == Miss::Ineligible, "alternate: a plan of the other kind is refused");
-    Expect(Admit(held, dispatch, again.matches, true, Generations{2u, 1u}) == Miss::Generation, "alternate: another device generation is refused");
-    Expect(Admit(nullptr, dispatch, true, true, generations) == Miss::NoRecordPlan, "alternate: no plan is a miss");
+    Expect(Admit(held, dispatch, generations) == Miss::None, "alternate: a plan keyed by content replays without the frame before");
+    Expect(Admit(held, !dispatch, generations) == Miss::Ineligible, "alternate: a plan of the other kind is refused");
+    Expect(Admit(held, dispatch, Generations{2u, 1u}) == Miss::Generation, "alternate: another device generation is refused");
+    Expect(Admit(nullptr, dispatch, generations) == Miss::NoRecordPlan, "alternate: no plan is a miss");
 }
 
 void testStoreAtItsLimit() {
@@ -1759,7 +1183,7 @@ void testSeenKeys() {
 }
 
 void testContentSharedPlans() {
-    Runs runs(true);
+    Runs runs;
     Store store;
     const auto lane = std::make_shared<const Lane>(Lane{20});
     const Generations generations{1u, 1u};
@@ -1778,56 +1202,20 @@ void testContentSharedPlans() {
     Expect(store.Find({reinterpret_cast<std::uintptr_t>(lane.get()), 0u, q1.prefix, 1u}, 1u) != nullptr, "shared plans: second run in same frame shares plan 1");
 }
 
-void testOrdinalOffSwitch() {
-    Runs runs(false);
-    const auto f1a = runs.Note(0u, 1u, 0u, 0u, 0x101u);
-    const auto f1b = runs.Note(0u, 1u, 0u, 1u, 0x102u);
-    Expect(!f1a.matches && !f1b.matches && f1a.prefix == 0u && f1b.prefix == 0u, "ordinal off switch: frame 1 uses ordinal as prefix");
-    const auto f2extra = runs.Note(0u, 2u, 0u, 0u, 0x999u);
-    const auto f2shifted = runs.Note(0u, 3u, 1u, 0u, 0x101u);
-    Expect(!f2extra.matches && !f2shifted.matches && f2shifted.prefix == 1u, "ordinal off switch: shifting runs by one ordinal misses");
-}
-
-void contentPrefixBenchmark() {
-    Runs runs(true);
-    constexpr int Frames = 100;
-    constexpr std::uint32_t RunsPerFrame = 25;
-    constexpr std::uint32_t OpsPerRun = 40;
-    std::uint64_t matched = 0;
-    const auto started = std::chrono::steady_clock::now();
-    for (int frame = 0; frame < Frames; ++frame) {
-        for (std::uint32_t ordinal = 0; ordinal < RunsPerFrame; ++ordinal) {
-            const std::uint64_t run = static_cast<std::uint64_t>(frame) * RunsPerFrame + ordinal + 1u;
-            for (std::uint32_t pos = 0; pos < OpsPerRun; ++pos) {
-                const auto place = runs.Note(0u, run, ordinal, pos, 0x100000ull + ordinal * 100u + pos);
-                if (place.matches) ++matched;
-            }
-        }
-    }
-    const auto nsPerOp = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - started).count() / static_cast<double>(Frames * RunsPerFrame * OpsPerRun);
-    Expect(matched == static_cast<std::uint64_t>(Frames - 1) * RunsPerFrame * OpsPerRun, "content prefix benchmark matches all frames after the first");
-    std::printf("runs content prefix micro-benchmark: %.1f ns per operation\n", nsPerOp);
-}
-
 }
 
 int main() {
 #ifdef _WIN32
     _putenv_s("APS5_RECODE_RECORD_REPLAY", "1");
-    _putenv_s("APS5_RECODE_RECORD_EMIT", "0");
 #else
     setenv("APS5_RECODE_RECORD_REPLAY", "1", 1);
-    setenv("APS5_RECODE_RECORD_EMIT", "0", 1);
 #endif
     testLearnThenReplay();
     testStoreAtItsLimit();
     testSeenKeys();
     testGenerationFallback();
     testPassOrTargetChange();
-    testStreamBatch();
     testMergedNotes();
-    testVerifyPoisons();
-    testOrder();
     testLifetime();
     testOccupancy();
     testPreClearMatchesScans();
@@ -1835,8 +1223,6 @@ int main() {
     testRunNotes();
     testKnownCopyStamp();
     testRunChecks();
-    testDecisionVerify();
-    testDrawVerify();
     testDecidePass();
     testPassTargets();
     testDrawReadsPending();
@@ -1844,21 +1230,13 @@ int main() {
     testTargetsClear();
     testEmitMatchesFullPath();
     testEmitStops();
-    testEmitVerify();
     testIndirectTape();
     testEmitFallbacks();
-    testEmitOff();
     testContentShiftReplays();
     testContentChangeAtK();
     testFollowedOperationsCount();
     testContentAlternatingRuns();
     testContentSharedPlans();
-    testOrdinalOffSwitch();
-    microBenchmark();
-    tapeBenchmark();
-    drawBenchmark();
-    emitBenchmark();
-    contentPrefixBenchmark();
     if (failures != 0) {
         std::fprintf(stderr, "%d record replay checks failed\n", failures);
         return 1;

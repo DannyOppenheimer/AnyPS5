@@ -54,11 +54,7 @@ std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(HostWriteCount::
 
 bool fastHostWrites() {
 #if ANYPS5_UNIFIED
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_FAST_HOST_WRITES");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return on;
+    return true;
 #else
     return false;
 #endif
@@ -2134,11 +2130,7 @@ bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t byt
     return protectionOwner().TrackProtect(address, bytes, protection, held);
 }
 
-bool GuestArenaWriteRefused_nid_no_patch(std::uintptr_t address, std::size_t bytes, const char* reason) {
-    const int saved = errno;
-    if (std::getenv("APS5_RECODE_TRACE_WRITE_REFUSAL") != nullptr)
-        std::fprintf(stderr, "[recode-write-refused] address=0x%llx bytes=%zu reason=%s\n", static_cast<unsigned long long>(address), bytes, reason);
-    errno = saved;
+bool GuestArenaWriteRefused_nid_no_patch(std::uintptr_t address, std::size_t bytes, const char*) {
     return false;
 }
 

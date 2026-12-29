@@ -37,7 +37,6 @@ struct DetileCounts {
     std::uint64_t writeBacksInPlace = 0;
     std::uint64_t writeBacksStaged = 0;
     std::uint64_t depthWriteBacks = 0;
-    std::uint64_t depthWriteBackBytes = 0;
     std::uint64_t depthSeeds = 0;
     std::uint64_t recordCalls = 0;
     std::uint64_t serveNs = 0;
@@ -46,11 +45,9 @@ struct DetileCounts {
     std::uint64_t throughBufNs = 0;
     std::uint64_t scratchHits = 0;
     std::uint64_t scratchMisses = 0;
-    std::uint64_t partialRefreshes = 0;
-    std::uint64_t partialLayers = 0;
 };
 
-[[nodiscard]] std::uint64_t DetileScratchLimit();
+inline constexpr std::uint64_t DetileScratchLimit = std::uint64_t{64} << 20u;
 
 class ScratchReuse {
 public:
@@ -120,7 +117,6 @@ private:
 
     bool depthPlanes(const DepthRecord& record, VkImageAspectFlags aspectMask, std::vector<DepthPlane>& planes, std::uint64_t& stagingBytes, std::string& reason);
     VkCommandBuffer depthCommands(Graphics::Recorder& recorder, std::span<const DepthPlane> planes);
-    void recordOne(Graphics::Recorder& recorder, VkCommandBuffer commands, SurfaceTable& table, Surface& surface, VulkanSurface& vulkan, VkBuffer buffer, std::uint64_t base, std::uint64_t stamp, std::uint64_t imageStamp);
     bool recordThroughBuffer(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer source, std::uint64_t base, std::uint32_t layers, std::string& reason);
     void writeBackThroughBuffer(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer destination, std::uint64_t base, std::uint32_t layers);
     bool writeBackInPlace(Graphics::Recorder& recorder, const std::shared_ptr<Surface>& surface, VulkanSurface& vulkan, VkBuffer buffer, std::uint64_t base, std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, const std::vector<WriteBackPart>* parts, std::string& reason);
@@ -146,11 +142,10 @@ private:
         std::uint64_t used = 0;
     };
     std::vector<Scratch> scratchPool;
-    ScratchReuse batchScratch{DetileScratchLimit()};
+    ScratchReuse batchScratch{DetileScratchLimit};
     std::vector<std::shared_ptr<Graphics::DeviceBuffer>> batchScratchBuffers;
     std::uint64_t scratchClock = 0;
     std::uint64_t scratchSweep = 0;
-    std::size_t scratchPoolBytes = 0;
 };
 
 }

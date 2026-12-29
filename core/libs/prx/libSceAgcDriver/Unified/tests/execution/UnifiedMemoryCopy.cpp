@@ -1,7 +1,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "../ViewedGuestBlock.hpp"
 #include "prx/libSceAgcDriver/tests/execution/VulkanTestDevice.hpp"
@@ -41,6 +43,9 @@ constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t RenderTargetTileMode = 0x1b;
 constexpr std::uint32_t StampWord = 16;
+constexpr std::uint32_t PageBytes = 4096;
+constexpr std::uint32_t SleeperBytes = 2048u * PageBytes;
+constexpr std::uint32_t SleepFrames = 40;
 
 constexpr std::array<std::uint32_t, 10> LoadCode{
     0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xf0001f08u, 0x00020602u, 0xbf8c3f70u, 0xe0781000u, 0x80010601u, 0xbf810000u,
@@ -269,7 +274,52 @@ public:
         return seen(commands, destination, written);
     }
 
+    std::string OutOfSleepingMemory(std::uint32_t round) {
+        const GuestBlock sleeper(SleeperBytes);
+        const GuestBlock destination(2u * TileBytes);
+        const auto written = asleepWithNewBytes(sleeper, round);
+        constexpr std::uint32_t Place = 1021u * PageBytes + 512u;
+        std::vector<std::uint32_t> commands;
+        copyByPacket(commands, sleeper.At(Place), destination.At(), FeedbackBytes);
+        const auto from = written.begin() + Place / 4u;
+        return seen(commands, destination, {from, from + FeedbackBytes / 4u});
+    }
+
+    std::string IntoSleepingMemory(std::uint32_t round) {
+        const GuestBlock sleeper(SleeperBytes);
+        auto written = asleepWithNewBytes(sleeper, round);
+        constexpr std::uint32_t Place = PageBytes + 512u;
+        const auto copied = pattern(round + 1100u, PageBytes);
+        kept.Write(0, copied);
+        std::vector<std::uint32_t> commands;
+        copyByPacket(commands, kept.At(), sleeper.At(Place), PageBytes);
+        std::ranges::copy(copied, written.begin() + Place / 4u);
+        written.resize(FeedbackBytes / 4u);
+        return seen(commands, sleeper, written);
+    }
+
 private:
+    std::vector<std::uint32_t> asleepWithNewBytes(const GuestBlock& sleeper, std::uint32_t round) {
+        const GuestBlock read(SleeperBytes);
+        sleeper.Write(0, pattern(round + 900u, SleeperBytes));
+        std::vector<std::uint32_t> commands;
+        copyByShader(commands, sleeper.At(), read.At(), SleeperBytes);
+        submit(commands, 0u, [] {});
+        for (std::uint32_t frame = 0; frame < SleepFrames; ++frame) {
+            const std::array changed{frame};
+            for (std::uint32_t at = 0; at < SleeperBytes; at += PageBytes) sleeper.Write(at, changed);
+            commands.clear();
+            copyByShader(commands, input.At(), output.At(), GroupBytes);
+            submit(commands, 0u, [] {});
+            AgcDriver::Unified::RouteMemory::AdvanceFrame();
+        }
+        const auto& pages = AgcDriver::Unified::MemoryCore::Get().Pages();
+        for (std::uint32_t at = 0; at < SleeperBytes; at += PageBytes) Require(pages.SleepingIn(sleeper.At(at), PageBytes), "memory copy: a page that is written every frame and never read does not sleep");
+        auto written = pattern(round + 1000u, SleeperBytes);
+        sleeper.Write(0, written);
+        return written;
+    }
+
     static std::vector<std::uint32_t> pattern(std::uint32_t seed, std::uint32_t bytes) {
         std::vector<std::uint32_t> words(bytes / 4u);
         for (std::uint32_t word = 0; word < words.size(); ++word) words[word] = (seed + 1u) * 0x9e3779b1u ^ word * 0x85ebca77u;
@@ -413,6 +463,8 @@ int main() {
             {"CPU bytes over half an image the GPU stored to", [](Scene& held, std::uint32_t round) { return held.OverImage(round, TileBytes, true); }, true},
             {"CPU bytes into a former image beside new CPU bytes", [](Scene& held, std::uint32_t round) { return held.IntoFormerImage(round); }, true},
             {"new CPU bytes in a former image", [](Scene& held, std::uint32_t round) { return held.OutOfFormerImage(round); }, true},
+            {"memory that sleeps", [](Scene& held, std::uint32_t round) { return held.OutOfSleepingMemory(round); }, false},
+            {"new bytes into memory that sleeps", [](Scene& held, std::uint32_t round) { return held.IntoSleepingMemory(round); }, false},
             {"a buffer with a label in flight", [](Scene& held, std::uint32_t round) { return held.BesideLabel(round); }, false},
             {"a buffer with a landed label", [](Scene& held, std::uint32_t round) { return held.BesideLandedLabel(round); }, false},
             {"a buffer behind a wait on a word a shader wrote", [](Scene& held, std::uint32_t round) { return held.AfterWaitOnStore(round); }, false},

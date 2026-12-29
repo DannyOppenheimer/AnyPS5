@@ -14,7 +14,6 @@ public:
     static constexpr unsigned GranuleShift = 14;
     static constexpr std::uint64_t Granules = std::uint64_t{1} << 17u;
 
-    [[nodiscard]] static bool Enabled();
     void Add(std::uint64_t begin, std::uint64_t end);
     void Clear();
     [[nodiscard]] bool MayOverlap(std::uint64_t begin, std::uint64_t end) const;

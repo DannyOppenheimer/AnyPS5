@@ -82,66 +82,6 @@ void fillDirectSamplers(const ShaderRecompiler::ShaderInfo& info, const ShaderRe
     }
 }
 
-std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> movedResolution(const ShaderRecompiler::ResolvedImageTables& previous, const ShaderRecompiler::ResourceSnapshot& snapshot) {
-    namespace Abi = ShaderRecompiler::ImageTableAbi;
-    if (!snapshot.tables.nested.empty()) return nullptr;
-    for (const auto& column : snapshot.tables.tables) {
-        if (column.nested || column.pointerKeyed) return nullptr;
-    }
-    auto moved = std::make_shared<ShaderRecompiler::ResolvedImageTables>(previous);
-    for (std::uint32_t table = 0; table < snapshot.tables.tables.size(); ++table) {
-        const auto header = Abi::TableHeader(table);
-        if (header + Abi::TableBaseHigh >= moved->map.size()) return nullptr;
-        const auto base = snapshot.tables.tables[table].base;
-        moved->map[header + Abi::TableBaseLow] = static_cast<std::uint32_t>(base);
-        moved->map[header + Abi::TableBaseHigh] = static_cast<std::uint32_t>(base >> 32u);
-    }
-    return moved;
-}
-
-bool sameResolution(const ShaderRecompiler::ResolvedImageTables& left, const ShaderRecompiler::ResolvedImageTables& right) {
-    if (left.map != right.map || left.faults != right.faults || left.elements.size() != right.elements.size() || left.samplers.size() != right.samplers.size() || left.poison.size() != right.poison.size()) return false;
-    for (std::size_t index = 0; index < left.elements.size(); ++index) {
-        const auto& a = left.elements[index];
-        const auto& b = right.elements[index];
-        if (a.words != b.words || a.dimension != b.dimension || a.depthCompare != b.depthCompare || a.kind != b.kind || a.samplers != b.samplers || a.atomic != b.atomic || a.atomic64 != b.atomic64) return false;
-    }
-    for (std::size_t index = 0; index < left.samplers.size(); ++index) {
-        if (left.samplers[index].words != right.samplers[index].words || left.samplers[index].compare != right.samplers[index].compare || left.samplers[index].point != right.samplers[index].point) return false;
-    }
-    return true;
-}
-
-void reportPoison(const ShaderRecompiler::ResolvedImageTables& resolved, std::uint64_t memoKey) {
-    namespace Abi = ShaderRecompiler::ImageTableAbi;
-    static const bool enabled = std::getenv("APS5_RECODE_TABLE_POISON") != nullptr;
-    static std::size_t largest = 8;
-    static std::uint32_t lines = 0;
-    static const std::uint32_t wanted = enabled ? static_cast<std::uint32_t>(std::strtoul(std::getenv("APS5_RECODE_TABLE_POISON"), nullptr, 16)) : 0u;
-    static std::uint32_t matches = 0;
-    if (wanted > 1u && matches < 12u) {
-        for (const auto& record : resolved.poison) {
-            if ((record.words[0] != wanted && (wanted >= 0x200u || ((record.words[1] >> 20u) & 0x1ffu) != wanted)) || matches >= 12u) continue;
-            matches++;
-            std::fprintf(stderr, "[recode-table-poison] key %016llx resource %u %s: %u words %08x %08x %08x %08x %08x %08x %08x %08x\n", static_cast<unsigned long long>(memoKey), record.resource, std::string(Abi::PoisonReasonName(record.reason)).c_str(), record.dwordCount, record.words[0], record.words[1], record.words[2], record.words[3], record.words[4], record.words[5], record.words[6], record.words[7]);
-        }
-    }
-    if (!enabled || resolved.poison.size() <= largest || lines >= 60u) return;
-    largest = resolved.poison.size();
-    lines++;
-    std::array<std::uint32_t, static_cast<std::size_t>(Abi::PoisonReason::Count)> reasons{};
-    for (const auto& record : resolved.poison) reasons[std::min(static_cast<std::size_t>(record.reason), reasons.size() - 1u)]++;
-    std::string text;
-    for (std::size_t reason = 0; reason < reasons.size(); ++reason) {
-        if (reasons[reason] != 0u) text += " " + std::string(Abi::PoisonReasonName(static_cast<Abi::PoisonReason>(reason))) + "=" + std::to_string(reasons[reason]);
-    }
-    std::fprintf(stderr, "[recode-table-poison] key %016llx: %zu poison records:%s\n", static_cast<unsigned long long>(memoKey), resolved.poison.size(), text.c_str());
-    for (std::size_t index = resolved.poison.size() - std::min<std::size_t>(resolved.poison.size(), 4u); index < resolved.poison.size(); ++index) {
-        const auto& record = resolved.poison[index];
-        std::fprintf(stderr, "[recode-table-poison]   %zu resource %u %s: %u words %08x %08x %08x %08x %08x %08x %08x %08x\n", index, record.resource, std::string(Abi::PoisonReasonName(record.reason)).c_str(), record.dwordCount, record.words[0], record.words[1], record.words[2], record.words[3], record.words[4], record.words[5], record.words[6], record.words[7]);
-    }
-}
-
 enum class Change { Tables, Base, Size, Keys, Flags, Pointers, Codes, Views, Words, Identities };
 
 Change classifyColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& before, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& after, bool& moved) {
@@ -223,12 +163,6 @@ bool SameColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& 
     return true;
 }
 
-std::vector<ShaderRecompiler::DescriptorValue> DirectSamplers(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot) {
-    std::vector<ShaderRecompiler::DescriptorValue> samplers;
-    fillDirectSamplers(info, snapshot, samplers);
-    return samplers;
-}
-
 TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve, const Prepare& prepare) {
     std::vector<ShaderRecompiler::DescriptorValue> samplers;
     fillDirectSamplers(info, snapshot, samplers);
@@ -280,28 +214,15 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
         const auto change = latestColumns->nested.size() != snapshot.tables.nested.size() ? Change::Tables : std::min(classifyColumns(latestColumns->tables, snapshot.tables.tables, moved), classifyColumns(latestColumns->nested, snapshot.tables.nested, moved));
         if (moved) (change == Change::Identities ? noted.movedOnly : change == Change::Words ? noted.movedWords : noted.movedMore)++;
         noteChange(noted, change);
-        static const bool patchesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_PATCH") != nullptr;
-        static const bool patchesWords = std::getenv("APS5_RECODE_TABLE_PATCH_OFF") == nullptr;
-        if (patchesWords && (change == Change::Words || change == Change::Identities || change == Change::Codes)) {
+        if (change == Change::Words || change == Change::Identities || change == Change::Codes) {
             patched = ShaderRecompiler::ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, latestColumns->tables, *latest->resolved, refusal, &changedElements);
             changesKnown = patched != nullptr;
             if (patched == nullptr) noted.patchRefused++;
-        } else if (patchesMoves && moved && change == Change::Identities) {
-            patched = movedResolution(*latest->resolved, snapshot);
         }
     }
     auto resolved = patched;
     if (patched != nullptr) {
-        static const bool verifiesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_VERIFY") != nullptr || std::getenv("APS5_RECODE_TABLE_PATCH_VERIFY") != nullptr;
         noted.movePatched++;
-        if (verifiesMoves) {
-            const auto full = resolve();
-            if (full != nullptr && !sameResolution(*full, *patched)) {
-                noted.moveMismatches++;
-                resolved = full;
-                changesKnown = false;
-            }
-        }
     } else {
         resolved = resolve();
     }
@@ -323,7 +244,6 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
     }
     entry->bytes = sizeof(Entry) + columnBytes(entry->columns->tables) + columnBytes(entry->columns->nested) + resolvedBytes(*resolved);
     std::lock_guard lock(mutex);
-    reportPoison(*resolved, memoKey);
     addCounts(counts, noted);
     if (noted.patchRefused != 0u) counts.refusals[refusal]++;
     (samplersOnly ? counts.samplersChanged : known ? counts.changed : counts.fresh)++;

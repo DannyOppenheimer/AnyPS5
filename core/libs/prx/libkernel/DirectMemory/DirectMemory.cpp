@@ -88,7 +88,6 @@ struct KernelArena {
 };
 
 static bool RecodeMemoryRequested() {
-    if (std::getenv("APS5_RECODE_MEMORY") != nullptr) return true;
 #if ANYPS5_UNIFIED
     const char* route = std::getenv("APS5_RECODE_ROUTE");
     return route == nullptr || std::strcmp(route, "0") != 0;
@@ -488,7 +487,6 @@ bool LinuxGuestViewWanted() {
     static const bool wanted = [] {
         if (std::getenv("APS5_GUEST_VIEW") != nullptr) return true;
         if (std::getenv("APS5_NO_GUEST_VIEW") != nullptr) return false;
-        if (std::getenv("APS5_RECODE_MEMORY") != nullptr) return true;
 #if ANYPS5_UNIFIED
         const char* route = std::getenv("APS5_RECODE_ROUTE");
         return route == nullptr || std::strcmp(route, "0") != 0;

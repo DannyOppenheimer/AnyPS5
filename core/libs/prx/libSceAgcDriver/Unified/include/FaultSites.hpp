@@ -11,15 +11,9 @@
 
 namespace AgcDriver::Unified::FaultSites {
 
-inline constexpr std::size_t Slots = 16384;
-inline constexpr std::size_t Shown = 8;
-
-[[nodiscard]] bool Enabled();
 void Install();
-void Note();
 [[nodiscard]] std::uintptr_t PendingSite();
 [[nodiscard]] std::string Describe(std::uintptr_t site);
-[[nodiscard]] std::string Line();
 
 inline void WriteLabel(std::span<char> out, std::string_view kind, std::uint32_t geometry, std::uint32_t fragment, std::uint32_t count, std::uint32_t instances) {
     if (out.empty()) return;

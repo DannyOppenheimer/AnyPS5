@@ -96,23 +96,15 @@ constexpr std::uint32_t MultisampleShape = 4u;
 constexpr std::uint32_t MultisampleArrayShape = 5u;
 constexpr std::uint32_t Image3DShape = 6u;
 
-bool storageShapeRecords() {
-    static const bool records = [] {
-        const char* value = std::getenv("APS5_RECODE_STORAGE_SHAPE_RECORDS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return records;
-}
-
 bool recordStorageShape(std::uint32_t shape) {
-    return shape == Image1DShape || shape == Image1DArrayShape || shape == Image2DShape || shape == Image2DArrayShape || (shape == Image3DShape && storageShapeRecords());
+    return shape == Image1DShape || shape == Image1DArrayShape || shape == Image2DShape || shape == Image2DArrayShape || shape == Image3DShape;
 }
 
 bool recordStorageAtomics(const Heap::SlotRequest& request) {
     namespace Flag = Heap::RequestFlag;
-    if ((request.flags & Flag::Atomic64) == 0u) return (request.flags & Flag::Atomic) == 0u || storageShapeRecords();
+    if ((request.flags & Flag::Atomic64) == 0u) return true;
     constexpr auto wide2D = Heap::LastSampledKind + 1u + 3u * StorageShapes + Image2DShape;
-    if (!storageShapeRecords() || request.resource == Heap::NoSlot || request.kind != wide2D ||
+    if (request.resource == Heap::NoSlot || request.kind != wide2D ||
         request.flags != (Flag::Storage | Flag::Written | Flag::Atomic64)) return false;
     const auto decoded = Graphics::TryDecodeTextureResource(request.words);
     return !decoded.rejection && Images::Atomic64Resource(decoded.resource);
@@ -124,60 +116,13 @@ Images::StorageShape storageShapeOf(std::uint32_t shape) {
     return shape == Image3DShape ? Images::StorageShape::Volume : shape == Image2DArrayShape ? Images::StorageShape::Array : Images::StorageShape::Flat;
 }
 
-enum class DispatchRoute : std::uint8_t { None, Graphics, Compute, All };
-
-DispatchRoute dispatchRoute() {
-    static const DispatchRoute route = [] {
-        if (Record::RecordActive()) return DispatchRoute::All;
-        const auto* value = RouteValue("APS5_RECODE_DISPATCH");
-        if (value == nullptr) return DispatchRoute::None;
-        const std::string_view text(value);
-        if (text == "1") return DispatchRoute::Graphics;
-        if (text == "compute") return DispatchRoute::Compute;
-        if (text == "all") return DispatchRoute::All;
-        return DispatchRoute::None;
-    }();
-    return route;
-}
-
-bool dispatchesRouted() {
-    return dispatchRoute() != DispatchRoute::None;
-}
-
-bool routesQueue(std::uint32_t queue) {
-    const auto route = dispatchRoute();
-    if (route == DispatchRoute::All) return true;
-    return queue == 0u ? route == DispatchRoute::Graphics : route == DispatchRoute::Compute;
-}
-
 bool imagesRouted() {
-    static const bool enabled = [] {
-        const auto* value = RouteValue("APS5_RECODE_IMAGES");
-        return value != nullptr && std::string_view(value) == "1";
-    }();
-    return enabled;
+    return RouteOn();
 }
 
-}
-
-bool SampledRecordsAll() {
-    static const bool all = [] {
-        const char* value = std::getenv("APS5_RECODE_SAMPLED_RECORDS_ALL");
-        return value == nullptr || (std::string_view(value) != "gpu" && std::string_view(value) != "0");
-    }();
-    return all;
-}
-
-bool SampledRecordFor(std::uint64_t address, std::uint64_t bytes) {
-    static const bool gpu = [] {
-        const char* value = std::getenv("APS5_RECODE_SAMPLED_RECORDS_ALL");
-        return value != nullptr && std::string_view(value) == "gpu";
-    }();
-    return SampledRecordsAll() || (gpu && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes));
 }
 
 namespace {
-
 
 enum SampledClass : std::size_t { SampledView, SampledCopy, SampledSnapshot, SampledClassCount };
 
@@ -193,17 +138,11 @@ VkImageViewType wantedViewType(std::uint32_t kind) {
 
 enum SampledChoice : std::size_t { ChoicePlain, ChoiceFirstLayer, ChoiceArray, ChoiceMismatch, ChoiceCount };
 
-bool choosesViews() {
-    static const bool chooses = std::getenv("APS5_RECODE_PLAIN_VIEWS") == nullptr;
-    return chooses;
-}
-
 VkImageView sampledView(const Graphics::Texture& texture, std::uint32_t kind, SampledChoice& choice) {
     const auto wanted = wantedViewType(kind);
     choice = ChoicePlain;
     if (texture.SampledViewRange(false).type == wanted) return texture.View();
     choice = ChoiceMismatch;
-    if (!choosesViews()) return texture.View();
     if (wanted == VK_IMAGE_VIEW_TYPE_2D && texture.FirstLayerView() != VK_NULL_HANDLE && texture.SampledViewRange(true).type == wanted) {
         choice = ChoiceFirstLayer;
         return texture.FirstLayerView();
@@ -221,17 +160,7 @@ void noteViewMismatch(const Graphics::Texture& texture, const Heap::SlotRequest&
     Downgrades::NoteCurrent(Downgrades::Kind::ViewMismatch, request.kind, text);
 }
 
-bool memoizesTables() {
-    static const bool enabled = std::getenv("APS5_RECODE_NO_TABLE_MEMO") == nullptr;
-    return enabled;
-}
-
 constexpr std::uint64_t FastSweepMisses = 4096;
-
-bool fastStagesEnabled() {
-    static const bool on = std::getenv("APS5_RECODE_NO_FAST_STAGE") == nullptr;
-    return on;
-}
 
 struct Totals {
     std::uint64_t draws = 0;
@@ -252,7 +181,6 @@ struct Totals {
     std::uint64_t mirrorUnchangedNanoseconds = 0;
     std::uint64_t mirrorInPlaceNanoseconds = 0;
     std::uint64_t layoutNanoseconds = 0;
-    std::uint64_t lockBusy = 0;
     std::uint64_t uses = 0;
     std::uint64_t incomplete = 0;
     std::uint64_t indirect = 0;
@@ -265,11 +193,9 @@ struct Totals {
     std::uint64_t tableTargetHolds = 0;
     std::uint64_t tablePlaceholders = 0;
     std::uint64_t surfaceRefusals = 0;
-    std::uint64_t templateMismatches = 0;
     std::uint64_t fastStageHits = 0;
     std::uint64_t fastStageMisses = 0;
     std::array<std::uint64_t, 8> fastStageWhy{};
-    const char* templateMismatch = nullptr;
     Bindings::SourceCounts sources;
     std::map<std::string, std::uint64_t> reasons;
     std::array<std::uint64_t, PhaseCount> phases{};
@@ -345,26 +271,18 @@ struct QueueWrites {
 
 struct PendingWriters {
     static constexpr std::size_t Bound = 4096;
-    static constexpr std::size_t CapturedBound = 512;
     static constexpr std::uint64_t CapturedGrain = 0x10000;
-    static constexpr std::uint64_t LargeBytes = std::uint64_t{16} << 20u;
     SrwMutex mutex;
     std::deque<PendingWriter> writers;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> captured;
     std::map<std::uint32_t, QueueWrites> queues;
     std::atomic<std::uint64_t> waits{0};
     std::atomic<std::uint64_t> timeouts{0};
-    std::atomic<std::uint64_t> hazards{0};
 };
 
 PendingWriters& pendingWriters() {
     static auto& writers = *new PendingWriters();
     return writers;
-}
-
-bool tracksWriters() {
-    static const bool tracks = std::getenv("APS5_RECODE_SETTLE_CAPTURE") != nullptr && Loop::OwnsLoop();
-    return tracks;
 }
 
 FastTlsScalar resolvingQueueTls;
@@ -396,292 +314,6 @@ void pruneQueueWrites(QueueWrites& writes) {
     while (!writes.large.empty() && passed(writes.large.front())) writes.large.pop_front();
 }
 
-bool censusesRepeats() {
-    static const bool on = std::getenv("APS5_RECODE_REPEAT_CENSUS") != nullptr;
-    return on;
-}
-
-bool censusesSegments() {
-    static const bool on = std::getenv("APS5_RECODE_SEGMENT_CENSUS") != nullptr;
-    return on;
-}
-
-struct SegmentCensus {
-    struct Run {
-        std::uint64_t programs = 0;
-        std::uint64_t images = 0;
-        std::uint32_t ops = 0;
-        std::uint32_t dispatches = 0;
-    };
-    static constexpr std::size_t Sizes = 5;
-    SrwMutex mutex;
-    std::unordered_map<std::uint32_t, Run> open;
-    std::array<std::unordered_map<std::uint64_t, std::uint32_t>, 2> now;
-    std::array<std::unordered_map<std::uint64_t, std::uint32_t>, 2> before;
-    bool haveBefore = false;
-    std::uint64_t frames = 0;
-    std::uint64_t runs = 0;
-    std::uint64_t ops = 0;
-    std::uint64_t dispatches = 0;
-    std::array<std::uint64_t, 2> matchedOps{};
-    std::array<std::uint64_t, 2> matchedDispatches{};
-    std::array<std::uint64_t, Sizes> opsBySize{};
-    std::uint32_t largest = 0;
-    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
-};
-
-SegmentCensus& segmentCensus() {
-    static auto& census = *new SegmentCensus();
-    return census;
-}
-
-struct RepeatCensus {
-    static constexpr std::size_t Levels = 7;
-    static constexpr std::size_t Depth = 4;
-    SrwMutex mutex;
-    std::size_t framesHeld = 0;
-    std::array<std::unordered_map<std::uint64_t, std::uint32_t>, Levels> now;
-    std::array<std::array<std::unordered_map<std::uint64_t, std::uint32_t>, Levels>, Depth> before;
-    std::array<std::array<std::uint64_t, Levels>, 2> last{};
-    std::array<std::array<std::uint64_t, Levels>, 2> recent{};
-    std::array<std::uint64_t, 2> counted{};
-    std::uint64_t frames = 0;
-    std::uint64_t sizes = 0;
-    std::uint64_t tracedProgram = 0;
-    bool tracedThisFrame = false;
-    std::deque<std::vector<std::uint64_t>> traced;
-    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
-};
-
-RepeatCensus& repeatCensus() {
-    static auto& census = *new RepeatCensus();
-    return census;
-}
-
-std::uint64_t mixRepeat(std::uint64_t hash, std::uint64_t value) {
-    hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
-    return hash * 0xbf58476d1ce4e5b9ull;
-}
-
-void closeSegment(SegmentCensus& census, SegmentCensus::Run& run) {
-    if (run.ops == 0u) return;
-    census.runs++;
-    census.ops += run.ops;
-    census.dispatches += run.dispatches;
-    census.largest = std::max(census.largest, run.ops);
-    const std::size_t size = run.ops == 1u ? 0u : run.ops < 8u ? 1u : run.ops < 32u ? 2u : run.ops < 128u ? 3u : 4u;
-    census.opsBySize[size] += run.ops;
-    const std::array<std::uint64_t, 2> keys{mixRepeat(run.programs, run.ops), mixRepeat(run.images, run.ops)};
-    for (std::size_t level = 0; level < 2u; ++level) {
-        census.now[level][keys[level]]++;
-        if (!census.haveBefore) continue;
-        auto& previous = census.before[level];
-        if (const auto found = previous.find(keys[level]); found != previous.end()) {
-            census.matchedOps[level] += run.ops;
-            census.matchedDispatches[level] += run.dispatches;
-            if (--found->second == 0u) previous.erase(found);
-        }
-    }
-    run = {};
-}
-
-void noteSegmentOp(const Operation& operation, std::uint64_t programs, std::uint64_t images) {
-    auto& census = segmentCensus();
-    std::lock_guard lock(census.mutex);
-    auto& run = census.open[operation.queue];
-    if (run.ops == 0u) {
-        run.programs = operation.queue + 1u;
-        run.images = operation.queue + 1u;
-    }
-    run.programs = mixRepeat(run.programs, programs);
-    run.images = mixRepeat(run.images, images);
-    run.ops++;
-    if (IsDispatch(operation.kind)) run.dispatches++;
-}
-
-void reportSegments(SegmentCensus& census) {
-    const auto clock = std::chrono::steady_clock::now();
-    if (clock - census.reported < std::chrono::seconds(10) || census.frames == 0u || census.ops == 0u) return;
-    census.reported = clock;
-    const auto frames = static_cast<double>(census.frames);
-    const auto share = [](std::uint64_t part, std::uint64_t whole) { return whole != 0u ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0; };
-    std::fprintf(stderr, "[recode-segments] (10 s, %llu frames) runs between sync points %.1f a frame, operations %.1f a frame (dispatches %.1f), largest run %u; operations in runs equal to a run of the frame before: programs %.1f %% (dispatches %.1f %%), + images %.1f %% (dispatches %.1f %%); operations by run size 1 / 2-7 / 8-31 / 32-127 / 128+: %.1f / %.1f / %.1f / %.1f / %.1f %%\n",
-                 static_cast<unsigned long long>(census.frames), static_cast<double>(census.runs) / frames, static_cast<double>(census.ops) / frames, static_cast<double>(census.dispatches) / frames, census.largest,
-                 share(census.matchedOps[0], census.ops), share(census.matchedDispatches[0], census.dispatches), share(census.matchedOps[1], census.ops), share(census.matchedDispatches[1], census.dispatches),
-                 share(census.opsBySize[0], census.ops), share(census.opsBySize[1], census.ops), share(census.opsBySize[2], census.ops), share(census.opsBySize[3], census.ops), share(census.opsBySize[4], census.ops));
-    census.frames = 0;
-    census.runs = 0;
-    census.ops = 0;
-    census.dispatches = 0;
-    census.matchedOps = {};
-    census.matchedDispatches = {};
-    census.opsBySize = {};
-    census.largest = 0;
-}
-
-void noteSegmentCut(const Operation& operation) {
-    if (!censusesSegments() || IsDraw(operation.kind) || IsDispatch(operation.kind) || operation.kind == OpKind::Marker) return;
-    auto& census = segmentCensus();
-    std::lock_guard lock(census.mutex);
-    if (const auto found = census.open.find(operation.queue); found != census.open.end()) closeSegment(census, found->second);
-    if (operation.kind != OpKind::Flip) return;
-    for (auto& [queue, run] : census.open) closeSegment(census, run);
-    census.before = std::move(census.now);
-    for (auto& level : census.now) level.clear();
-    census.haveBefore = true;
-    census.frames++;
-    reportSegments(census);
-}
-
-void noteRepeatFrame() {
-    if (!censusesRepeats()) return;
-    auto& census = repeatCensus();
-    std::lock_guard lock(census.mutex);
-    if (census.now[0].empty()) return;
-    for (std::size_t depth = RepeatCensus::Depth - 1u; depth > 0u; --depth) census.before[depth] = std::move(census.before[depth - 1u]);
-    census.before[0] = std::move(census.now);
-    for (auto& level : census.now) level.clear();
-    census.framesHeld = std::min(census.framesHeld + 1u, RepeatCensus::Depth);
-    census.frames++;
-    census.tracedThisFrame = false;
-}
-
-void noteRepeat(const Operation& operation, const ResolvedDraw* resolved) {
-    if (resolved == nullptr || (!censusesRepeats() && !censusesSegments())) return;
-    const auto kind = IsDispatch(operation.kind) ? 1u : 0u;
-    std::array<std::uint64_t, RepeatCensus::Levels> hashes{};
-    std::uint64_t hash = kind + 1u;
-    for (const auto& stage : resolved->stages) {
-        hash = mixRepeat(hash, stage.program.codeAddress);
-        hash = mixRepeat(hash, reinterpret_cast<std::uintptr_t>(stage.program.variant.get()));
-    }
-    hashes[0] = hash;
-    for (const auto& stage : resolved->stages) {
-        for (const auto& image : stage.deferredImages) {
-            hash = mixRepeat(hash, image.index);
-            hash = mixRepeat(hash, image.request.flags);
-            for (const auto word : image.request.words) hash = mixRepeat(hash, word);
-        }
-    }
-    hashes[1] = hash;
-    if (censusesSegments()) noteSegmentOp(operation, hashes[0], hashes[1]);
-    if (!censusesRepeats()) return;
-    std::uint64_t sizes = hash;
-    std::uint64_t layout = hash;
-    std::uint64_t first = 0;
-    bool haveFirst = false;
-    for (const auto& stage : resolved->stages) {
-        for (const auto& known : stage.knownBuffers) {
-            sizes = mixRepeat(sizes, known.bytes);
-            if (!haveFirst) {
-                first = known.address;
-                haveFirst = true;
-            }
-            layout = mixRepeat(layout, known.address - first);
-            layout = mixRepeat(layout, known.bytes);
-        }
-    }
-    hashes[2] = sizes;
-    hashes[3] = layout;
-    for (const auto& stage : resolved->stages) {
-        for (const auto& known : stage.knownBuffers) {
-            hash = mixRepeat(hash, known.address);
-            hash = mixRepeat(hash, known.bytes);
-        }
-    }
-    hashes[4] = hash;
-    for (const auto& use : resolved->uses) {
-        hash = mixRepeat(hash, use.address);
-        hash = mixRepeat(hash, use.size * 2u + (use.write ? 1u : 0u));
-    }
-    hashes[5] = hash;
-    std::uint64_t bytes = 0;
-    for (const auto& stage : resolved->stages) {
-        for (const auto slot : stage.slots) hash = mixRepeat(hash, slot);
-        const auto& push = stage.program.words.pushConstants;
-        bytes += push.size();
-        for (std::size_t at = 0; at < push.size(); at += 8u) {
-            std::uint64_t value = 0;
-            std::memcpy(&value, push.data() + at, std::min<std::size_t>(8u, push.size() - at));
-            hash = mixRepeat(hash, value);
-        }
-        for (const auto& [binding, words] : stage.program.words.bindings) {
-            hash = mixRepeat(hash, binding);
-            bytes += words.size() * sizeof(std::uint32_t);
-            for (const auto word : words) hash = mixRepeat(hash, word);
-        }
-    }
-    hashes[6] = hash;
-    auto& census = repeatCensus();
-    std::lock_guard lock(census.mutex);
-    for (std::size_t level = 0; level < RepeatCensus::Levels; ++level) census.now[level][hashes[level]]++;
-    if (!resolved->stages.empty() && !census.tracedThisFrame) {
-        const auto& stage = resolved->stages.back();
-        if (census.tracedProgram == 0u && stage.knownBuffers.size() >= 2u) census.tracedProgram = stage.program.codeAddress;
-        if (stage.program.codeAddress == census.tracedProgram) {
-            std::vector<std::uint64_t> addresses;
-            for (const auto& known : stage.knownBuffers) {
-                if (addresses.size() < 4u) addresses.push_back(known.address);
-            }
-            census.traced.push_back(std::move(addresses));
-            if (census.traced.size() > 6u) census.traced.pop_front();
-            census.tracedThisFrame = true;
-        }
-    }
-    if (census.framesHeld != 0u) {
-        census.counted[kind]++;
-        census.sizes += bytes;
-        for (std::size_t level = 0; level < RepeatCensus::Levels; ++level) {
-            auto& previous = census.before[0][level];
-            if (const auto found = previous.find(hashes[level]); found != previous.end()) {
-                census.last[kind][level]++;
-                if (--found->second == 0u) previous.erase(found);
-                census.recent[kind][level]++;
-                continue;
-            }
-            for (std::size_t depth = 1; depth < census.framesHeld; ++depth) {
-                if (census.before[depth][level].contains(hashes[level])) {
-                    census.recent[kind][level]++;
-                    break;
-                }
-            }
-        }
-    }
-    const auto clock = std::chrono::steady_clock::now();
-    if (clock - census.reported < std::chrono::seconds(10)) return;
-    census.reported = clock;
-    const auto share = [](std::uint64_t part, std::uint64_t whole) { return whole != 0u ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0; };
-    static const char* const names[] = {"programs", "+ images", "+ known buffer sizes", "+ known buffer layout", "+ known buffer addresses", "+ uses", "+ slots and constants"};
-    std::string line;
-    for (std::size_t kindIndex = 0; kindIndex < 2u; ++kindIndex) {
-        char part[128];
-        std::snprintf(part, sizeof(part), "%s%s %llu:", kindIndex == 0u ? "" : "; ", kindIndex == 0u ? "draws" : "dispatches", static_cast<unsigned long long>(census.counted[kindIndex]));
-        line += part;
-        for (std::size_t level = 0; level < RepeatCensus::Levels; ++level) {
-            std::snprintf(part, sizeof(part), "%s %s %.1f/%.1f %%", level == 0u ? "" : ",", names[level], share(census.last[kindIndex][level], census.counted[kindIndex]), share(census.recent[kindIndex][level], census.counted[kindIndex]));
-            line += part;
-        }
-    }
-    std::fprintf(stderr, "[recode-repeat] (10 s, %llu frames; equal to an operation of the frame before / of one of the last %zu frames) %s; constant bytes %.0f an operation\n", static_cast<unsigned long long>(census.frames), RepeatCensus::Depth, line.c_str(),
-                 census.counted[0] + census.counted[1] != 0u ? static_cast<double>(census.sizes) / static_cast<double>(census.counted[0] + census.counted[1]) : 0.0);
-    std::string trace;
-    for (const auto& addresses : census.traced) {
-        trace += " [";
-        for (const auto address : addresses) {
-            char word[24];
-            std::snprintf(word, sizeof(word), " 0x%llx", static_cast<unsigned long long>(address));
-            trace += word;
-        }
-        trace += " ]";
-    }
-    std::fprintf(stderr, "[recode-repeat] first known buffers of program %016llx's first operation in each of the last frames:%s\n", static_cast<unsigned long long>(Downgrades::ProgramHash(census.tracedProgram)), trace.c_str());
-    census.counted = {};
-    census.last = {};
-    census.recent = {};
-    census.frames = 0;
-    census.sizes = 0;
-}
-
 void dropTableUpdates(const Operation& operation, const ResolvedDraw& resolved) {
     const auto program = resolved.stages.empty() ? 0u : resolved.stages.back().program.codeAddress;
     for (const auto& use : resolved.uses) {
@@ -690,27 +322,7 @@ void dropTableUpdates(const Operation& operation, const ResolvedDraw& resolved) 
 }
 
 void noteWriters(const Operation& operation, const ResolvedDraw* resolved) {
-    noteRepeat(operation, resolved);
     if (resolved != nullptr) dropTableUpdates(operation, *resolved);
-    if (resolved == nullptr || !tracksWriters()) return;
-    auto& all = pendingWriters();
-    std::lock_guard lock(all.mutex);
-    auto& writes = all.queues[operation.queue];
-    pruneQueueWrites(writes);
-    if (!all.captured.empty()) std::erase_if(all.writers, passed);
-    for (const auto& use : resolved->uses) {
-        if (!use.write || use.size == 0u) continue;
-        const PendingWriter writer{operation.queue, operation.submission, operation.packetOffset, use.address, use.address + use.size};
-        if (use.size > PendingWriters::LargeBytes) {
-            if (writes.large.size() < PendingWriters::Bound) writes.large.push_back(writer);
-        } else if (writes.entries.size() < PendingWriters::Bound) {
-            writes.entries.push_back(writer);
-            for (auto page = writer.begin / PendingWriters::CapturedGrain; page * PendingWriters::CapturedGrain < writer.end; ++page) ++writes.pages[page];
-        }
-        if (!capturedOverlaps(all, writer.begin, writer.end)) continue;
-        if (all.writers.size() >= PendingWriters::Bound) all.writers.pop_front();
-        all.writers.push_back(writer);
-    }
 }
 
 struct LaneWatch {
@@ -720,14 +332,7 @@ struct LaneWatch {
     std::atomic<std::uint32_t> kind{0};
     std::atomic<std::uint32_t> queue{~0u};
     std::atomic<std::int64_t> since{0};
-    std::array<std::atomic<const char*>, 16> stageNames{};
-    std::array<std::atomic<std::uint64_t>, 16> stageNanoseconds{};
 };
-
-bool timesLaneStages() {
-    static const bool on = std::getenv("APS5_RECODE_LANE_LAG") != nullptr;
-    return on;
-}
 
 constexpr std::size_t LaneWatches = 13;
 
@@ -747,22 +352,8 @@ LaneWatch& laneWatch(std::uint32_t queue) {
 const char* swapLaneStage(std::uint32_t queue, const char* stage) {
     auto& watch = laneWatch(queue);
     watch.queue.store(queue, std::memory_order_relaxed);
-    const auto now = watchNow();
-    const auto before = watch.since.exchange(now, std::memory_order_relaxed);
-    const char* previous = watch.stage.exchange(stage, std::memory_order_relaxed);
-    if (timesLaneStages() && before != 0) {
-        for (std::size_t slot = 0; slot < watch.stageNames.size(); ++slot) {
-            const char* name = watch.stageNames[slot].load(std::memory_order_relaxed);
-            if (name == nullptr) {
-                watch.stageNames[slot].store(previous, std::memory_order_relaxed);
-                name = previous;
-            }
-            if (name != previous) continue;
-            watch.stageNanoseconds[slot].fetch_add(static_cast<std::uint64_t>(now - before), std::memory_order_relaxed);
-            break;
-        }
-    }
-    return previous;
+    watch.since.store(watchNow(), std::memory_order_relaxed);
+    return watch.stage.exchange(stage, std::memory_order_relaxed);
 }
 
 class LaneStage {
@@ -777,38 +368,6 @@ private:
     const char* previous;
 };
 
-void waitCapturedWriters(std::uint32_t queue) {
-    if (!tracksWriters()) return;
-    auto& all = pendingWriters();
-    std::vector<PendingWriter> due;
-    {
-        std::lock_guard lock(all.mutex);
-        std::erase_if(all.writers, [](const PendingWriter& writer) { return Loop::Passed(writer.queue, writer.submission, writer.packetOffset); });
-        std::ranges::copy_if(all.writers, std::back_inserter(due), [&](const PendingWriter& writer) { return writer.queue == queue; });
-    }
-    const LaneStage watched(queue, "awaiting captured writers");
-    for (const auto& writer : due) {
-        all.waits.fetch_add(1, std::memory_order_relaxed);
-        if (Loop::WaitPassed(writer.queue, writer.submission, writer.packetOffset, std::chrono::milliseconds(2000))) continue;
-        if (all.timeouts.fetch_add(1, std::memory_order_relaxed) < 20u) std::fprintf(stderr, "[recode-capture-writer] waited 2 s for queue 0x%x submission %llu offset %u (writes 0x%llx+0x%llx) to be recorded\n", writer.queue, static_cast<unsigned long long>(writer.submission), writer.packetOffset, static_cast<unsigned long long>(writer.begin), static_cast<unsigned long long>(writer.end - writer.begin));
-        std::lock_guard lock(all.mutex);
-        std::erase_if(all.writers, [&](const PendingWriter& held) { return held.queue == writer.queue && held.submission == writer.submission && held.packetOffset == writer.packetOffset; });
-    }
-}
-
-bool parallelResolveEnabled() {
-    static const bool on = std::getenv("APS5_RECODE_SERIAL_RESOLVE") == nullptr;
-    return on;
-}
-
-bool recyclesJobs() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_JOB_RECYCLING");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return on;
-}
-
 struct SharedBank {
     std::uint64_t version = 0;
     std::shared_ptr<const Registers> registers;
@@ -818,7 +377,7 @@ struct SharedBank {
         if (now == 0u) return std::make_shared<const Registers>(live);
         if (registers == nullptr || version != now) {
             registers.reset();
-            auto copy = recyclesJobs() ? copies.Take() : std::make_shared<Registers>();
+            auto copy = copies.Take();
             *copy = live;
             registers = std::move(copy);
             version = now;
@@ -835,13 +394,8 @@ struct SharedBanks {
 class JobState {
 public:
     void Take(const QueueState& live, const BankVersions& versions, SharedBanks& shared) {
-        static const bool full = std::getenv("APS5_RECODE_FULL_BUILD_STATE") != nullptr;
         whole.reset();
         shader.CopyValues(live.shader);
-        if (full) {
-            whole = std::make_unique<QueueState>(live);
-            return;
-        }
         context = shared.context.Of(live.context, versions.context);
         userConfig = shared.userConfig.Of(live.userConfig, versions.userConfig);
         indexBase = live.indexBase;
@@ -901,73 +455,20 @@ private:
     bool splitPrepare = false;
 };
 
-bool tracesLaneWaits() {
-    static const bool on = std::getenv("APS5_RECODE_TRACE_LANE_WAITS") != nullptr;
-    return on;
-}
-
-bool poolsDispatches() {
-    static const bool on = std::getenv("APS5_RECODE_NO_POOL_DISPATCHES") == nullptr;
-    return on;
-}
-
-bool passesBehindBuilds() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_PASSES_BEHIND_BUILDS");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return on;
-}
-
-bool waitsForRoom() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_LANE_ROOM_WAIT");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return on;
-}
-
-bool workerCommits() {
-    static const bool on = std::getenv("APS5_RECODE_NO_WORKER_COMMIT") == nullptr;
-    return on;
-}
-
-std::size_t pendingLimit() {
-    static const std::size_t limit = [] {
-        const char* value = std::getenv("APS5_RECODE_PENDING_LIMIT");
-        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
-        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{2048};
-    }();
-    return limit;
-}
+constexpr std::size_t PendingLimit = 2048;
 
 std::size_t poolWorkers() {
     static const std::size_t workers = [] {
-        const char* value = std::getenv("APS5_RECODE_POOL_WORKERS");
-        const auto defaultWorkers = std::clamp<unsigned long long>(std::thread::hardware_concurrency() / 2u, 4ull, 8ull);
-        const auto parsed = value == nullptr || *value == '\0' ? defaultWorkers : std::strtoull(value, nullptr, 10);
-        return static_cast<std::size_t>(std::clamp<unsigned long long>(parsed, 1ull, 16ull));
+        return static_cast<std::size_t>(std::clamp(std::thread::hardware_concurrency() / 2u, 4u, 8u));
     }();
     return workers;
 }
 
 std::size_t pooledReplayBatch() {
     static const std::size_t batch = [] {
-        const char* value = std::getenv("APS5_RECODE_POOL_REPLAYS");
-        if (value == nullptr || *value == '\0') return std::thread::hardware_concurrency() >= 8u ? std::size_t{16} : std::size_t{0};
-        return static_cast<std::size_t>(std::min(std::strtoull(value, nullptr, 10), 64ull));
+        return std::thread::hardware_concurrency() >= 8u ? std::size_t{16} : std::size_t{0};
     }();
     return batch;
-}
-
-bool checksParallelBuilds() {
-    static const bool on = std::getenv("APS5_RECODE_PARALLEL_CHECK") != nullptr;
-    return on;
-}
-
-bool tracksQueueLoad() {
-    static const bool on = std::getenv("APS5_RECODE_RESOLVE_QUEUES") != nullptr;
-    return on;
 }
 
 struct QueueLoad {
@@ -1038,17 +539,7 @@ private:
 };
 
 std::chrono::steady_clock::time_point queueLoadStart() {
-    return tracksQueueLoad() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-}
-
-bool hasPendingWriters(std::uint32_t queue) {
-    if (!tracksWriters()) return false;
-    auto& all = pendingWriters();
-    std::lock_guard lock(all.mutex);
-    for (const auto& writer : all.writers) {
-        if (writer.queue == queue && !Loop::Passed(writer.queue, writer.submission, writer.packetOffset)) return true;
-    }
-    return false;
+    return std::chrono::steady_clock::time_point{};
 }
 
 struct CatchUp {
@@ -1062,40 +553,10 @@ CatchUp& catchUp() {
     return state;
 }
 
-bool resolvesAfterRecord(std::uint32_t queue) {
-    static const std::vector<std::uint32_t> queues = [] {
-        std::vector<std::uint32_t> parsed;
-        const char* text = std::getenv("APS5_RECODE_RESOLVE_AFTER_RECORD");
-        if (text == nullptr || !Loop::OwnsLoop()) return parsed;
-        if (std::strcmp(text, "all") == 0) {
-            parsed.push_back(~0u);
-            return parsed;
-        }
-        while (*text != 0) {
-            char* end = nullptr;
-            const auto value = std::strtoul(text, &end, 16);
-            if (end == text) break;
-            parsed.push_back(static_cast<std::uint32_t>(value));
-            text = *end == ',' ? end + 1 : end;
-        }
-        return parsed;
-    }();
-    return std::ranges::any_of(queues, [&](std::uint32_t listed) { return listed == ~0u || listed == queue; });
-}
-
 constexpr std::uint32_t LaneQueues = 64;
 
-bool resolvesAfterWaits(std::uint32_t queue) {
-    static const int mode = [] {
-        const char* text = std::getenv("APS5_RECODE_RESOLVE_AFTER_WAITS");
-        if (!Loop::OwnsLoop() || (text != nullptr && std::strcmp(text, "0") == 0)) return 0;
-        return text != nullptr && std::strcmp(text, "all") == 0 ? 2 : 1;
-    }();
-    return mode == 2 || (mode == 1 && queue != 0u);
-}
-
 bool resolvesEarly(std::uint32_t queue) {
-    return EarlyResolve::Enabled() && queue < LaneQueues && resolvesAfterWaits(queue) && !resolvesAfterRecord(queue) && Loop::OneRecordThread();
+    return queue != 0u && queue < LaneQueues;
 }
 
 bool orderingWait(const Operation& operation) {
@@ -1104,15 +565,14 @@ bool orderingWait(const Operation& operation) {
 }
 
 void notePushed(const Operation& operation) {
-    noteSegmentCut(operation);
-    if (!resolvesAfterRecord(operation.queue) && !(resolvesAfterWaits(operation.queue) && orderingWait(operation))) return;
+    if (operation.queue == 0u || !orderingWait(operation)) return;
     auto& state = catchUp();
     std::lock_guard lock(state.mutex);
     state.lastPushed[operation.queue] = {operation.submission, operation.packetOffset};
 }
 
 void awaitOwnRecord(std::uint32_t queue) {
-    if (!resolvesAfterRecord(queue) && !resolvesAfterWaits(queue)) return;
+    if (queue == 0u) return;
     auto& state = catchUp();
     std::pair<std::uint64_t, std::uint32_t> last;
     {
@@ -1124,11 +584,9 @@ void awaitOwnRecord(std::uint32_t queue) {
     if (Loop::Passed(queue, last.first, last.second)) return;
     state.waits.fetch_add(1, std::memory_order_relaxed);
     const LaneStage watched(queue, "awaiting its own record"); 
-    if (!resolvesAfterRecord(queue)) {
-        for (std::uint32_t round = 0; round < 10u; ++round) {
-            if (Loop::WaitPassed(queue, last.first, last.second, std::chrono::milliseconds(2000))) return;
-        }
-    } else if (Loop::WaitPassed(queue, last.first, last.second, std::chrono::milliseconds(2000))) return;
+    for (std::uint32_t round = 0; round < 10u; ++round) {
+        if (Loop::WaitPassed(queue, last.first, last.second, std::chrono::milliseconds(2000))) return;
+    }
     if (state.timeouts.fetch_add(1, std::memory_order_relaxed) < 20u) std::fprintf(stderr, "[recode-resolve-after-record] queue 0x%x waited 2 s for submission %llu offset %u to be recorded\n", queue, static_cast<unsigned long long>(last.first), last.second);
 }
 
@@ -1161,7 +619,6 @@ struct BuildTargets {
     ShaderRecompiler::SpirvTarget wave64;
     TemplateTable* templates = nullptr;
     bool fixedSlots = false;
-    bool verify = false;
 };
 
 struct JobCosts {
@@ -1177,7 +634,6 @@ struct BuiltDrawJob;
 struct JobFacts {
     const DriverDetail::Submission* submission = nullptr;
     const BuildTargets* targets = nullptr;
-    std::shared_ptr<const ResolvedDraw> check;
     std::shared_ptr<EarlyDispatch> early;
     std::function<void(BuiltDrawJob&)> renew;
     bool (*replay)(void*, BuiltDrawJob&) = nullptr;
@@ -1219,7 +675,6 @@ struct BuiltDrawJob : JobFacts {
 
     void Release() {
         state.Release();
-        check.reset();
         early.reset();
         programSet.reset();
         learned.clear();
@@ -1364,7 +819,7 @@ private:
 
     static void build(BuiltDrawJob& job) {
         const auto& targets = *job.targets;
-        ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *targets.context, targets.graphics, targets.fixedSlots, targets.templates, targets.verify};
+        ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *targets.context, targets.graphics, targets.fixedSlots, targets.templates};
         if (job.dispatch) {
             inputs.computeWave32 = &targets.wave32;
             inputs.computeWave64 = &targets.wave64;
@@ -1398,19 +853,13 @@ private:
             bool asks = run(job, batched);
             for (const auto& follower : followers) asks = run(follower, true) || asks;
             DrawPacks::Close();
-            if (asks && committed && workerCommits()) committed(resolvingQueue);
+            if (asks && committed) committed(resolvingQueue);
         }
     }
 
     bool run(const std::shared_ptr<BuiltDrawJob>& job, bool batched) {
         const auto startedAt = std::chrono::steady_clock::now();
         bool replayed = false;
-        const bool traces = tracesLaneWaits();
-        JobCosts before;
-        if (traces) {
-            job->startedAt.store(watchNow(), std::memory_order_relaxed);
-            before = {0u, 0u, MemoryCore::ThreadParkedNanoseconds(), MemoryCore::ThreadReadBackNanoseconds(), MemoryCore::ThreadFlushCosts()};
-        }
         setResolvingQueue(job->operation.queue);
         const TableUpdates::PointScope tablePoint({job->operation.queue, job->operation.submission, job->operation.packetOffset});
         try {
@@ -1424,13 +873,6 @@ private:
             job->reason = error.what();
         }
         setResolvingQueue(~0u);
-        if (traces) {
-            const auto& flush = MemoryCore::ThreadFlushCosts();
-            job->costs = std::make_unique<JobCosts>();
-            job->costs->parked = MemoryCore::ThreadParkedNanoseconds() - before.parked;
-            job->costs->readBack = MemoryCore::ThreadReadBackNanoseconds() - before.readBack;
-            job->costs->flush = {flush.lockWait - before.flush.lockWait, flush.staged - before.flush.staged, flush.protect - before.flush.protect};
-        }
         job->buildNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startedAt).count());
         {
             std::lock_guard doneLock(job->doneMutex);
@@ -1441,7 +883,7 @@ private:
             job->renew(*job);
             return false;
         }
-        if (batched && !replayed && committed && workerCommits()) {
+        if (batched && !replayed && committed) {
             committed(job->operation.queue);
             return false;
         }
@@ -1503,7 +945,7 @@ public:
         computeWave32 = HeapTarget(device->ComputeTarget(32u));
         computeWave64 = HeapTarget(device->ComputeTarget(64u));
         fixedSlots = device->GraphicsPipelineLibraries();
-        allTargets.push_back(std::make_unique<const BuildTargets>(BuildTargets{context.get(), target, computeWave32, computeWave64, &templates, fixedSlots, verifyTemplates()}));
+        allTargets.push_back(std::make_unique<const BuildTargets>(BuildTargets{context.get(), target, computeWave32, computeWave64, &templates, fixedSlots}));
         buildTargets.store(allTargets.back().get(), std::memory_order_release);
         try {
             if (!Heap::VulkanHeapDevice::Supported(*context)) {
@@ -1525,7 +967,7 @@ public:
             table = std::make_unique<Heap::SlotTable>(*heap, heap->SampledSlotCount(), heap->SamplerSlotCount(), heap->StorageSlotCount(), heap->WideSlotCount());
             memo = std::make_unique<Heap::Memo>(Events::Shared(), Events::Images());
             refill = std::make_unique<Heap::Refill>(*table, *memo, [this](const Heap::SlotRequest& request) { return image(request); }, [this](const Heap::SlotRequest& request) { return sampler(request); });
-            if (dispatchesRouted() && storageDispatches()) refill->SetDeferTest([this](const Heap::SlotRequest& request) { return storageWrittenRead(request); });
+            refill->SetDeferTest([this](const Heap::SlotRequest& request) { return storageWrittenRead(request); });
             mirror = std::make_unique<Tables::TableMirror>(*refill, Events::Shared(), Events::Images());
             if (imagesRouted() && surfaces == nullptr) {
                 surfaceDevice = std::make_unique<Images::VulkanSurfaceDevice>(*context);
@@ -1533,7 +975,7 @@ public:
                 targetViews = std::make_unique<Images::TargetViews>(*context);
                 publishedSurfaces.store(surfaces.get(), std::memory_order_release);
             }
-            mirror->SetDeferredStable(surfaces != nullptr && Images::OwnersEnabled() && SampledRecordsAll());
+            mirror->SetDeferredStable(surfaces != nullptr);
             hasRefill.store(true, std::memory_order_release);
             published.store(heap.get(), std::memory_order_release);
             publishedTable.store(table.get(), std::memory_order_release);
@@ -1569,8 +1011,6 @@ public:
     static Loop::Item loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state) {
         Loop::Ensure(operation.queue);
         if (operation.kind == OpKind::Flip) {
-            static const bool traced = std::getenv("APS5_RECODE_TRACE_LOOP") != nullptr;
-            if (traced) std::fprintf(stderr, "[recode-loop-trace] flip decoded q%u submission %llu offset %u\n", operation.queue, static_cast<unsigned long long>(operation.submission), operation.packetOffset);
         }
         Loop::Item item{operation, std::move(resolved), state.Held(), std::nullopt, {}, {}, state.Guards(), state.Live().sampleDumpBlocks};
         const auto* submission = state.CurrentSubmission();
@@ -1629,7 +1069,6 @@ public:
     struct PlanAttempt {
         std::shared_ptr<const ResolvedDraw> resolved;
         DrawPacks::Reference packed;
-        bool verify = false;
         bool learn = false;
         std::vector<PatchWord> patch;
     };
@@ -1645,7 +1084,7 @@ public:
     }
 
     [[nodiscard]] std::shared_ptr<BuiltDrawJob> newJob(std::uint32_t queue) {
-        if (queue >= LaneQueues || !recyclesJobs()) return std::make_shared<BuiltDrawJob>();
+        if (queue >= LaneQueues) return std::make_shared<BuiltDrawJob>();
         auto job = laneJobs[queue].Take();
         job->Renew();
         return job;
@@ -1672,7 +1111,7 @@ public:
     }
 
     static bool poolsReplays(std::uint32_t queue) {
-        return pooledReplayBatch() != 0u && queue < LaneQueues && Plans::Enabled() && workerCommits() && !tracksWriters() && !resolvesAfterRecord(queue) && !resolvesAfterWaits(queue);
+        return queue == 0u && pooledReplayBatch() != 0u && Plans::Enabled();
     }
 
     void holdDraw(const Operation& operation, const ResolveInput& state) {
@@ -1726,7 +1165,7 @@ public:
         taken.work.erase(taken.work.begin());
         first->followers = std::move(taken.work);
         builderPool.Submit(std::move(first), [this](std::uint32_t asked) { askCommit(asked); }, [this](ProgramSet& programs) { prepareTables(programs); });
-        drainQueue(queue, pendingLimit(), false, "awaiting builds: pending limit at a batch of draws");
+        drainQueue(queue, PendingLimit, false, "awaiting builds: pending limit at a batch of draws");
     }
 
     static bool replayHeld(void* resolver, BuiltDrawJob& job) {
@@ -1736,7 +1175,7 @@ public:
         state.submission = job.submission;
         state.patch = job.patch;
         auto attempt = self.attemptReplay(job.operation, state, false, false, job.item.parameters ? &*job.item.parameters : nullptr);
-        if (attempt.resolved == nullptr || attempt.verify) {
+        if (attempt.resolved == nullptr) {
             takeAttempt(job, std::move(attempt));
             return false;
         }
@@ -1777,10 +1216,10 @@ public:
     PlanAttempt attemptDispatch(const Operation& operation, const ResolveInput& state, EarlyDispatch* early) {
         if (!Plans::Enabled()) return {};
         auto attempt = attemptReplay(operation, state, true);
-        if (early == nullptr || attempt.resolved == nullptr || attempt.verify) return attempt;
+        if (early == nullptr || attempt.resolved == nullptr) return attempt;
         early->witness = EarlyResolve::Witness::Take(readsOf(*attempt.resolved), EarlyResolve::GuestAccess());
         attempt = attemptReplay(operation, state, true, true);
-        if (attempt.resolved != nullptr && !attempt.verify && !early->witness.Covers(readsOf(*attempt.resolved))) attempt = {};
+        if (attempt.resolved != nullptr && !early->witness.Covers(readsOf(*attempt.resolved))) attempt = {};
         return attempt;
     }
 
@@ -1828,13 +1267,11 @@ public:
     void Consume(const Operation& operation, const ResolveInput& state) {
         const TableUpdates::Point tablePoint{operation.queue, operation.submission, operation.packetOffset};
         const TableUpdates::PointScope tableScope(tablePoint);
-        if (TableUpdates::Enabled()) {
-            if (operation.kind == OpKind::SubmissionEnd) TableUpdates::NoteDecoded(operation.queue, operation.submission);
-            else if (operation.kind == OpKind::Copy || operation.kind == OpKind::Fill) TableUpdates::Drop(operation.address, operation.size);
-            else if (IsDraw(operation.kind) || IsDispatch(operation.kind)) {
-                if (operation.queue < tableAwaited.size() && std::exchange(tableAwaited[operation.queue], operation.submission) != operation.submission && !TableUpdates::AwaitEarlier(tablePoint)) tableMissed[operation.queue] = operation.submission;
-                if (operation.kind == OpKind::Dispatch) applyTableUpdate(operation, state);
-            }
+        if (operation.kind == OpKind::SubmissionEnd) TableUpdates::NoteDecoded(operation.queue, operation.submission);
+        else if (operation.kind == OpKind::Copy || operation.kind == OpKind::Fill) TableUpdates::Drop(operation.address, operation.size);
+        else if (IsDraw(operation.kind) || IsDispatch(operation.kind)) {
+            if (operation.queue < tableAwaited.size() && std::exchange(tableAwaited[operation.queue], operation.submission) != operation.submission && !TableUpdates::AwaitEarlier(tablePoint)) tableMissed[operation.queue] = operation.submission;
+            if (operation.kind == OpKind::Dispatch) applyTableUpdate(operation, state);
         }
         auto& watch = laneWatch(operation.queue);
         watch.submission.store(operation.submission, std::memory_order_relaxed);
@@ -1843,20 +1280,14 @@ public:
         const LaneStage watched(operation.queue, "resolving");
         if (!IsDraw(operation.kind) && operation.kind != OpKind::Marker) sendHeldDraws(operation.queue);
         if (operation.kind == OpKind::Flip) {
-            noteRepeatFrame();
             NoteLaneFlip();
             if (Plans::Enabled()) Plans::NoteFlip();
         }
         if (IsDispatch(operation.kind)) {
-            if (!routesQueue(operation.queue)) return;
-            if (poolsDispatches() && parallelResolveEnabled() && Loop::OwnsLoop() && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
-                if (hasPendingWriters(operation.queue)) {
-                    drainQueue(operation.queue, 0u, false, "awaiting builds: pending writers before a pooled dispatch");
-                    waitCapturedWriters(operation.queue);
-                }
+            if (attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
                 auto early = earlyDispatch(operation, state);
                 auto attempt = attemptDispatch(operation, state, early.get());
-                if (attempt.resolved != nullptr && !attempt.verify) {
+                if (attempt.resolved != nullptr) {
                     pushReplayed(operation, state, std::move(attempt.resolved), true, std::move(early), std::move(attempt.packed));
                     return;
                 }
@@ -1870,7 +1301,7 @@ public:
                     pushPendingLocked(operation.queue, job);
                 }
                 builderPool.Submit(job, [this](std::uint32_t queue) { askCommit(queue); }, [this](ProgramSet& programs) { prepareTables(programs); });
-                drainQueue(operation.queue, pendingLimit(), false, "awaiting builds: pending limit at a dispatch");
+                drainQueue(operation.queue, PendingLimit, false, "awaiting builds: pending limit at a dispatch");
                 drainQueue(operation.queue, 0u, true);
                 return;
             }
@@ -1879,27 +1310,20 @@ public:
             std::shared_ptr<VulkanDevice> device;
             const Graphics::Context* bound = nullptr;
             awaitTurn(operation.queue);
-            waitCapturedWriters(operation.queue);
             {
                 const auto loadStarted = queueLoadStart();
                 std::lock_guard lock(mutex);
                 const QueueLoadScope loadScope(operation.queue, true, loadStarted);
                 setResolvingQueue(operation.queue);
-                const auto costStarted = Downgrades::CostStart();
                 dispatch = resolveDispatch(operation, state);
-                if (costStarted != 0 && dispatch != nullptr && !dispatch->stages.empty()) Downgrades::NoteCost(dispatch->stages.back().program.codeAddress, Downgrades::Cost::Resolve, costStarted);
                 setResolvingQueue(~0u);
                 device = attached;
                 bound = context.get();
             }
             noteWriters(operation, dispatch.get());
             if (dispatch != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *dispatch);
-            if (Loop::OwnsLoop()) {
-                Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(dispatch), state));
-                notePushed(operation);
-                return;
-            }
-            dispatchHandoff.Offer(operation.queue, operation.submission, operation.packetOffset, std::move(dispatch));
+            Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(dispatch), state));
+            notePushed(operation);
             return;
         }
         if (!IsDraw(operation.kind)) {
@@ -1907,17 +1331,15 @@ public:
             if (holdMarker(operation, state)) return;
             const bool ordering = orderingWait(operation);
             if (ordering && operation.queue < LaneQueues) orderingWaits[operation.queue].emplace(operation.submission, operation.packetOffset);
-            if (workerCommits() && Loop::OwnsLoop() && (!ordering || resolvesEarly(operation.queue) || (!resolvesAfterRecord(operation.queue) && !resolvesAfterWaits(operation.queue))) && deferBehindBuilds(operation, state)) return;
+            if ((!ordering || operation.queue < LaneQueues) && deferBehindBuilds(operation, state)) return;
             drainQueue(operation.queue, 0u, false, "awaiting builds: before a non-draw");
-            if (Loop::OwnsLoop()) {
-                Loop::QueueFor(operation.queue).Push(loopItem(operation, nullptr, state));
-                notePushed(operation);
-            }
+            Loop::QueueFor(operation.queue).Push(loopItem(operation, nullptr, state));
+            notePushed(operation);
             return;
         }
         if (operation.resolved) {
             if (const auto metadata = Graphics::DecodeColorMetadataPass(state.Live())) {
-                if (Loop::OwnsLoop() && passesBehindBuilds() && poolsReplays(operation.queue)) {
+                if (poolsReplays(operation.queue)) {
                     auto item = loopItem(operation, nullptr, state);
                     item.colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
                     pushBehindBuilds(operation, std::move(item));
@@ -1925,16 +1347,14 @@ public:
                 }
                 sendHeldDraws(operation.queue);
                 drainQueue(operation.queue, 0u, false, "awaiting builds: before a color metadata pass");
-                if (Loop::OwnsLoop()) {
-                    auto item = loopItem(operation, nullptr, state);
-                    item.colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
-                    Loop::QueueFor(operation.queue).Push(std::move(item));
-                    notePushed(operation);
-                    return;
-                }
-            } else if (operation.kind == OpKind::Draw && Loop::OwnsLoop()) {
+                auto item = loopItem(operation, nullptr, state);
+                item.colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
+                Loop::QueueFor(operation.queue).Push(std::move(item));
+                notePushed(operation);
+                return;
+            } else if (operation.kind == OpKind::Draw) {
                 if (auto expand = depthExpandOf(state.Live())) {
-                    if (passesBehindBuilds() && poolsReplays(operation.queue)) {
+                    if (poolsReplays(operation.queue)) {
                         auto item = loopItem(operation, nullptr, state);
                         item.depthExpandPass = std::make_shared<Graphics::DepthExpandPass>(*expand);
                         pushBehindBuilds(operation, std::move(item));
@@ -1944,32 +1364,20 @@ public:
                     drainQueue(operation.queue, 0u, false, "awaiting builds: before a depth expand pass");
                     auto item = loopItem(operation, nullptr, state);
                     item.depthExpandPass = std::make_shared<Graphics::DepthExpandPass>(*expand);
-                    if (item.parameters && !item.parameters->indirect && item.parameters->indexCount && item.parameters->instanceCount && tracksWriters()) {
-                        ResolvedDraw writes;
-                        const auto& source = expand->source;
-                        const auto texel = source.format == VK_FORMAT_D16_UNORM || source.format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u;
-                        if (expand->destination) writes.uses.push_back({expand->destination, Graphics::DepthSliceBytes(source.extent, texel), true, true});
-                        if (expand->stencilDestination) writes.uses.push_back({expand->stencilDestination, Graphics::DepthSliceBytes(source.extent, 1u), true, true});
-                        noteWriters(operation, &writes);
-                    }
                     Loop::QueueFor(operation.queue).Push(std::move(item));
                     notePushed(operation);
                     return;
                 }
             }
         }
-        if (operation.resolved && parallelResolveEnabled() && Loop::OwnsLoop() && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
+        if (operation.resolved && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
             if (poolsReplays(operation.queue)) {
                 holdDraw(operation, state);
                 return;
             }
-            if (hasPendingWriters(operation.queue)) {
-                drainQueue(operation.queue, 0u, false, "awaiting builds: pending writers before a pooled draw");
-                waitCapturedWriters(operation.queue);
-            }
             awaitTurn(operation.queue);
             auto attempt = Plans::Enabled() ? attemptReplay(operation, state, false) : PlanAttempt{};
-            if (attempt.resolved != nullptr && !attempt.verify) {
+            if (attempt.resolved != nullptr) {
                 pushReplayed(operation, state, std::move(attempt.resolved), false);
                 return;
             }
@@ -1980,7 +1388,7 @@ public:
                 pushPendingLocked(operation.queue, job);
             }
             builderPool.Submit(job, [this](std::uint32_t queue) { askCommit(queue); }, [this](ProgramSet& programs) { prepareTables(programs); });
-            drainQueue(operation.queue, pendingLimit(), false, "awaiting builds: pending limit at a draw");
+            drainQueue(operation.queue, PendingLimit, false, "awaiting builds: pending limit at a draw");
             drainQueue(operation.queue, 0u, true);
             return;
         }
@@ -1991,26 +1399,20 @@ public:
         const Graphics::Context* bound = nullptr;
         if (operation.resolved) {
             awaitTurn(operation.queue);
-            waitCapturedWriters(operation.queue);
             const auto loadStarted = queueLoadStart();
             std::lock_guard lock(mutex);
             const QueueLoadScope loadScope(operation.queue, false, loadStarted);
             setResolvingQueue(operation.queue);
-            const auto costStarted = Downgrades::CostStart();
             draw = resolve(operation, state);
-            if (costStarted != 0 && draw != nullptr && !draw->stages.empty()) Downgrades::NoteCost(draw->stages.back().program.codeAddress, Downgrades::Cost::Resolve, costStarted);
             setResolvingQueue(~0u);
             device = attached;
             bound = context.get();
         }
         noteWriters(operation, draw.get());
         if (draw != nullptr && device != nullptr && bound != nullptr) static_cast<void>(Record::RecordDrawPipelinePending(*bound, *draw, false));
-        if (Loop::OwnsLoop()) {
-            Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(draw), state));
-            notePushed(operation);
-            return;
-        }
-        handoff.Offer(operation.queue, operation.submission, operation.packetOffset, std::move(draw));
+        Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(draw), state));
+        notePushed(operation);
+        return;
     }
 
     void ConsumeFailed(const Operation& operation, const char* what) {
@@ -2020,13 +1422,9 @@ public:
             lastRefusal = reason;
             if (thrown.insert(reason.substr(0, 80)).second) std::fprintf(stderr, "[recode-resolve] first exception while resolving: %s\n", what);
         }
-        if (Loop::OwnsLoop()) {
-            Loop::Item failed;
-            failed.operation = operation;
-            Loop::QueueFor(operation.queue).Push(std::move(failed));
-        }
-        else if (IsDispatch(operation.kind)) dispatchHandoff.Offer(operation.queue, operation.submission, operation.packetOffset, nullptr);
-        else if (IsDraw(operation.kind)) handoff.Offer(operation.queue, operation.submission, operation.packetOffset, nullptr);
+        Loop::Item failed;
+        failed.operation = operation;
+        Loop::QueueFor(operation.queue).Push(std::move(failed));
     }
 
     std::shared_ptr<VulkanDevice> AttachedDevice() {
@@ -2069,7 +1467,7 @@ public:
 
     std::optional<Heap::Span> storageWrittenRead(const Heap::SlotRequest& request) {
         if ((request.flags & Heap::RequestFlag::Storage) != 0u) return std::nullopt;
-        if (surfaces != nullptr && Images::OwnersEnabled() && SampledRecordsAll()) return decodedSpanCached(request.words);
+        if (surfaces != nullptr) return decodedSpanCached(request.words);
         if (storageWrittenVersion.load(std::memory_order_acquire) == 0u) return std::nullopt;
         const auto span = decodedSpanCached(request.words);
         if (!span.has_value() || span->bytes == 0u) return std::nullopt;
@@ -2082,7 +1480,6 @@ public:
         return std::nullopt;
     }
 
-
     std::shared_ptr<Images::Surface> BindDeferredRecord(const Heap::SlotRequest& request, std::uint32_t& slot) {
         if (table == nullptr || (request.flags & Heap::RequestFlag::Atomic64) != 0u) return nullptr;
         auto record = storageRecordFor(request);
@@ -2091,7 +1488,7 @@ public:
     }
 
     static bool StorageRecordShape(const Heap::SlotRequest& request) {
-        if (!storageRecordsOn() || !recordStorageAtomics(request)) return false;
+        if (!recordStorageAtomics(request)) return false;
         return recordStorageShape((request.kind - Heap::LastSampledKind - 1u) % StorageShapes);
     }
 
@@ -2147,10 +1544,6 @@ public:
     }
 
 private:
-    static bool storageRecordsOn() {
-        static const bool records = std::getenv("APS5_RECODE_STORAGE_RECORDS") != nullptr || Images::OwnersEnabled();
-        return records;
-    }
 
 public:
     bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot, std::shared_ptr<const void> viewOwner = {}) {
@@ -2180,7 +1573,7 @@ public:
 private:
 
     std::shared_ptr<Images::Surface> storageRecordFor(const Heap::SlotRequest& request) {
-        if (!storageRecordsOn() || surfaces == nullptr) return nullptr;
+        if (surfaces == nullptr) return nullptr;
         if (!recordStorageAtomics(request)) return noteStaticRecordRefusal(StaticRefusalAtomic, "atomic storage");
         if (!recordStorageShape((request.kind - Heap::LastSampledKind - 1u) % StorageShapes)) return noteStaticRecordRefusal(StaticRefusalShape, "storage shape");
         std::string why;
@@ -2238,7 +1631,7 @@ private:
         ProgramSet serial;
         std::string reason;
         const auto& targets = *job.targets;
-        const ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *targets.context, targets.graphics, targets.fixedSlots, targets.templates, targets.verify};
+        const ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *targets.context, targets.graphics, targets.fixedSlots, targets.templates};
         bool built = false;
         try {
             if (job.dispatch) {
@@ -2311,13 +1704,6 @@ private:
         }
         const auto beforeTargets = dispatch.uses.size();
         auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.Programs(), job.state.Whole(), beforeTargets, slotsStarted, learned);
-        if (resolved != nullptr && !resolved->stages.empty() && ChecksReads(resolved->stages.front().program.codeAddress)) {
-            resolved->readHashes.clear();
-            for (std::size_t index = 0; index < resolved->uses.size(); ++index) {
-                const auto& use = resolved->uses[index];
-                resolved->readHashes.push_back(use.write || index >= resolved->imageBegin || use.size > (1ull << 20u) ? 0u : HashGuestRange(use.address, use.size));
-            }
-        }
         return resolved;
     }
 
@@ -2329,10 +1715,6 @@ private:
             return nullptr;
         }
         for (std::size_t phase = 0; phase < PhaseCount; ++phase) totals.phases[phase] += job.Programs().nanoseconds[phase];
-        if (job.Programs().templateMismatches != 0) {
-            totals.templateMismatches += job.Programs().templateMismatches;
-            totals.templateMismatch = job.Programs().templateMismatch;
-        }
         totals.programNanoseconds += job.buildNanoseconds;
         if (!job.built) {
             std::vector<GuestUse> targets;
@@ -2431,14 +1813,8 @@ private:
                         const auto result = Plans::Replay(*found.plans[index], live, out, failed, &moved);
                         if (result == Plans::Miss::None) {
                             if (moved) Plans::Note(Plans::Count::TargetsMoved);
-                            if (dispatch && !out.stages.empty() && ChecksReads(out.stages.front().program.codeAddress)) {
-                                for (std::size_t use = 0; use < out.uses.size(); ++use) {
-                                    const auto& entry = out.uses[use];
-                                    out.readHashes.push_back(entry.write || use >= out.imageBegin || entry.size > (1ull << 20u) ? 0u : HashGuestRange(entry.address, entry.size));
-                                }
-                            }
                             if (RecordPlans::Enabled()) out.lanePlan = found.plans[index];
-                            if (DrawChain::AsksPages() && (!dispatch || DrawPacks::TakesDispatch(out))) DrawChain::CollectReadPages(out);
+                            if (!dispatch || DrawPacks::TakesDispatch(out)) DrawChain::CollectReadPages(out);
                             if (packs != nullptr) attempt.packed = DrawPacks::Add(out, *packs);
                             else if (dispatch) attempt.packed = DrawPacks::AddDispatch(out);
                             if (Touches::Enabled()) {
@@ -2461,10 +1837,7 @@ private:
         if (attempt.resolved != nullptr) {
             attempt.learn = false;
             Plans::Touch(*used, frame);
-            if (Plans::VerifyFrame(frame)) {
-                attempt.verify = true;
-                miss = Plans::Miss::VerifyFrame;
-            } else if (Downgrades::Active()) {
+            if (Downgrades::Active()) {
                 for (const auto& stage : used->stages) {
                     if (stage.learn.samplerDowngrades.empty()) continue;
                     const Downgrades::ProgramScope programScope(stage.program.codeAddress);
@@ -2486,7 +1859,6 @@ private:
     static void takeAttempt(BuiltDrawJob& job, PlanAttempt attempt) {
         job.learn = attempt.learn;
         job.patch = std::move(attempt.patch);
-        if (attempt.verify) job.check = std::move(attempt.resolved);
     }
 
     void finishReplayed(const Operation& operation, const ResolvedDraw& draw, bool dispatch) {
@@ -2541,16 +1913,6 @@ private:
         });
     }
 
-    void verifyReplay(const BuiltDrawJob& job, const ResolvedDraw* full) {
-        Plans::Note(Plans::Count::VerifyCompared);
-        const auto difference = full == nullptr ? std::string("full resolve refused") : Plans::Difference(*job.check, *full);
-        if (difference.empty()) return;
-        Plans::Note(Plans::Count::VerifyMismatches);
-        Plans::Poison(job.operation.structure.key, Plans::Frame());
-        const auto code = job.check->stages.empty() ? 0u : job.check->stages.back().program.codeAddress;
-        Downgrades::Note(code, Downgrades::Kind::ReplayMismatch, job.dispatch ? 1u : 0u, difference);
-    }
-
     void learnPlan(const BuiltDrawJob& job, const ResolvedDraw& draw) {
         const auto frame = Plans::Frame();
         const auto key = job.operation.structure.key;
@@ -2566,7 +1928,6 @@ private:
             Plans::Store(std::move(marker), frame);
         };
         if (!draw.complete) return refuse("incomplete");
-        if (!fastStagesEnabled()) return refuse("fast stages off");
         if (job.learned.size() != draw.stages.size() || draw.stages.empty()) return refuse("stages not learned");
         if (job.patch.size() != job.operation.structure.patchCount) return refuse("patch truncated");
         auto plan = std::make_shared<Plans::Plan>();
@@ -2624,7 +1985,6 @@ private:
             if (resolved.program.readList == nullptr) return refuse("stage without a read list");
             const bool servedTable = resolved.tableMap != nullptr && resolved.tableMap == servedTableMap();
             if (resolved.tableMap != nullptr && !servedTable) return refuse("image tables");
-            const bool cpuTableMap = false;
             if (!resolved.program.targetMerges.empty()) return refuse("target merges");
             if (resolved.program.capture == nullptr || resolved.program.variant == nullptr || resolved.program.result == nullptr) return refuse("stage without its program");
             if (resolved.program.stage != (job.dispatch ? ShaderRecompiler::ShaderStage::Compute : job.Programs().decode.programs[index].binary.stage) || resolved.program.codeAddress != sources[index].address) return refuse("stage order");
@@ -2671,7 +2031,7 @@ private:
                     deferredUseIndex.clear();
                 }
             }
-            plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, resolved.tableMap, cpuTableMap, allDirectImagesDeferred, std::move(deferredImageIndex), std::move(deferredUseIndex)});
+            plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, resolved.tableMap, allDirectImagesDeferred, std::move(deferredImageIndex), std::move(deferredUseIndex)});
         }
         plan->layout = draw.layout;
         plan->bytes = Plans::EstimateBytes(*plan);
@@ -2823,29 +2183,23 @@ private:
         std::shared_ptr<const ResolvedDraw> draw;
         std::shared_ptr<VulkanDevice> device;
         const Graphics::Context* bound = nullptr;
-        if (checksParallelBuilds()) waitCapturedWriters(queue);
         {
             std::lock_guard lock(mutex);
-            if (checksParallelBuilds()) checkBuiltDraw(job);
             auto* learned = job.learn ? &job.learned : nullptr;
             draw = job.dispatch ? finishBuiltDispatch(job, learned) : finishBuiltDraw(job, learned);
             device = attached;
             bound = context.get();
         }
-        if (job.check != nullptr) verifyReplay(job, draw.get());
         if (job.learn && draw != nullptr) learnPlan(job, *draw);
         noteWriters(job.operation, draw.get());
-        if (tracesLaneWaits()) noteLaneWait(job, draw != nullptr && !draw->stages.empty() ? draw->stages.back().program.codeAddress : 0u);
         if (draw != nullptr && device != nullptr && bound != nullptr) {
             if (job.dispatch) Record::PrebuildDispatch(*bound, *device, *draw);
             else static_cast<void>(Record::RecordDrawPipelinePending(*bound, *draw, false));
         }
         if (!job.dispatch && draw != nullptr && job.item.parameters) {
-            if (DrawChain::RunsCrossPacks()) {
-                auto packed = DrawPacks::Add(*draw, *job.item.parameters);
-                job.item.pack = std::move(packed.pack);
-                job.item.packDraw = packed.index;
-            }
+            auto packed = DrawPacks::Add(*draw, *job.item.parameters);
+            job.item.pack = std::move(packed.pack);
+            job.item.packDraw = packed.index;
             job.item.offsetRefusal = ApplyDrawOffsets(*draw, *job.item.parameters);
         }
         if (job.dispatch && draw != nullptr) {
@@ -2891,7 +2245,7 @@ private:
     }
 
     void noteRoom(std::size_t pending) {
-        if (pending > pendingLimit() || roomWaiters.load(std::memory_order_seq_cst) == 0u) return;
+        if (pending > PendingLimit || roomWaiters.load(std::memory_order_seq_cst) == 0u) return;
         { std::lock_guard lock(roomMutex); }
         roomCv.notify_all();
     }
@@ -2903,12 +2257,8 @@ private:
             while (!commitLock.try_lock()) {
                 if (pendingQueueCounts[queue].load(std::memory_order_acquire) <= keepLimit) return false;
                 if (std::chrono::steady_clock::now() - started >= SpinLimit) {
-                    if (waitsForRoom()) {
-                        awaitRoom(queue, keepLimit);
-                        continue;
-                    }
-                    commitLock.lock();
-                    return true;
+                    awaitRoom(queue, keepLimit);
+                    continue;
                 }
                 Waits::Pause();
             }
@@ -2948,24 +2298,11 @@ private:
             }
             if (waitFor == nullptr || onlyReady) return;
             const auto wallStarted = std::chrono::steady_clock::now();
-            const bool queued = tracesLaneWaits() && waitFor->startedAt.load(std::memory_order_relaxed) == 0;
             {
                 const LaneStage watched(queue, why != nullptr ? why : waitFor->dispatch ? "awaiting a pooled dispatch build" : "awaiting a pooled draw build");
                 static_cast<void>(Waits::Enabled() && Waits::Spin(Waits::Kind::Lane, [&] { return waitFor->done.load(std::memory_order_acquire); }));
                 std::unique_lock doneLock(waitFor->doneMutex);
                 waitFor->doneCv.wait(doneLock, [&] { return waitFor->done.load(std::memory_order_acquire); });
-            }
-            if (tracesLaneWaits() && waitFor->costs != nullptr) {
-                const auto waited = elapsed(wallStarted);
-                if (queued) {
-                    const auto started = waitFor->startedAt.load(std::memory_order_relaxed);
-                    const auto now = watchNow();
-                    const auto building = started > 0 && now > started ? static_cast<std::uint64_t>(now - started) : 0u;
-                    waitFor->costs->waitedBuilding += std::min(building, waited);
-                    waitFor->costs->waitedQueued += waited - std::min(building, waited);
-                } else {
-                    waitFor->costs->waitedBuilding += waited;
-                }
             }
             StageCosts::Note(StageCosts::Stage::Resolve, elapsed(wallStarted), 0u);
         }
@@ -2993,13 +2330,9 @@ private:
         const auto started = std::chrono::steady_clock::now();
         std::string reason;
         ProgramSet programs;
-        const ProgramInputs inputs{state.Live(), *submission->shaders, *context, target, fixedSlots, &templates, verifyTemplates()};
+        const ProgramInputs inputs{state.Live(), *submission->shaders, *context, target, fixedSlots, &templates};
         const bool built = BuildPrograms(inputs, operation.draw, programs, reason);
         for (std::size_t phase = 0; phase < PhaseCount; ++phase) totals.phases[phase] += programs.nanoseconds[phase];
-        if (programs.templateMismatches != 0) {
-            totals.templateMismatches += programs.templateMismatches;
-            totals.templateMismatch = programs.templateMismatch;
-        }
         if (!built) {
             std::vector<GuestUse> targets;
             TargetUses(state.Live(), targets);
@@ -3049,7 +2382,7 @@ private:
         const auto started = std::chrono::steady_clock::now();
         std::string reason;
         ProgramSet programs;
-        ProgramInputs inputs{state.Live(), *submission->shaders, *context, target, fixedSlots, &templates, verifyTemplates()};
+        ProgramInputs inputs{state.Live(), *submission->shaders, *context, target, fixedSlots, &templates};
         inputs.computeWave32 = &computeWave32;
         inputs.computeWave64 = &computeWave64;
         const bool built = BuildComputeProgram(inputs, operation.dispatch, programs, reason);
@@ -3073,13 +2406,6 @@ private:
         }
         const auto beforeTargets = dispatch.uses.size();
         auto resolved = resolveStages(dispatchTotals, std::move(dispatch), programs, inputs.queue, beforeTargets, slotsStarted);
-        if (resolved != nullptr && !resolved->stages.empty() && ChecksReads(resolved->stages.front().program.codeAddress)) {
-            resolved->readHashes.clear();
-            for (std::size_t index = 0; index < resolved->uses.size(); ++index) {
-                const auto& use = resolved->uses[index];
-                resolved->readHashes.push_back(use.write || index >= resolved->imageBegin || use.size > (1ull << 20u) ? 0u : HashGuestRange(use.address, use.size));
-            }
-        }
         return resolved;
     }
 
@@ -3102,7 +2428,6 @@ private:
 
     void prepareTables(ProgramSet& programs) {
         for (const auto& stage : programs.stages) prepareAnalysis(stage);
-        if (!memoizesTables()) return;
         for (auto& stage : programs.stages) {
             if (stage.capture == nullptr || stage.variant == nullptr || stage.result == nullptr || !stage.result->directHeap) continue;
             const auto memoKey = stage.variant->artifact.variantId;
@@ -3135,8 +2460,7 @@ private:
             const Downgrades::ProgramScope programScope(stage.codeAddress);
             const auto builtTables = std::exchange(stage.tables, nullptr);
             const auto preparedTables = std::exchange(stage.preparedTables, nullptr);
-            const bool allowStorage = storageDispatches() && (&counts == &dispatchTotals || storageDraws());
-            const bool canFastStage = programs.borderColors.empty() && fastStagesEnabled() && stage.targetMerges.empty() && stage.capture != nullptr && stage.variant != nullptr && stage.result != nullptr;
+            const bool canFastStage = programs.borderColors.empty() && stage.targetMerges.empty() && stage.capture != nullptr && stage.variant != nullptr && stage.result != nullptr;
             const auto* capturePtr = stage.capture.get();
             const auto* variantPtr = stage.variant.get();
             const auto* resultPtr = stage.result.get();
@@ -3144,7 +2468,7 @@ private:
             if (!canFastStage) counts.fastStageWhy[0]++;
             if (canFastStage) {
                 auto& entry = fastStages[fastStageSlot];
-                bool fastHit = entry.capturePtr == capturePtr && entry.variantPtr == variantPtr && entry.resultPtr == resultPtr && entry.allowStorage == allowStorage && !entry.capture.expired() && !entry.variant.expired() && !entry.result.expired();
+                bool fastHit = entry.capturePtr == capturePtr && entry.variantPtr == variantPtr && entry.resultPtr == resultPtr && entry.allowStorage == true && !entry.capture.expired() && !entry.variant.expired() && !entry.result.expired();
                 if (entry.capturePtr == nullptr) counts.fastStageWhy[1]++;
                 else if (entry.capturePtr != capturePtr && entry.variantPtr == variantPtr && entry.resultPtr == resultPtr) counts.fastStageWhy[2]++;
                 else if (entry.capturePtr != capturePtr) counts.fastStageWhy[3]++;
@@ -3264,7 +2588,7 @@ private:
                     }
                     snapshot = &merged;
                 }
-                if (!Heap::BuildSlotRequests(stage.variant->info, *snapshot, requests, statistics, reason, allowStorage)) {
+                if (!Heap::BuildSlotRequests(stage.variant->info, *snapshot, requests, statistics, reason, true)) {
                     refuse(counts, reason);
                     noteSlots(counts, slotsStarted);
                     return nullptr;
@@ -3358,7 +2682,7 @@ private:
                 const auto* stageCapturePtr = resolved.program.capture.get();
                 const void* stageVariantPtr = resolved.program.variant.get();
                 const auto memoKey = resolved.program.variant->artifact.variantId;
-                const bool useFastTable = memoizesTables() && memoKey != 0u;
+                const bool useFastTable = memoKey != 0u;
                 const std::size_t fastTableSlot = ((reinterpret_cast<std::uintptr_t>(stageCapturePtr) >> 6u) ^ memoKey) & (fastTables.size() - 1u);
                 auto& fastTable = fastTables[fastTableSlot];
                 if (useFastTable && fastTable.tables != nullptr && fastTable.capturePtr == stageCapturePtr && fastTable.variantPtr == stageVariantPtr && fastTable.memoKey == memoKey && !fastTable.capture.expired()) {
@@ -3443,7 +2767,7 @@ private:
                     entry.capturePtr = resolved.program.capture.get();
                     entry.variantPtr = resolved.program.variant.get();
                     entry.resultPtr = resolved.program.result.get();
-                    entry.allowStorage = allowStorage;
+                    entry.allowStorage = true;
                     entry.hasTableMap = hasTableMap;
                     entry.gpuServed = gpuServed;
                     entry.stamps = beforeStamps;
@@ -3563,7 +2887,7 @@ private:
         counts.uses += draw.uses.size();
         if (!draw.complete) counts.incomplete++;
         counts.resolved++;
-        if (DrawChain::AsksPages() && (draw.state != nullptr || DrawPacks::TakesDispatch(draw))) DrawChain::CollectReadPages(draw);
+        if (draw.state != nullptr || DrawPacks::TakesDispatch(draw)) DrawChain::CollectReadPages(draw);
         if (Touches::Enabled()) Touches::Collect(draw);
         return std::make_shared<const ResolvedDraw>(std::move(draw));
     }
@@ -3618,7 +2942,6 @@ public:
         }
         std::snprintf(text, sizeof(text), "; per draw: decode %.1f, prepare %.1f, capture %.1f, materialize %.1f, variant %.1f us", perDraw(totals.phases[PhaseDecode]), perDraw(totals.phases[PhasePrepare]), perDraw(totals.phases[PhaseCapture]), perDraw(totals.phases[PhaseMaterialize]), perDraw(totals.phases[PhaseVariant]));
         line += text;
-        line += "; gpu lock busy " + std::to_string(totals.lockBusy);
         const auto taken = [](std::array<std::atomic<std::uint64_t>, SampledClassCount>& counts) { return std::to_string(counts[SampledView].exchange(0, std::memory_order_relaxed)) + " views, " + std::to_string(counts[SampledCopy].exchange(0, std::memory_order_relaxed)) + " per-use copies, " + std::to_string(counts[SampledSnapshot].exchange(0, std::memory_order_relaxed)) + " snapshots"; };
         line += "; existing-cache sampled textures bound when resolved " + taken(sampledAhead) + "; bound when recorded " + taken(sampledAtRecord);
         line += "; their views " + std::to_string(viewChoices[ChoicePlain].exchange(0, std::memory_order_relaxed)) + " plain, " + std::to_string(viewChoices[ChoiceFirstLayer].exchange(0, std::memory_order_relaxed)) + " first layer, " + std::to_string(viewChoices[ChoiceArray].exchange(0, std::memory_order_relaxed)) + " array, " + std::to_string(viewChoices[ChoiceMismatch].exchange(0, std::memory_order_relaxed)) + " of another type than the slot";
@@ -3657,35 +2980,23 @@ public:
             };
             line += std::string(" (draws: ") + why(totals) + "; dispatches: " + why(dispatchTotals) + ")";
         }
-        if (verifyTemplates()) line += "; template mismatches " + std::to_string(totals.templateMismatches) + (totals.templateMismatch != nullptr ? std::string(" (") + totals.templateMismatch + ")" : std::string());
         for (const auto& [reason, count] : totals.reasons) line += "; " + reason + " " + std::to_string(count);
-        if (dispatchesRouted()) {
-            const auto& d = dispatchTotals;
-            const auto perDispatch = [&](std::uint64_t nanoseconds) { return d.draws == 0 ? 0.0 : static_cast<double>(nanoseconds) / 1000.0 / static_cast<double>(d.draws); };
-            std::snprintf(text, sizeof(text), "\n[recode-resolve] %llu dispatches, %llu resolved, %llu refused, %llu without device, %llu incomplete (%llu indirect, %llu placeholder); %llu slots, %.1f ranges per resolved dispatch [buffers %llu, images %llu]; programs %.1f us (capture %.1f, materialize %.1f), slots %.1f us per dispatch", static_cast<unsigned long long>(d.draws), static_cast<unsigned long long>(d.resolved), static_cast<unsigned long long>(d.refused), static_cast<unsigned long long>(d.noDevice), static_cast<unsigned long long>(d.incomplete), static_cast<unsigned long long>(d.indirect), static_cast<unsigned long long>(d.placeholderDraws), static_cast<unsigned long long>(d.slots), d.resolved == 0 ? 0.0 : static_cast<double>(d.uses) / static_cast<double>(d.resolved), static_cast<unsigned long long>(d.bufferUses), static_cast<unsigned long long>(d.imageUses), perDispatch(d.programNanoseconds), perDispatch(d.phases[PhaseCapture]), perDispatch(d.phases[PhaseMaterialize]), perDispatch(d.slotNanoseconds));
-            line += text;
-            std::snprintf(text, sizeof(text), " (buffers %.1f, requests %.1f, fill %.1f, image tables %.1f [%llu misses %.1f], mirror %.1f [unchanged %.1f, in place %.1f], layout %.1f)", perDispatch(d.bufferNanoseconds), perDispatch(d.requestNanoseconds), perDispatch(d.fillNanoseconds), perDispatch(d.tableNanoseconds), static_cast<unsigned long long>(d.tableMisses), perDispatch(d.tableMissNanoseconds), perDispatch(d.mirrorNanoseconds), perDispatch(d.mirrorUnchangedNanoseconds), perDispatch(d.mirrorInPlaceNanoseconds), perDispatch(d.layoutNanoseconds));
-            line += text;
-            const auto handed = dispatchHandoff.TakeCounts();
-            std::snprintf(text, sizeof(text), "; hand-off %llu offered, %llu found, %llu waited, %llu missed, %llu released, %llu dropped, %llu pending", static_cast<unsigned long long>(handed.offered), static_cast<unsigned long long>(handed.found), static_cast<unsigned long long>(handed.waited), static_cast<unsigned long long>(handed.missed), static_cast<unsigned long long>(handed.released), static_cast<unsigned long long>(handed.dropped), static_cast<unsigned long long>(handed.pending));
-            line += text;
-            for (const auto& [reason, count] : d.reasons) line += "; " + reason + " " + std::to_string(count);
-            dispatchTotals = {};
-        }
+        const auto& d = dispatchTotals;
+        const auto perDispatch = [&](std::uint64_t nanoseconds) { return d.draws == 0 ? 0.0 : static_cast<double>(nanoseconds) / 1000.0 / static_cast<double>(d.draws); };
+        std::snprintf(text, sizeof(text), "\n[recode-resolve] %llu dispatches, %llu resolved, %llu refused, %llu without device, %llu incomplete (%llu indirect, %llu placeholder); %llu slots, %.1f ranges per resolved dispatch [buffers %llu, images %llu]; programs %.1f us (capture %.1f, materialize %.1f), slots %.1f us per dispatch", static_cast<unsigned long long>(d.draws), static_cast<unsigned long long>(d.resolved), static_cast<unsigned long long>(d.refused), static_cast<unsigned long long>(d.noDevice), static_cast<unsigned long long>(d.incomplete), static_cast<unsigned long long>(d.indirect), static_cast<unsigned long long>(d.placeholderDraws), static_cast<unsigned long long>(d.slots), d.resolved == 0 ? 0.0 : static_cast<double>(d.uses) / static_cast<double>(d.resolved), static_cast<unsigned long long>(d.bufferUses), static_cast<unsigned long long>(d.imageUses), perDispatch(d.programNanoseconds), perDispatch(d.phases[PhaseCapture]), perDispatch(d.phases[PhaseMaterialize]), perDispatch(d.slotNanoseconds));
+        line += text;
+        std::snprintf(text, sizeof(text), " (buffers %.1f, requests %.1f, fill %.1f, image tables %.1f [%llu misses %.1f], mirror %.1f [unchanged %.1f, in place %.1f], layout %.1f)", perDispatch(d.bufferNanoseconds), perDispatch(d.requestNanoseconds), perDispatch(d.fillNanoseconds), perDispatch(d.tableNanoseconds), static_cast<unsigned long long>(d.tableMisses), perDispatch(d.tableMissNanoseconds), perDispatch(d.mirrorNanoseconds), perDispatch(d.mirrorUnchangedNanoseconds), perDispatch(d.mirrorInPlaceNanoseconds), perDispatch(d.layoutNanoseconds));
+        line += text;
+        const auto handed = dispatchHandoff.TakeCounts();
+        std::snprintf(text, sizeof(text), "; hand-off %llu offered, %llu found, %llu waited, %llu missed, %llu released, %llu dropped, %llu pending", static_cast<unsigned long long>(handed.offered), static_cast<unsigned long long>(handed.found), static_cast<unsigned long long>(handed.waited), static_cast<unsigned long long>(handed.missed), static_cast<unsigned long long>(handed.released), static_cast<unsigned long long>(handed.dropped), static_cast<unsigned long long>(handed.pending));
+        line += text;
+        for (const auto& [reason, count] : d.reasons) line += "; " + reason + " " + std::to_string(count);
+        dispatchTotals = {};
         totals = {};
         return line;
     }
 
 private:
-    static bool knownBufferMemoEnabled() {
-        static const bool enabled = std::getenv("APS5_RECODE_NO_KNOWN_MEMO") == nullptr;
-        return enabled;
-    }
-
-    static bool cachesTranslations() {
-        static const bool enabled = std::getenv("APS5_RECODE_NO_TRANSLATION_CACHE") == nullptr;
-        return enabled;
-    }
 
     static std::uint64_t translateKnownRead(std::uint64_t address, std::uint64_t bytes, std::uint64_t removals) {
         struct Entry {
@@ -3698,15 +3009,14 @@ private:
         };
         static FastTls<std::array<Entry, 4096>> cacheTls;
         auto& cache = cacheTls.Get();
-        static const bool cachesMisses = std::getenv("APS5_RECODE_KNOWN_READ_RETRY_MISSES") == nullptr;
         auto& residency = ResidencyService::Get();
         const auto frame = residency.Frame();
         auto& entry = cache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u)];
-        if (cachesTranslations() && entry.known && (entry.mapped != 0u || cachesMisses) && entry.address == address && entry.bytes == bytes && entry.removals == removals && entry.frame == frame) return entry.mapped;
+        if (entry.known && entry.address == address && entry.bytes == bytes && entry.removals == removals && entry.frame == frame) return entry.mapped;
         const auto reach = std::max<std::uint64_t>(bytes, 32u);
         auto mapped = residency.TranslateMapped(address, reach);
         if (mapped == 0u && reach != bytes) mapped = residency.TranslateMapped(address, bytes);
-        if (mapped != 0u || cachesMisses) entry = {address, bytes, removals, frame, mapped, true};
+        entry = {address, bytes, removals, frame, mapped, true};
         return mapped;
     }
 
@@ -3757,7 +3067,7 @@ private:
                 entry = {variantShared.get(), variantShared, plan, planShared, spirvHash.low, spirvHash.high, knownDword, knownCount, writeOnlyMask, true};
             }
         }
-        const bool memoActive = knownMemo != nullptr && knownBufferMemoEnabled();
+        const bool memoActive = knownMemo != nullptr;
         const std::uint64_t removals = memoActive ? ResidencyService::Get().Removals() : 0u;
         if (knownMemo != nullptr) {
             knownMemo->clear();
@@ -3793,17 +3103,7 @@ private:
         }
     }
 
-    static bool verifyTemplates() {
-        static const bool enabled = [] {
-            const auto* value = std::getenv("APS5_RECODE_TEMPLATE_VERIFY");
-            return value != nullptr && value[0] == '1';
-        }();
-        return enabled;
-    }
-
     static std::uint64_t surfaceBudget(const Graphics::Context& context) {
-        const auto* value = std::getenv("APS5_RECODE_SURFACE_MB");
-        if (value != nullptr && *value != '\0') return std::strtoull(value, nullptr, 10) << 20u;
         std::uint64_t deviceLocal = 0u;
         for (std::uint32_t i = 0; i < context.memory.memoryHeapCount; ++i) {
             const auto& heap = context.memory.memoryHeaps[i];
@@ -3814,8 +3114,7 @@ private:
     }
 
     static std::uint64_t templateBudget() {
-        const auto* value = std::getenv("APS5_RECODE_TEMPLATE_MB");
-        const std::uint64_t megabytes = value == nullptr || *value == '\0' ? 512u : std::strtoull(value, nullptr, 10);
+        const std::uint64_t megabytes = 512u;
         return megabytes << 20u;
     }
 
@@ -3892,14 +3191,7 @@ private:
     }
 
     bool ownedByRecord(const Heap::SlotRequest& request) const {
-        if (!Images::OwnersEnabled()) return false;
-        if (SampledRecordsAll()) return decodedSpanCached(request.words).has_value();
-        try {
-            const auto resource = Graphics::DecodeTextureResource(request.words);
-            return surfaces->Holds(resource.baseAddress, Graphics::SurfaceGuestBytes(resource)) || SampledRecordFor(resource.baseAddress, Graphics::SurfaceGuestBytes(resource));
-        } catch (const std::exception&) {
-            return false;
-        }
+        return decodedSpanCached(request.words).has_value();
     }
 
     void noteTargetWrites(std::span<const GuestUse> uses) {
@@ -3927,16 +3219,6 @@ private:
         if (surfaceReasons.size() < 16u || surfaceReasons.contains(why)) surfaceReasons[why]++;
     }
 
-    static bool storageDispatches() {
-        static const bool storage = std::getenv("APS5_RECODE_NO_STORAGE_DISPATCHES") == nullptr;
-        return storage;
-    }
-
-    static bool storageDraws() {
-        static const bool storage = std::getenv("APS5_RECODE_NO_STORAGE_DRAWS") == nullptr;
-        return storage;
-    }
-
     std::optional<Heap::ResolvedImage> storageImage(const Heap::SlotRequest& request) {
         const auto shape = (request.kind - Heap::LastSampledKind - 1u) % StorageShapes;
         if (shape == MultisampleShape || shape == MultisampleArrayShape) {
@@ -3957,7 +3239,7 @@ private:
                 const GuestUse use{deferred.memory.address, deferred.memory.bytes, true};
                 if (const auto record = storageRecordFor(request)) static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, Images::OwnerOf(*record)));
                 else noteTargetWrites(std::span<const GuestUse>(&use, 1));
-                if (!(surfaces != nullptr && Images::OwnersEnabled() && SampledRecordsAll())) {
+                if (!(surfaces != nullptr)) {
                     const auto begin = deferred.memory.address;
                     const auto end = begin + deferred.memory.bytes;
                     if (end > begin) {
@@ -4082,16 +3364,13 @@ private:
     std::unique_ptr<Tables::TableMirror> mirror;
     static std::size_t tableMemoBudgetBytes() {
         static const std::size_t bytes = []() -> std::size_t {
-            if (const char* value = std::getenv("APS5_RECODE_TABLE_MEMO_MB"); value != nullptr && *value != '\0') {
-                return static_cast<std::size_t>(std::strtoull(value, nullptr, 10)) << 20u;
-            }
             const auto total = BuildBudget::TotalMemoryBytes();
             if (total == 0u) return std::size_t{512} << 20u;
             return static_cast<std::size_t>(std::clamp<std::uint64_t>(total / 32u, Tables::ResolutionBytes, std::uint64_t{1024} << 20u));
         }();
         return bytes;
     }
-    Tables::TableResolutions resolutions{tableMemoBudgetBytes(), std::getenv("APS5_RECODE_TABLE_MEMO_BY_STORAGE") == nullptr, std::getenv("APS5_RECODE_TABLE_MEMO_IDLE") != nullptr ? std::strtoull(std::getenv("APS5_RECODE_TABLE_MEMO_IDLE"), nullptr, 10) : Tables::ResolutionIdleFinds};
+    Tables::TableResolutions resolutions{tableMemoBudgetBytes(), true, Tables::ResolutionIdleFinds};
     struct FastTableEntry {
         std::weak_ptr<const ShaderRecompiler::ResourceCapture> capture;
         const ShaderRecompiler::ResourceCapture* capturePtr = nullptr;
@@ -4144,7 +3423,6 @@ private:
     Totals dispatchTotals;
     std::set<std::string> seenReasons;
     std::set<std::string> seenSurfaceReasons;
-    std::set<std::uint64_t> missedTargets;
     struct RangePairHash {
         std::size_t operator()(const std::pair<std::uint64_t, std::uint64_t>& range) const noexcept {
             const auto h = range.first * 0x9e3779b97f4a7c15ull ^ (range.second * 0xc2b2ae3d27d4eb4full);
@@ -4169,31 +3447,17 @@ Resolver& shared() {
 }
 
 bool Active() {
-    static const bool enabled = [] {
-        const auto* value = RouteValue("APS5_RECODE_DRAW");
-        const bool on = value != nullptr && (value[0] == '1' || std::string_view(value) == "record");
-        if (on && std::getenv("APS5_RECODE_SRT_PRUNED_BRANCHES") == nullptr) {
-            ShaderRecompiler::SetSrtAllBranches(true);
-            ReadLists::SetAllBranches(true);
-        }
-        return on;
-    }();
-    return enabled;
+    return RouteOn();
 }
 
 void Attach(const std::shared_ptr<VulkanDevice>& device) {
-    if (Active()) shared().Attach(device);
+    if (!RouteOn()) return;
+    ShaderRecompiler::SetSrtAllBranches(true);
+    ReadLists::SetAllBranches(true);
+    shared().Attach(device);
 }
 
 namespace {
-
-bool resolvesOnOwnThread() {
-    static const bool own = [] {
-        const char* value = RouteValue("APS5_RECODE_RESOLVE_THREAD");
-        return value != nullptr && std::string_view(value) == "1" && Loop::OwnsLoop();
-    }();
-    return own;
-}
 
 void consumeInput(const Operation& operation, const ResolveInput& input) {
     try {
@@ -4251,63 +3515,8 @@ void resolveLoop() {
 }
 
 void Consume(const Operation& operation, const DecodeState& state) {
-    if (!resolvesOnOwnThread()) {
-        consumeInput(operation, viewOf(state, operation));
-        return;
-    }
-    auto input = copyOf(state, operation);
-    auto& jobs = resolveJobs();
-    std::unique_lock lock(jobs.mutex);
-    if (!jobs.started) {
-        jobs.started = true;
-        std::thread(resolveLoop).detach();
-    }
-    jobs.room.wait(lock, [&] { return jobs.jobs.size() < ResolveJobs::Bound; });
-    jobs.jobs.emplace_back(operation, std::move(input));
-    jobs.deepest = std::max(jobs.deepest, jobs.jobs.size());
-    jobs.ready.notify_one();
-}
-
-void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes) {
-    static const std::pair<std::uint64_t, std::uint64_t> window = [] {
-        const char* value = std::getenv("APS5_RECODE_CAPTURE_HAZARD_WINDOW");
-        if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0, ~std::uint64_t{0}};
-        char* end = nullptr;
-        const auto low = std::strtoull(value, &end, 16);
-        const auto high = end != nullptr && *end == '-' ? std::strtoull(end + 1, nullptr, 16) : ~0ull;
-        return std::pair<std::uint64_t, std::uint64_t>{low, high};
-    }();
-    const auto queue = currentResolvingQueue();
-    if (bytes == 0u || !tracksWriters() || queue == ~0u || address >= window.second || address + bytes <= window.first) return;
-    auto& all = pendingWriters();
-    const auto begin = address & ~(PendingWriters::CapturedGrain - 1u);
-    const auto end = (address + bytes + PendingWriters::CapturedGrain - 1u) & ~(PendingWriters::CapturedGrain - 1u);
-    std::lock_guard lock(all.mutex);
-    const auto found = all.queues.find(queue);
-    if (found == all.queues.end()) return;
-    auto& writes = found->second;
-    pruneQueueWrites(writes);
-    bool pending = false;
-    for (auto page = begin / PendingWriters::CapturedGrain; !pending && page * PendingWriters::CapturedGrain < end; ++page) pending = writes.pages.contains(page);
-    for (const auto& writer : writes.large) {
-        if (pending) break;
-        pending = writer.begin < address + bytes && address < writer.end;
-    }
-    if (!pending || capturedOverlaps(all, begin, end)) return;
-    all.hazards.fetch_add(1, std::memory_order_relaxed);
-    if (all.captured.size() < 40u) std::fprintf(stderr, "[recode-capture-hazard] queue 0x%x captures 0x%llx+0x%llx while an earlier resolved write to it is not recorded yet\n", queue, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
-    for (auto& range : all.captured) {
-        if (range.first <= end && begin <= range.second) {
-            range = {std::min(range.first, begin), std::max(range.second, end)};
-            return;
-        }
-    }
-    if (all.captured.size() < PendingWriters::CapturedBound) all.captured.emplace_back(begin, end);
-}
-
-std::pair<std::uint64_t, std::uint64_t> ResolvedWriterWaits() {
-    auto& all = pendingWriters();
-    return {all.waits.load(std::memory_order_relaxed), all.timeouts.load(std::memory_order_relaxed)};
+    consumeInput(operation, viewOf(state, operation));
+    return;
 }
 
 std::string LaneLine() {
@@ -4323,37 +3532,12 @@ std::string LaneLine() {
     return line;
 }
 
-std::string LaneStageLine(std::uint32_t queue) {
-    auto& watch = laneWatch(queue);
-    std::string line;
-    for (std::size_t slot = 0; slot < watch.stageNames.size(); ++slot) {
-        const char* name = watch.stageNames[slot].load(std::memory_order_relaxed);
-        if (name == nullptr) break;
-        char text[128];
-        std::snprintf(text, sizeof(text), "%s%s %.0f ms", line.empty() ? "" : ", ", name, static_cast<double>(watch.stageNanoseconds[slot].exchange(0, std::memory_order_relaxed)) / 1e6);
-        line += text;
-    }
-    return line;
-}
-
 std::string Line() {
     return shared().Line();
 }
 
 std::string TakeRefusal() {
     return shared().TakeRefusal();
-}
-
-std::chrono::milliseconds HandoffWait() {
-    return std::chrono::milliseconds(60000);
-}
-
-PacketTable<ResolvedDraw>& ResolvedDraws() {
-    return shared().Table();
-}
-
-bool DispatchesActive() {
-    return Active() && dispatchesRouted();
 }
 
 std::uint64_t HashGuestRange(std::uint64_t address, std::uint64_t bytes) {
@@ -4378,19 +3562,6 @@ bool TakeRenewed(Loop::Item& item) {
     item.pack.reset();
     item.early.reset();
     return true;
-}
-
-bool ChecksReads(std::uint64_t codeAddress) {
-    static const char* const listed = std::getenv("APS5_RECODE_CHECK_READS");
-    return listed != nullptr && *listed != '\0' && Downgrades::ListedHash(listed, Downgrades::ProgramHash(codeAddress));
-}
-
-bool DispatchesRoutedOn(std::uint32_t queue) {
-    return Active() && routesQueue(queue);
-}
-
-PacketTable<ResolvedDraw>& ResolvedDispatches() {
-    return shared().DispatchTable();
 }
 
 const Heap::VulkanHeapDevice* HeapDevice() {

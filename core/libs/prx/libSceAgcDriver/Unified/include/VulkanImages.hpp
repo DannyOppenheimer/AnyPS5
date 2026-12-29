@@ -19,7 +19,6 @@ namespace AgcDriver::Unified::Images {
 
 enum class StorageShape : std::uint32_t { Flat, Array, Volume, Line, LineArray };
 
-[[nodiscard]] bool ColorOptimalLayoutEnabled();
 [[nodiscard]] bool Atomic64Resource(const Graphics::GuestTextureResource& resource);
 [[nodiscard]] VkFormat Atomic64StorageFormat(const Graphics::Context& context);
 
@@ -36,10 +35,10 @@ public:
     [[nodiscard]] bool MatchesUsage(bool requireStorage) const noexcept override {
         if (Samples() > 1u) return !requireStorage;
         if (compressed) return !requireStorage || storageUsage;
-        const bool wantStorage = requireStorage || !ColorOptimalLayoutEnabled();
+        const bool wantStorage = requireStorage;
         return storageUsage == wantStorage;
     }
-    [[nodiscard]] bool OptimalLayout() const noexcept { return !storageUsage && ColorOptimalLayoutEnabled(); }
+    [[nodiscard]] bool OptimalLayout() const noexcept { return !storageUsage; }
     [[nodiscard]] bool AllowsFormat(VkFormat viewFormat) const noexcept {
         if (allowedFormatCount == 0u) return true;
         for (std::uint32_t index = 0; index < allowedFormatCount; ++index) {
@@ -129,7 +128,6 @@ private:
     bool attachable = false;
 };
 
-void CopyImageContent(const Graphics::Context& context, VkCommandBuffer commands, VkImage source, VkImage destination, std::uint32_t width, std::uint32_t height, std::uint32_t levels, std::uint32_t layers, std::uint32_t destinationLayer = 0);
 void CopySurfaceContent(const Graphics::Context& context, VkCommandBuffer commands, VulkanSurface& source, VulkanSurface& destination, std::uint32_t levels, std::uint32_t layers, std::uint32_t destinationLayer = 0);
 
 class VulkanSurfaceDevice final : public SurfaceDevice {

@@ -220,24 +220,8 @@ void NoteSubmitted(std::uint64_t serial) {
     stamp.serial.store(serial, std::memory_order_release);
 }
 
-std::int64_t SubmittedAt(std::uint64_t serial) {
-    const auto& stamp = submittedStamps()[serial % submittedStamps().size()];
-    if (stamp.serial.load(std::memory_order_acquire) != serial) return 0;
-    return stamp.at.load(std::memory_order_relaxed);
-}
-
 std::int64_t Now() {
     return Active() ? now() : 0;
-}
-
-void NoteConsume(std::int64_t started) {
-    if (started == 0) return;
-    auto& s = state();
-    const auto spent = now() - started;
-    s.consumeCost.fetch_add(spent, std::memory_order_relaxed);
-    auto seen = s.consumeCostMax.load(std::memory_order_relaxed);
-    while (spent > seen && !s.consumeCostMax.compare_exchange_weak(seen, spent, std::memory_order_relaxed)) {
-    }
 }
 
 TitleHold::TitleHold(Event event) : event(event), started(now()) {}

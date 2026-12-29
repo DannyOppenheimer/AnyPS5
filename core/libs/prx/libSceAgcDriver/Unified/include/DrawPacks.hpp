@@ -19,7 +19,6 @@ namespace AgcDriver::Unified::DrawPacks {
 
 [[nodiscard]] DrawChain::Mode Chosen();
 [[nodiscard]] std::uint32_t CompareEvery();
-[[nodiscard]] bool PacksIndirect();
 
 void NoteCpuRelease();
 [[nodiscard]] std::uint64_t CpuReleases();

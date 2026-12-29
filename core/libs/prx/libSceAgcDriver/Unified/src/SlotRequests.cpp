@@ -112,7 +112,6 @@ bool BuildSlotRequests(const ShaderRecompiler::CompiledShaderInfo& compiled, con
             }
             const auto& descriptor = snapshot.images[resource].dwords;
             if (NullImageWords(descriptor)) {
-                ++statistics.inactiveImages;
                 request.flags = RequestFlag::Inactive;
                 requests.push_back(request);
                 continue;
@@ -128,7 +127,6 @@ bool BuildSlotRequests(const ShaderRecompiler::CompiledShaderInfo& compiled, con
                 }
             }
             if (mode >= modes.size() || ShaderRecompiler::DescriptorBindingForImage(modes[mode]) != binding.kind || modes[mode].constantSwizzle || ShaderRecompiler::ResourceMaterializer::DescriptorOnlyQuery(modes[mode])) {
-                ++statistics.inactiveImages;
                 request.flags = RequestFlag::Inactive;
                 requests.push_back(request);
                 continue;

@@ -13,7 +13,6 @@ struct Running {
 struct Machine {
     std::uint32_t processors = 1;
     std::uint64_t freeMemoryBytes = 0;
-    std::uint32_t fixedBuilds = 0;
 };
 
 [[nodiscard]] Machine Host();

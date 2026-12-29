@@ -34,7 +34,6 @@ struct Cover {
 
 [[nodiscard]] bool Covered(const Cover& cover) noexcept;
 void NoteCovered(const Cover& cover) noexcept;
-[[nodiscard]] bool ByRange();
 [[nodiscard]] bool InFlight() noexcept;
 void Await() noexcept;
 void AwaitOver(GuestRanges ranges) noexcept;

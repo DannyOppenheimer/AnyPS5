@@ -13,7 +13,6 @@ struct Target {
     VkDeviceSize offset = 0;
 };
 
-[[nodiscard]] bool Enabled();
 [[nodiscard]] std::optional<Target> For(const Graphics::Context& context, std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] std::string Line();
 

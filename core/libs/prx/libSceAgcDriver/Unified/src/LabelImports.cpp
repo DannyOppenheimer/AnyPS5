@@ -113,11 +113,6 @@ Region import(const Graphics::Context&, std::uint64_t) {
 
 }
 
-bool Enabled() {
-    static const bool enabled = std::getenv("APS5_RECODE_NO_LABEL_IMPORTS") == nullptr;
-    return enabled;
-}
-
 std::optional<Target> For(const Graphics::Context& context, std::uint64_t address, std::uint64_t bytes) {
     if (!context.hostPointerImport || bytes == 0) return std::nullopt;
     const auto base = address & ~(RegionBytes - 1u);

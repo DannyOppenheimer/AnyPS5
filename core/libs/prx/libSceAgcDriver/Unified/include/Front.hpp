@@ -21,8 +21,6 @@ struct LaneTotals {
     std::uint64_t submissions = 0;
     std::uint64_t decodeNanoseconds = 0;
     DecodeCounts counts;
-
-    [[nodiscard]] double NanosecondsPerOperation() const { return counts.operations == 0 ? 0.0 : static_cast<double>(decodeNanoseconds) / static_cast<double>(counts.operations); }
 };
 
 class Front {
@@ -58,7 +56,6 @@ private:
         bool reset = false;
         std::uint64_t ticket = 0;
         bool frameEnd = false;
-        std::chrono::steady_clock::time_point pushedAt{};
     };
 
     Consumer consumer;

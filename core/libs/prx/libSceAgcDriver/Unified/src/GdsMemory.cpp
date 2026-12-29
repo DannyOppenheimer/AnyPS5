@@ -46,14 +46,6 @@ void copyWhole(const Graphics::Context& context, Graphics::Recorder& recorder, c
 
 }
 
-bool InVideoMemory() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_DEVICE_GDS");
-        return (value == nullptr || value[0] != '0') && std::getenv("APS5_RECODE_GDS_ON_CPU") == nullptr;
-    }();
-    return enabled;
-}
-
 bool Touches(std::span<const std::uint32_t> packet) {
     if (packet.empty()) return false;
     const auto opcode = (packet[0] >> 8u) & 0xffu;
@@ -63,7 +55,6 @@ bool Touches(std::span<const std::uint32_t> packet) {
 }
 
 std::optional<Target> ForGpu(const Graphics::Context& context, Graphics::Recorder* recorder) {
-    if (!InVideoMemory()) return hostTarget(context);
     auto& state = home();
     if (!state.device) {
         const auto host = hostTarget(context);
@@ -88,7 +79,6 @@ void ForHost(const Graphics::Context& context, Graphics::Recorder& recorder) {
 }
 
 std::string Line() {
-    if (!InVideoMemory()) return "GDS in host memory";
     return "GDS in video memory, copied in " + std::to_string(copiesIn.load(std::memory_order_relaxed)) + " and back out " + std::to_string(copiesOut.load(std::memory_order_relaxed)) + " times";
 }
 

@@ -8287,8 +8287,7 @@ void Recorder::release(Batch& batch) noexcept {
     batch.segmentPool.reset();
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
 #if ANYPS5_UNIFIED
-    static const bool recycles = std::getenv("APS5_RECODE_NO_COMMAND_BUFFER_RECYCLE") == nullptr;
-    if (batch.commands != VK_NULL_HANDLE && recycles && batch.recycleCommands && spareCommands.size() < 64) {
+    if (batch.commands != VK_NULL_HANDLE && batch.recycleCommands && spareCommands.size() < 64) {
         try {
             spareCommands.push_back(batch.commands);
             batch.commands = VK_NULL_HANDLE;

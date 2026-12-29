@@ -33,7 +33,6 @@ struct ProgramInputs {
     const ShaderRecompiler::SpirvTarget& target;
     bool fixedSlots = false;
     TemplateTable* templates = nullptr;
-    bool verifyTemplates = false;
     const ShaderRecompiler::SpirvTarget* computeWave32 = nullptr;
     const ShaderRecompiler::SpirvTarget* computeWave64 = nullptr;
 };
@@ -72,8 +71,6 @@ struct ProgramSet {
     std::vector<StageProgram> stages;
     std::vector<std::pair<std::uint32_t, Graphics::BorderColor>> borderColors;
     std::array<std::uint64_t, PhaseCount> nanoseconds{};
-    std::uint32_t templateMismatches = 0;
-    const char* templateMismatch = nullptr;
     std::shared_ptr<const DriverDetail::ShaderSnapshot> computeSnapshot;
     std::optional<ShaderRecompiler::ShaderComputeStageInfo> compute;
 };

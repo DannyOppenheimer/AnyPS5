@@ -13,14 +13,7 @@ namespace AgcDriver::Unified {
 
 namespace {
 
-VkDeviceSize headroomBytes() {
-    static const VkDeviceSize headroom = [] {
-        const char* value = std::getenv("APS5_RECODE_MIRROR_HEADROOM_MB");
-        const auto megabytes = value != nullptr ? std::strtoull(value, nullptr, 10) : 2048ull;
-        return static_cast<VkDeviceSize>(megabytes) << 20u;
-    }();
-    return headroom;
-}
+constexpr VkDeviceSize HeadroomBytes = VkDeviceSize{2048} << 20u;
 
 VkBuffer bufferOf(std::uint64_t handle) {
     return reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(handle));
@@ -301,8 +294,7 @@ std::uint64_t VulkanResidency::BudgetBytes() const {
     if (report.budget == 0) return 0;
     const auto spare = report.usage < report.budget ? report.budget - report.usage : 0;
     const auto room = owned + spare;
-    const auto headroom = headroomBytes();
-    return std::max(room > headroom ? room - headroom : MinimumBudgetBytes, MinimumBudgetBytes);
+    return std::max(room > HeadroomBytes ? room - HeadroomBytes : MinimumBudgetBytes, MinimumBudgetBytes);
 }
 
 }

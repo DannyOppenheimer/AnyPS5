@@ -27,24 +27,16 @@ enum class Kind : std::uint32_t {
     UpstreamSampled,
     UpstreamStorage,
     TableStorageRejected,
-    UpstreamTarget,
-    TemplateMismatch,
     KnownShort,
-    SampledAhead,
     ViewMismatch,
-    ImageResultsDropped,
     SamplerMode,
-    UpstreamDepth,
     SampledStaleRecord,
     DepthSeedRefused,
     IndirectCountRefused,
     MetadataClearRefused,
     HtileClearRefused,
     ExistingPacket,
-    StreamDemoted,
     ReadListMismatch,
-    ReplayMismatch,
-    RecordReplayMismatch,
     GpuImageRefused,
     GpuImageUnbound,
     GpuImageTableFull,
@@ -104,9 +96,6 @@ private:
 [[nodiscard]] bool Excluded(std::uint64_t codeAddress);
 void NoteWork(std::uint64_t codeAddress, Work work, std::uint64_t groups = 0);
 void NoteGroups(std::uint64_t codeAddress, std::uint64_t groups);
-enum class Cost : std::uint32_t { Resolve, Record };
-[[nodiscard]] std::uint64_t CostStart();
-void NoteCost(std::uint64_t codeAddress, Cost cost, std::uint64_t started, const std::uint64_t* parts = nullptr, std::size_t partCount = 0);
 void NoteDrawWork(std::uint64_t firstCode, std::uint64_t lastCode, std::uint64_t elements, bool indirect);
 void NoteFrame();
 void NoteCompile(std::uint64_t codeAddress, std::uint64_t nanoseconds);
@@ -116,14 +105,11 @@ void NoteHashed(std::uint64_t hash, Kind kind, std::uint32_t binding = 0, std::s
 void NoteCurrent(Kind kind, std::uint32_t binding = 0, std::string_view detail = {});
 void NotePipeline(std::uint64_t pipeline, std::uint64_t codeAddress, std::uint64_t module);
 enum class ExistingPath : std::uint8_t { Abort, Drop };
-[[nodiscard]] ExistingPath ExistingPathMode();
 void RefuseExistingPath(std::uint64_t codeAddress, std::string_view work, std::string_view reason);
 void NoteGuestWrite(const char* what, std::uint64_t address, std::uint64_t bytes);
-void NoteImageResultsDropped(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool Watching();
 void WatchProgramWrite(std::uint64_t codeAddress, std::uint64_t address, std::uint64_t bytes);
 void WatchProgramRead(std::uint64_t codeAddress, std::uint64_t address, std::uint64_t bytes);
-void WatchSampled(std::uint64_t hash, std::uint64_t address, std::uint64_t bytes);
 void WatchTouch(const char* what, std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] std::string WatchHistory(std::uint64_t address, std::uint64_t bytes);
 void WatchWords(const char* what, std::uint64_t address, std::span<const std::byte> bytes);

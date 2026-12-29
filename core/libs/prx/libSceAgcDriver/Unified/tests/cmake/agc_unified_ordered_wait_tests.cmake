@@ -11,7 +11,7 @@ if(BUILD_TESTING AND ANYPS5_GPU_BACKEND STREQUAL "unified")
         set(wait_case agc_unified_ordered_wait_${mode})
         add_test(NAME ${wait_case} COMMAND agc_unified_ordered_wait_tests ${mode})
         set_tests_properties(${wait_case} PROPERTIES TIMEOUT 20
-                ENVIRONMENT "APS5_RECODE_ONE_RECORD_THREAD=1;APS5_RECODE_LOOP_PRESENT=1;ANYPS5_NO_SHADER_CACHE=1")
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
         if(WIN32)
             set_tests_properties(${wait_case} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()

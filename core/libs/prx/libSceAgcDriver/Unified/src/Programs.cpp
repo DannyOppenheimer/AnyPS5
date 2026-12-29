@@ -52,90 +52,8 @@ namespace {
 using Stage = ShaderRecompiler::ShaderStage;
 using Role = ShaderRecompiler::ProgramRole;
 
-void traceDescriptorBases(std::uint64_t address, std::size_t bytes) {
-    struct Filter {
-        std::uint64_t low = 0;
-        std::uint64_t high = 0;
-        std::uint32_t format = 7;
-        std::uint32_t tile = 4;
-        double afterSeconds = 0.0;
-    };
-    static const auto start = std::chrono::steady_clock::now();
-    static const Filter filter = [] {
-        Filter parsed;
-        const char* value = std::getenv("APS5_RECODE_TRACE_TSHARP_SHAPE");
-        if (value == nullptr) return parsed;
-        char* end = nullptr;
-        parsed.low = std::strtoull(value, &end, 16);
-        if (end != nullptr && *end == '-') parsed.high = std::strtoull(end + 1, &end, 16);
-        if (end != nullptr && *end == ':') parsed.format = static_cast<std::uint32_t>(std::strtoul(end + 1, &end, 10));
-        if (end != nullptr && *end == ':') parsed.tile = static_cast<std::uint32_t>(std::strtoul(end + 1, &end, 10));
-        if (end != nullptr && *end == ':') parsed.afterSeconds = std::strtod(end + 1, &end);
-        return parsed;
-    }();
-    const std::pair<std::uint64_t, std::uint64_t> window{filter.low, filter.high};
-    if (window.second <= window.first || address >= window.second || address + bytes <= window.first) return;
-    if (filter.afterSeconds > 0.0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < filter.afterSeconds) return;
-    const auto begin = std::max(address, window.first);
-    const auto end = std::min<std::uint64_t>(address + bytes, window.second);
-    if (end - begin > (std::uint64_t{64} << 20u)) return;
-    std::vector<std::byte> data(static_cast<std::size_t>(end - begin));
-    try {
-        GuestMemory::ReadCommitted(begin, data);
-    } catch (const std::exception&) {
-        return;
-    }
-    static std::mutex mutex;
-    static std::unordered_map<std::uint64_t, std::uint64_t> last;
-    static std::uint64_t printed = 0;
-    const auto first = static_cast<std::size_t>((32u - (begin & 31u)) & 31u);
-    for (std::size_t offset = first; offset + 32u <= data.size(); offset += 32u) {
-        std::array<std::uint32_t, 8> words{};
-        std::memcpy(words.data(), data.data() + offset, sizeof(words));
-        if (((words[1] >> 30u) | ((words[2] & 0xfffu) << 2u)) != 1023u || ((words[2] >> 14u) & 0x3fffu) != 1023u) continue;
-        const auto decoded = Graphics::TryDecodeTextureResource(words);
-        if (decoded.rejection != nullptr || decoded.resource.format != filter.format || static_cast<std::uint32_t>(decoded.resource.tileMode) != filter.tile) continue;
-        const auto slot = begin + offset;
-        std::lock_guard lock(mutex);
-        if (printed >= 40000u || (last.size() >= 64u && !last.contains(slot))) continue;
-        if (const auto found = last.find(slot); found != last.end() && found->second == decoded.resource.baseAddress) continue;
-        last[slot] = decoded.resource.baseAddress;
-        ++printed;
-        const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        std::fprintf(stderr, "[recode-tsharp-shape] at %lld us slot 0x%llx base 0x%llx gpu-written %d pending %d\n", static_cast<long long>(microseconds), static_cast<unsigned long long>(slot), static_cast<unsigned long long>(decoded.resource.baseAddress), MemoryCore::Get().Written().Any(slot, 32u) ? 1 : 0, MemoryCore::Get().GpuWritesPending(slot, 32u) ? 1 : 0);
-    }
-}
-
-ShaderMemory::PendingWrite capturePendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known) {
-    static const bool traces = std::getenv("APS5_RECODE_TRACE_CAPTURE_PENDING") != nullptr;
-    static const bool settles = std::getenv("APS5_RECODE_SETTLE_CAPTURE") != nullptr;
-    if (!traces && !settles && Record::RecordActive()) {
-        traceDescriptorBases(address, bytes);
-        return ShaderMemory::PendingWrite::None;
-    }
-    if (settles) NoteCaptureHazard(address, bytes);
-    if ((traces || settles) && MemoryCore::Get().Written().Any(address, bytes)) {
-        static std::atomic<std::uint64_t> overlaps{0};
-        static std::atomic<std::uint64_t> settled{0};
-        static std::atomic<std::uint64_t> unsettled{0};
-        overlaps.fetch_add(1, std::memory_order_relaxed);
-        if (settles) (MemoryCore::Get().SettleGpuWrites(address, bytes) ? settled : unsettled).fetch_add(1, std::memory_order_relaxed);
-        if (traces) {
-            static std::mutex mutex;
-            static std::vector<std::uint64_t> pages;
-            std::lock_guard lock(mutex);
-            const auto page = address & ~std::uint64_t{0xfff};
-            if (pages.size() < 400u && std::ranges::find(pages, page) == pages.end()) {
-                pages.push_back(page);
-                const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-                const auto [waitsFailed, stillPending] = MemoryCore::Get().SettleFailures();
-                const auto [writerWaits, writerTimeouts] = ResolvedWriterWaits();
-                std::fprintf(stderr, "[recode-capture-pending] at %lld us 0x%llx+0x%llx GPU-written not landed, overlaps %llu, settled %llu, unsettled %llu (waits failed %llu, still pending %llu), waits for resolved writers %llu (timed out %llu)\n", static_cast<long long>(microseconds), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(overlaps.load()), static_cast<unsigned long long>(settled.load()), static_cast<unsigned long long>(unsettled.load()), static_cast<unsigned long long>(waitsFailed), static_cast<unsigned long long>(stillPending), static_cast<unsigned long long>(writerWaits), static_cast<unsigned long long>(writerTimeouts));
-            }
-        }
-    }
-    traceDescriptorBases(address, bytes);
-    return DriverDetail::Driver::QueryPendingSpan(address, bytes, known);
+ShaderMemory::PendingWrite nothingPending(std::uint64_t, std::size_t, std::span<std::byte>) {
+    return ShaderMemory::PendingWrite::None;
 }
 
 constexpr std::array<const char*, 18> MissPartNames{"buffers", "image addresses in descriptors", "samplers", "image records", "image addresses", "image descriptors", "table bases", "table words", "table pointers and codes", "uniform fill", "srt and user-data sizes", "other image descriptor words", "table counts and flags", "table read ranges", "table ranges", "registered image extents and access", "partial threads", "push offset and pixel state"};
@@ -201,58 +119,6 @@ std::array<std::uint64_t, MissPartNames.size()> missParts(const ShaderRecompiler
     return parts;
 }
 
-struct TemplateMisses {
-    std::mutex mutex;
-    std::unordered_map<std::uint64_t, std::array<std::uint64_t, MissPartNames.size()>> last;
-    std::array<std::uint64_t, MissPartNames.size()> changed{};
-    std::uint64_t compared = 0;
-    std::uint64_t nothingChanged = 0;
-    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
-};
-
-void noteTemplateMiss(std::uint64_t codeAddress, const ShaderRecompiler::ResourceSnapshot& snapshot, const ShaderRecompiler::RecompileRequest& request) {
-    static const bool noted = std::getenv("APS5_RECODE_TEMPLATE_MISS_FIELDS") != nullptr;
-    if (!noted) return;
-    static auto& misses = *new TemplateMisses();
-    auto parts = missParts(snapshot);
-    const auto mix = [](std::uint64_t& hash, std::uint64_t value) {
-        hash ^= value;
-        hash *= 0x100000001b3ull;
-    };
-    if (request.context.compute) {
-        for (const auto threads : request.context.compute->partialThreads) mix(parts[16], threads);
-    }
-    mix(parts[17], request.layout.pushConstantOffsetBytes);
-    if (request.context.pixel) {
-        for (const auto mapping : request.context.pixel->targetExportMapping) mix(parts[17], mapping);
-        for (const auto packing : request.context.pixel->targetExportPacking) mix(parts[17], static_cast<std::uint64_t>(packing));
-        mix(parts[17], request.context.pixel->dualSourceBlend);
-        mix(parts[17], request.context.pixel->reversedBlend);
-        mix(parts[17], static_cast<std::uint64_t>(request.context.pixel->rasterPrimitive));
-        mix(parts[17], request.context.pixel->layerExported);
-        mix(parts[17], request.context.pixel->targetMerges.size());
-    }
-    std::lock_guard lock(misses.mutex);
-    const auto [found, inserted] = misses.last.try_emplace(codeAddress, parts);
-    if (!inserted) {
-        misses.compared++;
-        bool any = false;
-        for (std::size_t index = 0; index < parts.size(); ++index) {
-            if (parts[index] == found->second[index]) continue;
-            misses.changed[index]++;
-            any = true;
-        }
-        if (!any) misses.nothingChanged++;
-        found->second = parts;
-    }
-    if (const auto now = std::chrono::steady_clock::now(); now - misses.reported >= std::chrono::seconds(10)) {
-        misses.reported = now;
-        std::string line = "[recode-template-misses] (cumulative) builds compared with the program's previous build " + std::to_string(misses.compared) + ", none of these parts changed " + std::to_string(misses.nothingChanged) + "; changed:";
-        for (std::size_t index = 0; index < parts.size(); ++index) line += std::string(" ") + MissPartNames[index] + " " + std::to_string(misses.changed[index]) + ";";
-        std::fprintf(stderr, "%s\n", line.c_str());
-    }
-}
-
 void captureBorderColors(const QueueState& queue, ProgramSet& out) {
     out.borderColors.clear();
     for (const auto& stage : out.stages) {
@@ -292,14 +158,6 @@ void appendMaterializedReads(std::span<const ShaderRecompiler::MemoryRegion> mem
 bool readOnlyDepthBoundsCompare() {
     static const bool enabled = [] {
         const auto* value = std::getenv("APS5_READONLY_DEPTH_BOUNDS_COMPARE");
-        return value != nullptr && std::string_view(value) == "1";
-    }();
-    return enabled;
-}
-
-bool tablesRouted() {
-    static const bool enabled = [] {
-        const auto* value = RouteValue("APS5_RECODE_TABLES");
         return value != nullptr && std::string_view(value) == "1";
     }();
     return enabled;
@@ -372,100 +230,6 @@ void reportModuleFork(std::uint64_t codeAddress, const ShaderRecompiler::ResultT
     }
     if (!known) entry.modules.push_back(module);
     entry.last = snapshot;
-}
-
-void scalarCensus(std::uint64_t codeAddress, std::span<const std::uint32_t> code) {
-    static const bool counts = std::getenv("APS5_RECODE_SCALAR_CENSUS") != nullptr;
-    if (!counts) return;
-    static std::mutex mutex;
-    static std::unordered_map<std::uint64_t, std::uint64_t> seen;
-    static auto reported = std::chrono::steady_clock::now();
-    {
-        std::lock_guard lock(mutex);
-        const bool fresh = seen[codeAddress]++ == 0u;
-        if (std::chrono::steady_clock::now() - reported > std::chrono::seconds(20)) {
-            reported = std::chrono::steady_clock::now();
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> top;
-            for (const auto& [address, uses] : seen) top.emplace_back(uses, address);
-            std::sort(top.rbegin(), top.rend());
-            std::string line;
-            for (std::size_t index = 0; index < top.size() && index < 16u; ++index) {
-                char text[48];
-                std::snprintf(text, sizeof(text), " %016llx:%llu", static_cast<unsigned long long>(Downgrades::ProgramHash(top[index].second)), static_cast<unsigned long long>(top[index].first));
-                line += text;
-            }
-            std::fprintf(stderr, "[recode-scalar-uses] most resolved programs:%s\n", line.c_str());
-        }
-        if (!fresh) return;
-    }
-    try {
-        std::uint32_t bufferLoads = 0;
-        std::uint32_t bufferDwords = 0;
-        std::uint32_t addressLoads = 0;
-        std::uint32_t addressDwords = 0;
-        std::uint32_t vectorLoads = 0;
-        std::size_t instructions = 0;
-        for (std::uint32_t word = 0; word < code.size();) {
-            const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(word * 4u, code, word);
-            word += std::max(instruction.wordCount, 1u);
-            instructions++;
-            if (instruction.op == ShaderRecompiler::RdnaOpcode::SEndpgm) break;
-            if (instruction.family == ShaderRecompiler::RdnaInstructionFamily::MUBUF || instruction.family == ShaderRecompiler::RdnaInstructionFamily::MTBUF || instruction.family == ShaderRecompiler::RdnaInstructionFamily::FLAT) vectorLoads++;
-            if (instruction.family != ShaderRecompiler::RdnaInstructionFamily::SMEM) continue;
-            const auto op = instruction.op;
-            const bool buffer = op >= ShaderRecompiler::RdnaOpcode::SBufferLoadDword && op <= ShaderRecompiler::RdnaOpcode::SBufferLoadDwordx16;
-            const bool address = op >= ShaderRecompiler::RdnaOpcode::SLoadDword && op <= ShaderRecompiler::RdnaOpcode::SLoadDwordx16;
-            if (buffer) {
-                bufferLoads++;
-                bufferDwords += instruction.dataDwordCount;
-            } else if (address) {
-                addressLoads++;
-                addressDwords += instruction.dataDwordCount;
-            }
-        }
-        std::fprintf(stderr, "[recode-scalar-loads] %016llx: %zu instructions, s_buffer_load %u (%u dwords), s_load %u (%u dwords), vector memory %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), instructions,bufferLoads, bufferDwords, addressLoads, addressDwords, vectorLoads);
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "[recode-scalar-loads] %016llx: not decoded: %s\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), error.what());
-    }
-}
-
-bool usesSamplerTables(const ShaderRecompiler::ShaderInfo& info) {
-    return std::ranges::any_of(info.samplers, [](const auto& sampler) { return sampler.table != ShaderRecompiler::NoTable; });
-}
-
-bool usesImageTables(const ShaderRecompiler::ShaderInfo& info) {
-    return std::ranges::any_of(info.images, [](const auto& image) { return image.table != ShaderRecompiler::NoTable; });
-}
-
-class ProbeScope {
-public:
-    explicit ProbeScope(std::uint64_t codeAddress) : active(probed(codeAddress)) {
-        if (active) ShaderRecompiler::SetDebugProbeActive(true);
-    }
-    ~ProbeScope() {
-        if (active) ShaderRecompiler::SetDebugProbeActive(false);
-    }
-    ProbeScope(const ProbeScope&) = delete;
-    ProbeScope& operator=(const ProbeScope&) = delete;
-    [[nodiscard]] bool Active() const { return active; }
-
-private:
-    static bool probed(std::uint64_t codeAddress) {
-        static const char* list = std::getenv("APS5_RECODE_PROBE");
-        if (list == nullptr || *list == '\0') return false;
-        const auto hash = Downgrades::ProgramHash(codeAddress);
-        if (!Downgrades::ListedHash(list, hash)) return false;
-        static std::atomic<std::uint32_t> compiles{0};
-        if (compiles.fetch_add(1) < 16u) std::fprintf(stderr, "[recode-probe] compiling program %016llx at 0x%llx with APS5_PROBE=%s\n", static_cast<unsigned long long>(hash), static_cast<unsigned long long>(codeAddress), std::getenv("APS5_PROBE") != nullptr ? std::getenv("APS5_PROBE") : "(unset)");
-        return true;
-    }
-
-    bool active = false;
-};
-
-bool captureMemoEnabled() {
-    static const bool enabled = std::getenv("APS5_RECODE_NO_CAPTURE_MEMO") == nullptr;
-    return enabled;
 }
 
 struct CaptureMemoKey {
@@ -652,7 +416,6 @@ struct CaptureMemoTable {
     std::atomic<std::uint64_t> missWatched{0};
     std::atomic<std::uint64_t> skipCanMemo{0};
     std::atomic<std::uint64_t> skipRegions{0};
-    std::atomic<std::uint64_t> skipBytes{0};
     std::atomic<std::uint64_t> skipCap{0};
     std::atomic<std::size_t> totalWatchedBytes{0};
     std::atomic<std::size_t> evictCursor{0};
@@ -731,299 +494,15 @@ void evictCaptureMemo(CaptureMemoTable& table, std::size_t targetBytes) {
     }
 }
 
-bool captureMemoRelocationEnabled() {
-    static const bool enabled = std::getenv("APS5_RECODE_NO_CAPTURE_RELOCATE") == nullptr;
-    return enabled;
-}
-
-bool captureMemoPatchEnabled() {
-    static const bool enabled = std::getenv("APS5_RECODE_NO_CAPTURE_PATCH") == nullptr;
-    return enabled;
-}
-
-struct MemoWatchRow {
-    std::uint64_t count = 0;
-    std::uint64_t kinds[5] = {};
-    std::uint64_t seenBefore = 0;
-    std::uint64_t address = 0;
-    std::uint64_t size = 0;
-    std::uint64_t spans = 0;
-};
-
-std::unordered_map<std::uint64_t, MemoWatchRow>& memoWatchRows() {
-    static std::unordered_map<std::uint64_t, MemoWatchRow> rows;
-    return rows;
-}
-
-struct MemoWhyRow {
-    std::uint64_t count = 0;
-    std::uint64_t changed = 0;
-    std::uint64_t asBase = 0;
-    std::uint64_t asValue = 0;
-    std::uint32_t word = 0;
-    std::uint32_t before = 0;
-    std::uint32_t after = 0;
-    std::uint32_t used = 0;
-};
-
-bool memoWhyOn() {
-    static const bool on = std::getenv("APS5_RECODE_CAPTURE_MEMO_WHY") != nullptr;
-    return on;
-}
-
-bool ordinalWhyOn() {
-    static const bool on = std::getenv("APS5_RECODE_CAPTURE_ORDINAL_WHY") != nullptr;
-    return on;
-}
-
 std::atomic<std::uint64_t>& laneFlips() {
     static std::atomic<std::uint64_t> flips{0};
     return flips;
-}
-
-struct OrdinalSeen {
-    std::vector<std::pair<std::size_t, SpanDigest>> spans;
-    std::vector<std::int32_t> bases;
-    std::array<std::uint32_t, 64> words{};
-    bool hasBytes = false;
-    std::vector<std::uint64_t> addresses;
-    std::vector<std::vector<std::byte>> bytes;
-    std::vector<std::uint64_t> reads;
-};
-
-struct OrdinalTable {
-    std::mutex mutex;
-    std::uint64_t frame = ~std::uint64_t{0};
-    std::unordered_map<std::uint64_t, std::uint32_t> uses;
-    std::unordered_map<std::uint64_t, OrdinalSeen> previous;
-    std::unordered_map<std::uint64_t, OrdinalSeen> current;
-    std::array<std::uint64_t, 8> kinds{};
-    std::uint64_t differingBytes = 0;
-    std::uint64_t differingRelocated = 0;
-    std::uint64_t differingAbsolute = 0;
-    std::uint64_t spansCompared = 0;
-    std::uint64_t ordinalSum = 0;
-    std::uint64_t wordsRead = 0;
-    std::uint64_t wordsUnread = 0;
-    std::uint64_t spansReadDiffer = 0;
-    std::uint64_t spansOnlyUnread = 0;
-    std::uint64_t missesOnlyUnread = 0;
-    std::uint64_t missesCompared = 0;
-    std::array<std::array<std::uint32_t, 3>, 6> samples{};
-    std::uint32_t sampleAt = 0;
-};
-
-OrdinalTable& ordinalTable() {
-    static OrdinalTable table;
-    return table;
-}
-
-std::uint64_t takeOrdinal(const void* artifact, std::uint64_t codeAddress, std::uint32_t stage) {
-    std::uint64_t identity = reinterpret_cast<std::uintptr_t>(artifact) * 0x9e3779b97f4a7c15ull;
-    identity ^= codeAddress * 0xbf58476d1ce4e5b9ull;
-    identity ^= static_cast<std::uint64_t>(stage) * 0x94d049bb133111ebull;
-    auto& table = ordinalTable();
-    std::lock_guard lock(table.mutex);
-    const auto frame = laneFlips().load(std::memory_order_relaxed);
-    if (frame != table.frame) {
-        table.previous = std::move(table.current);
-        table.current.clear();
-        table.uses.clear();
-        table.frame = frame;
-    }
-    const auto ordinal = table.uses[identity]++;
-    return identity ^ ((static_cast<std::uint64_t>(ordinal) + 1u) * 0xd6e8feb86659fd93ull);
-}
-
-void noteOrdinal(std::uint64_t ordinalSlot, const std::vector<WatchedSpan>& watched, const std::array<std::uint32_t, 64>& words, bool miss, const std::vector<ShaderRecompiler::MemoryRegion>* recent = nullptr, const std::vector<std::pair<std::uint64_t, std::int32_t>>* reads = nullptr) {
-    OrdinalSeen seen;
-    seen.spans.reserve(watched.size());
-    seen.bases.reserve(watched.size());
-    for (const auto& span : watched) {
-        seen.spans.emplace_back(span.size, span.digest);
-        seen.bases.push_back(span.baseWord);
-    }
-    seen.words = words;
-    if (recent != nullptr && reads != nullptr) {
-        seen.hasBytes = true;
-        seen.addresses.reserve(watched.size());
-        seen.bytes.resize(watched.size());
-        for (std::size_t i = 0; i < watched.size(); ++i) {
-            const auto& span = watched[i];
-            seen.addresses.push_back(span.address);
-            for (const auto& region : *recent) {
-                if (span.address >= region.guestAddress && span.address - region.guestAddress + span.size <= region.bytes.size()) {
-                    const auto* first = region.bytes.data() + (span.address - region.guestAddress);
-                    seen.bytes[i].assign(first, first + span.size);
-                    break;
-                }
-            }
-        }
-        seen.reads.reserve(reads->size());
-        for (const auto& read : *reads) seen.reads.push_back(read.first);
-        std::sort(seen.reads.begin(), seen.reads.end());
-    }
-    auto& table = ordinalTable();
-    std::lock_guard lock(table.mutex);
-    if (miss) {
-        const auto found = table.previous.find(ordinalSlot);
-        if (found == table.previous.end()) {
-            table.kinds[0]++;
-        } else {
-            const auto& before = found->second;
-            bool sameShape = before.spans.size() == seen.spans.size();
-            for (std::size_t i = 0; sameShape && i < seen.spans.size(); ++i) sameShape = before.spans[i].first == seen.spans[i].first;
-            if (!sameShape) {
-                table.kinds[1]++;
-            } else {
-                std::size_t differing = 0;
-                bool anyReadDiffers = false;
-                const bool comparesBytes = before.hasBytes && seen.hasBytes;
-                for (std::size_t i = 0; i < seen.spans.size(); ++i) {
-                    if (before.spans[i].second == seen.spans[i].second) continue;
-                    ++differing;
-                    table.differingBytes += seen.spans[i].first;
-                    if (seen.bases[i] >= 0) table.differingRelocated++;
-                    else table.differingAbsolute++;
-                    if (!comparesBytes || before.bytes[i].size() != seen.bytes[i].size() || seen.bytes[i].empty()) continue;
-                    bool spanReadDiffers = false;
-                    for (std::size_t offset = 0; offset + sizeof(std::uint32_t) <= seen.bytes[i].size(); offset += sizeof(std::uint32_t)) {
-                        std::uint32_t oldWord = 0;
-                        std::uint32_t newWord = 0;
-                        std::memcpy(&oldWord, before.bytes[i].data() + offset, sizeof(oldWord));
-                        std::memcpy(&newWord, seen.bytes[i].data() + offset, sizeof(newWord));
-                        if (oldWord == newWord) continue;
-                        const bool read = std::binary_search(seen.reads.begin(), seen.reads.end(), seen.addresses[i] + offset) || std::binary_search(before.reads.begin(), before.reads.end(), before.addresses[i] + offset);
-                        if (read) {
-                            table.wordsRead++;
-                            spanReadDiffers = true;
-                            if ((table.wordsRead & 1023u) == 1u) {
-                                table.samples[table.sampleAt % table.samples.size()] = {static_cast<std::uint32_t>(offset), oldWord, newWord};
-                                table.sampleAt++;
-                            }
-                        } else {
-                            table.wordsUnread++;
-                        }
-                    }
-                    if (spanReadDiffers) table.spansReadDiffer++;
-                    else table.spansOnlyUnread++;
-                    anyReadDiffers = anyReadDiffers || spanReadDiffers;
-                }
-                if (comparesBytes && differing != 0u) {
-                    table.missesCompared++;
-                    if (!anyReadDiffers) table.missesOnlyUnread++;
-                }
-                table.spansCompared += seen.spans.size();
-                const bool sameWords = before.words == seen.words;
-                if (differing == 0u) table.kinds[sameWords ? 2u : 3u]++;
-                else if (differing == 1u) table.kinds[4]++;
-                else if (differing <= 3u) table.kinds[5]++;
-                else table.kinds[6]++;
-            }
-        }
-    } else {
-        table.kinds[7]++;
-    }
-    table.current[ordinalSlot] = std::move(seen);
-}
-
-void reportOrdinal() {
-    auto& table = ordinalTable();
-    std::lock_guard lock(table.mutex);
-    const auto& k = table.kinds;
-    std::fprintf(stderr, "[recode-capture-ordinal] hits %llu; full captures: no ordinal one frame earlier %llu, other span sizes %llu, same bytes and key words %llu, same bytes other key words %llu, spans differ 1: %llu, 2-3: %llu, 4+: %llu; differing spans %llu relocated %llu absolute (%llu bytes) of %llu compared; %zu programs-ordinals held\n",
-                 static_cast<unsigned long long>(k[7]), static_cast<unsigned long long>(k[0]), static_cast<unsigned long long>(k[1]), static_cast<unsigned long long>(k[2]), static_cast<unsigned long long>(k[3]), static_cast<unsigned long long>(k[4]), static_cast<unsigned long long>(k[5]), static_cast<unsigned long long>(k[6]),
-                 static_cast<unsigned long long>(table.differingRelocated), static_cast<unsigned long long>(table.differingAbsolute), static_cast<unsigned long long>(table.differingBytes), static_cast<unsigned long long>(table.spansCompared), table.previous.size());
-    std::string samples;
-    for (std::size_t i = 0; i < table.samples.size() && i < table.sampleAt; ++i) {
-        char part[64];
-        std::snprintf(part, sizeof(part), " +%x %08x->%08x", table.samples[i][0], table.samples[i][1], table.samples[i][2]);
-        samples += part;
-    }
-    std::fprintf(stderr, "[recode-capture-ordinal] differing words read by the tape %llu, not read %llu; spans with a read word changed %llu, only unread words %llu; misses with only unread words changed %llu of %llu compared; samples%s\n",
-                 static_cast<unsigned long long>(table.wordsRead), static_cast<unsigned long long>(table.wordsUnread), static_cast<unsigned long long>(table.spansReadDiffer), static_cast<unsigned long long>(table.spansOnlyUnread), static_cast<unsigned long long>(table.missesOnlyUnread), static_cast<unsigned long long>(table.missesCompared), samples.c_str());
-    table.wordsRead = 0;
-    table.wordsUnread = 0;
-    table.spansReadDiffer = 0;
-    table.spansOnlyUnread = 0;
-    table.missesOnlyUnread = 0;
-    table.missesCompared = 0;
-    table.sampleAt = 0;
-    table.kinds = {};
-    table.differingBytes = 0;
-    table.differingRelocated = 0;
-    table.differingAbsolute = 0;
-    table.spansCompared = 0;
-}
-
-std::mutex& memoWhyMutex() {
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::unordered_map<std::uint64_t, MemoWhyRow>& memoWhyRows() {
-    static std::unordered_map<std::uint64_t, MemoWhyRow> rows;
-    return rows;
-}
-
-void noteMemoWhy(std::uint64_t codeAddress, std::uint64_t changed, std::uint64_t asBase, std::uint64_t asValue, std::uint32_t word, std::uint32_t before, std::uint32_t after, std::uint32_t used) {
-    const auto hash = Downgrades::ProgramHash(codeAddress);
-    std::lock_guard lock(memoWhyMutex());
-    auto& row = memoWhyRows()[hash];
-    row.count++;
-    row.changed |= changed;
-    row.asBase = asBase;
-    row.asValue = asValue;
-    row.word = word;
-    row.before = before;
-    row.after = after;
-    row.used = used;
-}
-
-void noteMemoWatch(std::uint64_t codeAddress, std::uint32_t kind, std::uint64_t address, std::uint64_t size, std::uint64_t spans, std::uint64_t content) {
-    static std::unordered_set<std::uint64_t> contents;
-    const auto hash = Downgrades::ProgramHash(codeAddress);
-    std::lock_guard lock(memoWhyMutex());
-    auto& row = memoWatchRows()[hash];
-    row.count++;
-    if (kind == 3u && !contents.insert(content).second) row.seenBefore++;
-    row.kinds[kind < 5u ? kind : 0u]++;
-    row.address = address;
-    row.size = size;
-    row.spans = spans;
-}
-
-void reportMemoWhy() {
-    std::vector<std::pair<std::uint64_t, MemoWhyRow>> sorted;
-    std::vector<std::pair<std::uint64_t, MemoWatchRow>> watch;
-    {
-        std::lock_guard lock(memoWhyMutex());
-        sorted.assign(memoWhyRows().begin(), memoWhyRows().end());
-        memoWhyRows().clear();
-        watch.assign(memoWatchRows().begin(), memoWatchRows().end());
-        memoWatchRows().clear();
-    }
-    std::sort(watch.begin(), watch.end(), [](const auto& left, const auto& right) { return left.second.count > right.second.count; });
-    for (std::size_t at = 0; at < watch.size() && at < 16; ++at) {
-        const auto& row = watch[at].second;
-        std::fprintf(stderr, "[recode-capture-memo-why] %016llx invalidated %llu in 10 s: other %llu, base word unusable %llu, GPU write pending %llu, bytes changed %llu (%llu to bytes seen before under the same key), unreadable %llu; last span 0x%llx+0x%llx of %llu watched\n",
-                     static_cast<unsigned long long>(watch[at].first), static_cast<unsigned long long>(row.count), static_cast<unsigned long long>(row.kinds[0]), static_cast<unsigned long long>(row.kinds[1]), static_cast<unsigned long long>(row.kinds[2]),
-                     static_cast<unsigned long long>(row.kinds[3]), static_cast<unsigned long long>(row.seenBefore), static_cast<unsigned long long>(row.kinds[4]), static_cast<unsigned long long>(row.address), static_cast<unsigned long long>(row.size), static_cast<unsigned long long>(row.spans));
-    }
-    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) { return left.second.count > right.second.count; });
-    for (std::size_t at = 0; at < sorted.size() && at < 16; ++at) {
-        const auto& row = sorted[at].second;
-        std::fprintf(stderr, "[recode-capture-memo-why] %016llx user-data misses %llu in 10 s: %u words used, changed %llx, base %llx, value %llx; last change word %u %08x to %08x\n", static_cast<unsigned long long>(sorted[at].first),
-                     static_cast<unsigned long long>(row.count), row.used, static_cast<unsigned long long>(row.changed), static_cast<unsigned long long>(row.asBase), static_cast<unsigned long long>(row.asValue), row.word, row.before, row.after);
-    }
 }
 
 void maybeReportCaptureMemo(CaptureMemoTable& table) {
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
     auto due = table.nextReport.load(std::memory_order_relaxed);
     if (now < due || !table.nextReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) return;
-    if (memoWhyOn()) reportMemoWhy();
-    if (ordinalWhyOn()) reportOrdinal();
     {
         std::array<double, 3> average{};
         std::array<std::uint64_t, 3> counts{};
@@ -1034,7 +513,7 @@ void maybeReportCaptureMemo(CaptureMemoTable& table) {
         }
         std::fprintf(stderr, "[recode-stage-outcomes] since the last report: memo hits %llu at %.1f us, misses %llu at %.1f us, unmemoized %llu at %.1f us per stage\n", static_cast<unsigned long long>(counts[0]), average[0], static_cast<unsigned long long>(counts[1]), average[1], static_cast<unsigned long long>(counts[2]), average[2]);
     }
-    std::fprintf(stderr, "[recode-capture-memo] hits %llu (relocated %llu, patched %llu, %llu of them with another template, patch refused %llu) misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu); udStore (nonRefill %llu valOnly %llu baseVal %llu relocDrop %llu); udChg (baseOnly %llu baseVal %llu valOnly %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.relocatedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchOtherShape.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchRefused.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udNonRefillable.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsValueOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsBaseAndValue.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udRelocDropped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseVal.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgValOnly.load(std::memory_order_relaxed)));
+    std::fprintf(stderr, "[recode-capture-memo] hits %llu (relocated %llu, patched %llu, %llu of them with another template, patch refused %llu) misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu); udStore (nonRefill %llu valOnly %llu baseVal %llu relocDrop %llu); udChg (baseOnly %llu baseVal %llu valOnly %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.relocatedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchOtherShape.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchRefused.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udNonRefillable.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsValueOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsBaseAndValue.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udRelocDropped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseVal.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgValOnly.load(std::memory_order_relaxed)));
 }
 
 ReadLists::StageKey readListKey(const CaptureMemoKey& key) {
@@ -1230,8 +709,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const Shader
         if (handle != nullptr && !probed) InterfaceHistory::NoteUse(snapshot, codeOffset, request);
         return handle;
     };
-    static const bool enabled = std::getenv("APS5_RECODE_NO_PREPARE_MEMO") == nullptr;
-    if (!enabled || probed || !request.useCache || request.shader.code.data() != snapshot.code.data() + codeOffset || request.shader.code.size() != snapshot.code.size() - codeOffset) {
+    if (probed || !request.useCache || request.shader.code.data() != snapshot.code.data() + codeOffset || request.shader.code.size() != snapshot.code.size() - codeOffset) {
         const std::uint64_t fallbackHash = (request.shader.codeAddress * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(request.shader.stage) << 56u) ^ (codeOffset * 0x100000001b3ull);
         return prepareWithPause(fallbackHash);
     }
@@ -1270,7 +748,6 @@ std::optional<SpanDigest> trackedDigest(std::uint64_t address, std::size_t bytes
 
 template <typename Lap>
 bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRequest& request, const DriverDetail::ShaderSnapshot& snapshot, std::size_t codeOffset, std::uint32_t budget, ShaderMemory& shaderMemory, ProgramSet& out, const Lap& lap, StageProgram& stage, std::string& reason) {
-    const ProbeScope probe(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
     struct OutcomeTimer {
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         std::size_t outcome = 2;
@@ -1283,32 +760,18 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     GpuImages::Apply(request, snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
     std::optional<ShaderRecompiler::PreparedShaderInvocation> prepared;
     std::shared_ptr<const DriverDetail::PreparedShaderState::UserDataLink> linking;
-    const auto source = prepareShader(request, snapshot, codeOffset, probe.Active(), prepared, linking);
+    const auto source = prepareShader(request, snapshot, codeOffset, false, prepared, linking);
     lap(PhaseVariant);
     if (source == nullptr || source->artifact == nullptr) {
         reason = "compiled variant not reachable";
         return false;
     }
-    const bool gpuTables = source->artifact->artifact.bindlessHeap && ShaderRecompiler::ResourceMaterializer::BindlessServesTables(source->artifact->info.info, source->artifact->info.stage);
-    if (!tablesRouted() && !gpuTables && usesSamplerTables(source->artifact->info.info)) {
-        reason = "sampler tables";
-        return false;
-    }
-    if (!tablesRouted() && !gpuTables && usesImageTables(source->artifact->info.info)) {
-        reason = "image tables";
-        return false;
-    }
-    scalarCensus(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), std::span(snapshot.code).subspan(codeOffset));
     static const bool dumpsRequests = std::getenv("APS5_DUMP_SHADERS") != nullptr;
-    static const char* const dumpRequestsFolder = std::getenv("APS5_RECODE_DUMP_REQUESTS");
-    static const char* const untemplated = std::getenv("APS5_RECODE_NO_TEMPLATES");
-    const bool templateRefused = untemplated != nullptr && *untemplated != '\0' && Downgrades::ListedHash(untemplated, Downgrades::ProgramHash(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t)));
     const std::uint32_t usedUserData = std::min<std::uint32_t>(static_cast<std::uint32_t>(request.context.userData.size()), source->artifact->info.userDataCount);
     const std::uint64_t allUsedMask = usedUserData >= 64u ? ~std::uint64_t{0} : ((std::uint64_t{1} << usedUserData) - 1u);
-    const bool canMemo = !prepared && captureMemoEnabled() && !probe.Active() && !dumpsRequests && (dumpRequestsFolder == nullptr || *dumpRequestsFolder == '\0') && !templateRefused && inputs.templates != nullptr && !inputs.verifyTemplates && usedUserData <= 64u;
+    const bool canMemo = !prepared && !dumpsRequests && inputs.templates != nullptr && usedUserData <= 64u;
     CaptureMemoKey memoKey;
     std::size_t memoSlot = 0;
-    std::uint64_t ordinalSlot = 0;
     const auto readMode = canMemo ? ReadLists::CurrentMode() : ReadLists::Mode::Off;
     ReadLists::StageKey readKey;
     static FastTls<ReadListHit> readHitTls;
@@ -1369,7 +832,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         }
         memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
         if (readMode != ReadLists::Mode::Verify) {
-        if (ordinalWhyOn()) ordinalSlot = takeOrdinal(memoKey.artifact, memoKey.codeAddress, memoKey.stage);
         std::array<std::shared_ptr<const CaptureMemoBody>, CaptureMemoTable::Ways> bodies;
         {
             std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
@@ -1380,11 +842,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         }
         bool foundKey = false;
         bool lastAllocMatched = true;
-        std::uint32_t failKind = 0;
-        std::uint64_t failAddress = 0;
-        std::uint64_t failSize = 0;
-        std::uint64_t failSpans = 0;
-        std::uint64_t failContent = 0;
         const auto relocatedAddress = [&](const WatchedSpan& span, bool& relocated) -> std::optional<std::uint64_t> {
             if (span.baseWord < 0) return span.address;
             const auto wordIndex = static_cast<std::uint32_t>(span.baseWord);
@@ -1420,11 +877,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     const auto& span = entry.watched[index];
                     auto& seen = entry.marks[index];
                     const auto liveAddress = relocatedAddress(span, anyRelocated);
-                    failAddress = liveAddress.value_or(span.address);
-                    failSize = span.size;
-                    failSpans = entry.watched.size();
                     if (!liveAddress.has_value()) {
-                        failKind = 1;
                         matched = false;
                         break;
                     }
@@ -1439,20 +892,16 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                             seen.Set(stamp, *liveAddress);
                             continue;
                         }
-                        failKind = 3;
                         matched = false;
                         break;
                     }
                     if ((anyWritten && written.Any(*liveAddress, span.size)) || !pages.NoGpuOwnedIn(*liveAddress, span.size)) {
-                        failKind = 2;
                         matched = false;
                         break;
                     }
                     if (*liveAddress == span.address && noPendingFaults && (sameSerial || (verifiedSerial != 0u && !events.ChangedSince(*liveAddress, span.size, verifiedSerial))) && pages.QuietIn(*liveAddress, span.size)) continue;
                     const void* live = GuestMemory::OwnStoreTarget(*liveAddress, span.size);
                     if (live == nullptr || digestBytes(live, span.size) != span.digest) {
-                        failKind = live == nullptr ? 4 : 3;
-                        if (live != nullptr && memoWhyOn()) failContent = ((digestBytes(live, span.size).lo + digestBytes(live, span.size).hi) ^ (static_cast<std::uint64_t>(memoSlot) << 40u) ^ reinterpret_cast<std::uintptr_t>(memoKey.artifact)) * 0x9e3779b97f4a7c15ull + (&span - entry.watched.data());
                         matched = false;
                         break;
                     }
@@ -1526,7 +975,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 }
                 stage.targetMerges = entry.targetMerges;
                 outcomeTimer.outcome = 0;
-                if (ordinalSlot != 0u) noteOrdinal(ordinalSlot, entry.watched, memoKey.userData, false);
                 for (const auto& span : entry.watched) {
                     bool unusedRelocated = false;
                     const auto liveAddress = relocatedAddress(span, unusedRelocated);
@@ -1544,7 +992,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         if (foundKey) {
             outcomeTimer.outcome = 1;
             table.invalidated.fetch_add(1, std::memory_order_relaxed);
-            if (memoWhyOn()) noteMemoWatch(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), failKind, failAddress, failSize, failSpans, failContent);
             if (!lastAllocMatched) table.missAllocGen.fetch_add(1, std::memory_order_relaxed);
             else table.missWatched.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -1566,10 +1013,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 if ((diffMask & b & ~v) != 0u) table.udChgBaseOnly.fetch_add(1, std::memory_order_relaxed);
                 if ((diffMask & b & v) != 0u) table.udChgBaseVal.fetch_add(1, std::memory_order_relaxed);
                 if ((diffMask & ~b & v) != 0u) table.udChgValOnly.fetch_add(1, std::memory_order_relaxed);
-                if (memoWhyOn() && diffMask != 0u) {
-                    const auto word = static_cast<std::uint32_t>(std::countr_zero(diffMask));
-                    noteMemoWhy(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), diffMask, b, v, word, prev.userData[word], memoKey.userData[word], usedUserData);
-                }
             }
             else if (prev.pixelHash != memoKey.pixelHash) table.missPixelHash.fetch_add(1, std::memory_order_relaxed);
             else if (prev.vertexHash != memoKey.vertexHash) table.missVertexHash.fetch_add(1, std::memory_order_relaxed);
@@ -1596,36 +1039,17 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     out.memory = shaderMemory.Regions();
     request.context.memory = out.memory;
     if (dumpsRequests) static_cast<void>(DriverDetail::Driver::dumpRequest(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), request));
-    if (dumpRequestsFolder != nullptr && *dumpRequestsFolder != '\0') {
-        static const char* const listed = std::getenv("APS5_RECODE_DUMP_REQUEST_PROGRAMS");
-        const auto hash = Downgrades::ProgramHash(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
-        if (listed != nullptr && (std::strcmp(listed, "all") == 0 || Downgrades::ListedHash(listed, hash))) {
-            static std::mutex mutex;
-            static std::set<std::uint64_t> written;
-            std::lock_guard lock(mutex);
-            if (written.insert(hash).second) {
-                char name[512];
-                std::snprintf(name, sizeof(name), "%s/request-%016llx.req", dumpRequestsFolder, static_cast<unsigned long long>(hash));
-                if (auto* file = std::fopen(name, "wb"); file != nullptr) {
-                    const auto text = ShaderRecompiler::RequestSerializer{}.Serialize(request);
-                    std::fwrite(text.data(), 1, text.size(), file);
-                    std::fclose(file);
-                }
-            }
-        }
-    }
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
     std::shared_ptr<const ShaderRecompiler::ResultTemplate> shape;
     ShaderRecompiler::TemplateWords words;
     std::uint64_t templateKey = 0;
-    if (inputs.templates != nullptr && !probe.Active() && !templateRefused) {
+    if (inputs.templates != nullptr) {
         const auto key = invocation.TemplateKey(*capture);
         templateKey = key;
         shape = inputs.templates->Find(key);
         const bool stale = shape != nullptr && !shape->refillable && shape->snapshotKey != invocation.TemplateSnapshotKey(*capture);
         if (shape == nullptr || stale) {
             const HostStall::ClockPauseScope clockPause;
-            noteTemplateMiss(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), capture->snapshot, invocation.Request());
             const auto built = invocation.BuildTemplate(*capture);
             inputs.templates->CountBuild(stale);
             shape = inputs.templates->Store(key, built, stale);
@@ -1639,16 +1063,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         } else {
             words.pushConstants = result->pushConstants;
             words.poisonedSrtReads = result->poisonedSrtReads;
-        }
-        if (inputs.verifyTemplates) {
-            const auto full = invocation.MaterializeUnshared(*capture);
-            const auto* difference = ShaderRecompiler::TemplateWordsDifference(*shape, words, *full);
-            const bool moduleDiffers = full != nullptr && result != nullptr && !(full->spirv.ContentHash() == result->spirv.ContentHash());
-            if (difference != nullptr || moduleDiffers) {
-                out.templateMismatches++;
-                out.templateMismatch = difference != nullptr ? difference : "module";
-                Downgrades::Note(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), Downgrades::Kind::TemplateMismatch, moduleDiffers ? 1u : 0u, difference != nullptr ? difference : "template module differs from a full materialize");
-            }
         }
     } else {
         result = invocation.Materialize(*capture);
@@ -1693,10 +1107,10 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         if (recent.size() > 512u) {
             captureMemoTable().skipRegions.fetch_add(1, std::memory_order_relaxed);
         } else {
-            const std::uint64_t plain = captureMemoPatchEnabled() ? (capture->userDataUse.asValue & ~capture->userDataUse.asComputed & allUsedMask) : 0u;
-            const std::uint64_t asValue = captureMemoPatchEnabled() ? capture->userDataUse.asComputed : capture->userDataUse.asValue;
+            const std::uint64_t plain = (capture->userDataUse.asValue & ~capture->userDataUse.asComputed & allUsedMask);
+            const std::uint64_t asValue = capture->userDataUse.asComputed;
             const std::uint64_t rawReloc = ((capture->userDataUse.asBase | plain) & ~asValue) & allUsedMask;
-            std::uint64_t relocatable = (captureMemoRelocationEnabled() && stage.shape != nullptr && stage.shape->refillable) ? rawReloc : 0u;
+            std::uint64_t relocatable = (stage.shape != nullptr && stage.shape->refillable) ? rawReloc : 0u;
             std::vector<std::pair<std::uint64_t, std::int32_t>> reads;
             if (relocatable != 0u) {
                 reads = capture->userDataUse.reads;
@@ -1767,7 +1181,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 }
                 memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
             }
-            if (ordinalSlot != 0u) noteOrdinal(ordinalSlot, watched, memoKey.userData, true, &recent, &capture->userDataUse.reads);
             if (table.totalWatchedBytes.load(std::memory_order_relaxed) + storedBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
                 evictCaptureMemo(table, (CaptureMemoTable::MaxTotalWatchedBytes * 3u) / 4u);
             }
@@ -1841,8 +1254,7 @@ std::pair<std::uint64_t, std::uint64_t> KnownBufferSpan(const ShaderRecompiler::
 }
 
 std::pair<std::uint64_t, std::uint64_t> KnownWriteSpan(const ShaderRecompiler::KnownBuffer& known, const ShaderRecompiler::DescriptorValue& value, std::uint64_t address, std::uint64_t bytes) {
-    static const bool extents = std::getenv("APS5_RECODE_NO_WRITE_EXTENTS") == nullptr;
-    if (!extents || !known.written || known.Pointer() || !known.WriteBounded() || value.dwordCount < 4u || address == 0u) return {address, bytes};
+    if (!known.written || known.Pointer() || !known.WriteBounded() || value.dwordCount < 4u || address == 0u) return {address, bytes};
     const bool swizzled = (value.dwords[1] >> 31u) != 0u && ((value.dwords[1] >> 16u) & 0x3fffu) != 0u;
     const bool addsThread = ((value.dwords[3] >> 23u) & 1u) != 0u;
     if (swizzled || addsThread || known.writeBegin >= bytes) return {address, bytes};
@@ -1860,51 +1272,8 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
     decode.state = Graphics::DecodeState(queue, DriverDetail::VertexWorkgroupRequired(queue, inputs.registry));
     DriverDetail::DecodeGraphicsPrograms(decode, queue, inputs.registry, false, true);
     auto& state = decode.state;
-    if (static const bool masks = std::getenv("APS5_RECODE_TRACE_CB_MASKS") != nullptr; masks) {
-        static std::mutex mutex;
-        static std::vector<std::array<std::uint32_t, 5>> seen;
-        const std::array<std::uint32_t, 5> key{DriverDetail::readRegister(queue.context, 0x8e), DriverDetail::readRegister(queue.context, 0x8f), DriverDetail::readRegister(queue.context, 0x1c5), DriverDetail::readRegister(queue.context, 0x202), static_cast<std::uint32_t>(state.colors.size())};
-        std::lock_guard lock(mutex);
-        if (std::ranges::find(seen, key) == seen.end() && seen.size() < 200u) {
-            seen.push_back(key);
-            std::string slots;
-            for (const auto& color : state.colors) {
-                char text[24];
-                std::snprintf(text, sizeof(text), " 0x%llx", static_cast<unsigned long long>(color.address));
-                slots += text;
-            }
-            std::fprintf(stderr, "[recode-cb-masks] target mask %08x shader mask %08x export format %08x color control %08x -> %u colours:%s\n", key[0], key[1], key[2], key[3], key[4], slots.c_str());
-        }
-    }
-    if (static const bool depths = std::getenv("APS5_RECODE_TRACE_DEPTH_STATE") != nullptr; depths && state.depth) {
-        static std::mutex mutex;
-        static std::vector<std::array<std::uint64_t, 7>> seen;
-        const auto& last = decode.programs.empty() ? nullptr : decode.programs.back().snapshot;
-        const auto program = last != nullptr ? Downgrades::ProgramHash(last->codeAddress + decode.programs.back().codeOffset * sizeof(std::uint32_t)) : 0u;
-        const std::array<std::uint64_t, 7> key{DriverDetail::readRegister(queue.context, 0x200), DriverDetail::readRegister(queue.context, 0x010), DriverDetail::readRegister(queue.context, 0x00b), DriverDetail::readRegister(queue.context, 0x000), state.depth->address, state.colors.size(), program};
-        static const auto window = [] {
-            const std::string text = std::getenv("APS5_RECODE_TRACE_DEPTH_STATE");
-            const auto dash = text.find('-');
-            if (dash == std::string::npos) return std::pair<std::uint64_t, std::uint64_t>{0u, ~std::uint64_t{0}};
-            return std::pair<std::uint64_t, std::uint64_t>{std::strtoull(text.substr(0, dash).c_str(), nullptr, 16), std::strtoull(text.substr(dash + 1).c_str(), nullptr, 16)};
-        }();
-        std::lock_guard lock(mutex);
-        if (static std::unordered_map<std::uint32_t, std::uint64_t> lastAddress; state.depth->address >= window.first && state.depth->address < window.second && lastAddress.size() < 4096u) {
-            const auto size = DriverDetail::readRegister(queue.context, 0x007);
-            if (const auto last = lastAddress.find(size); last == lastAddress.end() || last->second != state.depth->address) {
-                lastAddress[size] = state.depth->address;
-                const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-                std::fprintf(stderr, "[recode-depth-change] at %lld us size %08x depth 0x%llx program %016llx\n", static_cast<long long>(microseconds), size, static_cast<unsigned long long>(state.depth->address), static_cast<unsigned long long>(program));
-            }
-        }
-        if (state.depth->address >= window.first && state.depth->address < window.second && std::ranges::find(seen, key) == seen.end() && seen.size() < 4096u) {
-            seen.push_back(key);
-            std::fprintf(stderr, "[recode-depth-state] program %016llx depth control %08llx z info %08llx clear %08llx render control %08llx depth 0x%llx colours %llu; z read %08x write %08x stencil read %08x write %08x depth view %08x size %08x bounds %08x %08x\n", static_cast<unsigned long long>(key[6]), static_cast<unsigned long long>(key[0]), static_cast<unsigned long long>(key[1]), static_cast<unsigned long long>(key[2]), static_cast<unsigned long long>(key[3]), static_cast<unsigned long long>(key[4]), static_cast<unsigned long long>(key[5]), DriverDetail::readRegister(queue.context, 0x012), DriverDetail::readRegister(queue.context, 0x014), DriverDetail::readRegister(queue.context, 0x013), DriverDetail::readRegister(queue.context, 0x015), DriverDetail::readRegister(queue.context, 0x002), DriverDetail::readRegister(queue.context, 0x007), DriverDetail::readRegister(queue.context, 0x008), DriverDetail::readRegister(queue.context, 0x009));
-        }
-    }
     const bool meshOnly = state.stages.mesh && !state.stages.tessellation && !state.stages.tessellationGeometry && inputs.context.meshShader;
-    static const bool recordsTessellation = std::getenv("APS5_RECODE_NO_TESSELLATION") == nullptr;
-    const bool tessellationOnly = recordsTessellation && state.stages.tessellation && !state.stages.tessellationGeometry && !state.stages.mesh && inputs.context.tessellationShader;
+    const bool tessellationOnly = state.stages.tessellation && !state.stages.tessellationGeometry && !state.stages.mesh && inputs.context.tessellationShader;
     if (static std::atomic<std::uint32_t> lines{0}; (state.stages.mesh || state.stages.tessellation) && Downgrades::Active() && lines.fetch_add(1, std::memory_order_relaxed) < 4u) std::fprintf(stderr, "[recode-mesh] decoded: mesh %d tessellation %d with geometry %d, device mesh %d, path %d, roles %zu\n", state.stages.mesh ? 1 : 0, state.stages.tessellation ? 1 : 0, state.stages.tessellationGeometry ? 1 : 0, inputs.context.meshShader ? 1 : 0, static_cast<int>(state.stages.path), decode.roles.size());
     if (!meshOnly && !tessellationOnly && (state.stages.mesh || state.stages.tessellation || state.stages.tessellationGeometry)) {
         reason = state.stages.tessellationGeometry ? "mesh or tessellation stages: tessellation with geometry" : state.stages.tessellation ? "mesh or tessellation stages: tessellation" : "mesh or tessellation stages: mesh without device support";
@@ -1945,42 +1314,6 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
     Graphics::ApplyDepthRemap(inputs.context, state);
     Graphics::ApplyDepthBoundsEmulation(inputs.context, state, pixel);
     Graphics::ApplyReadOnlyDepthBoundsComparison(state, pixel, readOnlyDepthBoundsCompare());
-    if (static const char* listed = std::getenv("APS5_RECODE_TRACE_DRAW_STATE"); listed != nullptr && *listed != '\0') {
-        for (const auto& program : decode.programs) {
-            if (program.snapshot == nullptr) continue;
-            const auto hash = Downgrades::ProgramHash(program.snapshot->codeAddress + program.codeOffset * sizeof(std::uint32_t));
-            if (!Downgrades::ListedHash(listed, hash)) continue;
-            char text[640];
-            std::snprintf(text, sizeof(text), "[recode-draw-state] program %016llx viewport %.1f %.1f %.1f %.1f depth %.4f %.4f (+%zu) scissor %d %d %u %u extent %ux%u cull %u front %d topology %d discard %d depth test %d write %d compare %d clamp %d [%.3f %.3f] remap %u %.3f %.3f negative-one %d clip %08x vte %08x depth 0x%llx colours %zu", static_cast<unsigned long long>(hash), state.viewport.x, state.viewport.y, state.viewport.width, state.viewport.height, state.viewport.minDepth, state.viewport.maxDepth, state.extraViewports.size(), state.scissor.offset.x, state.scissor.offset.y, state.scissor.extent.width, state.scissor.extent.height, state.renderExtent.width, state.renderExtent.height, static_cast<unsigned>(state.cullMode), static_cast<int>(state.frontFace), static_cast<int>(state.topology), state.rasterizerDiscard ? 1 : 0, state.depthTest ? 1 : 0, state.depthWrite ? 1 : 0, static_cast<int>(state.depthCompare), static_cast<int>(state.depthClamp), state.depthClampMin, state.depthClampMax, state.depthRemap.mode, state.depthRemap.scale, state.depthRemap.offset, state.negativeOneToOne ? 1 : 0, DriverDetail::readRegister(queue.context, 0x204), DriverDetail::readRegister(queue.context, 0x206), static_cast<unsigned long long>(state.depth ? state.depth->address : 0u), state.colors.size());
-            static std::mutex mutex;
-            static std::vector<std::string> seen;
-            std::string line(text);
-            if (state.depthBias) {
-                char part[128];
-                std::snprintf(part, sizeof(part), "; depth bias constant %g slope %g clamp %g%s", static_cast<double>(state.depthBiasConstant), static_cast<double>(state.depthBiasSlope), static_cast<double>(state.depthBiasClamp), state.depthBiasPerFace ? " per face" : "");
-                line += part;
-            }
-            {
-                const auto reg = [&](std::uint32_t offset) {
-                    const auto it = queue.context.find(offset);
-                    return it == queue.context.end() ? 0xeeeeeeeeu : static_cast<unsigned>(it->second);
-                };
-                char part[160];
-                std::snprintf(part, sizeof(part), "; raster %08x offset format %08x clamp %08x front %08x %08x back %08x %08x", reg(0x205), reg(0x2de), reg(0x2df), reg(0x2e0), reg(0x2e1), reg(0x2e2), reg(0x2e3));
-                line += part;
-            }
-            for (const auto& blend : state.blends) {
-                char part[96];
-                std::snprintf(part, sizeof(part), "; blend %u colour %d %d op %d alpha %d %d op %d mask %x", blend.blendEnable, static_cast<int>(blend.srcColorBlendFactor), static_cast<int>(blend.dstColorBlendFactor), static_cast<int>(blend.colorBlendOp), static_cast<int>(blend.srcAlphaBlendFactor), static_cast<int>(blend.dstAlphaBlendFactor), static_cast<int>(blend.alphaBlendOp), static_cast<unsigned>(blend.colorWriteMask));
-                line += part;
-            }
-            std::lock_guard lock(mutex);
-            if (seen.size() < 120u && std::ranges::find(seen, line) == seen.end()) {
-                seen.push_back(line);
-                std::fprintf(stderr, "%s\n", line.c_str());
-            }
-        }
-    }
     pixel.targetExportPacking = Graphics::ExportPackings(state);
     pixel.dualSourceBlend = state.dualSourceBlend;
     pixel.reversedBlend = state.reversedBlend;
@@ -2003,22 +1336,18 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
 
 void shareSupplies() {
     static const bool shared = [] {
-        const bool on = std::getenv("APS5_RECODE_COPY_SUPPLIED_WORDS") == nullptr;
-        ShaderMemory::SetSharedSupplies(on);
-        return on;
+        ShaderMemory::SetSharedSupplies(true);
+        return true;
     }();
     static_cast<void>(shared);
 }
 
 void comparesWrittenPages() {
-    static const auto mode = [] {
-        const char* value = std::getenv("APS5_RECODE_TABLE_PAGE_COMPARE");
-        const std::string_view text = value != nullptr ? value : "";
-        const auto chosen = text == "0" ? ShaderMemory::PageCompare::Off : text == "verify" ? ShaderMemory::PageCompare::Verify : ShaderMemory::PageCompare::On;
-        ShaderMemory::SetPageCompare(chosen);
-        return chosen;
+    static const bool compared = [] {
+        ShaderMemory::SetPageCompare(ShaderMemory::PageCompare::On);
+        return true;
     }();
-    static_cast<void>(mode);
+    static_cast<void>(compared);
 }
 
 bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramSet& out, std::string& reason) try {
@@ -2073,7 +1402,7 @@ bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramS
         Graphics::ApplyPointSize(state, info);
         vertexInfos[i] = info;
     }
-    ShaderMemory shaderMemory(memory, &capturePendingSpan, nullptr, nullptr, &capturePendingSpan);
+    ShaderMemory shaderMemory(memory, &nothingPending, nullptr, nullptr, &nothingPending);
     const bool hasFragment = std::ranges::any_of(programs, [](const DriverDetail::DrawProgram& program) { return program.binary.stage == Stage::Fragment; });
     std::uint32_t pushCursor = 0;
     for (std::size_t i = 0; i < programs.size(); ++i) {
@@ -2188,7 +1517,7 @@ bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts
         {0, 0, 0, budget},
     };
     lap(PhaseDecode);
-    ShaderMemory shaderMemory(memory, &capturePendingSpan, nullptr, nullptr, &capturePendingSpan);
+    ShaderMemory shaderMemory(memory, &nothingPending, nullptr, nullptr, &nothingPending);
     StageProgram built;
     if (!materializeStage(inputs, request, *snapshot, codeOffset, budget, shaderMemory, out, lap, built, reason)) return false;
     built.stage = Stage::Compute;
@@ -2203,7 +1532,6 @@ bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts
     reason = error.what();
     return false;
 }
-
 
 std::string ProgramSetDifference(const ProgramSet& left, const ProgramSet& right) {
     if (left.stages.size() != right.stages.size()) return "stage count";

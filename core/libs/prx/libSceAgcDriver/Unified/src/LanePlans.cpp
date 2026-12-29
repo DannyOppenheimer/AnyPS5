@@ -77,10 +77,6 @@ std::atomic<std::uint64_t>& frames() {
     return shared;
 }
 
-bool set(const char* value) {
-    return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
-}
-
 void release(std::shared_ptr<const Plan>& plan) {
     if (plan == nullptr) return;
     auto& all = table();
@@ -120,7 +116,7 @@ std::size_t sweep(std::uint64_t frame, std::uint64_t frames) {
 
 bool overCap() {
     auto& all = table();
-    const std::size_t byteCap = CpuCacheProfile::CacheLocalityEnabled() ? std::max<std::size_t>(CpuCacheProfile::Current().planCacheBudgetBytes, std::size_t{32} << 20u) : ByteCap;
+    const std::size_t byteCap = std::max<std::size_t>(CpuCacheProfile::Current().planCacheBudgetBytes, std::size_t{32} << 20u);
     return all.plans.load(std::memory_order_relaxed) >= PlanCap || all.bytes.load(std::memory_order_relaxed) >= byteCap;
 }
 
@@ -370,13 +366,11 @@ void LearnPatch(Plan& plan, std::span<const PatchWord> patch) {
         const auto source = word.Source();
         if (source != PatchSource::Context && source != PatchSource::UserConfig) continue;
         const auto position = static_cast<std::uint32_t>(index);
-        if (StructKey::KeepsDataWordsOut()) {
-            if (source == PatchSource::UserConfig && word.Index() == BaseVertexRegister) continue;
-            ClearWord clear{position};
-            if (source == PatchSource::Context && clearWordOf(word.Index(), clear)) {
-                plan.clears.push_back(clear);
-                continue;
-            }
+        if (source == PatchSource::UserConfig && word.Index() == BaseVertexRegister) continue;
+        ClearWord clear{position};
+        if (source == PatchSource::Context && clearWordOf(word.Index(), clear)) {
+            plan.clears.push_back(clear);
+            continue;
         }
         const auto place = source == PatchSource::Context ? baseRegisterOf(word.Index()) : BaseRegister{};
         if (place.base >= TargetBases) {
@@ -410,24 +404,9 @@ void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& patter
 bool Enabled() {
     static const bool on = [] {
         const char* recordReplay = std::getenv("APS5_RECODE_RECORD_REPLAY");
-        const bool rrOn = recordReplay == nullptr || *recordReplay == '\0' || std::strcmp(recordReplay, "0") != 0;
-        return rrOn || set(std::getenv("APS5_RECODE_REPLAY"));
+        return recordReplay == nullptr || *recordReplay == '\0' || std::strcmp(recordReplay, "0") != 0;
     }();
     return on;
-}
-
-std::uint32_t VerifyEvery() {
-    static const std::uint32_t every = [] {
-        const char* value = std::getenv("APS5_RECODE_REPLAY_VERIFY");
-        if (value == nullptr || *value == '\0') return 0u;
-        return static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
-    }();
-    return every;
-}
-
-bool VerifyFrame(std::uint64_t frame) {
-    const auto every = VerifyEvery();
-    return every != 0u && frame % every == 0u;
 }
 
 std::uint64_t Frame() {
@@ -698,14 +677,6 @@ Miss MissOf(ReadLists::Outcome outcome) {
         case ReadLists::Outcome::ShortUserData: return Miss::ShortUserData;
         default: return Miss::Unsafe;
     }
-}
-
-bool IndirectEnabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_INDIRECT_PLANS");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return on;
 }
 
 bool IsIndirectDraw(const Operation& operation) {
@@ -987,7 +958,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
             }
         }
         ResolvedStage resolved{std::move(program), stage.slots, stage.tableMap, std::move(owners), std::move(deferred), std::move(knownMemo)};
-        if (resolved.tableMap != nullptr && !stage.cpuTableMap) {
+        if (resolved.tableMap != nullptr) {
             if (auto* table = GpuImages::Installed(); table != nullptr && resolved.program.variant != nullptr && resolved.program.capture != nullptr) {
                 table->Register(GpuImages::UsesOf(resolved.program.variant->info, resolved.program.capture->snapshot));
             }
@@ -1138,10 +1109,10 @@ std::string CensusText() {
     const auto counted = [&](Count value) { return static_cast<unsigned long long>(counts[static_cast<std::size_t>(value)]); };
     const auto hits = misses[static_cast<std::size_t>(Miss::None)];
     char text[1536];
-    std::snprintf(text, sizeof(text), "; plans: %llu draws and dispatches, %llu replayed (%.1f %%, %llu with moved targets); misses: no plan %llu, read list key changed %llu, image moved %llu, GPU-owned %llu, unreadable %llu, unsafe %llu, short user data %llu, allocations %llu, failed check %llu (patch %llu, target bits %llu, target memory %llu, program %llu, user data %llu, vertex %llu, partial threads %llu, images %llu, owners %llu, slots %llu, threw %llu), target overlap %llu, GPU-written %llu, poisoned %llu, verify frame %llu, unplanned %llu; sync %llu; learned %llu, refused %llu, evicted %llu, poisoned %llu, held %zu (%.1f MiB); verify compared %llu, mismatched %llu",
+    std::snprintf(text, sizeof(text), "; plans: %llu draws and dispatches, %llu replayed (%.1f %%, %llu with moved targets); misses: no plan %llu, read list key changed %llu, image moved %llu, GPU-owned %llu, unreadable %llu, unsafe %llu, short user data %llu, allocations %llu, failed check %llu (patch %llu, target bits %llu, target memory %llu, program %llu, user data %llu, vertex %llu, partial threads %llu, images %llu, owners %llu, slots %llu, threw %llu), target overlap %llu, GPU-written %llu, poisoned %llu, unplanned %llu; sync %llu; learned %llu, refused %llu, evicted %llu, poisoned %llu, held %zu (%.1f MiB)",
         static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(hits), attempts == 0u ? 0.0 : 100.0 * static_cast<double>(hits) / static_cast<double>(attempts), counted(Count::TargetsMoved), at(Miss::NoPlan), at(Miss::KeyChanged), at(Miss::ImageMoved), at(Miss::GpuOwned), at(Miss::Unreadable), at(Miss::Unsafe), at(Miss::ShortUserData), at(Miss::Allocations), at(Miss::Check),
-        checked(Check::Patch), checked(Check::TargetBits), checked(Check::TargetMemory), checked(Check::Program), checked(Check::UserData), checked(Check::Vertex), checked(Check::PartialThreads), checked(Check::Images), checked(Check::Owners), checked(Check::Slots), checked(Check::Threw), at(Miss::TargetOverlap), at(Miss::GpuWritten), at(Miss::Poisoned), at(Miss::VerifyFrame), at(Miss::Unplanned), at(Miss::Sync),
-        counted(Count::Learned), counted(Count::Refused), counted(Count::Evicted), counted(Count::Poisoned), PlanCount(), static_cast<double>(PlanBytes()) / 1048576.0, counted(Count::VerifyCompared), counted(Count::VerifyMismatches));
+        checked(Check::Patch), checked(Check::TargetBits), checked(Check::TargetMemory), checked(Check::Program), checked(Check::UserData), checked(Check::Vertex), checked(Check::PartialThreads), checked(Check::Images), checked(Check::Owners), checked(Check::Slots), checked(Check::Threw), at(Miss::TargetOverlap), at(Miss::GpuWritten), at(Miss::Poisoned), at(Miss::Unplanned), at(Miss::Sync),
+        counted(Count::Learned), counted(Count::Refused), counted(Count::Evicted), counted(Count::Poisoned), PlanCount(), static_cast<double>(PlanBytes()) / 1048576.0);
     std::string line = text;
     std::snprintf(text, sizeof(text), "; indirect draws planned %llu, replayed %llu, missed %llu", counted(Count::IndirectLearned), counted(Count::IndirectReplayed), counted(Count::IndirectMissed));
     line += text;

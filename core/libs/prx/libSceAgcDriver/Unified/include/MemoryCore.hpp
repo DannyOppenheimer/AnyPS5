@@ -247,10 +247,6 @@ public:
         std::uint64_t staged = 0;
         std::uint64_t protect = 0;
     };
-    static FlushCosts& ThreadFlushCosts() {
-        static FastTls<FlushCosts> costs;
-        return costs.Get();
-    }
 
     class OpensOwnedReads {
     public:
@@ -295,7 +291,7 @@ public:
     void LetWaitersPass();
     static std::string ConsumeReport();
     std::vector<DirtyRange> ConsumeDirtyQuick();
-    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr, std::uint64_t busyFloor = 0u, const ConsumeHooks& hooks = {});
+    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr, std::uint64_t busyFloor = 0u, const ConsumeHooks& hooks = {});
     void FinishConsume(const DeferredConsumeWork& deferred);
     void BumpConsumeEpoch() {
         consumeEpoch.fetch_add(1, std::memory_order_release);
@@ -361,7 +357,6 @@ public:
     }
     [[nodiscard]] bool TryNotePlaneWrites(std::span<const DirtyRange> planes, std::uint64_t serial);
     GpuWriteMark NoteGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial, bool takeDirty = true);
-    bool BumpWrittenSerial(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
     void NoteLandedGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
     void ReleaseLandedWrite(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);
     std::uint64_t NoteWrittenBytes(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
@@ -379,7 +374,6 @@ public:
     void LandDiff(std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, bool pipelined = false);
     void FlushGpuWrites(std::uint64_t address, std::uint64_t size);
     bool SettleGpuWrites(std::uint64_t address, std::uint64_t size);
-    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> SettleFailures() const { return {settleWaitsFailed.load(std::memory_order_relaxed), settleStillPending.load(std::memory_order_relaxed)}; }
     [[nodiscard]] bool GpuWritesPending(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::uint64_t WriterAwaited(std::uint64_t address) const;
     [[nodiscard]] bool LandsLater(std::uint64_t address, std::uint64_t size);
@@ -454,8 +448,6 @@ private:
     static bool tryPageHash(std::uint64_t page, std::uint64_t& hash, Protector::ProbeWalk* walk = nullptr, bool guarded = false);
     static bool tryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes);
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
-    static bool checksResidentFirst();
-    static bool landsBeforeHostWrites();
     bool pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd);
     void storeHashes(std::span<const ProtectionChange> changes);
     void reopenRacedDirty(std::span<const ProtectionChange> changes);
@@ -520,7 +512,6 @@ private:
     SrwMutex busyMutex;
     bool stagedHashes = false;
     std::atomic<bool> stagedHashesActive{false};
-    std::atomic<std::uint64_t> busyHashGen{1};
     std::atomic<std::size_t> busyHashCount{0};
     static constexpr std::size_t BusyFilterWords = 4096;
     std::array<std::atomic<std::uint64_t>, BusyFilterWords> busyFilter{};
@@ -553,9 +544,6 @@ private:
     std::atomic<std::uint64_t> writeFaultEpoch{1};
     std::unordered_map<std::uint64_t, std::uint64_t> collectHashes;
     std::atomic<std::uint64_t> readableGen{0};
-    std::uint64_t cachedReadableGen = ~std::uint64_t{0};
-    std::array<std::pair<std::uint64_t, std::uint64_t>, 16> readableSpans{};
-    std::size_t nextReadableSpan = 0;
     std::vector<ProtectionChange> consumeChangesScratch;
     std::vector<std::uint8_t> consumeBatchReadableScratch;
     std::vector<std::uint64_t> consumeBatchAddrsScratch;
@@ -597,7 +585,6 @@ private:
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(FastHostWrite::Count)> fastHostWrites{};
     std::unordered_map<std::uint64_t, std::vector<std::byte>> sharedPreImages;
     std::unordered_map<std::uint64_t, std::vector<std::pair<std::size_t, std::size_t>>> landedInShared;
-    std::atomic<std::uint64_t> sharedNarrowedBytes{0};
     std::atomic<std::uint64_t> cleaningsStarted{0};
     std::atomic<std::uint64_t> cleaningsFinished{0};
     std::atomic<std::uint64_t> hostWritesReopened{0};
@@ -671,7 +658,6 @@ private:
     std::atomic<std::uint64_t> diffUnchangedBytes{0};
     std::atomic<std::uint64_t> flushes{0};
     std::atomic<std::uint64_t> flushPendingBytes{0};
-    std::atomic<std::uint64_t> coalescedFlushes{0};
     struct InFlightFlush {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
@@ -682,8 +668,6 @@ private:
     std::vector<InFlightFlush> inFlightFlushes;
     std::atomic<std::size_t> inFlightFlushCount{0};
     std::atomic<std::uint64_t> nextFlushToken{1};
-    std::atomic<std::uint64_t> settleWaitsFailed{0};
-    std::atomic<std::uint64_t> settleStillPending{0};
     std::atomic<std::uint64_t> hotLandedPages{0};
     std::atomic<std::uint64_t> preImageCount{0};
     std::atomic<std::uint64_t> unviewedBytes{0};

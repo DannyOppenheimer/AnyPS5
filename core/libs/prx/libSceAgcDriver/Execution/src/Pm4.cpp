@@ -825,8 +825,7 @@ std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packe
 
 #if ANYPS5_UNIFIED
 bool ExactGpuTimestamps() {
-    static const bool exact = std::getenv("APS5_DECODE_TIME_GPU_TIMESTAMPS") == nullptr;
-    return exact;
+    return true;
 }
 
 TimestampStage DecodeTimestampStage(std::uint32_t eventWord) {
@@ -849,7 +848,7 @@ std::uint64_t SystemCounterStartNs() {
 }
 
 std::optional<TimestampWrite> DecodeTimestampWrite(std::span<const std::uint32_t> packet) {
-    if (packet.empty() || !ExactGpuTimestamps()) return std::nullopt;
+    if (packet.empty()) return std::nullopt;
     const auto opcode = (packet[0] >> 8u) & 0xffu;
     if (opcode == 0x49 && packet.size() >= 7) {
         const auto select = packet[2] >> 29u;

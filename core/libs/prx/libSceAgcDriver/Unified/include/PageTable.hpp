@@ -57,11 +57,7 @@ struct DirtyRange {
 
 struct PageTableCounts {
     std::uint64_t writeFaults = 0;
-    std::uint64_t gpuFaults = 0;
     std::uint64_t consumes = 0;
-    std::uint64_t consumedPages = 0;
-    std::uint64_t rangedConsumes = 0;
-    std::uint64_t rangedPages = 0;
     std::uint64_t keptBusy = 0;
     std::uint64_t rangedBusy = 0;
     std::uint64_t rearmed = 0;
@@ -88,28 +84,7 @@ struct UnprovenPage {
     std::uint64_t hash = 0;
 };
 
-inline constexpr std::uint64_t StreamRegionBytes = 0x200000;
-
-enum class StreamReason : std::uint8_t { Promoted, GpuWrite, GpuOwned, DriverStore, Unmapped, MirrorRead, ComputedAddress, BufferRead, CopyRefused, TableRead, MirrorArguments, MirrorCopy, LargeCopy, Idle, Count };
-
-struct StreamEvent {
-    std::uint64_t region = 0;
-    StreamReason reason = StreamReason::Promoted;
-    std::uint64_t program = 0;
-    bool stream = true;
-};
-
-struct StreamCensusCounts {
-    std::uint64_t candidatesCreated = 0;
-    std::uint64_t candidatesRecreated = 0;
-    std::uint64_t promoted = 0;
-    std::uint64_t droppedStale = 0;
-    std::uint64_t droppedShort = 0;
-    std::array<std::uint64_t, static_cast<std::size_t>(StreamReason::Count)> blockedByReason{};
-    std::uint64_t windowBytes = 0;
-};
-
-std::uint64_t& StreamProgram();
+inline constexpr std::uint64_t HalfRegionBytes = 0x200000;
 
 struct GpuTake {
     std::vector<ProtectionChange> changes;
@@ -212,7 +187,6 @@ public:
     [[nodiscard]] bool SleepingIn(std::uint64_t address, std::uint64_t size, std::uint64_t busyFloor = 0) const noexcept;
     [[nodiscard]] std::uint64_t SleepingHalf(std::uint64_t address) const noexcept { return sleepFilter.MayHold(address) ? sleepingHalf(address) : 0u; }
     [[nodiscard]] std::uint64_t SleepGeneration() const noexcept { return sleepGeneration.load(std::memory_order_acquire); }
-    [[nodiscard]] std::uint64_t SleepRounds() const noexcept { return sleepRounds.load(std::memory_order_acquire); }
     [[nodiscard]] bool AskedAsleep(std::uint64_t address, std::uint64_t size) const noexcept;
     void AppendSleeping(std::uint64_t address, std::uint64_t size, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
     void KeepAwake(std::uint64_t address);
@@ -232,7 +206,6 @@ public:
         void (*onLoopEnd)(void* context) = nullptr;
     };
     std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const TakeNotice& notice = {}, ConsumeSlice* slice = nullptr);
-    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const std::function<void(std::span<const std::uint64_t>, std::span<const std::uint8_t>)>& prepare = {}, std::size_t* pageCursor = nullptr);
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const ConsumeCallbacks& callbacks);
     void AdvanceFrame();
     std::vector<ProtectionChange> MarkGpuOwned(std::uint64_t address, std::uint64_t size);
@@ -300,35 +273,6 @@ public:
     [[nodiscard]] std::vector<UnprovenPage> TakeRearmedUnproven();
     static constexpr std::size_t GrowChunkPages = 16;
     static constexpr std::size_t WholeLimitPages = 64;
-    static constexpr std::size_t StreamPages = StreamRegionBytes / PageBytes;
-    static constexpr std::uint32_t StreamWrites = 6;
-    static constexpr std::uint32_t StreamIdleFrames = 32;
-    static constexpr std::uint64_t StreamIdleMinBytes = 4u * 1024u * 1024u;
-    void SetStreamMemory(bool next, bool promote = true) {
-        streams = next;
-        streamPromote = promote;
-    }
-    void SetStreamFinalRefusal(bool enabled) { streamFinalRefusal = enabled; }
-    void SetStreamIdleDemote(bool enabled) { streamIdleDemote = enabled; }
-    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> StreamWindow() const { return {streamLow.load(std::memory_order_relaxed), streamHigh.load(std::memory_order_relaxed)}; }
-    [[nodiscard]] StreamCensusCounts StreamCounts() const;
-    [[nodiscard]] bool StreamsPromote() const { return streams && streamPromote; }
-    [[nodiscard]] bool StreamsOn() const { return streams; }
-    [[nodiscard]] bool AnyStream() const { return streamHalves.load(std::memory_order_acquire) != 0u; }
-    [[nodiscard]] bool AnyStreamOrCandidate() const { return streamHalves.load(std::memory_order_acquire) != 0u || candidateHalves.load(std::memory_order_acquire) != 0u; }
-    [[nodiscard]] bool StreamIn(std::uint64_t address, std::uint64_t bytes) const;
-    [[nodiscard]] bool StreamOrCandidateAt(std::uint64_t address) const;
-    [[nodiscard]] bool StreamOrCandidateIn(std::uint64_t address, std::uint64_t bytes) const;
-    std::vector<ProtectionChange> PromoteStream();
-    void DemoteStream(std::uint64_t address, std::uint64_t bytes, StreamReason reason);
-    [[nodiscard]] bool StreamDemotedPending() const { return demotedPending.load(std::memory_order_acquire); }
-    [[nodiscard]] std::vector<DirtyRange> TakeStreamDemoted();
-    [[nodiscard]] std::vector<StreamEvent> TakeStreamEvents();
-    [[nodiscard]] std::vector<DirtyRange> StreamRegions() const;
-    void NoteStreamCopy(std::uint64_t address, std::uint64_t bytes);
-    [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeStreamCopied();
-    [[nodiscard]] std::uint64_t StreamBlockedCandidates() const { return blockedCandidates.load(std::memory_order_relaxed); }
-    [[nodiscard]] std::uint64_t StreamGeneration() const { return streamGeneration.load(std::memory_order_acquire); }
 
 private:
     static constexpr std::size_t LeafBits = 13;
@@ -385,16 +329,6 @@ private:
         std::uint32_t unreportedPages = 0;
         std::atomic<std::uint32_t> gpuWrittenPages{0};
         std::atomic<std::uint32_t> gpuOwnedPages{0};
-        std::atomic<std::uint8_t> stream{0};
-        std::atomic<std::uint8_t> candidate{0};
-        std::uint8_t blocked = 0;
-        std::uint8_t seenCandidate = 0;
-        std::array<std::uint8_t, 2> streamHistory{};
-        std::array<std::uint8_t, 2> droppedCount{};
-        std::array<std::uint32_t, 2> streamFrame{};
-        std::array<std::uint32_t, 2> streamLastCopyFrame{};
-        std::array<std::atomic<std::uint64_t>, 2> streamIdleBytes{};
-        std::array<std::atomic<std::uint64_t>, 2> streamCopied{};
     };
 
     [[nodiscard]] static bool writtenLater(const Region& region, std::size_t slot, std::uint64_t floor);
@@ -469,7 +403,6 @@ private:
     Region* tracked(std::uint64_t page) const;
     [[nodiscard]] bool cleanLocked(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool needsConsumeLocked(std::uint64_t address, std::uint64_t size) const;
-    [[nodiscard]] bool quietForConsume(std::uint64_t address, std::uint64_t bytes, bool checkFaults) const;
     PageState setState(std::uint64_t page, PageState next);
     void account(Region& region, std::size_t slot, PageState state, PageState next);
     void settle(Region& region, std::uint64_t page, bool listed);
@@ -503,12 +436,7 @@ private:
     }
     std::uint8_t noteWritten(Region& region, std::uint64_t page, std::uint32_t epoch);
     static void forget(Region& region, std::size_t slot);
-    static bool streamPage(const Region& region, std::size_t slot) { return ((region.stream.load(std::memory_order_acquire) >> (slot / StreamPages)) & 1u) != 0u; }
     static bool unchangedOpenPage(const Region& region, std::size_t slot) { return ((region.unchangedOpen[slot / 64].load(std::memory_order_acquire) >> (slot % 64)) & 1u) != 0u; }
-    void noteStreamWrite(Region& region, std::uint64_t page);
-    void blockStream(std::uint64_t address, std::uint64_t bytes, StreamReason reason);
-    void demoteHalf(Region& region, std::uint64_t base, std::size_t half, StreamReason reason);
-    void recomputeStreamWindow();
     void drainFaults();
     void list(std::uint64_t page);
     void unlist(std::uint64_t page);
@@ -629,7 +557,6 @@ private:
     std::function<void(std::uint64_t)> wakeNote;
     std::atomic<std::uint64_t> sleepingPages{0};
     std::atomic<std::uint64_t> sleepGeneration{0};
-    std::atomic<std::uint64_t> sleepRounds{0};
     SleepFilter sleepFilter;
     SleepRules sleepRules;
     std::uint32_t poorRounds = 0;
@@ -641,29 +568,12 @@ private:
     std::size_t walkNext = 0;
     std::uint64_t walkSerial = 0;
     bool walkLeavesBusy = false;
-    static bool parksBusy();
     std::uint32_t consumeEpoch = 0;
     std::uint32_t frameEpoch = 0;
     std::uint32_t busyHashedEpoch = 0;
     bool busyHashedOnce = false;
     bool framePaced = false;
     bool windowed = false;
-    bool streams = false;
-    bool streamPromote = true;
-    bool streamFinalRefusal = true;
-    bool streamIdleDemote = true;
-    std::atomic<std::uint32_t> streamHalves{0};
-    std::atomic<std::uint32_t> candidateHalves{0};
-    std::atomic<std::uint64_t> streamLow{~std::uint64_t{0}};
-    std::atomic<std::uint64_t> streamHigh{0};
-    std::atomic<bool> demotedPending{false};
-    std::atomic<std::uint64_t> blockedCandidates{0};
-    std::atomic<std::uint64_t> streamGeneration{0};
-    std::vector<std::uint64_t> streamCandidates;
-    std::vector<std::uint64_t> activeStreamBases;
-    std::vector<DirtyRange> streamDemoted;
-    std::vector<StreamEvent> streamEvents;
-    StreamCensusCounts streamCensus;
     PageTableCounts counts;
 };
 

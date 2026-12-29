@@ -412,16 +412,8 @@ Settings ParseSettings(const char* enabled, const char* stages, const char* prog
 }
 
 const Settings& Current() {
-    static const Settings settings = ParseSettings(std::getenv("APS5_RECODE_GPU_IMAGE_TABLE"), std::getenv("APS5_RECODE_GPU_IMAGE_TABLE_STAGES"), std::getenv("APS5_RECODE_GPU_IMAGE_TABLE_PROGRAMS"), std::getenv("APS5_RECODE_GPU_IMAGE_KEYS"));
+    static const Settings settings = ParseSettings(nullptr, nullptr, nullptr, nullptr);
     return settings;
-}
-
-bool PrepareOnceEnabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_GPU_IMAGE_PREPARE_ONCE");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return on;
 }
 
 bool Lowers(const Settings& settings, ShaderRecompiler::ShaderStage stage, std::uint64_t programHash) {
@@ -851,7 +843,6 @@ bool Directory::bindKey(const Key& key, Wanting wanting, const Binder& binder, s
     auto& stored = entries[key];
     stored = {std::move(result), requests, now, false, 0u, noBacking};
     indexLiveSpan(stored.bound, stored.noBacking);
-    ++spanVersion;
     learnReady(key, stored.bound, missed);
     return true;
 }
@@ -1023,7 +1014,6 @@ std::size_t Directory::retireKeys(std::span<const Key> dropped, std::uint64_t se
     if (count != 0u) {
         clearSeen = true;
         ++epoch;
-        ++spanVersion;
     }
     return count;
 }
@@ -1151,7 +1141,6 @@ Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint
         outcome = Recheck::Updated;
     }
     ++epoch;
-    ++spanVersion;
     if (entry.bound.source != oldSource || (oldSource == nullptr && static_cast<bool>(entry.bound.current) != oldHadCurrent)) {
         unindexSource(key, oldSource);
         indexSource(key, entry.bound.source, static_cast<bool>(entry.bound.current));
@@ -1275,7 +1264,6 @@ std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std:
         stored = {std::move(result), requests, now, true, events, noBacking};
         learnReady(streamKey.key, stored.bound, false);
         indexLiveSpan(stored.bound, stored.noBacking);
-        ++spanVersion;
         ++counts.keysInserted;
         ++changed;
     }
@@ -1388,7 +1376,7 @@ void Directory::NoteMisses(std::span<const Graphics::DeviceImageMiss> misses) {
     }
 }
 
-DeviceTable::DeviceTable(const Graphics::Context& context, std::uint32_t ringCapacity) : context(context), ringCapacity(ringCapacity), rings(std::make_shared<Rings>()), coalesce(CoalesceEnabled()), frameRing(FrameRingEnabled()), prepareOnce(PrepareOnceEnabled()) {
+DeviceTable::DeviceTable(const Graphics::Context& context, std::uint32_t ringCapacity) : context(context), ringCapacity(ringCapacity), rings(std::make_shared<Rings>()), coalesce(true), frameRing(true), prepareOnce(true) {
     if (!context.bufferDeviceAddress) throw std::runtime_error("the device image table needs buffer device addresses");
     if (ringCapacity == 0u || ringCapacity > (1u << 20u)) throw std::runtime_error("the device image miss ring capacity must be 1 to 1048576 records");
     seenSlots = std::max<std::uint32_t>(MinSeenSlots, std::bit_ceil(ringCapacity * 4u));
@@ -1524,7 +1512,6 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
             pendingCheck = false;
             pendingUnsourced = false;
             const bool overflow = std::exchange(pendingOverflow, false);
-            checkedStamp = frame;
             checkedUnsourcedStamp = unsourcedStamp;
             static_cast<void>(directory.Check(open, binder, overflow));
             if (!pendingChanged.empty() || !changed.empty()) {
@@ -2012,22 +1999,6 @@ void Install(DeviceTable* table) {
 
 DeviceTable* Installed() {
     return installed().load(std::memory_order_acquire);
-}
-
-bool CoalesceEnabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_GPU_IMAGE_COALESCE");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return on;
-}
-
-bool FrameRingEnabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_GPU_IMAGE_FRAME_RING");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return on;
 }
 
 std::string CensusLine(std::uint64_t frame) {

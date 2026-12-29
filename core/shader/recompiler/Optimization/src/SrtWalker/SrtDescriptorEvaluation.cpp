@@ -49,8 +49,7 @@ void SetSrtAllBranches(bool enabled) {
 }
 
 bool SrtAllBranches() {
-    static const bool forced = std::getenv("APS5_RECODE_SRT_ALL_BRANCHES") != nullptr;
-    return forced || srtAllBranches.load(std::memory_order_relaxed);
+    return srtAllBranches.load(std::memory_order_relaxed);
 }
 
 }
@@ -484,8 +483,7 @@ bool ApplySourceBlockGuards(const IrResourcePlan& program, std::span<const std::
 }
 
 bool EvaluateRuntimeSourcesImpl(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, bool evaluateFlat, std::span<const std::uint8_t> cleanFlatSlots, std::vector<std::uint8_t>& activeSources, std::vector<SrtReadPoison>* poison, std::uint32_t* nullRootReads) {
-    static const bool tapeAllBranches = std::getenv("APS5_NO_SRT_TAPE_ALL_BRANCHES") == nullptr;
-    const bool planInputs = (tapeAllBranches || !SrtAllBranches()) && evaluateFlat && sources.data() == program.materializationSources.data() && sources.size() == program.materializationSources.size() && cleanFlatSlots.data() == program.cleanFlatSlots.data() && cleanFlatSlots.size() == program.cleanFlatSlots.size();
+    const bool planInputs = evaluateFlat && sources.data() == program.materializationSources.data() && sources.size() == program.materializationSources.size() && cleanFlatSlots.data() == program.cleanFlatSlots.data() && cleanFlatSlots.size() == program.cleanFlatSlots.size();
     if (planInputs) {
         if (const auto* tape = SrtTape::For(program); tape != nullptr) {
             const auto leavesBefore = runtime.readTrace != nullptr ? runtime.readTrace->leaves.size() : 0;

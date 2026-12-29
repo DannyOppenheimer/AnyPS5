@@ -22,12 +22,9 @@ class VulkanDevice;
 
 namespace AgcDriver::Unified::Intake {
 
-bool Active();
 bool Takes();
 Front& Lanes();
-std::shared_ptr<QueueState> RecordedState(const DriverDetail::Submission& submission, std::size_t packetOffset);
 void AttachDevice(const std::shared_ptr<VulkanDevice>& device);
-void NoteDriverDraw(const QueueState& queue, const DriverDetail::Submission& submission, std::size_t packetOffset);
 std::shared_ptr<DriverDetail::Submission> Copy(const DriverDetail::Submission& submission);
 void Submit(const DriverDetail::Submission& submission);
 void Submit(DriverDetail::Submission&& submission);

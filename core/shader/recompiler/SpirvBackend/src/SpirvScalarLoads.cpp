@@ -86,8 +86,7 @@ std::uint32_t partialFunction(SpirvEmitterState& state) {
 }
 
 bool Short(const SpirvEmitterState& state, const IrValue& instruction, const MemoryInfo& memory) {
-    static const bool off = std::getenv("APS5_RECODE_NO_SHORT_SCALAR_LOADS") != nullptr;
-    return !off && state.vectorLoads && state.program.Metadata().directResources && memory.kind == ResourceKind::ScalarBuffer && memory.gpuDescriptor && StraightKnownBdaRead(state, instruction, memory, 32u);
+    return state.vectorLoads && state.program.Metadata().directResources && memory.kind == ResourceKind::ScalarBuffer && memory.gpuDescriptor && StraightKnownBdaRead(state, instruction, memory, 32u);
 }
 
 std::uint32_t EmitLoads(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t count) {

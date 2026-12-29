@@ -783,14 +783,6 @@ std::uint64_t knownStamp(std::uint64_t address, std::uint64_t bytes) {
     return known == nullptr ? 0u : known->stamp(address, bytes);
 }
 
-bool defersKnownFlushes() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_DEFER_KNOWN_FLUSH");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return on;
-}
-
 }
 
 void ShaderMemory::SetKnownMemory(const KnownMemory* known) {
@@ -934,7 +926,7 @@ void ShaderMemory::preparePage(Page& page, std::uint64_t base) {
         }
         const auto started = CaptureProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         GuestMemory::GuardRead(base, PageBytes);
-        page.unflushed = defersKnownFlushes() && knownStamp(base, PageBytes) != 0u;
+        page.unflushed = knownStamp(base, PageBytes) != 0u;
         if (!page.unflushed) GuestMemory::FlushGpuWrites(base, PageBytes);
         if (CaptureProfiled()) CaptureTotals().pageReadNanoseconds += NanosecondsSince(started);
         page.lazy = true;

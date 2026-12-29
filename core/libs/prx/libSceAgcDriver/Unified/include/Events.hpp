@@ -100,7 +100,6 @@ public:
 
     void AskAbout(const PageTable* pages) noexcept { sleepers.store(pages, std::memory_order_release); }
     void Watch(std::uint64_t address, std::uint64_t bytes) const noexcept;
-    [[nodiscard]] bool SleepsIn(std::uint64_t address, std::uint64_t bytes) const noexcept;
     [[nodiscard]] std::uint64_t Serial() const { return state.load(std::memory_order_acquire) >> WriterBits; }
     [[nodiscard]] std::uint64_t SettledSerial() const;
     std::uint64_t Note(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner = 0, const char* source = nullptr);
@@ -268,7 +267,6 @@ inline std::uintptr_t ResourceOwner(const void* resources) {
 ChangeLog& Shared();
 ChangeLog& Images();
 ChangeLog& GpuWrites();
-void NoteImage(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner = ImageSetOwner);
 inline constexpr std::size_t ThreadNotesKept = 1024;
 std::uint64_t ThreadNotes();
 [[nodiscard]] bool ThreadNotesSince(std::uint64_t count, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);

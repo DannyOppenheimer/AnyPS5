@@ -26,14 +26,6 @@ constexpr std::uint32_t PushBytes = 2u * sizeof(VkDeviceAddress) + sizeof(std::u
 
 }
 
-bool UploadScatter::Enabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_RECODE_UPLOAD_SCATTER");
-        return value == nullptr || std::string_view(value) != "0";
-    }();
-    return enabled;
-}
-
 bool UploadScatter::Fits(const FlatUpload& upload) {
     return upload.dataSize != 0u && upload.dataSize <= LargestPiece && upload.device != 0u && ((upload.device | upload.dataSize) % sizeof(std::uint32_t)) == 0u;
 }

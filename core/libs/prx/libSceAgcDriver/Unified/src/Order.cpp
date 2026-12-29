@@ -11,7 +11,6 @@ bool Order::satisfies(const Store& store, const Operation& wait) const {
 Order::Verdict Order::Resolve(Operation& wait) {
     std::lock_guard lock(mutex);
     if (wait.function == 0) {
-        ++counts.alwaysPass;
         return Verdict::Passes;
     }
     const auto found = stores.find(wait.address);

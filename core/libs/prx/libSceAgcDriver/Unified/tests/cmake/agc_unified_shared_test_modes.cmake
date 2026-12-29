@@ -30,8 +30,6 @@ agc_unified_test_mode(agc_driver_unified_idle_labels_inline agc_driver_finisher_
 agc_unified_test_mode(agc_driver_unified_idle_labels_threaded agc_driver_finisher_label_order_tests TIMEOUT 45 ARGS --threaded
         ENVIRONMENT ${agcUnifiedRouted} APS5_RECODE_HOST_COPY_THREAD=1)
 agc_unified_test_mode(agc_driver_unified_point_sample_texels agc_driver_trunc_coord_host_sampler_tests SKIPS TIMEOUT 120 ENVIRONMENT ${agcUnifiedRouted})
-agc_unified_test_mode(agc_driver_flips_queued_first agc_driver_flip_tests SKIPS TIMEOUT 30 ARGS flips-queued-first
-        ENVIRONMENT ANYPS5_NO_SHADER_CACHE=1 APS5_RECODE_QUEUE_FLIPS_FIRST=1)
 agc_unified_test_mode(agc_driver_recode_gds_copy_order agc_driver_gds_dma_fill_tests SKIPS TIMEOUT 30
         ENVIRONMENT ANYPS5_NO_SHADER_CACHE=1 APS5_RECODE_ROUTE=1 APS5_PROTECT_TRACKING=1 APS5_RECODE_MIRROR_WRITES=1 APS5_TEST_RECODE_GDS_COPY=1)
 agc_unified_test_mode(agc_pm4_timestamps agc_driver_pm4_tests ARGS timestamps)
@@ -87,6 +85,3 @@ agc_unified_test_mode(agc_shader_table_patches agc_shader_memory_tests ARGS --ta
 agc_unified_test_mode(agc_shader_table_page_compare agc_shader_memory_tests ARGS --table-page-compare)
 agc_unified_test_mode(agc_shader_gpu_image_tables agc_shader_memory_tests ARGS --gpu-image-tables ENVIRONMENT ANYPS5_NO_SHADER_CACHE=1)
 agc_unified_test_mode(agc_shader_result_templates agc_shader_memory_tests ARGS --result-templates ENVIRONMENT ANYPS5_NO_SHADER_CACHE=1)
-agc_unified_test_mode(agc_shader_memory_known_read_fallback agc_shader_memory_tests
-        ENVIRONMENT ANYPS5_NO_SHADER_CACHE=1 APS5_RECODE_KNOWN_READ_FALLBACK=1)
-set_property(TEST agc_shader_memory_known_read_fallback APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_RUNTIME_DESCRIPTOR_FIELDS=unset:")

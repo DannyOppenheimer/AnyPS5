@@ -33,10 +33,7 @@ struct Pack;
 namespace AgcDriver::Unified::Record {
 
 [[nodiscard]] bool RecordActive();
-[[nodiscard]] bool DropsUnrecorded();
-[[nodiscard]] bool RecordsKernels(std::uint32_t queue);
 enum class Kernel : std::uint8_t { Fill, Copy };
-void NoteKernel(Kernel kernel);
 void FlipSource(const Graphics::Context& context, std::uint64_t address, std::uint64_t bytes);
 struct DisplaySource {
     VkImage image = VK_NULL_HANDLE;
@@ -47,11 +44,8 @@ struct DisplaySource {
 [[nodiscard]] std::optional<DisplaySource> DisplayRecord(std::uint64_t address, std::uint64_t bytes);
 void PrepareDisplayRecord(const Graphics::Context& context, const std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut);
 [[nodiscard]] bool PresentsExistingResidents();
-void NoteSampleDumpBefore(std::uint64_t address);
 [[nodiscard]] bool DumpSamplesToMirror(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks);
 void DeviceReplaced(const Graphics::Context& context, Graphics::Recorder& recorder);
-[[nodiscard]] bool StoresToMirror(std::size_t bytes, std::uint64_t address);
-[[nodiscard]] std::optional<Pm4::MemoryCopy> MirrorCopyOf(std::span<const std::uint32_t> packet);
 [[nodiscard]] std::shared_ptr<Graphics::Buffer> ReadMirrorAfterBatch(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool CopyInMirror(const Graphics::Context& context, Graphics::Recorder& recorder, const Pm4::MemoryCopy& copy);
 [[nodiscard]] bool ImagesBesideCopy(const Graphics::Context& context, const Pm4::MemoryCopy& copy);
@@ -66,7 +60,6 @@ struct GdsTransferHooks {
 [[nodiscard]] int StoreToMirror(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue);
 void NoteExistingPacket(std::span<const std::uint32_t> packet, std::uint32_t queue);
 [[nodiscard]] bool LandingsPending();
-[[nodiscard]] bool RecordsHtileClears();
 [[nodiscard]] bool CapturesLoopEvents();
 void NoteCaptureEvent(std::string line);
 void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing);
@@ -95,8 +88,6 @@ struct RunDraw {
 };
 inline constexpr std::size_t MostRunDraws = 64;
 [[nodiscard]] bool PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission);
-[[nodiscard]] bool RecordsRuns();
-[[nodiscard]] bool RunsCrossPacks();
 [[nodiscard]] std::uint64_t FollowedDraws();
 [[nodiscard]] std::uint64_t ShortDispatchesRecorded();
 [[nodiscard]] std::size_t RecordChainedRun(const Graphics::Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches);
@@ -122,9 +113,6 @@ bool RecordDrawPipelinePending(const Graphics::Context& context, const Resolve::
 [[nodiscard]] RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool again);
 void PrebuildDispatch(const Graphics::Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch);
 void RefuseUnrecorded(std::string_view work, std::uint64_t codeAddress, std::string_view reason);
-void NoteExistingDraw(std::uint64_t firstCode, std::uint64_t lastCode, const Pm4::DrawParameters& parameters);
-void NoteExistingDispatch(std::uint64_t codeAddress, std::uint64_t arguments, std::uint64_t groups);
-void ProbeExistingWrites(Graphics::Recorder& recorder, std::uint64_t codeAddress, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const std::pair<std::uint64_t, std::uint64_t>> reads = {});
 [[nodiscard]] std::string RecordLine();
 
 }

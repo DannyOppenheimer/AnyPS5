@@ -3,7 +3,7 @@
 
 namespace AgcDriver::Unified {
 
-[[nodiscard]] const char* RouteValue(const char* name);
+[[nodiscard]] bool RouteOn();
 
 }
 
