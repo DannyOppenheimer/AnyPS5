@@ -74,8 +74,8 @@ public:
     template<typename TVisit>
     static void forEachStageKnownBuffer(const Resolve::ResolvedStage& stage, TVisit&& visit);
     static void collectLargeReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::span<const Resolve::ResolvedStage> stages, std::vector<std::pair<std::uint64_t, std::uint64_t>>& out);
-    static void wakeAhead(const Resolve::ResolvedDraw& work);
-    static std::size_t ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool& busy);
+    static bool wakeAhead(const Resolve::ResolvedDraw& work, bool waits);
+    static std::size_t ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool& busy, bool waits);
     bool FindPipelineAhead(const Context& context, const Resolve::ResolvedDraw& draw);
     bool findPipeline(const Context& context, const Resolve::ResolvedDraw& draw);
     static bool layoutUsesGds(const Bindings::Layout& layout);

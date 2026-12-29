@@ -35,7 +35,7 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                 live.inputs = &shared.inputs;
                 live.operation = &operation;
                 live.patch = patch;
-                live.shader = &state.Shader();
+                live.shader = dispatch || Plans::ReadsRegisters(found) ? &state.Shader() : nullptr;
                 live.registry = state.CurrentSubmission()->shaders.get();
                 live.lookup = &Resolver::lookupProgram;
                 live.bufferUses = &Resolver::bufferUses;
@@ -83,7 +83,7 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
     } else if (miss == Plans::Miss::GpuOwned) {
         attempt.learn = false;
     }
-    if (attempt.learn) attempt.patch.assign(patch.begin(), patch.end());
+    if (attempt.learn && state.job == nullptr) attempt.patch.assign(patch.begin(), patch.end());
     if (repeated && miss == Plans::Miss::None) return attempt;
     StageCosts::Note(StageCosts::Stage::Replay, elapsed(started), miss == Plans::Miss::None ? 1u : 0u);
     return attempt;
@@ -91,7 +91,7 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
 
 inline void Resolver::takeAttempt(BuiltDrawJob& job, PlanAttempt attempt) {
     job.learn = attempt.learn;
-    job.patch = std::move(attempt.patch);
+    if (!attempt.patch.empty()) job.patch = std::move(attempt.patch);
 }
 
 inline void Resolver::finishReplayed(const Operation& operation, const ResolvedDraw& draw, bool dispatch) {
@@ -146,7 +146,7 @@ inline void Resolver::pushReplayed(const Operation& operation, const ResolveInpu
     });
 }
 
-inline void Resolver::learnPlan(const BuiltDrawJob& job, const ResolvedDraw& draw) {
+inline void Resolver::learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw) {
     const auto frame = Plans::Frame();
     const auto key = job.operation.structure.key;
     const auto refuse = [&](const char* reason) {
@@ -171,7 +171,7 @@ inline void Resolver::learnPlan(const BuiltDrawJob& job, const ResolvedDraw& dra
         if (draw.stages.size() != 1u || job.Programs().computeSnapshot == nullptr || !job.Programs().compute.has_value()) return refuse("dispatch without its program");
         plan->compute = job.Programs().compute;
         auto applied = *job.Programs().compute;
-        ApplyPartialThreads(applied, job.operation.dispatch, job.state.Shader());
+        ApplyPartialThreads(applied, job.operation.dispatch, job.Shader());
         plan->partialThreads = applied.partialThreads;
         Plans::StageSource source;
         source.snapshot = job.Programs().computeSnapshot;
@@ -207,6 +207,7 @@ inline void Resolver::learnPlan(const BuiltDrawJob& job, const ResolvedDraw& dra
             source.readsIndices = meshes;
             source.decodesVertex = stage != ShaderRecompiler::ShaderStage::Fragment;
             if (job.submission == nullptr || job.submission->shaders == nullptr || lookupProgram(job.submission->shaders.get(), source.address, source.type) != program.snapshot) return refuse("program snapshot not stable");
+            if (!program.nullPixel) Plans::LearnUserWords(source, job.patch, static_cast<std::uint32_t>(program.userData.size()) - (program.merged ? program.hiddenUserWords : 0u));
             sources.push_back(std::move(source));
         }
         if (draw.state == nullptr) return refuse("no state");

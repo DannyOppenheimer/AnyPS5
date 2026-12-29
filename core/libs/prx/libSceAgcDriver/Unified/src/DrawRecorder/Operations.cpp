@@ -148,19 +148,22 @@ inline void DrawRecorder::collectLargeReads(std::span<const std::pair<std::uint6
     }
 }
 
-inline void DrawRecorder::wakeAhead(const Resolve::ResolvedDraw& work) {
+inline bool DrawRecorder::wakeAhead(const Resolve::ResolvedDraw& work, bool waits) {
     const auto& pages = MemoryCore::Get().Pages();
-    if (!pages.AnySleeping()) return;
+    if (!pages.AnySleeping()) return true;
     static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> sleepersTls;
     auto& sleepers = sleepersTls.Get();
     sleepers.clear();
     for (const auto& use : work.uses) {
         if (use.size != 0u && pages.SleepingIn(use.address, use.size) && !copiedIfChanged(work, use)) sleepers.emplace_back(use.address, use.size);
     }
-    if (!sleepers.empty()) static_cast<void>(RouteMemory::ConsumeIn(sleepers));
+    if (sleepers.empty()) return true;
+    if (!waits) return RouteMemory::TryConsumeIn(sleepers).has_value();
+    static_cast<void>(RouteMemory::ConsumeIn(sleepers));
+    return true;
 }
 
-inline std::size_t DrawRecorder::ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool& busy) {
+inline std::size_t DrawRecorder::ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool& busy, bool waits) {
     struct Scratch {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> dirty;
@@ -171,17 +174,19 @@ inline std::size_t DrawRecorder::ConsumeReadsAhead(const Resolve::ResolvedDraw& 
     auto& scratch = scratchTls.Get();
     const bool readsPageTable = std::ranges::any_of(work.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
     const PageTable::WakesAhead ahead;
-    wakeAhead(work);
+    busy = !wakeAhead(work, waits);
     collectLargeReads(readsPageTable ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(work.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, work.stages, scratch.reads);
     if (scratch.reads.empty()) return 0;
     DrawChain::SortReads(scratch.reads, readsPageTable ? work.decodeReads.size() : 0u);
     const MemoryCore::RecordingSubmission recording(submission);
     auto& core = MemoryCore::Get();
     const auto floor = core.BusyCheckFloor();
-    core.Pages().DirtyRangesIn(scratch.reads, true, scratch.dirty, scratch.quiet, scratch.locked, floor, &busy);
+    bool skipped = false;
+    core.Pages().DirtyRangesIn(scratch.reads, true, scratch.dirty, scratch.quiet, scratch.locked, floor, &skipped);
+    busy = busy || skipped;
     if (scratch.dirty.empty()) return 0;
     busy = true;
-    return RouteMemory::ConsumeIn(scratch.dirty, nullptr, floor);
+    return waits ? RouteMemory::ConsumeIn(scratch.dirty, nullptr, floor) : RouteMemory::TryConsumeIn(scratch.dirty, floor).value_or(0u);
 }
 
 inline bool DrawRecorder::layoutUsesGds(const Bindings::Layout& layout) {

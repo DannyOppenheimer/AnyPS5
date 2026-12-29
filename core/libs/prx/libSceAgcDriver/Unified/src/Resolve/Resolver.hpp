@@ -122,7 +122,7 @@ private:
     void finishReplayed(const Operation& operation, const ResolvedDraw& draw, bool dispatch);
 
     void pushReplayed(const Operation& operation, const ResolveInput& state, std::shared_ptr<const ResolvedDraw> resolved, bool dispatch, std::shared_ptr<EarlyDispatch> early = nullptr, DrawPacks::Reference packed = {});
-    void learnPlan(const BuiltDrawJob& job, const ResolvedDraw& draw);
+    void learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw);
     bool deferBehindBuilds(const Operation& operation, const ResolveInput& state);
     void askCommit(std::uint32_t queue);
     void commitLoop();

@@ -61,7 +61,9 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& oper
 
 inline std::shared_ptr<BuiltDrawJob> Resolver::drawJob(const Operation& operation, const ResolveInput& state) {
     auto job = newJob(operation.queue);
-    job->state.Take(state.Live(), state.versions, banksFor(operation.queue));
+    const auto patch = state.Patch();
+    job->patch.assign(patch.begin(), patch.end());
+    job->state.Take(state.Live(), state.versions, banksFor(operation.queue), patch.empty() || patch.size() >= StructKeys::PatchLimit ? 0u : state.shaderBase);
     job->submission = state.CurrentSubmission();
     job->item = loopItem(operation, nullptr, state);
     job->targets = buildTargets.load(std::memory_order_acquire);
@@ -70,8 +72,6 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::drawJob(const Operation& operatio
 
 inline void Resolver::holdDraw(const Operation& operation, const ResolveInput& state) {
     auto job = drawJob(operation, state);
-    const auto patch = state.Patch();
-    job->patch.assign(patch.begin(), patch.end());
     job->replay = &Resolver::replayHeld;
     job->replayer = this;
     auto& held = heldDraws[operation.queue];
@@ -125,12 +125,12 @@ inline void Resolver::sendHeldDraws(std::uint32_t queue) {
 inline bool Resolver::replayHeld(void* resolver, BuiltDrawJob& job) {
     auto& self = *static_cast<Resolver*>(resolver);
     ResolveInput state;
-    state.shader = &job.state.Shader();
+    state.job = &job;
     state.submission = job.submission;
     state.patch = job.patch;
     auto attempt = self.attemptReplay(job.operation, state, false, false, job.item.parameters ? &*job.item.parameters : nullptr);
     if (attempt.resolved == nullptr) {
-        takeAttempt(job, std::move(attempt));
+        job.learn = attempt.learn;
         return false;
     }
     if (job.item.parameters) job.item.offsetRefusal = ApplyDrawOffsets(*attempt.resolved, *job.item.parameters);

@@ -168,6 +168,8 @@ struct Totals {
     std::array<std::uint64_t, PhaseCount> phases{};
 };
 
+struct BuiltDrawJob;
+
 struct ResolveInput {
     std::shared_ptr<const QueueState> state;
     std::shared_ptr<const DriverDetail::Submission> held;
@@ -175,11 +177,12 @@ struct ResolveInput {
     const std::vector<OperationGuard>* guards = nullptr;
     std::span<const PatchWord> patch;
     const Pm4::DrawParameters* decodedDraw = nullptr;
-    const Registers* shader = nullptr;
+    BuiltDrawJob* job = nullptr;
     BankVersions versions;
+    std::uint64_t shaderBase = 0;
 
     [[nodiscard]] const QueueState& Live() const { return *state; }
-    [[nodiscard]] const Registers& Shader() const { return shader != nullptr ? *shader : state->shader; }
+    [[nodiscard]] const Registers& Shader() const;
     [[nodiscard]] const DriverDetail::Submission* CurrentSubmission() const { return submission; }
     [[nodiscard]] const std::shared_ptr<const DriverDetail::Submission>& Held() const { return held; }
     [[nodiscard]] const std::vector<OperationGuard>& Guards() const { return *guards; }

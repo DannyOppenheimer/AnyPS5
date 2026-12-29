@@ -10,6 +10,7 @@
 #include <string>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -93,6 +94,7 @@ bool UploadsPendingNowOverlappingRanges(GuestRanges ranges, const std::function<
 void ConsumeNow();
 void ConsumeInSlices();
 std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex = nullptr, std::uint64_t busyFloor = 0u);
+[[nodiscard]] std::optional<std::size_t> TryConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor = 0u);
 std::size_t RecordUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
 std::size_t RecordPendingUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
 void AdvanceFrame();

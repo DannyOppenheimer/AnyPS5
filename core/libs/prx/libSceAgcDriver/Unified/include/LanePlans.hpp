@@ -121,6 +121,10 @@ struct StageSource {
     std::uint32_t mergedPointer = 0;
     bool mergedPointerRequired = false;
     bool readsIndices = false;
+    bool wordsKnown = false;
+    std::uint32_t wordsAt = 0;
+    std::uint32_t wordCount = 0;
+    std::uint32_t pointerAt = NoWord;
 };
 
 struct PlanStage {
@@ -257,7 +261,7 @@ public:
         count = 0;
         facts = drawn;
     }
-    [[nodiscard]] std::uint32_t Of(const StageSource& source, const Registers& shader, const void* registry, ProgramLookup lookup);
+    [[nodiscard]] std::uint32_t Of(const StageSource& source, const Registers* shader, std::span<const PatchWord> patch, const void* registry, ProgramLookup lookup);
     [[nodiscard]] StageInputs& At(std::uint32_t index) { return held[index]; }
     static void DecodeVertex(StageInputs& inputs);
 
@@ -286,6 +290,8 @@ struct Live {
 [[nodiscard]] bool IsTargetAddress(std::uint32_t contextOffset);
 [[nodiscard]] std::uint32_t InstancePatches(const Graphics::State& state, const DrawFacts& facts);
 void LearnPatch(Plan& plan, std::span<const PatchWord> patch);
+void LearnUserWords(StageSource& source, std::span<const PatchWord> patch, std::uint32_t count);
+[[nodiscard]] bool ReadsRegisters(const Found& found);
 void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& pattern);
 [[nodiscard]] Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans = true);
 void Select(const Found& found, const Live& live, Candidates& out);
@@ -313,24 +319,27 @@ public:
     };
 
     [[nodiscard]] bool Empty() const { return ordered.empty(); }
-    [[nodiscard]] bool Full(std::size_t limit) const { return work.size() >= limit || ordered.size() >= 4u * limit; }
+    [[nodiscard]] bool Full(std::size_t limit) const { return places.size() >= limit || ordered.size() >= 4u * limit; }
 
     void Hold(std::shared_ptr<Job> job, bool works) {
-        if (ordered.capacity() == 0u) {
-            ordered.reserve(Room);
-            work.reserve(Room);
-        }
-        if (works) work.push_back(job);
+        if (ordered.capacity() == 0u) ordered.reserve(Room);
+        if (works) places.push_back(ordered.size());
         ordered.push_back(std::move(job));
     }
 
-    [[nodiscard]] Taken Take() { return {std::exchange(ordered, {}), std::exchange(work, {})}; }
+    [[nodiscard]] Taken Take() {
+        Taken taken{std::exchange(ordered, {}), {}};
+        taken.work.reserve(places.size());
+        for (const auto place : places) taken.work.push_back(taken.ordered[place]);
+        places.clear();
+        return taken;
+    }
 
 private:
     static constexpr std::size_t Room = 32;
 
     std::vector<std::shared_ptr<Job>> ordered;
-    std::vector<std::shared_ptr<Job>> work;
+    std::vector<std::size_t> places;
 };
 
 template <typename Object, std::size_t Most = 4096u>
@@ -350,7 +359,8 @@ public:
         }
         if (kept.size() >= most) return std::make_shared<Object>();
         next = std::min(next, kept.size());
-        kept.insert(kept.begin() + static_cast<std::ptrdiff_t>(next), std::make_shared<Object>());
+        kept.push_back(std::make_shared<Object>());
+        std::swap(kept[next], kept.back());
         return kept[next++];
     }
 

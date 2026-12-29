@@ -51,16 +51,33 @@ struct SharedBank {
     }
 };
 
+struct SharedBases {
+    static constexpr std::size_t Slots = 256;
+    struct Slot {
+        std::uint64_t content = 0;
+        std::shared_ptr<const Registers> registers;
+    };
+    std::vector<Slot> slots = std::vector<Slot>(Slots);
+
+    [[nodiscard]] std::shared_ptr<const Registers> Of(const Registers& live, std::uint64_t content) {
+        auto& slot = slots[static_cast<std::size_t>((content >> 1u) ^ (content >> 33u)) & (Slots - 1u)];
+        if (slot.content != content || slot.registers == nullptr) slot = {content, std::make_shared<const Registers>(live)};
+        return slot.registers;
+    }
+};
+
 struct SharedBanks {
     SharedBank context;
     SharedBank userConfig;
+    SharedBases shader;
 };
 
 class JobState {
 public:
-    void Take(const QueueState& live, const BankVersions& versions, SharedBanks& shared) {
+    void Take(const QueueState& live, const BankVersions& versions, SharedBanks& shared, std::uint64_t base = 0u) {
         whole.reset();
-        shader.CopyValues(live.shader);
+        shaderBase = base != 0u ? shared.shader.Of(live.shader, base) : nullptr;
+        if (shaderBase == nullptr) shader.CopyValues(live.shader);
         context = shared.context.Of(live.context, versions.context);
         userConfig = shared.userConfig.Of(live.userConfig, versions.userConfig);
         indexBase = live.indexBase;
@@ -78,16 +95,28 @@ public:
     void Release() {
         context.reset();
         userConfig.reset();
+        shaderBase.reset();
         whole.reset();
     }
 
-    [[nodiscard]] const Registers& Shader() const { return shader; }
+    [[nodiscard]] const Registers& Shader(std::span<const PatchWord> patch) {
+        if (shaderBase == nullptr) return shader;
+        shader.CopyValues(*shaderBase);
+        shaderBase.reset();
+        for (const auto& [first, count] : {std::pair{0x00cu, 32u}, std::pair{0x04cu, 16u}, std::pair{0x082u, 2u}, std::pair{0x08cu, 32u}, std::pair{0x102u, 2u}, std::pair{0x10cu, 32u}}) {
+            for (std::uint32_t index = 0; index < count; ++index) shader.erase(first + index);
+        }
+        for (const auto& word : patch) {
+            if (word.Source() == PatchSource::Shader) shader.insert_or_assign(word.Index(), word.value);
+        }
+        return shader;
+    }
 
-    [[nodiscard]] const QueueState& Whole() {
+    [[nodiscard]] const QueueState& Whole(std::span<const PatchWord> patch) {
         if (whole != nullptr) return *whole;
         whole = std::make_unique<QueueState>();
         auto& into = *whole;
-        into.shader = shader;
+        into.shader = Shader(patch);
         into.context = *context;
         into.userConfig = *userConfig;
         into.indexBase = indexBase;
@@ -105,6 +134,7 @@ public:
 
 private:
     Registers shader;
+    std::shared_ptr<const Registers> shaderBase;
     std::shared_ptr<const Registers> context;
     std::shared_ptr<const Registers> userConfig;
     std::unique_ptr<QueueState> whole;
@@ -236,12 +266,18 @@ struct BuiltDrawJob : JobFacts {
         learned.clear();
     }
 
+    [[nodiscard]] const Registers& Shader() { return state.Shader(patch); }
+    [[nodiscard]] const QueueState& Whole() { return state.Whole(patch); }
     [[nodiscard]] ProgramSet& Programs() {
         if (programSet == nullptr) programSet = std::make_unique<ProgramSet>();
         return *programSet;
     }
     [[nodiscard]] const ProgramSet& Programs() const { return *programSet; }
 };
+
+inline const Registers& ResolveInput::Shader() const {
+    return job != nullptr ? job->Shader() : state->shader;
+}
 
 }
 

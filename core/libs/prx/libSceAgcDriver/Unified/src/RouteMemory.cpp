@@ -99,9 +99,19 @@ bool registerRange(std::uint64_t begin, std::uint64_t end) {
     const auto first = begin & ~(PageBytes - 1);
     const auto last = (end + PageBytes - 1) & ~(PageBytes - 1);
     const std::pair key{first, last};
+    struct Known {
+        std::pair<std::uint64_t, std::uint64_t> range{};
+        bool inside = false;
+    };
+    static FastTls<std::array<Known, 2048>> knownTls;
+    auto& known = knownTls.Get()[static_cast<std::size_t>(((first * 0x9e3779b97f4a7c15ull) ^ (last * 0xc2b2ae3d27d4eb4full)) >> 53u)];
+    if (known.range == key) return known.inside;
     {
         std::shared_lock lock(seenMutex);
-        if (const auto found = seen.find(key); found != seen.end()) return found->second;
+        if (const auto found = seen.find(key); found != seen.end()) {
+            known = {key, found->second};
+            return found->second;
+        }
     }
     const bool inside = GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), static_cast<std::size_t>(last - first));
     {
@@ -669,7 +679,7 @@ void ConsumeInSlices() {
     consumeMemory(ConsumeSlicePages);
 }
 
-static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex, std::uint64_t busyFloor, bool* written) {
+static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex, std::uint64_t busyFloor, bool* written, bool* lockTaken = nullptr) {
     if (!Installed()) return 0;
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
@@ -690,7 +700,7 @@ static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint6
             begin(&publish);
             ranges = MemoryCore::Get().ConsumeDirtyQuick();
         } else {
-            ranges = MemoryCore::Get().ConsumeDirtyIn(spans, vertex, &deferred, busyFloor, ConsumeHooks{&publish, begin});
+            ranges = MemoryCore::Get().ConsumeDirtyIn(spans, vertex, &deferred, busyFloor, ConsumeHooks{&publish, begin}, lockTaken);
         }
         if (!ranges.empty()) {
             const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
@@ -708,6 +718,12 @@ static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint6
 
 std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex, std::uint64_t busyFloor) {
     return consumeIn(spans, vertex, busyFloor, nullptr);
+}
+
+std::optional<std::size_t> TryConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor) {
+    bool lockTaken = false;
+    const auto count = consumeIn(spans, nullptr, busyFloor, nullptr, &lockTaken);
+    return lockTaken ? std::nullopt : std::optional(count);
 }
 
 bool TakeCpuWritesIn(std::uint64_t address, std::uint64_t bytes) {

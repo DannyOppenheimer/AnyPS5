@@ -976,18 +976,18 @@ void testMergedUserWords() {
     hull.mergedPointer = 0x102u;
     Plans::DrawInputs inputs;
     inputs.Begin();
-    const auto first = inputs.Of(local, shader, nullptr, &LookupProgram);
-    const auto second = inputs.Of(hull, shader, nullptr, &LookupProgram);
-    Expect(first != second && inputs.Of(hull, shader, nullptr, &LookupProgram) == second, "merged: the hull half has its own inputs");
+    const auto first = inputs.Of(local, &shader, {}, nullptr, &LookupProgram);
+    const auto second = inputs.Of(hull, &shader, {}, nullptr, &LookupProgram);
+    Expect(first != second && inputs.Of(hull, &shader, {}, nullptr, &LookupProgram) == second, "merged: the hull half has its own inputs");
     Expect(inputs.At(first).userData == std::vector<std::uint32_t>{0x70u, 0x71u, 0x72u}, "merged: the first half has its user words");
     Expect(inputs.At(second).userData == std::vector<std::uint32_t>{Low(&guest), High(&guest), 0u, 0u, 0u, 0u, 0u, 0u, 0x70u, 0x71u, 0x72u}, "merged: the second half starts with eight words, the pointer first");
     shader.erase(0x102u);
     shader.erase(0x103u);
     inputs.Begin();
-    Expect(inputs.At(inputs.Of(hull, shader, nullptr, &LookupProgram)).userData[0] == 0u, "merged: a missing pointer reads zero");
+    Expect(inputs.At(inputs.Of(hull, &shader, {}, nullptr, &LookupProgram)).userData[0] == 0u, "merged: a missing pointer reads zero");
     hull.mergedPointerRequired = true;
     inputs.Begin();
-    Expect(inputs.At(inputs.Of(hull, shader, nullptr, &LookupProgram)).countRefused, "merged: a missing pointer that is needed refuses the stage");
+    Expect(inputs.At(inputs.Of(hull, &shader, {}, nullptr, &LookupProgram)).countRefused, "merged: a missing pointer that is needed refuses the stage");
     auto mesh = hull;
     mesh.mergedPointerRequired = false;
     mesh.readsIndices = true;
@@ -998,10 +998,55 @@ void testMergedUserWords() {
     facts.indexSize = 2u;
     facts.instanceCount = 1u;
     inputs.Begin(&facts);
-    const auto& words = inputs.At(inputs.Of(mesh, shader, nullptr, &LookupProgram)).userData;
+    const auto& words = inputs.At(inputs.Of(mesh, &shader, {}, nullptr, &LookupProgram)).userData;
     Expect(words.size() == 11u && words[4] == 0x56789ab0u && words[5] == 0x1234u && words[6] == 16u && words[8] == 0x70u, "merged: a mesh stage finds the index buffer of its draw in its user words");
     inputs.Begin();
-    Expect(inputs.At(inputs.Of(mesh, shader, nullptr, &LookupProgram)).countRefused, "merged: a mesh stage without a draw is refused");
+    Expect(inputs.At(inputs.Of(mesh, &shader, {}, nullptr, &LookupProgram)).countRefused, "merged: a mesh stage without a draw is refused");
+}
+
+void testWordsFromPatch() {
+    std::vector<PatchWord> patch{{PatchFrom(PatchSource::Context, 0x318u), 0x1000u}};
+    for (std::uint32_t word = 0; word < 3u; ++word) patch.push_back({PatchFrom(PatchSource::Shader, 0x8cu + word), 0x70u + word});
+    patch.push_back({PatchFrom(PatchSource::Shader, 0x82u), 0x1234u});
+    patch.push_back({PatchFrom(PatchSource::Shader, 0x83u), 0x5u});
+    Plans::StageSource source;
+    source.address = ProgramAddress;
+    source.resourceRegister = 0x8bu;
+    source.userDataBase = 0x8cu;
+    source.hiddenUserWords = 8u;
+    source.mergedPointer = 0x82u;
+    Plans::LearnUserWords(source, patch, 3u);
+    Expect(source.wordsKnown && source.wordsAt == 1u && source.wordCount == 3u && source.pointerAt == 4u, "words: the places of a stage's words are learned");
+    Plans::DrawInputs inputs;
+    inputs.Begin();
+    const auto place = inputs.Of(source, nullptr, patch, nullptr, &LookupProgram);
+    Expect(!inputs.At(place).countRefused && inputs.At(place).userData == std::vector<std::uint32_t>{0x1234u, 0x5u, 0u, 0u, 0u, 0u, 0u, 0u, 0x70u, 0x71u, 0x72u}, "words: a stage is read without the registers");
+    auto plain = source;
+    plain.mergedPointer = 0u;
+    Plans::LearnUserWords(plain, patch, 0u);
+    Expect(plain.wordsKnown && plain.wordCount == 0u, "words: a stage without user words needs no registers");
+    inputs.Begin();
+    Expect(inputs.At(inputs.Of(plain, nullptr, patch, nullptr, &LookupProgram)).userData.empty(), "words: it reads none");
+    auto gap = patch;
+    gap.erase(gap.begin() + 2);
+    Plans::LearnUserWords(plain, gap, 3u);
+    Expect(!plain.wordsKnown, "words: a word that was never set sends the stage to the registers");
+    inputs.Begin();
+    Expect(inputs.At(inputs.Of(plain, nullptr, gap, nullptr, &LookupProgram)).countRefused, "words: without registers it is refused then");
+    AgcDriver::Registers shader;
+    shader.insert_or_assign(0x8bu, 3u << 1u);
+    shader.insert_or_assign(0x8cu, 0x70u);
+    shader.insert_or_assign(0x8eu, 0x72u);
+    inputs.Begin();
+    Expect(inputs.At(inputs.Of(plain, &shader, gap, nullptr, &LookupProgram)).userData == std::vector<std::uint32_t>{0x70u, 0u, 0x72u}, "words: with them the missing word reads zero");
+    auto lost = patch;
+    lost.pop_back();
+    Plans::LearnUserWords(source, lost, 3u);
+    Expect(!source.wordsKnown, "words: half a pointer sends the stage to the registers");
+    lost.pop_back();
+    Plans::LearnUserWords(source, lost, 3u);
+    inputs.Begin();
+    Expect(source.wordsKnown && source.pointerAt == Plans::NoWord && inputs.At(inputs.Of(source, nullptr, lost, nullptr, &LookupProgram)).userData[0] == 0u, "words: a pointer that was never set reads zero");
 }
 
 void testInstancePatches() {
@@ -1773,6 +1818,7 @@ int main() {
     testEviction();
     testChoice();
     testMergedUserWords();
+    testWordsFromPatch();
     testInstancePatches();
     testEquivalenceWithBuilders();
     testComputeCalleeReplacement();

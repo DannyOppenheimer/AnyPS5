@@ -334,6 +334,31 @@ bool IsTargetAddress(std::uint32_t contextOffset) {
     return baseRegisterOf(contextOffset).base < TargetBases;
 }
 
+void LearnUserWords(StageSource& source, std::span<const PatchWord> patch, std::uint32_t count) {
+    const auto placeOf = [&](std::uint32_t offset, std::uint32_t many) {
+        const auto first = std::ranges::find(patch, PatchFrom(PatchSource::Shader, offset), &PatchWord::source);
+        const auto at = static_cast<std::uint32_t>(first - patch.begin());
+        if (patch.size() - at < many) return NoWord;
+        for (std::uint32_t index = 0; index < many; ++index) {
+            if (patch[at + index].source != PatchFrom(PatchSource::Shader, offset + index)) return NoWord;
+        }
+        return at;
+    };
+    const auto at = count == 0u ? 0u : placeOf(source.userDataBase, count);
+    source.wordsKnown = at != NoWord;
+    source.wordsAt = source.wordsKnown ? at : 0u;
+    source.wordCount = count;
+    if (source.mergedPointer == 0u) return;
+    source.pointerAt = placeOf(source.mergedPointer, 2u);
+    const auto holds = [&](std::uint32_t offset) { return std::ranges::find(patch, PatchFrom(PatchSource::Shader, offset), &PatchWord::source) != patch.end(); };
+    if (source.pointerAt == NoWord && (holds(source.mergedPointer) || holds(source.mergedPointer + 1u))) source.wordsKnown = false;
+}
+
+bool ReadsRegisters(const Found& found) {
+    if (found.held == nullptr || found.held->groups.empty()) return false;
+    return std::ranges::any_of(found.held->groups.front().plans.front().second->stages, [](const PlanStage& stage) { return !stage.source.wordsKnown && !stage.source.nullPixel; });
+}
+
 std::uint32_t InstancePatches(const Graphics::State& state, const DrawFacts& facts) {
     const auto& tessellation = state.stages.tessellation;
     if (!tessellation || facts.instanceCount <= 1u || tessellation->breakAtInstance || tessellation->inputControlPoints == 0u) return 0u;
@@ -463,7 +488,7 @@ std::uint64_t chosenBy(const Choice& choice, const Plan& sample, const Live& liv
     for (std::size_t index = 0; index < sample.stages.size(); ++index) {
         const bool decodes = ((choice.vertexStages >> index) & 1u) != 0u;
         if (!decodes && (next >= choice.words.size() || choice.words[next].stage != index)) continue;
-        auto& stage = inputs.At(inputs.Of(sample.stages[index].source, *live.shader, live.registry, live.lookup));
+        auto& stage = inputs.At(inputs.Of(sample.stages[index].source, live.shader, live.patch, live.registry, live.lookup));
         if (decodes) {
             if (!stage.decoded && stage.snapshot != nullptr) DrawInputs::DecodeVertex(stage);
             hash = mixChoice(hash, stage.vertexFormat);
@@ -481,7 +506,7 @@ std::uint64_t chosenBy(const Choice& choice, const Plan& sample, const Live& liv
 
 void Select(const Found& found, const Live& live, Candidates& out) try {
     out.clear();
-    if (found.held == nullptr || live.shader == nullptr || live.lookup == nullptr) return;
+    if (found.held == nullptr || live.lookup == nullptr) return;
     static FastTls<DrawInputs> ownInputs;
     if (live.inputs == nullptr) ownInputs.Get().Begin(live.operation != nullptr ? &live.operation->draw : nullptr);
     auto& inputs = live.inputs != nullptr ? *live.inputs : ownInputs.Get();
@@ -635,7 +660,7 @@ Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans
     return Miss::None;
 }
 
-std::uint32_t DrawInputs::Of(const StageSource& source, const Registers& shader, const void* registry, ProgramLookup lookup) {
+std::uint32_t DrawInputs::Of(const StageSource& source, const Registers* shader, std::span<const PatchWord> patch, const void* registry, ProgramLookup lookup) {
     for (std::uint32_t index = 0; index < count; ++index) {
         const auto& known = held[index];
         if (known.address == source.address && known.type == source.type && known.resourceRegister == source.resourceRegister && known.userDataBase == source.userDataBase && known.hiddenUserWords == source.hiddenUserWords && known.mergedPointer == source.mergedPointer && known.compute == source.compute && known.nullPixel == source.nullPixel) return index;
@@ -654,20 +679,24 @@ std::uint32_t DrawInputs::Of(const StageSource& source, const Registers& shader,
     made.reads.clear();
     made.userData.clear();
     made.snapshot = lookup(registry, source.address, source.type);
-    std::uint32_t words = 0;
-    if (source.compute) {
-        words = (DriverDetail::readRegister(shader, source.resourceRegister) >> 1u) & 0x1fu;
-    } else if (!source.nullPixel) {
-        const auto resources = DriverDetail::readUserData(shader, source.resourceRegister);
-        words = ((resources >> 1u) & 0x1fu) | (((resources >> 27u) & 1u) << 5u);
+    const bool known = source.wordsKnown && source.wordsAt + source.wordCount <= patch.size() && (source.wordCount == 0u || patch[source.wordsAt].source == PatchFrom(PatchSource::Shader, source.userDataBase));
+    std::uint32_t words = source.wordCount;
+    if (source.nullPixel) {
+        words = 0u;
+    } else if (!known) {
+        made.countRefused = shader == nullptr;
+        if (made.countRefused) return count++;
+        const auto resources = source.compute ? DriverDetail::readRegister(*shader, source.resourceRegister) : DriverDetail::readUserData(*shader, source.resourceRegister);
+        words = ((resources >> 1u) & 0x1fu) | (source.compute ? 0u : ((resources >> 27u) & 1u) << 5u);
     }
     made.countRefused = words > 32u;
     if (made.countRefused) return count++;
     if (source.mergedPointer != 0u) {
         constexpr std::size_t MergedWords = 8;
         const auto pointer = [&](std::uint32_t offset) {
-            const auto found = shader.find(offset);
-            return found == shader.end() ? 0u : static_cast<std::uint32_t>((*found).second);
+            if (known) return source.pointerAt != NoWord && source.pointerAt + 1u < patch.size() ? patch[source.pointerAt + offset - source.mergedPointer].value : 0u;
+            const auto found = shader->find(offset);
+            return found == shader->end() ? 0u : static_cast<std::uint32_t>((*found).second);
         };
         made.userData.assign(MergedWords, 0u);
         made.userData[0] = pointer(source.mergedPointer);
@@ -675,7 +704,7 @@ std::uint32_t DrawInputs::Of(const StageSource& source, const Registers& shader,
         const auto address = static_cast<std::uint64_t>(made.userData[0]) | (static_cast<std::uint64_t>(made.userData[1]) << 32u);
         if (source.mergedPointerRequired && (address == 0u || !GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), 8u))) made.countRefused = true;
     }
-    for (std::uint32_t word = 0; word < words; ++word) made.userData.push_back(DriverDetail::readUserData(shader, source.userDataBase + word));
+    for (std::uint32_t word = 0; word < words; ++word) made.userData.push_back(known ? patch[source.wordsAt + word].value : DriverDetail::readUserData(*shader, source.userDataBase + word));
     if (source.readsIndices) {
         if (facts == nullptr || made.userData.size() < ShaderRecompiler::MeshIndexBufferUserWord + 4u) made.countRefused = true;
         else std::ranges::copy(MeshIndexWords(*facts), made.userData.begin() + ShaderRecompiler::MeshIndexBufferUserWord);
@@ -695,7 +724,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         return Miss::Check;
     };
     if (targetsMoved != nullptr) *targetsMoved = false;
-    if (plan.refusal != nullptr || live.operation == nullptr || live.shader == nullptr || live.lookup == nullptr || live.bufferUses == nullptr) return Miss::Unplanned;
+    if (plan.refusal != nullptr || live.operation == nullptr || live.lookup == nullptr || (plan.dispatch && live.shader == nullptr) || live.bufferUses == nullptr) return Miss::Unplanned;
     const auto& operation = *live.operation;
     if (plan.patchCount != live.patch.size()) return fail(Check::Patch);
     if (plan.state != nullptr && plan.instancePatches != InstancePatches(*plan.state, operation.draw)) return fail(Check::Patch);
@@ -740,11 +769,10 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     auto& runStates = scratch.runStates;
     if (stageCount > MaxStages) return Miss::Unplanned;
     if (runStates.size() < stageCount) runStates.resize(stageCount);
-    const auto& shader = *live.shader;
     std::array<std::uint32_t, MaxStages> inputOf{};
     for (std::size_t index = 0; index < stageCount; ++index) {
         const auto& source = plan.stages[index].source;
-        inputOf[index] = inputs.Of(source, shader, live.registry, live.lookup);
+        inputOf[index] = inputs.Of(source, live.shader, live.patch, live.registry, live.lookup);
         auto& stageInputs = inputs.At(inputOf[index]);
         if (stageInputs.snapshot == nullptr || stageInputs.snapshot != source.snapshot) return fail(Check::Program);
         if (source.compute && (DriverDetail::SkippedShader(source.address) || DriverDetail::RefusedDispatch(source.address))) return fail(Check::Program);
@@ -831,7 +859,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     if (plan.dispatch) {
         if (!plan.compute.has_value()) return Miss::Unplanned;
         auto compute = *plan.compute;
-        ApplyPartialThreads(compute, operation.dispatch, shader);
+        ApplyPartialThreads(compute, operation.dispatch, *live.shader);
         if (compute.partialThreads != plan.partialThreads) return fail(Check::PartialThreads);
         const auto& facts = operation.dispatch;
         if (facts.indirect) {

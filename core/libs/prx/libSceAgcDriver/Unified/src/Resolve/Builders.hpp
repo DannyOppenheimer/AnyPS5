@@ -79,7 +79,7 @@ private:
 
     static void build(BuiltDrawJob& job) {
         const auto& targets = *job.targets;
-        ProgramInputs inputs{job.state.Whole(), *job.submission->shaders, *targets.context, targets.graphics, targets.fixedSlots, targets.templates};
+        ProgramInputs inputs{job.Whole(), *job.submission->shaders, *targets.context, targets.graphics, targets.fixedSlots, targets.templates};
         if (job.dispatch) {
             inputs.computeWave32 = &targets.wave32;
             inputs.computeWave64 = &targets.wave64;

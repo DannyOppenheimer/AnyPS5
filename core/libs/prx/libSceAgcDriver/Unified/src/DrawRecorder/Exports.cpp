@@ -139,17 +139,21 @@ bool RecordDrawPipelinePending(const Context& context, const Resolve::ResolvedDr
     return shared().DrawPipelinePending(context, draw, prioritize);
 }
 
-RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool again) {
+static RecordAhead::Prepared prepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool again, bool waits) {
     RecordAhead::Prepared prepared;
-    prepared.ranges = DrawRecorder::ConsumeReadsAhead(work, submission, prepared.busy);
+    prepared.ranges = DrawRecorder::ConsumeReadsAhead(work, submission, prepared.busy, waits);
     if (again || !IsDraw(work.operation.kind)) return prepared;
     if (const auto device = Resolve::AttachedDevice(); device != nullptr) prepared.pipeline = shared().FindPipelineAhead(device->graphicsContextRef(), work);
     return prepared;
 }
 
+RecordAhead::Prepared PrepareAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission, bool again) {
+    return prepareAhead(work, submission, again, true);
+}
+
 bool PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission) {
     if (!RecordAhead::OnBuilders()) return false;
-    const auto prepared = PrepareAhead(work, submission, false);
+    const auto prepared = prepareAhead(work, submission, false, false);
     return prepared.pipeline && !prepared.busy;
 }
 

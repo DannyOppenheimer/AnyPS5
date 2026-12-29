@@ -30,7 +30,7 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDispatch(BuiltDr
         if (address != 0u && size != 0u) dispatch.uses.push_back({address, size, false});
     }
     const auto beforeTargets = dispatch.uses.size();
-    auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.Programs(), job.state.Whole(), beforeTargets, slotsStarted, learned);
+    auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.Programs(), job.Whole(), beforeTargets, slotsStarted, learned);
     return resolved;
 }
 
@@ -45,7 +45,7 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDraw(BuiltDrawJo
     totals.programNanoseconds += job.buildNanoseconds;
     if (!job.built) {
         std::vector<GuestUse> targets;
-        TargetUses(job.state.Whole(), targets);
+        TargetUses(job.Whole(), targets);
         noteTargetWrites(targets);
         refuse(totals, job.reason);
         return nullptr;
@@ -76,7 +76,7 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDraw(BuiltDrawJo
     draw.targetEnd = draw.uses.size();
     draw.state = std::make_shared<const Graphics::State>(job.Programs().decode.state);
     draw.offsets = frontOffsets(job.Programs());
-    return resolveStages(totals, std::move(draw), job.Programs(), job.state.Whole(), beforeTargets, slotsStarted, learned);
+    return resolveStages(totals, std::move(draw), job.Programs(), job.Whole(), beforeTargets, slotsStarted, learned);
 }
 
 }

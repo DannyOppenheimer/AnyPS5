@@ -72,6 +72,7 @@ public:
         if (structure != nullptr) structure->Other(operation);
     }
     [[nodiscard]] const StructKeys* Structure() const { return structure.get(); }
+    [[nodiscard]] std::uint64_t DrawShaderBase() const { return structure != nullptr ? structure->DrawShaderBase() : 0u; }
     [[nodiscard]] std::span<const PatchWord> Patch(const Operation& operation) const { return structure != nullptr ? structure->Patch(operation) : std::span<const PatchWord>{}; }
     void SetResolve(bool enabled) { resolve = enabled; }
     void SetSnapshots(bool enabled) { takeSnapshots = enabled; }

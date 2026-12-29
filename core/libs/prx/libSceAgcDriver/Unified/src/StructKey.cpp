@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -83,6 +84,23 @@ std::uint32_t dispatchDataWords(std::uint32_t opcode, std::size_t words) {
     return words == 4u ? 0x06u : 0x02u;
 }
 
+void pushWindow(std::vector<PatchWord>& words, const Registers& registers, std::uint32_t base, std::uint32_t count, std::uint64_t& layout) {
+    const auto held = registers.PresentIn(base, count);
+    layout = mix(layout, (static_cast<std::uint64_t>(base) << 40u) | held);
+    if (held == 0u) return;
+    const auto* const values = registers.ValuesAt(base);
+    if (held == (std::uint64_t{1} << count) - 1u) {
+        const auto first = words.size();
+        words.resize(first + count);
+        for (std::uint32_t index = 0; index < count; ++index) words[first + index] = {PatchFrom(PatchSource::Shader, base + index), values[index]};
+        return;
+    }
+    for (auto bits = held; bits != 0u; bits &= bits - 1u) {
+        const auto index = static_cast<std::uint32_t>(std::countr_zero(bits));
+        words.push_back({PatchFrom(PatchSource::Shader, base + index), values[index]});
+    }
+}
+
 std::uint64_t present(const Registers& registers, std::uint32_t offset) {
     return registers.contains(offset) ? (std::uint64_t{1} << 32u) | registers.at(offset) : 0u;
 }
@@ -134,11 +152,9 @@ void StructKeys::pushWide(PatchSource source, std::uint32_t lowIndex, std::uint6
 }
 
 void StructKeys::append(const BankPart& bank) {
-    for (const auto& word : bank.words) {
-        if (written - patchFirst >= PatchLimit) return;
-        ring[static_cast<std::size_t>(written & (PatchCapacity - 1u))] = word;
-        ++written;
-    }
+    const auto count = std::min(bank.words.size(), PatchLimit - static_cast<std::size_t>(written - patchFirst));
+    std::copy_n(bank.words.begin(), count, ring.begin() + static_cast<std::ptrdiff_t>(written & (PatchCapacity - 1u)));
+    written += count;
 }
 
 std::uint64_t StructKeys::packetPart(const Operation& operation, std::span<const std::uint32_t> packet, std::uint32_t dataWords) {
@@ -213,14 +229,9 @@ void StructKeys::drawShaderPart(const QueueState& queue) {
     std::uint64_t program = 0x70726f6772616dull;
     for (const auto offset : drawPrograms) program = mix(program, present(registers, offset));
     drawShader.program = program;
+    drawShaderBase = mix(drawShader.part, program) | 1u;
     std::uint64_t layout = 0x75736572ull;
-    const auto words = [&](std::uint32_t base, std::uint32_t count) {
-        for (auto it = registers.lower_bound(base); it != registers.end() && (*it).first < base + count; ++it) {
-            const auto [offset, value] = *it;
-            layout = mix(layout, offset);
-            drawShader.words.push_back({PatchFrom(PatchSource::Shader, offset), value});
-        }
-    };
+    const auto words = [&](std::uint32_t base, std::uint32_t count) { pushWindow(drawShader.words, registers, base, count, layout); };
     for (const auto base : {0x00cu, 0x04cu, 0x08cu, 0x10cu}) {
         const auto limit = base == 0x04cu ? 16u : 32u;
         const auto resources = present(registers, base - 1u);
@@ -243,11 +254,7 @@ void StructKeys::dispatchShaderPart(const QueueState& queue) {
     std::uint64_t layout = 0x75736572ull;
     const auto rsrc2 = present(registers, 0x213u);
     const auto count = std::min<std::uint32_t>((static_cast<std::uint32_t>(rsrc2) >> 1u) & 0x1fu, 16u);
-    for (auto it = registers.lower_bound(0x240u); it != registers.end() && (*it).first < 0x240u + count; ++it) {
-        const auto [offset, value] = *it;
-        layout = mix(layout, offset);
-        dispatchShader.words.push_back({PatchFrom(PatchSource::Shader, offset), value});
-    }
+    pushWindow(dispatchShader.words, registers, 0x240u, count, layout);
     dispatchShader.layout = layout;
 }
 

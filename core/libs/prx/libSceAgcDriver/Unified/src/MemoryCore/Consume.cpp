@@ -338,16 +338,23 @@ FastTlsScalar& MemoryCore::recordingEpoch() {
     return epoch;
 }
 
-std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex, DeferredConsumeWork* deferred, std::uint64_t busyFloor, const ConsumeHooks& hooks) {
+std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex, DeferredConsumeWork* deferred, std::uint64_t busyFloor, const ConsumeHooks& hooks, bool* lockTaken) {
     const auto fastEpoch = busyCheckEpoch.load(std::memory_order_acquire);
     const auto fastFloor = busyFloor != 0u ? busyFloor : fastEpoch;
     if (fastEpoch != 0u && pages.AlreadyCheckedIn(spans, fastFloor, 262144u, busyFloor != 0u) && (busyFloor != 0u || busyCheckEpoch.load(std::memory_order_acquire) == fastEpoch)) {
         quietConsumes.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
-    std::unique_lock hashLock(hashMutex);
+    std::unique_lock hashLock(hashMutex, std::defer_lock);
     MemoryCoreTimedMutex timedMutex(mutex);
-    std::unique_lock lock(timedMutex);
+    std::unique_lock lock(timedMutex, std::defer_lock);
+    if (lockTaken == nullptr) {
+        hashLock.lock();
+        lock.lock();
+    } else if (hashMutex.Waiting() != 0u || !hashLock.try_lock() || !lock.try_lock()) {
+        *lockTaken = true;
+        return {};
+    }
     const CleaningScope cleaning(*this);
     if (hooks.begin != nullptr) hooks.begin(hooks.context);
     auto& changes = consumeChangesScratch;

@@ -17,7 +17,8 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
     watch.submission.store(operation.submission, std::memory_order_relaxed);
     watch.offset.store(operation.packetOffset, std::memory_order_relaxed);
     watch.kind.store(static_cast<std::uint32_t>(operation.kind), std::memory_order_relaxed);
-    const LaneStage watched(operation.queue, "resolving");
+    std::optional<LaneStage> watched;
+    if (!IsDraw(operation.kind)) watched.emplace(operation.queue, "resolving");
     if (!IsDraw(operation.kind) && operation.kind != OpKind::Marker) sendHeldDraws(operation.queue);
     if (operation.kind == OpKind::Flip) {
         NoteLaneFlip();

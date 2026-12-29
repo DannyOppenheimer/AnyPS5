@@ -159,6 +159,14 @@ public:
         return 1;
     }
 #if ANYPS5_UNIFIED
+    [[nodiscard]] std::uint64_t PresentIn(std::uint32_t first, std::uint32_t count) const {
+        const auto bitsAt = [&](std::size_t word) { return word < present.size() ? present[word] : std::uint64_t{0}; };
+        const auto shift = first % 64u;
+        auto bits = bitsAt(first / 64u) >> shift;
+        if (shift != 0u) bits |= bitsAt(first / 64u + 1u) << (64u - shift);
+        return count >= 64u ? bits : bits & ((std::uint64_t{1} << count) - 1u);
+    }
+    [[nodiscard]] const std::uint32_t* ValuesAt(std::uint32_t first) const { return values.data() + first; }
     void CopyValues(const Registers& other) {
         values = other.values;
         present = other.present;

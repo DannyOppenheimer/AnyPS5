@@ -65,6 +65,7 @@ public:
     void Other(Operation& operation);
 
     [[nodiscard]] std::span<const PatchWord> Patch(const Operation& operation) const;
+    [[nodiscard]] std::uint64_t DrawShaderBase() const { return drawShaderBase; }
 
 private:
     struct BankPart {
@@ -96,6 +97,7 @@ private:
     BankPart drawShader;
     BankPart dispatchShader;
     BankPart userConfig;
+    std::uint64_t drawShaderBase = 0;
     std::uint64_t run = 1;
     std::uint32_t position = 0;
 };
