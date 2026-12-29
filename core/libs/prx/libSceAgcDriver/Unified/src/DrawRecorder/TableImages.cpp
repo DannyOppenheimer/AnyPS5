@@ -27,6 +27,8 @@ TableCheck tableChangesFollowed() {
 
 constexpr std::uint64_t EveryNote = ~std::uint64_t{0};
 
+constexpr std::size_t FewElements = 16;
+
 std::size_t tableImagesBytes(const TableImages& entry) {
     return sizeof(TableImages) +
         entry.elements.Bytes() +
@@ -386,7 +388,6 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
             }
         }
     }
-    constexpr std::size_t MaxTablesPerLineage = 8u;
     const std::uint64_t tableKey = base->id != 0u ? base->id : base->lineage;
     TableImages* entryPtr = (tableKey != 0u && tableKey == lastTableLineage) ? lastTableEntry : nullptr;
     bool opened = false;
@@ -450,7 +451,7 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                         auto victimIt = tableImages.end();
                         std::uint64_t victimKey = 0u;
                         std::uint64_t victimUse = ~std::uint64_t{0};
-                        if (const auto lt = lineageTables.find(base->lineage); lt != lineageTables.end() && lt->second.size() >= MaxTablesPerLineage) {
+                        if (const auto lt = lineageTables.find(base->lineage); lt != lineageTables.end() && lt->second.size() >= Tables::VersionsKept(base->deferred.size())) {
                             for (const auto key : lt->second) {
                                 if (key == predKey) continue;
                                 const auto cand = tableImages.find(key);
@@ -622,7 +623,8 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
     touched.clear();
     if (!fresh) {
         const auto follow = [&](const Tables::ChangeFeed& feed, const Events::ChangeLog& log, std::uint64_t noted, std::uint64_t stamp, bool counted) {
-            if (tableChangesFollowed() != TableCheck::Off && feed.Knows(noted)) {
+            const bool known = tableChangesFollowed() != TableCheck::Off && feed.Knows(noted);
+            if (known && prev.index.Size() > FewElements) {
                 feed.Since(noted, [&](std::uint64_t begin, std::uint64_t end, std::uint64_t at) {
                     prev.index.In(begin, end, [&](std::uint32_t position) { touched.push_back({position, counted ? at : EveryNote}); });
                 });
@@ -631,7 +633,7 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
             elementCandidatesScratch.clear();
             prev.index.Changed(log, stamp, elementCandidatesScratch);
             for (const auto position : elementCandidatesScratch) touched.push_back({position, EveryNote});
-            totals.tableChangesWhole++;
+            if (!known) totals.tableChangesWhole++;
         };
         follow(tableChanges, Events::Shared(), entry.sharedNoted, entry.sharedStamp, true);
         if (tableChangesFollowed() == TableCheck::Compare) compareTouched(prev, touched, entry.sharedNoted, entry.comparedStamp, sharedNoted);

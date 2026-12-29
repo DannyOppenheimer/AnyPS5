@@ -1686,6 +1686,24 @@ Optimisations have broken these before, so:
   (f) A page is still resolved to its second view before and after it is copied: the view can change without a new mapping number.
   Stray, switched inside one run (all but (b)): 0.71 ms a frame less (error 0.10), a collection 2.33 to 1.99 ms. Tests: `testChangedWords` (`UnifiedCpuCacheProfile.cpp`), `testPageHashesAgreeWithAMap` (`UnifiedPageTable.cpp`), `testSharedPagesStayOpenAndExact`.
 
+- **I129. A version of an image table that comes back is still there.** No picture fault behind it. 007 gives every material its own version
+  of a small table (3 to 16 images). The cabin uses about 216 versions a frame, 195 of them the same as in the frame before. The recorder kept
+  8 versions of a family (lineage) and gave up the least recently used one, so in a round of 23 every version was gone when its turn came:
+  132 tables a frame were made again, each with a new map buffer.
+  Rule: (a) How many versions a family keeps depends on the size of the table (`Tables::VersionsKept`): together 16,384 images, at least 8 and
+  at most 64 versions. The builders recognise at most 64 contents of a program (`ResolutionKeyEntries`), more would never be found again.
+  (b) A kept version has missed everything since its last use. It catches up on changed memory by itself (stamps and notes of its last bind);
+  retired records and new records at the address of a waiting image are told to its whole family (I20, I50). A new kind of event has to reach
+  every version that is kept, not only the last one.
+  (c) A table of up to 16 images asks the change log about each of its images. Walking the list of all changed places takes longer, the answer
+  is the same (I50 (g), I56).
+  Counted in the cabin of 007: 132 to 7 small tables made again a frame, all work on image tables 3.8 to 2.9 ms. Not timed on its own.
+  Not covered, before this change neither: a picture the card drew, whose memory the program then paints or a buffer job then writes, still
+  shows the old picture or nothing when it is read through a table (`gpuNewer`, `handedToWrite`). `AGC_STORM_OVER_DRAWN=1` turns these cases
+  on in the test. No game is known to show it.
+  Tests: `agc_driver_unified_table_storm` (random changes by program and card, tables whose content goes round; with the old limit it makes
+  1,187 of 1,200 tables again), `agc_unified_table_mirror` (`testVersionsKeptDependOnTheSize`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

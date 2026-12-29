@@ -13,6 +13,13 @@
 
 namespace AgcDriver::Unified::Tables {
 
+[[nodiscard]] constexpr std::size_t VersionsKept(std::size_t elements) {
+    constexpr std::size_t FamilyElements = 16384;
+    constexpr std::size_t Fewest = 8;
+    constexpr std::size_t Most = 64;
+    return std::clamp(FamilyElements / std::max<std::size_t>(elements, 1u), Fewest, Most);
+}
+
 template <typename Value>
 class SharedList {
 public:

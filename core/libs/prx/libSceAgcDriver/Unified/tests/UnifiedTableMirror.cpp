@@ -1019,6 +1019,12 @@ void testEveryChainHasItsLineage() {
     Expect(lostMirror->previous != childMirror->id || lostMirror->lineage == childMirror->lineage, "a table of the same chain without a change list keeps the lineage");
 }
 
+void testVersionsKeptDependOnTheSize() {
+    for (const auto& [elements, versions] : {std::pair<std::size_t, std::size_t>{0u, 64u}, {3u, 64u}, {256u, 64u}, {512u, 32u}, {2048u, 8u}, {3400u, 8u}, {65000u, 8u}}) {
+        Expect(Tables::VersionsKept(elements) == versions, "a family keeps another number of versions than its size allows");
+    }
+}
+
 void testSharedColumnsMatchPlainVectors() {
     using Pointer = std::shared_ptr<int>;
     struct Pair {
@@ -1178,6 +1184,7 @@ void testOwnerRunsMatchTheirElements() {
 int main() {
     testListedChangesBuildTheSameMirror();
     testEveryChainHasItsLineage();
+    testVersionsKeptDependOnTheSize();
     testSharedColumnsMatchPlainVectors();
     testOwnerRunsMatchTheirElements();
     testPreparedTablesBuildTheSameMirror();
