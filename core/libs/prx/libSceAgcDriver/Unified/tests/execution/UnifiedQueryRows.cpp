@@ -120,6 +120,7 @@ int main() {
         static const GuestBlock block(BlockBytes);
         WarmUp(block);
         std::array<std::uint64_t, Patterns> followed{};
+        const auto sentBefore = AgcDriver::Unified::Loop::Counts().countersSent;
         for (std::uint32_t round = 0; round < Rounds; ++round) {
             for (std::uint32_t pattern = 0; pattern < Patterns; ++pattern) {
                 const auto before = Record::FollowedDraws();
@@ -130,6 +131,8 @@ int main() {
         const auto device = AgcDriver::Unified::Resolve::AttachedDevice();
         Require(device != nullptr, "no attached Unified device");
         WriteBackTargets(*device);
+        const auto sent = AgcDriver::Unified::Loop::Counts().countersSent - sentBefore;
+        Require(sent == Rounds * Patterns, "a submission with queries was not sent when it ended: " + std::to_string(sent) + " of " + std::to_string(Rounds * Patterns));
         for (std::uint32_t round = 0; round < Rounds; ++round) {
             for (std::uint32_t pattern = 0; pattern < Patterns; ++pattern) Check(block, static_cast<Pattern>(pattern), round);
         }

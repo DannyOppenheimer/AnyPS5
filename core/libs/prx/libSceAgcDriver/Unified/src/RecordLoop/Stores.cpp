@@ -76,6 +76,19 @@ inline void Runner::submitSoon(Graphics::Recorder& recorder) {
     submitRecorder(recorder, SubmitCause::Store);
 }
 
+inline void Runner::sendCounters() {
+    const auto serial = std::exchange(countersSerial, 0u);
+    const auto device = serial != 0u ? Resolve::AttachedDevice() : nullptr;
+    if (device == nullptr) return;
+    std::lock_guard lock(RecordMutex());
+    auto* const recorder = device->graphicsContextRef().recorder;
+    if (recorder == nullptr || recorder->OpenBatchSerial() != serial) return;
+    submitRecorder(*recorder, SubmitCause::Counters);
+    totals().countersSent.fetch_add(1, std::memory_order_relaxed);
+    lastSubmit = TickClock::now();
+    noteSharedSubmit(lastSubmit);
+}
+
 inline void Runner::writeCopy(std::uint64_t destination, std::span<const std::byte> bytes) {
     if (GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(destination)), bytes.size(), true)) {
         std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(destination)), bytes.data(), bytes.size());
@@ -281,6 +294,7 @@ inline void Runner::store(VulkanDevice& device, const Item& item) {
                 list = landingList(context, Joining::Samples);
             }
             list->AddSamples(address, *landing, item.sampleDumpBlocks);
+            countersSerial = context.recorder->OpenBatchSerial();
             return;
         }
         totals().refused.fetch_add(1, std::memory_order_relaxed);

@@ -1613,6 +1613,12 @@ Optimisations have broken these before, so:
   (d) `CheckedRanges::Seen`, which small stores between draws ask, looks at large ranges only when a mark for their 2 MiB says so.
   Stray: that part 5.1 to 3.4 ms, 95 of 100 blocks pass whole. Tests: `agc_unified_draw_packs` (`testRuns`), `agc_unified_draw_chain`, `agc_driver_unified_draw_storm*`, `agc_driver_unified_block_checks*`.
 
+- **I121. Work with occlusion counters goes to the graphics card when its submission ends.** No picture fault behind it. A game reads the counters of a frame on the processor and waits for them. The batch that held the last query of a submission stayed open until something else sent it: in Stray 1.84 ms
+  after the last query, 0.17 ms now.
+  Rule: (a) A dump of counters notes the open batch (`Runner::countersSerial`). The end of the submission sends that batch (`sendCounters`, `SubmitCause::Counters`), if it is still the open one.
+  (b) Nothing is sent in the middle of a submission for this: that would split passes.
+  In Stray it brings no frame time yet, because the record thread is still busy with the frame before. Test: `agc_driver_unified_query_rows` counts one sending for every submission with queries.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

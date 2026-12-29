@@ -102,6 +102,7 @@ private:
     void storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream = false, std::unique_lock<RecordMutexType>* heldLock = nullptr);
     static std::optional<Pm4::MemoryCopy> memoryCopyOf(std::span<const std::uint32_t> words);
     void submitSoon(Graphics::Recorder& recorder);
+    void sendCounters();
     static void writeCopy(std::uint64_t destination, std::span<const std::byte> bytes);
     static bool imagesBeside(VulkanDevice& device, const Pm4::MemoryCopy& copy);
     static std::shared_ptr<Graphics::Buffer> readForCopy(VulkanDevice& device, const Pm4::MemoryCopy& copy);
@@ -139,6 +140,7 @@ private:
     std::uint32_t opsSinceKeep = 0;
     bool inRow = false;
     bool owesSubmit = false;
+    std::uint64_t countersSerial = 0;
     std::uint64_t lastSubmission = 0;
     const char* stageName = "idle";
     std::uint64_t tracedSubmission = ~std::uint64_t{0};

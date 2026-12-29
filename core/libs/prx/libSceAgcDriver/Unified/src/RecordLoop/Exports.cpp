@@ -198,7 +198,7 @@ bool WaitPassed(std::uint32_t queue, std::uint64_t submission, std::uint32_t pac
 
 LoopCounts Counts() {
     const auto& held = totals();
-    return {held.draws.load(), held.dispatches.load(), held.refused.load(), held.labels.load(), held.labelsAtOnce.load(), held.interrupts.load(), held.waits.load(), held.waitsFromTable.load(), held.waitsFromGuest.load(), held.waitPolls.load(), held.copies.load(), held.copiesOnCpu.load(), held.flips.load(), held.waitsFromOwnStores.load()};
+    return {held.draws.load(), held.dispatches.load(), held.refused.load(), held.labels.load(), held.labelsAtOnce.load(), held.interrupts.load(), held.waits.load(), held.waitsFromTable.load(), held.waitsFromGuest.load(), held.waitPolls.load(), held.copies.load(), held.copiesOnCpu.load(), held.flips.load(), held.waitsFromOwnStores.load(), held.countersSent.load()};
 }
 
 bool KeepsRecorder() {

@@ -72,8 +72,8 @@ constexpr auto WaitSubmitInterval = std::chrono::microseconds(8000);
 constexpr auto UrgentLabelDeadline = std::chrono::microseconds(250);
 constexpr auto UrgentPassDeadline = std::chrono::microseconds(2000);
 
-enum class SubmitCause : std::uint32_t { Interrupt, Label, Full, Asked, Parked, Idle, Settled, Store, Count };
-constexpr std::array<const char*, static_cast<std::size_t>(SubmitCause::Count)> SubmitCauseNames{"interrupt", "label", "full", "asked for", "every queue waits", "idle", "settled", "store"};
+enum class SubmitCause : std::uint32_t { Interrupt, Label, Full, Asked, Parked, Idle, Settled, Store, Counters, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(SubmitCause::Count)> SubmitCauseNames{"interrupt", "label", "full", "asked for", "every queue waits", "idle", "settled", "store", "occlusion counters"};
 
 constexpr auto RecorderLabelDeadline = std::chrono::microseconds(3000);
 constexpr auto PassLabelDeadline = std::chrono::microseconds(8000);
@@ -120,6 +120,7 @@ struct Totals {
     std::atomic<std::uint64_t> runTimeStoresInOrder{0};
     std::atomic<std::uint64_t> runTimeRefused{0};
     std::atomic<std::uint64_t> sampleDumps{0};
+    std::atomic<std::uint64_t> countersSent{0};
     std::atomic<std::uint64_t> seals{0};
     std::atomic<std::uint64_t> constantRamDumps{0};
     std::atomic<std::uint64_t> refreshedSegments{0};

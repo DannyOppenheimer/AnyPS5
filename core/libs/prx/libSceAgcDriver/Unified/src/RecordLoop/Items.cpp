@@ -52,6 +52,7 @@ inline void Runner::handle(const Item& item) {
     }
     if (item.operation.predicated && item.guards.empty()) totals().predicated.fetch_add(1, std::memory_order_relaxed);
     if (item.operation.kind == OpKind::SubmissionEnd) {
+        sendCounters();
         FrameTimeline::Trace(FrameTimeline::Event::RecordEnds, item.operation.submission, queue);
         if (const auto* hook = completionHook.load(std::memory_order_acquire); hook != nullptr && hook->hook != nullptr) hook->hook(hook->owner, item.operation.submission, nullptr);
         return;
