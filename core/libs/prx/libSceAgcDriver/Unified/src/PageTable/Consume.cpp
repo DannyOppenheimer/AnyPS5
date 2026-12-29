@@ -1,0 +1,333 @@
+#include "prx/libSceAgcDriver/Unified/src/PageTable/Shared.hpp"
+
+namespace AgcDriver::Unified {
+
+std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written, const TakeNotice& notice, ConsumeSlice* slice) {
+    std::lock_guard lock(mutex);
+    if (slice != nullptr) slice->more = false;
+    if (slice != nullptr && slice->walk != 0u && slice->walk != walkSerial) return {};
+    drainFaults();
+    if (slice == nullptr || slice->walk == 0u) {
+        ++consumeEpoch;
+        ++counts.consumes;
+        std::vector<std::uint64_t> found;
+        found.swap(dirty);
+        const auto rest = walkRest();
+        const bool leaves = written && framePaced && busyHashedOnce && busyHashedEpoch == frameEpoch && (rest.empty() || walkLeavesBusy);
+        found.insert(found.end(), rest.begin(), rest.end());
+        if (written) {
+            busyHashedOnce = true;
+            busyHashedEpoch = frameEpoch;
+        }
+        if (!leaves) {
+            found.insert(found.end(), parkedBusy.begin(), parkedBusy.end());
+            parkedBusy.clear();
+        } else if (!parkedBusy.empty()) {
+            std::erase_if(parkedBusy, [&](std::uint64_t page) {
+                const auto* region = regionOf(page, false);
+                if (region == nullptr) return true;
+                const auto slot = slotOf(page);
+                const auto bit = std::uint64_t{1} << (slot % 64);
+                if ((region->listed[slot / 64].load(std::memory_order_relaxed) & bit) == 0) return true;
+                const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
+                if (!pageGpuWritten && (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0 && region->states[slot] == PageState::CpuDirty) return false;
+                found.push_back(page);
+                return true;
+            });
+        }
+        if (written && std::exchange(endsSleep, false)) takeSleeping(found);
+        std::sort(found.begin(), found.end());
+        found.erase(std::unique(found.begin(), found.end()), found.end());
+        if (written) putToSleep(found);
+        walkPages = std::move(found);
+        walkNext = 0;
+        walkLeavesBusy = leaves;
+        ++walkSerial;
+        if (slice != nullptr) slice->walk = walkSerial;
+    }
+    const bool leavesBusy = walkLeavesBusy;
+    const auto rest = walkRest();
+    const auto pages = slice != nullptr && slice->most != 0u ? rest.first(std::min(rest.size(), slice->most)) : rest;
+    walkNext += pages.size();
+    if (slice != nullptr) slice->more = walkNext < walkPages.size();
+    std::vector<DirtyRange> ranges;
+    const auto staysBusy = [&](const Region& region, std::size_t slot, std::uint64_t bit) {
+        return leavesBusy && region.busyUntil[slot] > frameEpoch && (region.gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) == 0u && (region.unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0u;
+    };
+    std::vector<std::uint8_t> left;
+    if (notice.takes != nullptr && !pages.empty()) {
+        left.assign(pages.size(), 0u);
+        std::vector<std::uint64_t> taken;
+        taken.reserve(pages.size());
+        for (std::size_t index = 0; index < pages.size(); ++index) {
+            const auto* region = regionOf(pages[index], false);
+            if (region == nullptr) continue;
+            const auto slot = slotOf(pages[index]);
+            if (staysBusy(*region, slot, std::uint64_t{1} << (slot % 64))) left[index] = 1u;
+            else taken.push_back(pages[index]);
+        }
+        if (!taken.empty()) notice.takes(notice.context, taken);
+    }
+    for (std::size_t index = 0; index < pages.size(); ++index) {
+        const auto page = pages[index];
+        auto* region = regionOf(page, false);
+        if (region == nullptr) continue;
+        const auto slot = slotOf(page);
+        const auto bit = std::uint64_t{1} << (slot % 64);
+        if ((region->listed[slot / 64].load(std::memory_order_relaxed) & bit) == 0) continue;
+        if (region->states[slot] != PageState::CpuDirty) {
+            unlist(page);
+            continue;
+        }
+        const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
+        if (left.empty() ? staysBusy(*region, slot, bit) : left[index] != 0u) {
+            ++counts.busyLeftForFrame;
+            parkedBusy.push_back(page);
+            continue;
+        }
+        if ((region->unproven[slot / 64].load(std::memory_order_acquire) & bit) != 0) {
+            region->unproven[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
+            std::uint64_t now = 0;
+            if (hasher != nullptr && hasher(page, now) && now == region->openHash[slot]) {
+                unlist(page);
+                ++counts.unprovenUnchanged;
+                region->streak[slot] = std::uint8_t{0};
+                setState(page, PageState::CpuClean);
+                appendChange(changes, page, Protection::ReadOnly);
+                rearmedUnproven.push_back({page, region->openHash[slot]});
+                continue;
+            }
+            ++counts.unprovenChanged;
+        }
+        if (region->busyUntil[slot] != 0 && written && !written(page, false)) {
+            ++counts.unchangedBusy;
+            const auto epoch = framePaced ? frameEpoch : consumeEpoch;
+            if (!pageGpuWritten && region->busyUntil[slot] > epoch && epoch - region->lastConsume[slot] < (framePaced && windowed ? HistoryFrames : QuietEpochs)) {
+                dirty.push_back(page);
+                continue;
+            }
+            unlist(page);
+            setBusy(*region, slot, 0u);
+            forget(*region, slot);
+            ++counts.rearmed;
+            setState(page, PageState::CpuClean);
+            appendChange(changes, page, Protection::ReadOnly);
+            continue;
+        }
+        const auto address = page * PageBytes;
+        const auto gapSafe = [&] {
+            for (auto gap = (ranges.back().address + ranges.back().size) / PageBytes; gap < page; ++gap) {
+                const auto* holder = regionOf(gap);
+                if (holder == nullptr) return false;
+                const auto gSlot = slotOf(gap);
+                const auto state = holder->states[gSlot].load(std::memory_order_acquire);
+                if (state != PageState::CpuClean && state != PageState::CpuDirty) return false;
+                if ((holder->gpuWritten[gSlot / 64].load(std::memory_order_acquire) & (std::uint64_t{1} << (gSlot % 64))) != 0u) return false;
+            }
+            return true;
+        };
+        if (!ranges.empty() && address <= ranges.back().address + ranges.back().size + MaxGapPages * PageBytes && gapSafe()) {
+            ranges.back().size = address + PageBytes - ranges.back().address;
+        } else {
+            ranges.push_back({address, PageBytes});
+        }
+        auto& busyUntil = region->busyUntil[slot];
+        const auto epoch = framePaced ? frameEpoch : consumeEpoch;
+        const auto streak = noteWritten(*region, page, epoch);
+        if (!pageGpuWritten && busyUntil > epoch) {
+            dirty.push_back(page);
+            continue;
+        }
+        if (!pageGpuWritten && busyUntil == 0 && streak >= BusyAfterWrites) {
+            setBusy(*region, slot, epoch + BusyConsumes);
+            ++counts.keptBusy;
+            if (written) static_cast<void>(written(page, true));
+            dirty.push_back(page);
+            continue;
+        }
+        if (busyUntil != 0) forget(*region, slot);
+        unlist(page);
+        setBusy(*region, slot, 0u);
+        ++counts.rearmed;
+        setState(page, PageState::CpuClean);
+        appendChange(changes, page, Protection::ReadOnly);
+    }
+    return ranges;
+}
+
+std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const ConsumeCallbacks& callbacks) {
+    if (spans.empty()) return {};
+    std::lock_guard lock(mutex);
+    auto& mergedSpans = consumeSpansScratch;
+    mergedSpans.clear();
+    for (const auto& [address, size] : spans) {
+        if (size == 0u) continue;
+        mergedSpans.emplace_back(firstPage(address), endPage(address, size));
+    }
+    if (mergedSpans.empty()) return {};
+    if (mergedSpans.size() > 1u) {
+        std::sort(mergedSpans.begin(), mergedSpans.end());
+        std::size_t out = 0;
+        for (std::size_t i = 0; i < mergedSpans.size(); ++i) {
+            if (out != 0u && mergedSpans[i].first <= mergedSpans[out - 1u].second) {
+                if (mergedSpans[i].second > mergedSpans[out - 1u].second) mergedSpans[out - 1u].second = mergedSpans[i].second;
+            } else {
+                mergedSpans[out++] = mergedSpans[i];
+            }
+        }
+        mergedSpans.resize(out);
+    }
+    auto& pages = consumePagesScratch;
+    auto& regionsScratch = consumeRegionsScratch;
+    auto& slotsScratch = consumeSlotsScratch;
+    pages.clear();
+    regionsScratch.clear();
+    slotsScratch.clear();
+    const bool wokenAhead = wakingAhead().Get() != 0u;
+    const auto skipEpoch = callbacks.skipBusyEpoch;
+    const auto busyFloor = callbacks.busyFloor != 0u ? std::min(callbacks.busyFloor, skipEpoch) : skipEpoch;
+    for (const auto& [first, end] : mergedSpans) {
+        for (auto page = first; page < end;) {
+            auto* region = regionOf(page, false);
+            const auto slot = slotOf(page);
+            const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+            if (region != nullptr && pendingFaults.load(std::memory_order_acquire) != 0 && region->hasFaults.load(std::memory_order_acquire) && region->hasFaults.exchange(false, std::memory_order_acq_rel)) {
+                const auto regionBase = (page / RegionPages) * RegionPages;
+                for (std::size_t word = 0; word < region->faulted.size(); ++word) {
+                    auto bits = region->faulted[word].load(std::memory_order_acquire);
+                    while (bits != 0) {
+                        const auto bitSlot = word * 64 + static_cast<std::size_t>(std::countr_zero(bits));
+                        bits &= bits - 1;
+                        settle(*region, regionBase + bitSlot, true);
+                    }
+                }
+            }
+            if (region != nullptr && region->dirtyPages.load(std::memory_order_relaxed) != 0) {
+                const auto regionBase = (page / RegionPages) * RegionPages;
+                const bool hasSkip = skipEpoch != 0u && region->busyCheckedEpoch.load(std::memory_order_relaxed) >= busyFloor;
+                for (auto at = slot; at < stop;) {
+                    const auto word = at / 64u;
+                    const auto bitOffset = at % 64u;
+                    const auto span = std::min<std::size_t>(stop - at, 64u - bitOffset);
+                    const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << bitOffset;
+                    const auto skipMask = hasSkip ? region->busyChecked[word].load(std::memory_order_relaxed) : 0u;
+                    auto bits = region->listed[word].load(std::memory_order_relaxed) & mask & ~skipMask;
+                    while (bits != 0u) {
+                        const auto bit = static_cast<std::size_t>(std::countr_zero(bits));
+                        const auto bitSlot = word * 64u + bit;
+                        if (region->states[bitSlot] == PageState::CpuDirty && !writtenLater(*region, bitSlot, callbacks.busyFloor)) {
+                            noteRead(*region, word, std::uint64_t{1} << bit);
+                            if ((region->asleep[word].load(std::memory_order_relaxed) & (std::uint64_t{1} << bit)) != 0u) {
+                                wake(*region, regionBase + bitSlot);
+                                if (!wokenAhead) region->restless[word] |= std::uint64_t{1} << bit;
+                                dirty.push_back(regionBase + bitSlot);
+                            }
+                            pages.push_back(regionBase + bitSlot);
+                            regionsScratch.push_back(region);
+                            slotsScratch.push_back(static_cast<std::uint16_t>(bitSlot));
+                        }
+                        bits &= bits - 1u;
+                    }
+                    at += span;
+                }
+            }
+            page += stop - slot;
+        }
+    }
+    std::vector<DirtyRange> ranges;
+    const auto epoch = framePaced ? frameEpoch : consumeEpoch;
+    if (callbacks.prepare != nullptr && pages.size() > 1u) {
+        auto& checkMask = consumeCheckScratch;
+        checkMask.assign(pages.size(), 0u);
+        std::size_t checkCount = 0;
+        for (std::size_t idx = 0; idx < pages.size(); ++idx) {
+            const auto* prepRegion = regionsScratch[idx];
+            const auto slot = static_cast<std::size_t>(slotsScratch[idx]);
+            if (prepRegion->busyUntil[slot] != 0 || (framePaced && (prepRegion->streak[slot] != 0 || prepRegion->history[slot] != 0))) {
+                checkMask[idx] = 1u;
+                ++checkCount;
+            }
+        }
+        if (checkCount > 1u) callbacks.prepare(callbacks.context, pages, checkMask);
+    }
+    struct LoopScope {
+        const ConsumeCallbacks& cb;
+        bool active = false;
+        LoopScope(const ConsumeCallbacks& callbacksRef, bool run) : cb(callbacksRef), active(run) {
+            if (active && cb.onLoopBegin != nullptr) cb.onLoopBegin(cb.context);
+        }
+        ~LoopScope() {
+            if (active && cb.onLoopEnd != nullptr) cb.onLoopEnd(cb.context);
+        }
+    } loopScope(callbacks, !pages.empty());
+    for (std::size_t idx = 0; idx < pages.size(); ++idx) {
+        const auto page = pages[idx];
+        auto* region = regionsScratch[idx];
+        const auto slot = static_cast<std::size_t>(slotsScratch[idx]);
+        const auto address = page * PageBytes;
+        const auto bit = std::uint64_t{1} << (slot % 64);
+        const bool wasUnproven = (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
+        if (wasUnproven) {
+            std::uint64_t now = 0;
+            if (hasher != nullptr && hasher(page, now) && now == region->openHash[slot]) {
+                if (skipEpoch != 0u) markBusyChecked(*region, slot, skipEpoch, busyFloor);
+                continue;
+            }
+        }
+        const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
+        if (region->busyUntil[slot] != 0) {
+            if (callbacks.written != nullptr && !callbacks.written(callbacks.context, page, false, idx)) {
+                const bool unreadable = callbacks.lastUnreadable != nullptr && *callbacks.lastUnreadable;
+                if (pageGpuWritten && !unreadable) {
+                    unlist(page);
+                    setBusy(*region, slot, 0u);
+                    forget(*region, slot);
+                    ++counts.rearmed;
+                    setState(page, PageState::CpuClean);
+                    appendChange(changes, page, Protection::ReadOnly);
+                    if (callbacks.unchanged != nullptr) callbacks.unchanged->push_back(page);
+                    continue;
+                }
+                if (skipEpoch != 0u && !wasUnproven && !unreadable) markBusyChecked(*region, slot, skipEpoch, busyFloor);
+                continue;
+            }
+            if (pageGpuWritten) {
+                unlist(page);
+                setBusy(*region, slot, 0u);
+                forget(*region, slot);
+                ++counts.rearmed;
+                setState(page, PageState::CpuClean);
+                appendChange(changes, page, Protection::ReadOnly);
+            } else {
+                if (skipEpoch != 0u) {
+                    if (callbacks.busyFloor != 0u) markBusyChecked(*region, slot, skipEpoch, busyFloor);
+                    else markBusyChanged(*region, slot, skipEpoch, busyFloor);
+                }
+                region->lastConsume[slot] = epoch;
+            }
+            if (!ranges.empty() && ranges.back().address + ranges.back().size == address) ranges.back().size += PageBytes;
+            else ranges.push_back({address, PageBytes});
+            continue;
+        }
+        const auto streak = noteWritten(*region, page, epoch);
+        if (!pageGpuWritten && framePaced && streak >= BusyAfterWrites) {
+            setBusy(*region, slot, epoch + BusyConsumes);
+            region->unproven[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
+            ++counts.keptBusy;
+            ++counts.rangedBusy;
+            if (callbacks.written != nullptr) static_cast<void>(callbacks.written(callbacks.context, page, true, idx));
+            if (!ranges.empty() && ranges.back().address + ranges.back().size == address) ranges.back().size += PageBytes;
+            else ranges.push_back({address, PageBytes});
+            continue;
+        }
+        unlist(page);
+        region->unproven[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
+        setState(page, PageState::CpuClean);
+        appendChange(changes, page, Protection::ReadOnly);
+        if (!ranges.empty() && ranges.back().address + ranges.back().size == address) ranges.back().size += PageBytes;
+        else ranges.push_back({address, PageBytes});
+    }
+    return ranges;
+}
+
+}

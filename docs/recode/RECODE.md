@@ -185,13 +185,13 @@ Optimisations have broken these before, so:
   while a render pass was open, to save pass breaks, so an async compute pass was recorded after
   later draws and its write retired shadow maps those draws had just made. The game orders these
   passes only by submission; there is no label wait to rely on.
-  Rule: `runSharedThread` (`RecordLoop.cpp`) picks the lowest submission among queues that are not
+  Rule: `runSharedThread` (`RecordLoop/SharedThread.cpp`) picks the lowest submission among queues that are not
   parked. Never prefer a queue to save a pass break.
   Guard: cabin recording (below).
 - **I2. An earlier submission still being resolved holds back newer work, for a bounded time.**
   Cause: I1 alone sees only work that has reached a record queue; a lane can still be resolving an
   older submission. Rule: `RecordQueue::Expect` is called before a submission is pushed to a lane,
-  and `EarlierWork` holds newer work for at most `APS5_RECODE_EARLIER_WORK_US` in total for each
+  and `EarlierWork` holds newer work for at most one millisecond (`EarlierWorkLimit`) in total for each
   awaited submission. A parked queue is never waited for. The limit is what prevents a deadlock, so
   do not make the hold unbounded.
   Guard: `testExpectedSubmissionsEndInOrder`, `testEarlierWorkIsHeldForABoundedTime`
@@ -208,7 +208,7 @@ Optimisations have broken these before, so:
   device loss. A shader with an access that cannot be attributed takes the full barrier even then.
   Guard: the attribution cases in `BdaContracts.cpp`; long runs.
 
-**GPU image table (`GpuImages.cpp`)**
+**GPU image table (`GpuImages/`)**
 
 - **I4. An image the GPU writes gets its table entry before a shader can read it.**
   Symptom: shadows flickering (depth maps), and whole cabin frames going nearly black (the filtered
@@ -230,7 +230,7 @@ Optimisations have broken these before, so:
   frames. Cause: a late metadata clear, applied while the draw prepares its depth target, counts as
   a write and retired the record being started.
   Rule: `RetireOverlapping` is given the record being started (`startingDepth` in
-  `DrawRecorder.cpp`) and skips it. Guard: cabin recording; there is no unit test, it needs a device.
+  `DrawRecorder/DepthRecords.cpp`) and skips it. Guard: cabin recording; there is no unit test, it needs a device.
 - **I7. Each drawn depth plane is saved once.** Symptom: black rectangles. Cause: a record handed
   over for its depth plane alone stayed marked as drawn, so the next writer wrote the old plane over
   a newly recorded HTILE clear. Rule: drawn state is kept per plane (`DrawnPlanes`).
@@ -251,8 +251,8 @@ Optimisations have broken these before, so:
 - **I10. The mirror does not evict or release live buffers by default.** Symptom: character T-pose,
   missing textures, checkerboards and a shader time-out at the beach. Cause: a shader reading an
   unbound mirror page has no fault recovery and reads zero.
-  Rule: `APS5_RECODE_MIRROR_EVICT` stays opt-in and `APS5_RECODE_MIRROR_IDLE_FRAMES` stays 0 under
-  mirror addressing. Guard: none; beach run (`r1866`).
+  Rule: nothing takes memory out of the mirror because it was idle; only what lies under images that
+  hold it is released (`ReleaseUnderImages`). Guard: none; beach run (`r1866`).
 
 - **I11. The end of a host write reopens what a consume closed while it was running (Windows).**
   Symptom: mottled green and blue textures on sleeves, legs and furniture that stay wrong for
@@ -330,7 +330,7 @@ Optimisations have broken these before, so:
   999 of 1,000 waits are on GPU labels, which say nothing about game memory. It stops at a rendering wait,
   which always raises the floor. After a raised floor it looks again at queued work whose reads had busy
   pages. The record thread repeats every memory check, so a late or disabled helper changes nothing but
-  time. `APS5_RECODE_AHEAD_PAST_WAITS=0` stops it at every wait. Tests:
+  time. Tests:
   `testBusyCheckServesEarlierFloors`, the submission cases in `UnifiedProtector.cpp`, and
   `testAheadTakesWorkUpToARenderingWait`, `testAheadPassesLabelWaits` and
   `testKeptWorkIsLookedAtOncePerFloor` (`UnifiedRecordQueue.cpp`).
@@ -361,8 +361,7 @@ Optimisations have broken these before, so:
   history (`TableUpdates`) serves a table page without waiting for the GPU's own copy, so the flush is
   skipped (`Page::unflushed`). Any other source needs it first, or the draw reads bytes from before the
   GPU's update: every new way to fill a `ShaderMemory` page calls `flushDeferred`, and a page whose words
-  came from more than one history version keeps no `known` stamp, so it is compared word by word.
-  `APS5_RECODE_DEFER_KNOWN_FLUSH=0` turns it off. Tests: `agc_unified_known_pages`.
+  came from more than one history version keeps no `known` stamp, so it is compared word by word. Tests: `agc_unified_known_pages`.
 
 - **I20. An image-table element that keeps the placeholder is woken by every event that could give it an
   image.** Tables pass from version to version without looking these elements up again
@@ -371,8 +370,7 @@ Optimisations have broken these before, so:
   memory. A woken element gets the full lookup, and dropping the waiting list
   (`forgetWaitingElements`) makes every table look all of them up again. A new way for a record to start
   backing an address calls `noteCreatedLocked`. A map written ahead (`Tables::Uploads`) is taken once and
-  only while its device is attached. `APS5_RECODE_TABLE_TAKEOVER=0` and `APS5_RECODE_TABLE_UPLOAD_AT_RECORD=1`
-  turn these off. Tests: `testWaitersHearOfNewAndSeededRecords`, `testUploadsSurviveADetachWhileWriting`.
+  only while its device is attached. Tests: `testWaitersHearOfNewAndSeededRecords`, `testUploadsSurviveADetachWhileWriting`.
 
 - **I21. Shaders read the first bytes of a known buffer without a range check, so the driver has to back
   them.** The recompiler gives every known buffer a `fixedBytes` (at most
@@ -381,7 +379,7 @@ Optimisations have broken these before, so:
   readable and zero past the buffer's end (`KnownReads`). A buffer shorter than that gets a copy with zeros
   behind it, a mapping of the full length when the GPU owns it, or the zero block; a buffer the shader
   writes never has fixed reads. A path that hands out a raw address without this check reads a neighbour's
-  bytes or loses the device. `APS5_NO_FIXED_KNOWN_READS` turns the unchecked reads off. The totals line
+  bytes or loses the device. The totals line
   counts short buffers, and `known-tail` notes the ones served without a copy. Tests:
   `agc_unified_known_reads`.
 
@@ -392,8 +390,8 @@ Optimisations have broken these before, so:
   of the saved shaders. A region runs lane by lane (`LaneRegions`) only when `LaneProof` shows that a lane
   whose own mask bit is clear has no effect inside and ends with the same values, and a question it cannot
   answer counts as no. Workgroup-memory barriers follow the plan in `PlanWaveLdsBarriers`, where an
-  access takes a barrier when any path into it leaves an earlier access unordered. `APS5_RECODE_NO_INDEPENDENT_LANE` and
-  `APS5_NO_WAVE_LDS_FLOW` turn these off. Tests: `lane_proof`, `agc_driver_read_first_lane`,
+  access takes a barrier when any path into it leaves an earlier access unordered. `APS5_RECODE_NO_INDEPENDENT_LANE` turns
+  the lane by lane regions off. Tests: `lane_proof`, `agc_driver_read_first_lane`,
   `agc_driver_spanned_ballot_sequence`, `agc_driver_lds_mask_waterfall`.
 
 - **I23. A compute-queue dispatch decoded ahead of its waits is checked again when it is recorded.** Symptom
@@ -413,8 +411,7 @@ Optimisations have broken these before, so:
   while the graphics lane sat 30 s in first shader builds) is not decoded early.
   A decode step that reads guest memory must list the range in `decodeReads` or in the table ranges of
   its capture, or the check cannot see it. `[recode-early-compute]` counts dispatches decoded early and
-  again, and names each program that keeps its turn; `APS5_RECODE_EARLY_COMPUTE=0` returns to the first
-  rule and `=renew` decodes every 16th dispatch again to exercise that path. Tests:
+  again, and names each program that keeps its turn. Tests:
   `agc_unified_early_resolve`, `testBlockingWait` in `UnifiedTableUpdates.cpp`.
 - **I24. A check of the CPU-written pages may be skipped only without losing a write.** No picture fault
   stands behind this one; it holds the conditions under which two waits of the record thread were removed.
@@ -422,11 +419,11 @@ Optimisations have broken these before, so:
   its writes with a store of its own, never with ours. `Labels::WaitSources` calls a value ours only when
   it equals the newest store in the label table and no earlier wait of the queue used that store. A store
   the processor was seen to overwrite counts as used, and an address the processor answered once is
-  always checked. `APS5_RECODE_OWN_LABEL_CHECKS` returns to checking every wait.
+  always checked.
   (b) Image copies and write-backs wait for a check on another thread only when it took a page they
   touch (`UploadsPendingBeside`), and must name every range they read or write.
   (c) A lane checks in slices and releases the locks in between (`ConsumeInSlices`,
-  `APS5_RECODE_CONSUME_SLICE_PAGES`). The page table keeps the list of a walk, so a page no slice has
+  `ConsumeSlicePages`). The page table keeps the list of a walk, so a page no slice has
   reached is still dirty for every operation, and a whole check (`ConsumeNow`, the only kind the record
   thread may use) takes over what a walk has left. A walk is finished only when each of its pages was
   published by itself or by the check that took it over. Building the list again for every slice made
@@ -456,9 +453,7 @@ Optimisations have broken these before, so:
   (e) The first draw opens a chain only if it noted no written memory itself after it checked its images,
   and a chained draw that takes over newly written memory is the last of its chain (`chainQuiet`,
   `Refusal::Noted`): an image record made before that note has not seen it.
-  (f) Stream memory is guarded as on the normal path (`guardChainStream`). A region demoted by that, or a
-  new range inside a stream region or a candidate for one, sends the draw down the normal path, and any
-  change of the stream regions drops what was checked.
+  (f) (Gone with the stream memory path, which was never switched on.)
   (g) `APS5_RECODE_DRAW_CHAIN=compare` must report next to no difference after any change to either path
   (at most 0.1 % of compared draws). Passes the normal path ended for an upload or an image refresh that
   arrived after the first draw belong to a later submission; they are listed as memory written later.
@@ -478,7 +473,7 @@ Optimisations have broken these before, so:
   (k) A known buffer that cannot be copied because the GPU wrote its page is read from its GPU copy (`mapChainKnown`), after
   the processor's writes to it were taken over under the conditions of the normal path; if that queues an upload, the draw
   goes down the normal path.
-  (l) The first draw of a setup may open it itself (`openDirect`, `APS5_RECODE_CHAIN_DIRECT_OPEN`), but only inside a pass
+  (l) The first draw of a setup may open it itself (`openDirect`), but only inside a pass
   that is open and known (another setup holds it, or (ee)), and only if nothing has to be made or changed for it: same targets and pass state (`SamePass`),
   its written targets already belong to the pass, no write outside them, no storage image, table or bindless image, and
   pipeline, descriptor sets and every sampled image ready. An image is ready if its record is current, has no clear
@@ -491,11 +486,11 @@ Optimisations have broken these before, so:
   (n) A draw whose shader reads memory that cannot be named (`shaderUnattributedBdaAccess`) may read anything, so on the
   short path nothing at all may wait: no queued store, no unsettled publish, no pending upload, and no replaced image
   with bytes to write back (for image descriptors read by address: none under the GPU's image table). Every such draw asks
-  again (`verifyUnnamed`, `APS5_RECODE_CHAIN_UNNAMED_READS`); one with a store that cannot be named never chains.
+  again (`verifyUnnamed`); one with a store that cannot be named never chains.
   (o) An indirect draw on the short path takes its arguments either from the copy made before the pass or from guest memory
-  by the same function as the normal path (`argumentsReadable`, `snapshotArguments`, `APS5_RECODE_CHAIN_COPY_ARGUMENTS`).
+  by the same function as the normal path (`argumentsReadable`, `snapshotArguments`).
   Arguments the GPU wrote or still writes, and counts read from memory, go down the normal path.
-  (p) The builder lists the pages a draw reads once (`CollectReadPages`, `APS5_RECODE_CHAIN_READ_PAGES`): the pages of its
+  (p) The builder lists the pages a draw reads once (`CollectReadPages`): the pages of its
   decode reads and, apart from them, the pages of its other reads. Together they hold every page of `uses` and `decodeReads`
   outside targets, writes and images, so the short path asks about the same memory as before (63 reads a draw become 10
   asks in Astro Bot). Whoever adds a kind of read to a draw after it is built has to add it to the lists.
@@ -503,58 +498,55 @@ Optimisations have broken these before, so:
   is therefore joined to the pages already listed before anything is sorted; sorting every read cost Age of Mythology 2.8 ms
   of that thread a frame and starved the recorder. Work added to `finishBuiltDraw` has to be measured on `rc commit`.
   (q) The thread that finishes a draw lists up to 62 cache lines the recorder will read for it (`Touches::Collect`), and the
-  recorder prefetches them two draws ahead, the draw object four ahead (`APS5_RECODE_PREFETCH_DRAWS`). A list only holds
+  recorder prefetches them two draws ahead, the draw object four ahead. A list only holds
   addresses for prefetching; nothing is read through it, so a stale address is harmless. Only the thread that pops a queue may
   ask for `Upcoming`: the named draws stay in the queue until that thread takes them. In-run switch in Astro Bot: 1.95 ms a frame less (error 0.12).
   Tests: `agc_unified_draw_chain_tests`.
   (r) "Is an upload pending over my memory?" is answered without a lock when the answer is no (`PendingFilter`, one bit per
-  16 KiB, `APS5_RECODE_PENDING_FILTER`). Another thread holds that lock while it copies pages, and the recorder stood still behind it
+  16 KiB). Another thread holds that lock while it copies pages, and the recorder stood still behind it
   2.8 % of its time. The bits of a range are set as soon as the upload lock is held, before anything is copied, and are only cleared
   when all pending uploads are taken; a set bit asks under the lock as before. Whoever adds a way to queue an upload has to add it to
   the filter first. In-run switch in Astro Bot: 0.40 ms a frame less (error 0.09).
-  (s) The first draw with an image table opens its setup on the short path as well (`directTables`, `APS5_RECODE_CHAIN_TABLES`). The
+  (s) The first draw with an image table opens its setup on the short path as well (`directTables`). The
   table is bound first, by the same code as on the normal path. The normal path still records the draw if that ended the pass, made or
   retired an image, left tiling work, or if an image waits to leave the layout of a target. A table with written images never takes it.
   The bound map is kept for the batch, and a new descriptor set is written only into a set nobody uses yet.
   A table can hold the depth image that is being drawn to. `directDepthFits` asks what layout the draw needs, as the normal path does;
   the first build did not, and the self-check found it in Age of Mythology (45 of 38,262 draws).
-  (t) Tessellated draws take the short path too (`PlainStages`, `APS5_RECODE_CHAIN_TESSELLATION`), except with a geometry stage or while
+  (t) Tessellated draws take the short path too (`PlainStages`), except with a geometry stage or while
   their output is captured. Each draw brings its own lowest and highest level (`placeTessellationLevels`); two draws of one setup may
   differ in them. Control points and partitioning are part of the pipeline, which a setup shares anyway.
-  (u) A draw that the short path has no form for leaves the setups of the pass open (`LeavesSetups`, `APS5_RECODE_CHAIN_KEEP_SETUPS`):
+  (u) A draw that the short path has no form for leaves the setups of the pass open (`LeavesSetups`):
   one whose pipeline is not the one prepared ahead, whose images are resolved on the GPU, or whose stages do not fit. It is a draw like
   any other: it noted no written memory (e) and wrote only its targets, and whatever else it may have changed (pass, batch, records,
   clears, breaks) is compared before a setup is taken up again. All other refusals still close every setup. Before that each such draw
   sent the next one down the normal path as well.
   After any draw on the normal path nothing of a setup counts as bound (`Record`). Without that rule a setup kept over a writing draw (i)
   could draw with the vertex buffers and constants of that draw; Astro Bot had about 20 such places a second, no picture fault is tied to it.
-  (v) Direct draws with a mesh shader take the short path and join packs (`MeshFits`, `APS5_RECODE_CHAIN_MESH`). The shader reads its
+  (v) Direct draws with a mesh shader take the short path and join packs (`MeshFits`). The shader reads its
   indices as a buffer, so no index buffer is bound and the index range is asked for like any other read. Count, first vertex, first
   instance and index size stand in the last 24 bytes of the first push slot (`placeMeshWords`, one function for both paths), and the
   number of groups comes from each draw (`meshGridOf`). Indirect draws need resolved arguments and strips that restart need a table made
   for the draw: both stay on the normal path.
-  (w) A setup that writes buffers may open on the short path (`isRegisteredWrite`, `APS5_RECODE_CHAIN_WRITES`) if a draw of the same pass
+  (w) A setup that writes buffers may open on the short path (`isRegisteredWrite`) if a draw of the same pass
   registered exactly the same ranges under (i) and since then no allocation, image or depth record changed. The list is emptied whenever
   the setups are dropped.
-  (x) Reads of memory under an image record are fine on the short path if the record holds nothing that memory lacks (`readsUnsaved`,
-  `APS5_RECODE_CHAIN_RECORD_READS`): no colour record newer than memory, no drawn depth plane, no waiting clear. The first test looked only
+  (x) Reads of memory under an image record are fine on the short path if the record holds nothing that memory lacks (`readsUnsaved`): no colour record newer than memory, no drawn depth plane, no waiting clear. The first test looked only
   whether any depth record lies there, and the normal path then found nothing to save.
-  (y) Memory noted by this thread (e) closes only the setups whose images lie in it, and those with image tables (`closeNotedSetups`,
-  `APS5_RECODE_CHAIN_KEEP_NOTED`, `APS5_RECODE_CHAIN_CLOSE_NOTED`). The thread remembers its last 1,024 notes for it
+  (y) Memory noted by this thread (e) closes only the setups whose images lie in it, and those with image tables (`closeNotedSetups`). The thread remembers its last 1,024 notes for it
   (`Events::ThreadNotesSince`, sorted, touching ones joined). If there were more, all setups and the pass itself (ee) are dropped. A note over
-  a target of the pass counts like any other (`APS5_RECODE_CHAIN_KEEP_OVER_TARGETS`): it comes from a target the draw prepared for itself, and
+  a target of the pass counts like any other: it comes from a target the draw prepared for itself, and
   a setup that samples a target the pass writes does not exist. Until 28 Dec it dropped everything, which sent about 1,000 draws a second in
   Astro Bot down the normal path. A draw notes its own targets as written when it is done; that is not meant here, so what to close is decided
   before its commands are written.
-  (z) If `rc ahead` has not reached a draw yet, the recorder looks its pipeline up itself before it tries the short path
-  (`APS5_RECODE_CHAIN_FIND_PIPELINE`). It does so under its own lock, which `Detach` holds as well, and without `aheadMutex`: waiting for
+  (z) If `rc ahead` has not reached a draw yet, the recorder looks its pipeline up itself before it tries the short path. It does so under its own lock, which `Detach` holds as well, and without `aheadMutex`: waiting for
   `rc ahead` there cost 0.7 ms a frame. Where both locks are taken, `aheadMutex` comes first.
   (aa) The self-check has to run in the scene it is meant for. `compare:N` works every N-th draw out both ways and draws the others on the
   short path. Until 27 Dec all draws of a checked run took the normal path; Astro Bot's replay fell behind on the map, and its checks never
   saw the flight. `scripts/checkread.py` (outside the repository) says whether a run reached its scene.
   One comparison reads constants back from graphics memory and takes about 0.9 ms, so N has to be large (499).
   (bb) Vertex and index ranges of up to 64 KiB whose pages the processor changed are copied for the draw, on the short path as on the
-  normal one, and once for a whole pack (`copiesChangedInput`, `APS5_RECODE_CHAIN_COPY_INPUTS`). They are asked for in order only, since
+  normal one, and once for a whole pack (`copiesChangedInput`). They are asked for in order only, since
   the mirror does not serve them. Pages the GPU owns, wrote or still writes are never copied. Stray sent 390 draws a frame down the
   normal path for this.
   (cc) A draw may sample the depth image it tests against if it does not write it and the image is in its read-only layout
@@ -562,15 +554,14 @@ Optimisations have broken these before, so:
   nothing that a read could miss (`UnsavedIn`, I55).
   (dd) The path asks about memory page by page. When a page lies partly under an unsaved image, the draw's own reads decide, as on the
   normal path (`readsBesideUnsaved`). Such a page is never marked as asked, or the next draw could read the image's bytes unseen.
-  (ee) A setup can open in a pass that holds no other (`passBase`, `standOnBase`, `APS5_RECODE_CHAIN_FROM_PASS`). The normal path leaves the
+  (ee) A setup can open in a pass that holds no other (`passBase`, `standOnBase`). The normal path leaves the
   state of the pass there (targets, pass key, record memo) unless (y) had to drop everything. Nothing that was checked is taken over
   from it: the first setup asks about every read and every image like (l). It holds for this pass, batch and target memo only, also after a
   raised break, and is dropped with them.
-  (ff) A block of draws (I62) opens the setup of a draw that has none and goes on (`openInRun`, `APS5_RECODE_CHAIN_OPEN_IN_RUNS`). If the
+  (ff) A block of draws (I62) opens the setup of a draw that has none and goes on (`openInRun`). If the
   setup cannot be opened, the block ends before that draw, and the draw goes straight to the normal path: the reason is kept
   (`runMissed`, `runMiss`), asking twice would give the same answer.
-  (gg) A depth array or a single layer of an image is found again by record, layers and view (`rememberArray`, `directArray`,
-  `APS5_RECODE_ARRAY_MEMO`), under the same conditions as a plain image: record current, no clear waiting, sampling layout, no newer write.
+  (gg) A depth array or a single layer of an image is found again by record, layers and view (`rememberArray`, `directArray`), under the same conditions as a plain image: record current, no clear waiting, sampling layout, no newer write.
   Test: `agc_unified_residency_tests`.
 
 - **I26. A merged build of a shader replaces the first one only as a whole, and neither is freed while the
@@ -644,7 +635,6 @@ Optimisations have broken these before, so:
   (c) An operation that skips it still waits for checks that took a page of its own known ranges
   (`AwaitPublishesOver`): the thread that looks ahead checks such pages at any time.
   (d) An operation recorded outside a submission always waits, and uploads without named ranges do too.
-  `APS5_RECODE_AWAIT_PUBLISHES_ONCE=0` returns to a wait for every operation.
   Tests: `testOneWaitCoversASubmission`, `testCoveredOperationsSeeTheirSubmission`.
 - **I31. "Is this memory mapped twice?" never waits for the game's own mapping calls, and is never answered from
   half a change.** No picture fault stands behind it; it is the rule of the lock-free alias answer
@@ -668,8 +658,7 @@ Optimisations have broken these before, so:
   (`hostWriteEpoch`). Submissions up to that epoch check those pages, since a later operation of the same
   submission may need the driver's write. A new path that writes guest memory has to call it too.
   (c) The GPU never wrote the page (`gpuWritten`), else guest and mirror have to be merged.
-  (d) The reader passes the floor of its own submission; a check with floor 0 takes every write.
-  `APS5_RECODE_SKIP_LATER_WRITES=0` turns it off. Tests: `testLaterWritesNeedNoCheck` (`UnifiedPageTable.cpp`) and
+  (d) The reader passes the floor of its own submission; a check with floor 0 takes every write. Tests: `testLaterWritesNeedNoCheck` (`UnifiedPageTable.cpp`) and
   `testWritesAfterASubmissionWaitForTheNext` (`UnifiedProtector.cpp`).
 - **I33. A replaced image pays its memory back block by block, and each byte once.** No picture fault stands behind
   it; it keeps partial write-backs exact. When another image takes over the memory of an image (a "pending ghost"),
@@ -684,8 +673,7 @@ Optimisations have broken these before, so:
   storage support and cuts between elements. An element cut by a range goes through the copy, because writing it
   whole would overwrite newer bytes beside it.
   (d) The rectangle of a part must hold every element whose bytes lie in the range. For tail levels and PS4 tilings
-  it is the whole level, and the byte window in the shader does the cutting.
-  `APS5_RECODE_GHOST_BLOCKS=0` and `APS5_RECODE_WRITEBACK_IN_PLACE=0` turn the two halves off. Tests:
+  it is the whole level, and the byte window in the shader does the cutting. Tests:
   `agc_unified_write_back_parts`, `agc_driver_recode_image_round_trip` (random spans against the whole write-back).
 - **I34. A version stamp covers exactly the bytes the kept words were read from.** No picture fault stands behind this one; it is the
   rule that lets an unchanged image table be used without reading it. A stamp over a wider range never matches for tables the GPU
@@ -729,8 +717,7 @@ Optimisations have broken these before, so:
   Rule: before a shader uses a record through a compressed colour descriptor, the target's DCC follows the
   descriptor, a clear already written there is claimed, and it is applied before the shader runs. A target whose
   place another target took stays known, for the place a descriptor names later.
-  Where: `MetadataClears::NotePlace`, `noteMetadataPlace` in `DrawRecorder.cpp` at the four image binds;
-  `APS5_RECODE_METADATA_PLACES=0` turns it off. An address and place already seen cost one compare.
+  Where: `MetadataClears::NotePlace`, `noteMetadataPlace` in `DrawRecorder/Hazards.cpp`, asked at the four image binds. An address and place already seen cost one compare.
   Tests: `agc_unified_metadata_clears`.
 
 - **I38. A write of only the stencil plane must not cost a depth record its depth.** Symptom (Stray, 26 Dec): in game
@@ -742,8 +729,7 @@ Optimisations have broken these before, so:
   Rule: a colour or storage write that covers only a record's stencil plane keeps the record. Its unsaved stencil is
   dropped, so an old copy cannot overwrite the new one; stencil reads use the written image; the next use as a depth
   target seeds only the stencil plane. A write that touches the depth plane still retires the record.
-  Where: `DepthRecords::RetireOverlapping`, `DepthRecord::MoveStencil`, `DepthRecords::At`, `startDepth`;
-  `APS5_RECODE_STENCIL_WRITES_KEEP_DEPTH=0` turns it off.
+  Where: `DepthRecords::RetireOverlapping`, `DepthRecord::MoveStencil`, `DepthRecords::At`, `startDepth`.
   Tests: `agc_driver_recode_image_round_trip` (needs a GPU).
 
 - **I39. A picture that was never drawn to can still be cleared through its DCC.** Symptom (Stray, 26 Dec): the start
@@ -755,8 +741,7 @@ Optimisations have broken these before, so:
   Rule: a compressed colour descriptor of an unknown picture is checked against the early metadata writes. If one
   covers the DCC it names, the picture becomes known with that place and the clear is applied before the shader reads
   it. Without such a write nothing is stored, and the picture is asked about again only after a new early write.
-  Where: `MetadataClears::NotePlace`, `MetadataClears::PlaceIsSettled`, `noteMetadataPlace`;
-  `APS5_RECODE_METADATA_PLACES=known` turns it off (`0` turns off I37 too).
+  Where: `MetadataClears::NotePlace`, `MetadataClears::PlaceIsSettled`, `noteMetadataPlace`.
   Tests: `agc_unified_metadata_clears`.
 
 - **I40. A load must never be compared with guest contents that are older than the GPU copy.** Symptom (Stray,
@@ -770,8 +755,7 @@ Optimisations have broken these before, so:
   Rule: whole pages changed by a write-back or a metadata fill are marked, and the next CPU change to a marked page
   sends the whole page. A host write into a GPU-owned page lands that page's finished GPU writes first. Pages that are
   only partly covered keep the byte comparison, because their other bytes may still be live.
-  Where: `noteWrittenBack`, `PageTable::NoteMirrorAhead`, `MemoryCore::narrowShared`, `MemoryCore::PrepareHostWrite`;
-  `APS5_RECODE_WRITE_BACK_MARKS=0` and `APS5_RECODE_HOST_WRITE_LANDS=0` turn the two parts off.
+  Where: `noteWrittenBack`, `PageTable::NoteMirrorAhead`, `MemoryCore::narrowShared`, `MemoryCore::PrepareHostWrite`.
   Tests: `agc_unified_gpu_written`.
 
 - **I41. GPU content starts only on pages already taken from the CPU.** Symptom: an image or depth buffer drawn once
@@ -793,8 +777,7 @@ Optimisations have broken these before, so:
   Rule: every store the driver makes into guest memory through its own view notes its exact bytes, before and after the
   store, and the next CPU change of that page sends them whatever the comparison says. Only those bytes: the rest of the
   page may be newer in the GPU copy (I40).
-  Where: `NoteViewWrite` in `GuestMemory.cpp`, `MemoryCore::NoteStoredBeside`, `MemoryCore::narrowShared`;
-  `APS5_RECODE_STORE_MARKS=0` turns it off.
+  Where: `NoteViewWrite` in `GuestMemory.cpp`, `MemoryCore::NoteStoredBeside`, `MemoryCore::narrowShared`.
   Tests: `agc_unified_gpu_written`.
 - **I43. A block-compressed texture and its quarter-size texel view are one content.** Symptom (Stray, 26 Dec): pipes,
   ground and walls get no baked light, the auto-exposure then turns the background white. The lightmap atlas
@@ -805,8 +788,7 @@ Optimisations have broken these before, so:
   Rule: two keys with the same place and size, one of them block-compressed and the other with one texel per block, are
   the same content. A read hands the writer's record over, and a writer's record starts from the older content, never
   cleared.
-  Where: `Images::SameBlockTexels`, `keepsBlockTexels`, `holdsBlockTexels`, `ownedRecord` in `DrawRecorder.cpp`;
-  `APS5_RECODE_BLOCK_TEXELS=0` turns it off.
+  Where: `Images::SameBlockTexels`, `keepsBlockTexels`, `holdsBlockTexels`, `ownedRecord` in `DrawRecorder/Surfaces.cpp`.
   Tests: `agc_unified_images`.
 - **I44. A descriptor-list index clamped with max is known before the shader runs.** Symptom (Age of Mythology, 26 Dec):
   buildings and watchtowers show only their roofs, other parts are collapsed to thin lines.
@@ -843,14 +825,12 @@ Optimisations have broken these before, so:
   is never served from the memo without the written check of its page.
   (b) Every stage's inputs and read lists are compared before the state and the result are filled in, so a plan that does
   not fit leaves nothing behind for the next one.
-  (c) Clear colours and the base vertex are data (`APS5_RECODE_KEY_DATA_WORDS`): they are not part of the structural key,
+  (c) Clear colours and the base vertex are data: they are not part of the structural key,
   and so they must be taken from the draw at hand (`takeClears`), never from the plan.
-  Check: `APS5_RECODE_REPLAY_VERIFY=16` with `APS5_RECODE_DOWNGRADES=10` may report `decode reads` (the full path lists
-  more reads than the replay needs), never a state, layout, value or slot.
   Tests: `agc_unified_replay` (`testSharedInputs`), `agc_unified_struct_key`.
 
 - **I47. A buffer write of a draw orders only the draws after the game's next synchronisation.** No picture fault stands
-  behind this one; it holds the conditions of `APS5_RECODE_PASS_STEPS` (`PassAccess::step`, `PassHazards`).
+  behind this one; it holds the conditions of the steps of a pass (`PassAccess::step`, `PassHazards`).
   Astro Bot's flight wrote one 128-byte buffer from 900 draws a frame, and each of them ended the render pass.
   (a) A step is `Operation::barrierEpoch`: everything that is not a draw, a dispatch or plain register state starts a new
   one, every submission too. Within a step the console does not order draws against each other's buffer writes either.
@@ -865,18 +845,18 @@ Optimisations have broken these before, so:
   Tests: `agc_pass_hazards_tests` (`testSteps`), `agc_unified_decoder_tests` (`testDrawsOfOneStep`).
 
 - **I48. Draws are replayed on the builder threads, and only the commit order makes them real.** No picture fault stands
-  behind this one; it holds the conditions of `APS5_RECODE_POOL_REPLAYS` (`holdDraw`, `sendHeldDraws`, `replayHeld`).
+  behind this one; it holds the conditions of `holdDraw`, `sendHeldDraws` and `replayHeld`.
   (a) A builder reads only the job's own copy (`JobState`, the patch words, the submission), never the live state
   of the decode lane: the lane is already further on.
   (b) What a draw leaves behind for later ones (written targets, writers, its pipeline) is noted when it is committed, in
   queue order (`finishReplayed` from `commitJob`), never on the builder.
   (c) Held draws are sent before every operation that is not a draw or a marker, and before every path that waits for
   builds or hands a draw over directly. A held draw nobody sends would stop the queue.
-  (d) Queues that wait for their own recording (`resolvesAfterRecord`, `resolvesAfterWaits`) and runs with
-  `APS5_RECODE_SETTLE_CAPTURE` replay on the lane as before, because there the order of reading matters.
+  (d) Every queue but queue 0 waits for its own recording (`awaitOwnRecord`) and replays on its lane, because there the order of
+  reading matters.
   (e) A replay that fails falls through to the full build in the same job, so the place in the queue stays the same.
   (f) A lane with too many unfinished draws waits until there is room again, not for the lock of the thread that commits
-  (`awaitRoom`, `APS5_RECODE_LANE_ROOM_WAIT`). Whoever takes a finished draw out of the list says so (`noteRoom`).
+  (`awaitRoom`). Whoever takes a finished draw out of the list says so (`noteRoom`).
   Test: `agc_unified_replay` (`testHeldBatch`, `testOrder`).
 
 - **I49. The store of record plans gives up a few plans at a time.** Symptom (Astro Bot, 27 Dec): in the flight one frame of
@@ -885,7 +865,7 @@ Optimisations have broken these before, so:
   (a) At the limit `Store::evict` drops at most `EvictBatch` plans, idle ones first; the end of a frame drops at most
   `EndFrameBatch`. Nothing on the recorder frees a whole store at once, except when the device goes away.
   (b) A frame learns at most `NewKeysAFrame` plans under keys not seen before; the others are learned when they come back
-  (`Store::TakesKey`, off with `APS5_RECODE_RECORD_NEW_KEYS=all`). Learning everything a frame later costs hits instead:
+  (`Store::TakesKey`). Learning everything a frame later costs hits instead:
   in Stray 62 instead of 76 % served.
   Tests: `agc_unified_record_replay` (`testStoreAtItsLimit`, `testSeenKeys`).
 - **I50. A new version of an image table costs its changes, on every thread.** Symptom (Age of Mythology, 27 Dec): tables of
@@ -928,7 +908,6 @@ Optimisations have broken these before, so:
   (c) Every descriptor in a table is used by a record and is there once. A slot nobody uses is taken again or closed by the
   last one: a descriptor left behind would bind an image the game has freed.
   (d) Only for tables without poisoned records: there a record's place in the words is its number.
-  Check: `APS5_RECODE_TABLE_PAGE_COMPARE=verify` (`mismatches` and `patches refused` in `[recode-table-pages]` stay 0).
   Test: `agc_shader_table_page_compare` (300 random changes against guest memory).
 - **I52. Memory that shaders count in stays in video memory.** Symptom (Astro Bot, 27 Dec): two light list shaders of 32,400 groups
   took 4.3 ms each. Every group adds to a counter in the GDS, and the GDS was imported host memory, so each add crossed PCIe
@@ -938,7 +917,7 @@ Optimisations have broken these before, so:
   (b) A packet that touches the GDS and is not recorded (`COPY_DATA`, a refused `DMA_DATA`) first gets that copy, then `landNow`
   settles before it reads or writes. The next shader copies the GDS in again.
   (c) A transfer is recorded also when the recorder is idle; on the CPU it would use the old host copy.
-  Switch: `APS5_RECODE_DEVICE_GDS=0`. Check: `agc_driver_recode_gds_copy_order`; "copied in ... back out" in the loop's report.
+  Check: `agc_driver_recode_gds_copy_order`; "copied in ... back out" in the loop's report.
 - **I53. A draw pack is used only while everything it was made from still holds.** No fault yet, a new path (27 Dec): a builder lays
   out the words, push data, buffer places and small constants of up to 16 draws in advance (`DrawPacks`), and the recorder asks
   once whether all of it still holds instead of building every draw. Each rule guards a case that would give a wrong picture
@@ -963,7 +942,7 @@ Optimisations have broken these before, so:
   (i) Draws that write join packs if every written range is named, at most 8 a draw, and every written known buffer holds one of them.
   The recorder still compares each range with those of the setup (I25 i) and fills in the buffer's address (`notePackWrites`). Constants
   copied early stay right: the range is registered before the setup opens, so its pages count as written by the GPU when the pack is asked.
-  (j) Indirect draws join if their arguments lie in memory (`APS5_RECODE_DRAW_PACK_INDIRECT`). The arguments are asked for with the pack and
+  (j) Indirect draws join if their arguments lie in memory. The arguments are asked for with the pack and
   copied by the recorder per draw, as without a pack. Draws without a stored plan join no pack: packing them at the commit step made
   Astro Bot, 007 and Age of Mythology 0.2 to 0.6 ms a frame slower (27 Dec, switched inside one run).
   (k) A vertex range without a limit is cut short while it lies in stream memory. Such a draw joins no pack: the memory may stop being a
@@ -988,7 +967,8 @@ Optimisations have broken these before, so:
   (`NoteCpu`): games move textures this way, and only such a change wakes a placeholder (I20) and refreshes a speculative image.
   Result: Stray from 33-35 to 24-26 ms a frame (60 to 110 s of the replay); its GPU sets the pace now. 007 and Age of
   Mythology make no such copies, and the sources of Astro Bot's were written by the CPU only.
-  Where: `landNow` in `RecordLoop.cpp`; `CopyInMirror`, `ReadForCopy`, `ImagesBesideCopy`, `YieldToCopy` in `DrawRecorder.cpp`;
+  Where: `landNow` in `RecordLoop/Stores.cpp`; `CopyInMirror`, `ReadForCopy` in `DrawRecorder/MirrorStores.cpp`; `ImagesBesideCopy`, `YieldToCopy` in
+  `DrawRecorder/Ghosts.cpp`;
   `MemoryCore::HoldsStoredBeside`. Switch: `APS5_RECODE_NO_COPIES_IN_MIRROR`. Counters: "copies" in the `[recode-loop]` line.
   Tests: `agc_driver_unified_memory_copy`, `agc_driver_unified_memory_copy_on_cpu` (need a GPU).
 - **I55. Old depth is never saved over memory that was written after its last draw.** Symptom (Stray, 27 Dec, seen once in about 20
@@ -1005,7 +985,8 @@ Optimisations have broken these before, so:
   before the draw is found at the save, and the new depth is thrown away.
   (c) A record that another one replaces is no longer told about CPU writes. `startDepth` looks for them on its behalf before the new
   content starts, since `StartGpuContent` uses them up.
-  Where: `writeBackDepthRecords`, `handOverForWriters`, `seedFromPredecessors`, `startDepth` in `DrawRecorder.cpp`; the save at a
+  Where: `writeBackDepthRecords`, `seedFromPredecessors`, `startDepth` in `DrawRecorder/DepthRecords.cpp`, `handOverForWriters` in
+  `DrawRecorder/Hazards.cpp`; the save at a
   device change (`WriteBackAll`) always did (a). Counter: "drawn planes not saved over newer memory" in the `[recode-record]` report.
   Tests: `agc_driver_unified_depth_reused` (needs a GPU: shader read, copy out, copy in, and draws over CPU bytes with the page often
   written or not and the record replaced or not), `agc_unified_depth_htile`.
@@ -1047,8 +1028,7 @@ Optimisations have broken these before, so:
   recorder copy the constants of the pages around it again, 6,600 copies a frame.
   Before a change to the marks counts as right, `APS5_RECODE_CHANGE_PARTS=compare` has to report 0 missed and 0 invented changes in a
   game (`[recode-events]`). Astro Bot's first 78 s on 27 Dec: 0 and 0 of 35,254; with the folded marks 103,423 of 136,193 were invented.
-  Where: `ChangeLog` in `Events.cpp`. Switches: `APS5_RECODE_CHANGE_PARTS=0`, `APS5_RECODE_CHANGE_WINDOWS=0` (folds as before),
-  `APS5_RECODE_STORED_PAGES=0`. Test: `agc_unified_events` (`testStoredPagesAnswerLikeAllNotes`, `testPartsAnswerLikeAllNotes`, 80,000 random notes and questions over three ranges against a search through all
+  Where: `ChangeLog` in `Events.cpp`. Switch: `APS5_RECODE_CHANGE_PARTS=0`. Test: `agc_unified_events` (`testStoredPagesAnswerLikeAllNotes`, `testPartsAnswerLikeAllNotes`, 80,000 random notes and questions over three ranges against a search through all
   notes; `testPlacesFarApartAreToldApart`; `testMoreWindowsThanPlaces`).
 
 - **I58. The targets of a pass are noted as written again only after somebody else touched their memory.** No picture fault behind it. Every
@@ -1058,11 +1038,10 @@ Optimisations have broken these before, so:
   as drawn by the GPU, and nobody else noted a byte inside it since the last look (`noteDrawWritten`, `looksCloser`).
   (b) "Since the last look" is the settled number taken before that look (I56). A note of somebody else over the target must always lead to
   a new note and a new stamp, or the picture looks older than that memory and is thrown away.
-  Where: `noteDrawWritten` in `DrawRecorder.cpp`. Switch: `APS5_RECODE_TARGET_NOTES_ONCE=0`.
+  Where: `noteDrawWritten` in `DrawRecorder/Draws.cpp`.
 
 - **I59. What the recorder took from its queue belongs to it alone.** No picture fault behind it. The recorder used to lock the queue for every
-  operation, against all threads that push. It now takes everything that waits in one step and works through it (`takeWaitingLocked`,
-  `APS5_RECODE_QUEUE_CHUNKS`).
+  operation, against all threads that push. It now takes everything that waits in one step and works through it (`takeWaitingLocked`).
   Rule: (a) Only the thread that pops may touch `taken`; the scans of leading operations (`ForEachLeading`, `CollectLeading*`) read it and
   belong to that thread too. All others see `items`, `left` and the submission at the front.
   (b) `hasFront` becomes false only under the lock and only when both lists are empty, or a push could be missed.
@@ -1093,13 +1072,12 @@ Optimisations have broken these before, so:
   Do not shorten it. A flip from the CPU (`cpuFlip`) still waits before it is accepted.
   (c) Whoever wants more frames in flight first has to make every read of the title's memory and every wait independent of what the title
   writes later.
-  Where: `holdFlipBehindWorker`, `holdFlipBehindWork` in `Submission.cpp`. Switch: `APS5_RECODE_QUEUE_FLIPS_FIRST=0`. Test:
+  Where: `holdFlipBehindWorker`, `holdFlipBehindWork` in `Submission.cpp`. Test:
   `agc_driver_flips_queued_first`. Tool: `APS5_RECODE_LOOP_TRACE`, `scripts/looptrace.py`; `[recode-frame-gaps]` says how long the title
   is held.
 
 - **I62. A block of draws is recorded in one go, but every draw of it is still asked about.** No picture fault behind it. Draws of one pack that
-  lie behind each other in the queue are recorded without going back to the loop between them (`Record::RecordChainedRun`,
-  `APS5_RECODE_DRAW_RUNS`). The first one takes the short path as before (I25). What is the same for the ones behind it (the targets count
+  lie behind each other in the queue are recorded without going back to the loop between them (`Record::RecordChainedRun`). The first one takes the short path as before (I25). What is the same for the ones behind it (the targets count
   as drawn and written, extents, counters) happens once, at the end of the block (`endRun`).
   Rule: (a) A draw follows only with a setup the pass still holds, is neither indirect, predicated nor guarded, and turns on no depth or
   stencil write that the pass has not noted yet (`Follow::allowed`). If it writes buffers, they have to be ranges the setup registered (I69).
@@ -1128,8 +1106,7 @@ Optimisations have broken these before, so:
   (`Live::imageSpan`). If the learned request was not the plain descriptor, or levels change under unnormalized coordinates, it is built.
   (e) With pipeline libraries a shader gets a copy of each texture descriptor as data. The copy keeps the size of the learned texture. No
   shader reads that, only format, type and channel order. Whoever lets a shader read more has to patch it in `RefillTemplate`.
-  Check: `APS5_RECODE_REPLAY_VERIFY=61` builds every replayed draw of each 61st frame again and compares. Switches:
-  `APS5_RECODE_PLAN_TAKES_SIZES=0`, `APS5_RECODE_PLAN_TAKES_IMAGE_SIZES=0`. Tests: `agc_unified_read_list` (`testKnownBufferLength`,
+  Tests: `agc_unified_read_list` (`testKnownBufferLength`,
   `testImageSizes`), `agc_unified_replay` (`testResizedImage`).
 
 - **I64. A command lane keeps what no packet has touched.** No picture fault behind it. Lane 0 computed every part of a draw's key and copied
@@ -1157,8 +1134,7 @@ Optimisations have broken these before, so:
   256 KiB are counted in blocks of 16 KiB, larger ones in regions of 256 KiB, and a question looks at both. A piece leaves the filter with
   the bounds it came with, and new bounds are marked before the old ones go.
   (e) A finished descriptor pool is reset without the lock of the command pools (`ResetCompletedDescriptorPool`): only the recorder fills it,
-  and it is finished when the GPU is. `vkResetCommandBuffer` goes through the encoder's ring in order, like the begin after it.
-  Switches: `APS5_RECODE_PREPARE_ON_BUILDERS=0`, `APS5_RECODE_POOL_RESET_LOCKED=1`. Tests: `agc_unified_gpu_owned`, `agc_unified_record_queue`.
+  and it is finished when the GPU is. `vkResetCommandBuffer` goes through the encoder's ring in order, like the begin after it. Tests: `agc_unified_gpu_owned`, `agc_unified_record_queue`.
 
 - **I66. Changed memory goes to the graphics card as one block, and a compute job spreads it.** No picture fault behind it. The mirror was
   brought up to date by one copy command with a region for every changed piece. A region costs the card 0.4 to 0.75 us whatever its size, and
@@ -1173,7 +1149,7 @@ Optimisations have broken these before, so:
   (d) Recording uploads now binds a compute pipeline and pushes constants. Whoever records a dispatch binds its own after the uploads, never before.
   (e) Pages that both sides write are compared with their last known content (`narrowShared`). The changed runs are widened to whole words, since a
   float with one changed byte is one store of the game. Beside bytes that the write log names as written by the GPU they stay exact.
-  Counter: `[recode-upload-scatter]`. Switches: `APS5_RECODE_UPLOAD_SCATTER=0`, `APS5_RECODE_SHARED_RUN_WORDS=0`. Tests: `agc_unified_residency`
+  Counter: `[recode-upload-scatter]`. Tests: `agc_unified_residency`
   (`testScatterDescribesEveryByte`, `testNewestPieceWins`), `agc_unified_gpu_written` (`testSharedPagesSendWholeWords`),
   `agc_driver_unified_upload_scatter` (every byte on the card and the time both ways, needs a GPU).
 
@@ -1182,7 +1158,7 @@ Optimisations have broken these before, so:
   loop. The vertex program of Stray's heaviest draws did 96 reads one after the other that way, and a skinning job took 114 us whatever its
   size. Now these fields are constants of the pipeline, and a load is one bounds check and one read.
   Rule: (a) `KnownFormat::WordsOf` takes from the V# only what every replay already treats as fixed: stride and swizzle bit, all of word 3, the
-  two lowest address bits, and whether an address word is zero (`LoKeyMask`, `HiKeyMask` and the key of word 3 in `ReadLists.cpp`). Address and
+  two lowest address bits, and whether an address word is zero (`LoKeyMask`, `HiKeyMask` and the key of word 3 in `ReadLists/Classify.cpp`). Address and
   size stay data. A shortcut that keeps a shader although one of these bits changed makes it read with the wrong layout.
   (b) `snapshotHash` and `preparedBindingPlan` hold the constants (`ResourceSnapshot::knownFormats`), so nothing is shared between two layouts.
   (c) The short load returns exactly what the general one returns. What it cannot know beforehand (a misaligned moving offset, an element that
@@ -1204,7 +1180,7 @@ Optimisations have broken these before, so:
   (j) A mixed-precision multiply-add gets the console's sign of an invalid result only in exact mode, as every other multiply-add already did.
   Length of a shader is also compile time: three pixel shaders of 007 took the driver 40 to 55 s each, during which the game stood still. The
   shorter reads halve that. `[recode-build] draw` in the log names every pipeline that takes longer than a second.
-  Switches: `APS5_RECODE_NO_KNOWN_FORMATS=1`, `APS5_RECODE_NO_SHORT_SCALAR_LOADS=1`, `APS5_KEEP_UNCALLED_FUNCTIONS=1`. Tests:
+  Switch: `APS5_RECODE_NO_KNOWN_FORMATS=1`. Tests:
   `agc_driver_known_buffer_format` (all 77 formats, plain, typed and constant buffer loads, moving and misaligned offsets, uneven element sizes,
   needs a GPU), `spanned_uniformity`, `agc_spirv_module` (`testUncalledFunctionsAreDropped`).
 - **I68. Memory that is written all the time and read by nobody sleeps.** No picture fault behind it. Small GPU buffers often lie in the same
@@ -1214,7 +1190,7 @@ Optimisations have broken these before, so:
   operation read it for 8 to 16 frames: it stays open, listed and dirty, and no collection looks at it.
   Rule: (a) A sleeping page may have changed at any time without a word. So nothing may use its bytes, or decide that they are unchanged, before
   it is awake. `wakeFor` wakes every range in `ResolvedDraw::uses` before a draw or dispatch is recorded, chained draws ask through
-  `ConsumeIn`, copies and arguments through `StreamMemory::Demote`. A new way to read the mirror needs one of these three. Small constants and
+  `ConsumeIn`, memory copies and inputs whose own copy was refused through `RouteMemory::WakeFor`. A new way to read the mirror needs one of these three. Small constants and
   inputs that are copied straight from the game's memory need none: the copy is always the current content.
   (b) The change log answers "changed" for a range with a sleeping page (`ChangeLog::sleptIn`), in every question it has. A page that wakes is
   noted while it still counts as asleep; the other way round a lane could ask in between and hear "unchanged".
@@ -1242,9 +1218,7 @@ Optimisations have broken these before, so:
   answers first. Without it the searches cost 5.7 ms a frame in Age of Mythology and 1.8 ms in 007, more than the sleeping saved. Where fewer
   than 1,024 pages sleep, all of them wake with a collection that takes them, and nothing sleeps for 2,048 frames. Marking them awake without
   taking them would lose their last changes.
-  Switches: `APS5_RECODE_SLEEPING_PAGES=0`; `APS5_RECODE_SLEEP_CYCLES=0` for (k), the exception in (d) and the waking ahead in (i). Self-check: `APS5_RECODE_SLEEP_VERIFY=1` looks at the memory of an operation right after it was asked
-  for and counts pages that still sleep, except those the game opened for a later submission (I24); `[recode-sleeping]` must say `NOT WOKEN 0`.
-  Looking later, or at every range a draw names, gives false alarms: small ones are copied, and the game goes on writing. Tests:
+  Report: `[recode-sleeping]`. Tests:
   `agc_unified_page_table` (`testUnreadPagesFallAsleep`, `testSleepingPagesWakeForReads`, `testAskedPagesStayAwake`,
   `testSleepPausesWhereLittleSleeps`, `testReadersNeverMissAWrite`, `testMemoryWrittenEveryThirdFrameFallsAsleep`,
   `testAQuestionAboutACopyIsNoRead`, `testPagesWokenAheadMaySleepAgain` and others), `agc_unified_images` (`testMemoryUnderRecordsStaysAwake`).
@@ -1256,8 +1230,7 @@ Optimisations have broken these before, so:
   (b) A draw that writes follows only if each range it writes is one the setup registered when it opened (`notePackWrites`) and guest memory was
   not allocated or freed since. It ends the row if its place in the order of writes (`barrierEpoch`) differs and the pass already holds writes.
   (c) Draws the lane resolves in full get a pack as well, when they are committed, before their offsets are applied (`DrawPacks::Add` in
-  `commitJob`).
-  Switches: `APS5_RECODE_RUNS_CROSS_PACKS=0`, `APS5_RECODE_FOLLOW_WRITES=0`. Tests: `agc_unified_record_queue`
+  `commitJob`). Tests: `agc_unified_record_queue`
   (`testRunsGoOnIntoTheNextBlock`), `agc_unified_draw_packs`.
 
 - **I70. The lane that decodes never waits for the builders just to keep the order.** No picture fault behind it. In Astro Bot lane 0 stood still
@@ -1266,10 +1239,9 @@ Optimisations have broken these before, so:
   Rule: (a) Such a pass goes through the same queue as the draws, as an entry that is ready at once (`pushBehindBuilds`). The commit thread hands
   entries on in the order of the queue, so it still comes after the draws before it. Nothing may be pushed straight to the recorder while
   entries are pending.
-  (b) The limit of pending entries (2,048, `APS5_RECODE_PENDING_LIMIT`) only bounds memory. Nothing may depend on how far builders lag behind.
+  (b) The limit of pending entries (2,048, `PendingLimit`) only bounds memory. Nothing may depend on how far builders lag behind.
   (c) A job for the builders wakes a sleeping one only if none is watching already (`ProgramBuilderPool`). A watcher that gives up looks at the
   queue once more under the lock, so no job is left lying.
-  Switch: `APS5_RECODE_PASSES_BEHIND_BUILDS=0`.
 
 - **I71. What the game only wants to know does not cut the work.** No picture fault behind it. Astro Bot measures itself: about 300 GPU clock
   stamps, 340 interrupts and 640 labels a frame. Each stamp ended the render pass, each interrupt asked for a submit within 250 microseconds,
@@ -1280,23 +1252,21 @@ Optimisations have broken these before, so:
   recorded work begins a new landing (`OpenCompletionTail`), so nothing becomes visible before the work in front of it is done.
   (c) An interrupt with the same number twice in one landing is raised once, at the place of the last. The game's event queue joins events that
   nobody has fetched yet, and every label before it has landed by then.
-  (d) An interrupt may ask for an early submit only every 4 milliseconds (`APS5_RECODE_URGENT_INTERVAL_US`). In between it waits like a label.
+  (d) An interrupt may ask for an early submit only every 4 milliseconds (`UrgentInterval`). In between it waits like a label.
   (e) A release without a cache action (`Pm4::PlainRelease`) orders nothing: it leaves draw setups open and, with an end-of-pipe event
   (0x28, 0x2f, 0x30), starts no barrier epoch. One with a cache action stays a fence for both.
-  In-run switch together with I25 (ee) and (ff): Astro Bot 0.89 ms a frame less (error 0.14), recorder 2.1 ms; 007 0.43 ms (error 0.15).
-  Switches: `APS5_RECODE_LAND_TOGETHER=0`, `APS5_RECODE_STAMPS_IN_PASS=0`, `APS5_RECODE_PLAIN_RELEASES=0`. Tests:
+  In-run switch together with I25 (ee) and (ff): Astro Bot 0.89 ms a frame less (error 0.14), recorder 2.1 ms; 007 0.43 ms (error 0.15). Tests:
   `agc_unified_label_sequence_*`, `agc_driver_unified_draw_storm*` (stamps rise and land before the label behind them, needs a GPU).
 
 - **I72. The recorder does not go to sleep for a lock that is held for microseconds.** No picture fault behind it. Lanes, builders and the
   recorder share the locks of the memory core. They are held for 2 to 20 microseconds, but a thread that finds one taken sleeps in Windows and
   comes back after 35 to 88.
   Rule (`LockTurns`): (a) The recorder tries for up to 200 microseconds before it sleeps, but only on a processor core kept free for it
-  (`APS5_RECODE_RESERVE_CORE`, `Waits::MarkOwnCore`). Without one it would take the time from the threads it waits for.
+  (`Waits::MarkOwnCore`). Without one it would take the time from the threads it waits for.
   (b) While it tries, a thread that finds the lock taken as well holds back, for 50 microseconds at most, and then queues as before. So nobody
   waits for ever, also when the recorder comes back again and again.
   (c) Both kinds of waiting count in `Waiting()`: whoever holds a lock for a long list gives it up when somebody waits.
-  (d) Only one thread may be marked. In-run switch: 007 0.60 ms a frame less (error 0.18), Astro Bot 0.53 (error 0.27).
-  Switch: `APS5_RECODE_RECORDER_FIRST=0`. Test: `agc_shader_memory` (`testTheThreadWithItsOwnCorePresses`).
+  (d) Only one thread may be marked. In-run switch: 007 0.60 ms a frame less (error 0.18), Astro Bot 0.53 (error 0.27). Test: `agc_shader_memory` (`testTheThreadWithItsOwnCorePresses`).
 
 - **I73. The lane uses the job of a finished draw again only when nobody else holds it.** No picture fault behind it. The lane allocated a
   job and copies of the register banks for every draw.
@@ -1304,15 +1274,14 @@ Optimisations have broken these before, so:
   (acquire). A builder, the commit thread or the recorder that still needs the job keeps a reference, never a plain pointer.
   (b) Everything that says something about one draw belongs into `JobFacts`, which `Renew` resets as a whole, or into `item` and `state`, which
   are assigned as a whole. A field elsewhere in the job would bring the last draw's value along.
-  (c) Up to 4 busy objects are passed over, then a new one is made; a store that is mostly idle shrinks.
-  Switch: `APS5_RECODE_JOB_RECYCLING=0`. Test: `agc_unified_replay` (`testRecycledObjects`).
+  (c) Up to 4 busy objects are passed over, then a new one is made; a store that is mostly idle shrinks. Test: `agc_unified_replay` (`testRecycledObjects`).
 
 - **I74. A compute job may skip the checks of the job before it only inside one barrier group.** No picture fault behind it; it holds the
   conditions of the short path for compute jobs (`APS5_RECODE_SHORT_DISPATCH`, `recordShortDispatch`). 007 records about
   24,000 compute jobs a second and Astro Bot 9,000, and the usual path took 13 to 17 microseconds for each.
   Rule: (a) The builder lays the job out in a pack like a draw (I53). It must be complete, have one stage, name all it reads and writes, and
   use no image table, no GDS and no workgroup memory buffer. A job whose first of its kind failed one of these stays on the usual path.
-  (b) The first job after a pass or other work does what the usual path does before it (`APS5_RECODE_SHORT_DISPATCH_STARTS`): images of the pass go
+  (b) The first job after a pass or other work does what the usual path does before it: images of the pass go
   to their sampling layout, waiting uploads are recorded, the full barrier comes first (`startDispatches`, one function for both paths), and
   nothing asked for before counts any more. While tiling work waits or stores of tables are queued, jobs take the usual path.
   (c) What was asked for reads holds for one submission, batch, queue and barrier group (`openComputeRanges`), because jobs of one group are
@@ -1321,7 +1290,7 @@ Optimisations have broken these before, so:
   (d) Written ranges are asked for each time: no unsaved image or depth plane, no replaced image and no waiting upload may lie over them. After
   the job they are noted as on the usual path (`noteComputeWrites`, `mirrorKnownWrite`), before the next group looks at anything.
   (e) Sampled images follow I25 (l): record current, no clear waiting, sampling layout, no newer write. A job may write images
-  (`APS5_RECODE_SHORT_DISPATCH_IMAGES`) if each is a storage record found by its memo and just as current (`directStorage`; such images never leave
+  if each is a storage record found by its memo and just as current (`directStorage`; such images never leave
   their layout) and no other image memory is written. The records are noted as written right after the job, as on the usual path.
   (f) Pipeline, descriptor set and layout are kept per shader variant, the set for one batch only.
   (g) Any doubt sends the job to the usual path before a command is written.
@@ -1356,8 +1325,7 @@ Optimisations have broken these before, so:
   They are looked at half a second later (`ExamineRegistrations`, 64 a frame), when the new texture's own writes are known. What is outdated goes 2
   seconds later, only from two thirds of the limit on, 8 MiB a frame, 32 when memory is nearly full, and through `evictedHold`, so the GPU is
   done with it. Its entries show the placeholder (I20) until the memory changes in any way, a record is made at the address, or the game
-  writes the entry again. What is known about an entry outlives its image (`registrations`), so an image made again is judged the same way.
-  Switch: `APS5_RECODE_BURY_IMAGES=0`. Report: `[recode-image-kinds]`. Test: `agc_unified_images` (`testNewTexturesBuryTheOnesUnderThem`).
+  writes the entry again. What is known about an entry outlives its image (`registrations`), so an image made again is judged the same way. Report: `[recode-image-kinds]`. Test: `agc_unified_images` (`testNewTexturesBuryTheOnesUnderThem`).
 
 - **I77. A quick look-up may not take one page for another.** No picture fault behind it. A page that both the CPU and the GPU write needs care: the CPU's changes are found word
   by word against a copy taken at the write fault, and each fault takes the memory core's lock. Which pages those are was asked of a filter that knew page numbers
@@ -1386,8 +1354,7 @@ Optimisations have broken these before, so:
   (b) A search of a large kind that freed nothing is not repeated for 5 ms.
   (c) A kind with less than a quarter free shows pressure (`SampledPressure`). Then, as when video memory is short, tables no draw used for 30 s are given up
   (`tablesCrowded`). Without that every program of an earlier match keeps its last table, and its images, for good.
-  (d) A bind that fails for want of a slot says so.
-  Switches: `APS5_RECODE_HEAP_WIDE_SLOTS=0`, `APS5_RECODE_DROP_UNUSED_TABLES=0`. Report: `[recode-resolve]` ("full", "fullest kind"). Test: `agc_unified_heap`
+  (d) A bind that fails for want of a slot says so. Report: `[recode-resolve]` ("full", "fullest kind"). Test: `agc_unified_heap`
   (`testPlainImagesHaveMoreRoom`, `testAFullTableIsNotSearchedForEveryImage`).
 
 - **I80. Work our core finishes counts for everyone in the driver who waits for it.** No picture fault behind it; found on 28 Dec while merging boykopovar's main. The
@@ -1511,8 +1478,7 @@ game threads --submit (copy only)--> lane, one per queue
 A game's frame is nearly the same program every frame with new data. The lane hashes an operation without its data
 words; a plan with that key is replayed if its key words still match. The recorder keeps plans of its own for the
 decisions it made (`APS5_RECODE_RECORD_REPLAY`), and draws that repeat the draw before them take a short path
-(`APS5_RECODE_DRAW_CHAIN`). Words the GPU wrote never enter a key. `APS5_RECODE_REPLAY_VERIFY=N` compares every Nth
-frame with the full path.
+(`APS5_RECODE_DRAW_CHAIN`). Words the GPU wrote never enter a key.
 
 ### 4.3 Memory
 
@@ -1531,7 +1497,7 @@ CMASK) is read for its clears and otherwise derived.
 
 Layered depth arrays are gathered from the depth records of their layers. Which record feeds which layer is kept in a
 list (`GatherPlan`) that holds plain pointers, so every change of the depth records or of the arrays must clear it under
-the same lock (`invalidateExtentsLocked`). Off: `APS5_RECODE_GATHER_PLANS=0`. The arrays are looked at again only after one of their
+the same lock (`invalidateExtentsLocked`). The arrays are looked at again only after one of their
 layers changed: whatever makes a record's content newer or drawn for the first time has to go through `DepthRecord::bumpSerial`.
 GTA 5 writes colour over its shadow maps every frame, so 8 records and 4 arrays go and come back each time; the arrays' images are used again like
 the records' own (`keepSpareDepthArray`: only from the destructor, so the GPU is done with them, and the new array starts empty). Test:
@@ -1545,8 +1511,7 @@ worked out is a read by address through the mirror, whose missing pages read zer
 
 A game may list the same textures in another order for every pass (Age of Mythology: 17,000 entries, about 7 orders a
 frame). The bound images and the element index then move with the entries (`ElementIndex::Follow`) and only new entries
-are bound. References are moved, not dropped: what is left over still goes through the delayed release. Off:
-`APS5_RECODE_TABLE_FOLLOW=0`.
+are bound. References are moved, not dropped: what is left over still goes through the delayed release.
 
 ### 4.6 Shaders and pipelines
 
@@ -1600,7 +1565,7 @@ all games; its plan is 6.2.
 - **Age of Mythology, loading screen:** single frames show the map without the players' panel, or black. The game flips
   first and then draws the panel into the same buffer; the console shows a buffer from the next refresh on and reads it
   live, the core shows a finished copy at once. Fix when wanted: hold a flip for at most one refresh, only while the game
-  was seen drawing into a buffer after its flip. Place: `Runner::releaseFlip` in `RecordLoop.cpp`.
+  was seen drawing into a buffer after its flip. Place: `Runner::releaseFlip` in `RecordLoop/Items.cpp`.
 - **Age of Mythology, in-game:** the building bar flickers lightly (reported 27 Dec, not known since when, not looked into).
 - **Astro Bot:** the cape is missing for single frames.
 - **Stray:** the background is slightly brighter than the reference. Beside one hanging vine a thin dark streak shows from some
@@ -1610,14 +1575,17 @@ all games; its plan is 6.2.
   Picture: `Recode/refs/007/face-black-20261228.png`.
 - **Age of Mythology, "detailed" graphics mode (reported 28 Dec): the graphics card is lost within seconds of the first terrain drawn that way, or the vertices are all over
   the screen.** In the released driver too, so old. Reproduced 6 times in 7 runs, 30 s after the start, by setting `lastselectedconsolegraphicspreset` to 1 in the save
-  (`work/mouse/detailed.sh`). Without tessellation (`APS5_RECODE_NO_TESSELLATION=1`) it runs. NVIDIA's crash file (`APS5_DUMP_DEVICE_FAULT`, the first 56 bytes cut off, then
+  (`work/mouse/detailed.sh`). Without tessellation it ran (the switch for it is gone). NVIDIA's crash file (`APS5_DUMP_DEVICE_FAULT`, the first 56 bytes cut off, then
   `nv-aftermath-format -j`) names a tessellation evaluation shader, always at instruction 0x10f20, reading address 0: program `18265e1abf73e551`, module `1844bf7ff0ed78b1`.
   The address is in a helper function for reads through the page table, not in the reads of constants: all pointers we hand over are right
   in the first 12 draws, on the short path and off it. In the vertex half (`Local`) constant pointer 2 (816 bytes) and what hangs on it are 0. Next: test again after the merge of
   upstream; then compare the compiled code with I36 (a spill read before it is written) and look at that null pointer.
 - **007, one GPU hang (27 Dec 08:16, cutscene at 107 s), cause unknown:** a shader ran forever, no bad address, with the first
   build of I25 (l) and (m). Not seen again in about 30 runs since, 22 of them only to look for it. If it comes back: repeat with
-  `APS5_GPU_CHECKPOINTS=1`, then without `APS5_RECODE_CHAIN_DIRECT_OPEN`, `_COPY_REUSE`, `_UNNAMED_READS`, `_COPY_ARGUMENTS`.
+  `APS5_GPU_CHECKPOINTS=1`, then with `APS5_RECODE_DRAW_CHAIN=0`.
+- **Test `agc_driver_buffer_descriptor_differential` (29 Dec): right in its first runs, then wrong in every one, also in boykopovar's untouched code.** One program per run stores the wrong fourth
+  word (`buffer_store_dwordx4` or `buffer_store_format_xyzw`), in all 64 cases of one pipeline. The program file is the same, a copy under another name is right again: so NVIDIA's driver (617.42)
+  puts a newly optimised, wrong version of a shader into its cache after a few runs. Not ours, but a candidate for picture faults that come and go (compare I36).
 
 ### 6.1 Constant 60 fps in the 007 cutscene (current plan, 26 Dec)
 
@@ -1848,7 +1816,7 @@ switch, a compare mode that checks the marks against the old questions, unit tes
 | Item | State |
 |---|---|
 | Rarely used code out of the busy paths, by hand | the profile runs of 27 Dec say which lines never run there (`work/pack/coldmap.py`); 11 % of the recorder's cycles wait for code |
-| A whole core for the recorder (its second hardware thread kept free) | in since 27 Dec (`APS5_RECODE_RESERVE_CORE`): Astro Bot -0.9 ms a frame (two runs, errors 0.26 and 0.31), 007 and Age of Mythology nothing either way. Only with 8 cores or more; processors in a second cache domain stay open to the other threads |
+| A whole core for the recorder (its second hardware thread kept free) | in since 27 Dec: Astro Bot -0.9 ms a frame (two runs, errors 0.26 and 0.31), 007 and Age of Mythology nothing either way. Only with 8 cores or more; processors in a second cache domain stay open to the other threads |
 | `rc ahead` on that second hardware thread, to share the L2 cache | closed: +3.8 ms, with a shorter lead +5.8 ms. A lead of 32 operations instead of 192 on any core: +0.3 ms |
 | Fetching ahead (prefetch) | in (1.95 ms in Astro Bot). Each step above adds its own addresses to it |
 | L2 cache as the budget | the recorder's shared tables are larger than its 1 MB L2; R1 and R3 replace them by tables of 32 to 64 KiB |
@@ -1867,42 +1835,21 @@ case: draws whose setup and memory need nothing change no shared state, which is
 
 **Not known yet:** how often setups come back in 007 (its render targets move every frame), Stray, GTA 5 and Age of Mythology.
 
-### 6.3 Tidy core: unused code out, large files split (user, 28 Dec)
+### 6.3 Tidy core: unused code out, large files split (done 29 Dec)
 
-Order (user, 28 Dec): the merge of boykopovar's main first. Then a state in which both cores work and neither has lost frame time: all tests of both, 007 and Astro Bot timed against the
-accepted runs, his core from our tree timed against his untouched code. That state is pushed and kept, its libraries too. Only then unused code and unused switches out, then the list of
-switches (`docs/dev/ENVIRONMENT.md`) in three blocks (boykopovar's core, both cores, our core), then the split. Each step is its own commit and changes no behaviour.
+**Rules that stay.** A switch proves a change. Once the change is accepted, the switch and the old way behind it go in the next clean-up. What stays: switches of tests and scripts, diagnostics in
+use, hardware fallbacks, `APS5_RECODE_ROUTE=0`, overlapping compute work. `docs/dev/ENVIRONMENT.md` lists switches in blocks: both cores, boykopovar's core, our core; a new switch of ours goes into
+the last one. Only our own code is cleaned up; his text and his switches stay as they are.
 
-**Unused switches.** 573 `APS5_RECODE_` names are read, 84 of them by a test or a script (`work/clean/switches.py`). A switch proves a change; once the change is accepted, the switch and the old
-way behind it go. What stays: switches of tests and scripts, diagnostics in use, hardware fallbacks, `APS5_RECODE_ROUTE=0`, overlapping compute work.
+**A file that grows past about 1,000 lines is divided by job** into a folder of its name (section 8). The old file then lists the parts and includes them, so the piece stays one compiled unit and
+the record thread loses no inlining. A part is code that is only moved: the check compares every word and sign of the parts with the old file and has the compiler read each part alone.
+Two parts are longer because they hold one function each: `recordWithSlots` (`DrawRecorder/DrawBody.cpp`, 1,544 lines) and `bindTableImages` (`DrawRecorder/TableImages.cpp`, 1,077 lines). Dividing
+those changes code and needs a timed run of its own.
 
-**Unused code.** The partial routes of the early steps go: the core is on, or with `APS5_RECODE_ROUTE=0` off (his tests in our build run that way). With them go
-`RecordVerify`, `RecordDraw` (hand-over of decoded state to the old drawing code), `ProofVerdict`, the owned mirrors of `RouteMemory`, `Events::NoteImage` and the
-functions nobody calls (`work/merge/dead.py` lists them).
+**Read a function before it goes with a switch.** `StreamMemory::Demote` belonged to a path that was never on, but its first line woke sleeping pages for memory copies (I68), and no test missed it.
+`work/clean/lostcalls.py` lists every call a function made before and makes no more; each one needs a reason. Code behind `#ifdef __linux__` is compiled on Linux before a push.
 
-**Split.** `DrawRecorder.cpp` has 22,750 lines in one class of 600 members. The class moves to a private header, its members to one file per job:
-
-| Piece | Holds |
-|---|---|
-| Hang marks, dumps, reports | `HangMarks`, captures, `maybeDump...`, census and report lines |
-| Pipelines | look-up and building of draw and compute pipelines, pipeline lists |
-| Descriptor sets | layouts, pools, static sets, words of a draw |
-| Tables | texture tables, their map buffers, retirement |
-| Known buffers | constants read ahead, their copies and replays |
-| Tapes | plans of a frame, `tap...`, `endPlanned` |
-| Wakes | open pages, stream guards, sleepers |
-| Landings | write-backs, host copies, faults, labels behind them |
-| Metadata and depth | clears, expand passes, depth records and their write-back |
-| Hazards | writers and readers, hand-over between them |
-| Chains and packs | the short path of draws |
-| Dispatches | the full and the short path of compute jobs, indirect arguments |
-| Draws | the full path of a draw |
-| Surfaces | records, hand-over between shapes, reclaiming |
-| Sampling | sampled slots, transitions for sampling |
-| Ghosts | shadows and pending ghosts |
-
-Then `Resolve`, `RecordLoop`, `MemoryCore` with `MemoryCoreOwned`, `PageTable`, `Programs` in the same way. No file over about 1,500 lines.
-The record thread is the bottleneck: what is inlined into the short paths stays in the header or beside its caller, and one timed run compares the split with the build before it.
+**What went on 29 Dec:** 532 switches with the ways behind them, about 480 functions, the comparison modes of the first steps, stream memory, the list of pipelines on disk. The commit messages name them.
 
 ### 6.4 Taking in boykopovar's main: the same steps every time
 
@@ -1956,24 +1903,121 @@ batch, the lock wait in `NoteGpuWrite`.
 
 ## 8. Code map
 
-All paths under `core/`. Check them before relying on them.
+Our core lives in `libs/prx/libSceAgcDriver/Unified` under `core/`. Names without a folder below are in `Unified/src`, their interface in `Unified/include` under the same name.
+**A large file is a folder with one file per job.** The folder has the name of the file; only the parts of `Images.cpp` are in `SurfaceTable/`, because `.gitignore` hides every folder named `images`.
+The file of the old name (`DrawRecorder.cpp`) only lists the parts and includes them, so the whole piece is still compiled as one unit: inlining is
+the same as before, a part is never compiled alone, and compile definitions stay on the file of the old name. What several parts need stands in the folder's headers; what one part needs stands in
+that part. `work/clean/doccheck.py` in the maintainer's work folder checks that every file, switch and function named in this document exists.
 
-| Subject | Files |
-|---|---|
-| The new core | `libs/prx/libSceAgcDriver/Unified/{include,src}` |
-| Submit and front end | `Intake`, `Front`, `Decoder`, `Operation.hpp`, `PacketTable.hpp`, `SnapshotRing.hpp`, `SpscRing.hpp`, `Order` |
-| Resolve, builders, commit | `Resolve`, `Programs`, `Templates`, `Heap`, `SlotRequests`, `Refill`, `TableMirror`, `TableResolutions` |
-| SRT evaluation used by the capture | `shader/recompiler/Optimization/src/SrtWalker\` (`SrtDescriptorEvaluation`, `SrtWalker`, `SrtTape`) |
-| Record | `RecordLoop`, `DrawRecorder`, `RecordDraw`, `RecordState`, `RecordQueue`, `CommandEncoder`, `RecordTape` (the plan census only) |
-| Completions | `Releases`, `LabelTable`, `DriverFlips` |
-| Memory core | `MemoryCore`, `MemoryCoreOwned`, `PageTable`, `Protector`, `GpuWritten`, `Events`, `RouteMemory` |
-| Mirror | `Residency`, `VulkanResidency`, `ResidencyService`, `ResidentUploads`, `MirrorHost` |
-| Images | `Images` (`SurfaceTable`), `ImagePool`, `VulkanImages`, `ImageDetile`, `DepthRecords` |
-| Reports | `Downgrades`, `StageCosts`, `FrameTimeline`, `Reports`, `RecordVerify` |
-| Offline replay of captured submissions (a test tool) | `Replay` |
-| Samplers | `Execution/src/WorkerSampler.cpp` (`APS5_SAMPLE_LOOP`, `_LANE`, `_BUILDER`, `_COMMITTER`, `_HOST_COPY`, `_THREADS`, `_NAMED`) |
-| Tests | `libs/prx/libSceAgcDriver/Unified/tests` (`execution/` needs a GPU, `cmake/` registers them) |
-| Guest memory, second view | `libs/prx/libSceAgcDriver/Execution/{include,src}/GuestMemory.*` |
-| Host writes, fault entry, protection, mapping lock | `libs/prx/libc/src/GuestArena.cpp`, `libs/prx/libc/include/WindowsMappings.hpp` |
-| Recompiler | `shader/recompiler\` |
-| Relinker and red-zone framer | `relinker\` |
+### 8.1 From the game to the lanes
+
+| Piece | File | What it does |
+|---|---|---|
+| Main switch | `RouteDefaults.cpp` | `RouteOn`: our core, or with `APS5_RECODE_ROUTE=0` boykopovar's |
+| Intake | `Intake.cpp`, `ConsumeTickets.hpp` | takes a submission, asks for the memory the game changed before it, gives it to its lane |
+| Lanes | `Front.cpp`, `SpscRing.hpp`, `SnapshotRing.hpp` | one thread per guest queue and the ring in front of it |
+| Decoder | `Decoder.cpp`, `Operation.hpp`, `PacketTable.hpp` | packets become operations; steps between the game's waits (`barrierEpoch`) |
+| Queue order | `Order.cpp`, `OperationGuard.hpp` | waits between queues, conditions of operations |
+| Structural keys | `StructKey.cpp` | the key of an operation without its data words |
+| Table updates of the game | `TableUpdates.cpp`, `TableUpdateHistory.cpp` | which entries of a texture table a submission writes |
+
+### 8.2 Resolving: `Resolve/` and what it uses
+
+| Piece | File | What it does |
+|---|---|---|
+| Shared state | `Resolve/Shared.hpp`, `Resolve/Jobs.hpp`, `Resolve/Builders.hpp` | pending writers, jobs of the builders and their threads |
+| The class | `Resolve/Resolver.hpp` | members and state of the resolver |
+| Device | `Resolve/Attachment.cpp` | attaching a device, items for the record loop |
+| Draws and dispatches | `Resolve/Consume.cpp`, `Resolve/Dispatches.cpp` | entry for every operation; held draws, early compute, jobs sent to builders |
+| Stages | `Resolve/Stages.cpp`, `Resolve/Buffers.cpp`, `Resolve/Images.cpp` | programs, buffers and images of an operation |
+| Replay on the lane | `Resolve/Replays.cpp`, `LanePlans.cpp` | an operation known from the frame before keeps its plan |
+| Commit in order | `Resolve/Commits.cpp`, `Resolve/Builds.cpp` | finished jobs go on in the order of the game |
+| Slots by record | `Resolve/Records.cpp`, `Resolve/Report.cpp`, `Resolve/Exports.cpp` | late binding of descriptors, counters, free functions |
+| Programs | `Programs/Build.cpp`, `Programs/Materialize.cpp` | decoding shader programs, capture and variant of one stage |
+| Memo of captures, read lists | `Programs/CaptureMemo.cpp`, `Programs/ReadListUse.cpp` | when a capture is taken again, when a read list replaces it |
+| Read lists | `ReadLists/Classify.cpp`, `ReadLists/Compile.cpp`, `ReadLists/Evaluator.hpp`, `ReadLists/Run.cpp`, `ReadLists/Graph.cpp`, `ReadLists/Store.cpp` | which words are keys, the compiled list and its evaluation, running it, building it from a plan, the store |
+| Descriptors | `Heap.cpp`, `VulkanHeap.cpp`, `SlotRequests.cpp`, `SlotPatch.cpp`, `Refill.cpp`, `Templates.cpp` | the large descriptor heap, slots and their owners |
+| Texture tables | `TableMirror.cpp`, `TableResolutions.cpp`, `TableChanges.cpp`, `TableColumns.cpp`, `TableUploads.cpp` | the tables of the game resolved once and kept |
+| Image table on the card | `GpuImages/Keys.cpp`, `GpuImages/Primers.cpp`, `GpuImages/Directory.cpp`, `GpuImages/DirectoryBinding.cpp`, `GpuImages/DeviceTable.cpp`, `GpuImages/Census.cpp` | keys a shader looks up itself, which image stands behind each, the table in video memory |
+| Early answers | `EarlyResolve.cpp`, `EarlyWitness.cpp`, `RecordAhead.cpp`, `Touches.cpp` | work done before its turn and the check that it still holds; `rc ahead`; cache lines fetched ahead |
+| Bindings of a shader | `DrawBindings.cpp`, `DrawInputs.cpp`, `DrawOffsets.cpp`, `KnownBuffers.cpp` | layout of a module, inputs, constants known by address |
+| Shaders made ready early | `InterfaceHistory.cpp`, `HostWrites.cpp` | with which inputs each program was used in earlier runs, so it can be compiled when the game registers it; when prepared state is out of date |
+
+### 8.3 Recording: `RecordLoop/` and `DrawRecorder/`
+
+| Piece | File | What it does |
+|---|---|---|
+| Queues to the recorder | `RecordQueue.cpp`, `RecordState.cpp` | operations waiting to be recorded, state per queue |
+| Record thread | `RecordLoop/SharedThread.cpp` | the one loop over all queues, its order and its sleep |
+| Runner of a queue | `RecordLoop/Runner.hpp`, `RecordLoop/Steps.cpp`, `RecordLoop/Items.cpp` | one step, parking, submitting in time; conditions and flips |
+| Its work | `RecordLoop/Draws.cpp`, `RecordLoop/Stores.cpp`, `RecordLoop/Waits.cpp` | draws and dispatches; stores, copies, time stamps, interrupts; waits of the game |
+| Shared state | `RecordLoop/Shared.hpp`, `RecordLoop/Labels.hpp`, `RecordLoop/Sections.hpp`, `RecordLoop/Exports.cpp` | limits, counters, labels under way, work for other threads, free functions |
+| Draw recorder, the class | `DrawRecorder/Recorder.hpp` | all members and fields; small functions |
+| Its headers | `DrawRecorder/Marks.hpp`, `DrawRecorder/Tables.hpp`, `DrawRecorder/Totals.hpp`, `DrawRecorder/Diagnostics.hpp`, `DrawRecorder/Sampling.hpp`, `DrawRecorder/Inputs.hpp`, `DrawRecorder/Pipelines.hpp` | hang marks and fault tokens, kept tables, counters, dumps, sampled image memos, draw inputs, pipeline jobs |
+| Entry | `DrawRecorder/Operations.cpp`, `DrawRecorder/Exports.cpp`, `DrawRecorder/Attachment.cpp` | one operation at a time, free functions, attaching and leaving a device |
+| Full path of a draw | `DrawRecorder/Draws.cpp`, `DrawRecorder/DrawBody.cpp` | `record`, `recordWithSlots`, notes of drawn targets |
+| Short path of draws | `DrawRecorder/ChainSetups.cpp`, `DrawRecorder/ChainInputs.cpp`, `DrawRecorder/ChainRuns.cpp`, `DrawRecorder/ChainChecks.cpp`, `DrawRecorder/Packs.cpp`, `DrawChain.cpp`, `DrawPacks.cpp` | setups kept open in a pass (I25), draws in a row (I62), packs from the builders (I53), self-check |
+| Plans of the recorder | `DrawRecorder/Tapes.cpp`, `RecordPlans.cpp` | decisions kept from frame to frame |
+| Compute jobs | `DrawRecorder/Dispatches.cpp`, `DrawRecorder/ShortDispatches.cpp` | full and short path |
+| Indirect arguments | `DrawRecorder/IndirectArguments.cpp`, `IndirectArguments.cpp`, `ArgumentChecks.hpp` | copying, checking and patching arguments from memory |
+| Pipelines | `DrawRecorder/DrawPipelines.cpp`, `DrawRecorder/ComputePipelines.cpp`, `BuildBudget.cpp`, `HelperMerges.cpp`, `SpillCheck.cpp` | finding and building them, how many at once, merged helper functions, the check of compiled code (I36) |
+| Descriptor sets | `DrawRecorder/DescriptorSets.cpp` | layouts, pools, sets that are used again |
+| Known constants | `DrawRecorder/KnownBuffers.cpp`, `DrawRecorder/AddressReads.cpp` | constants copied ahead, buffers read by address |
+| Texture tables of a draw | `DrawRecorder/TableImages.cpp`, `DrawRecorder/TableMaps.cpp`, `DrawRecorder/TableStores.cpp` | binding a whole table, its map buffers, stores through tables and shader faults |
+| Images | `DrawRecorder/Surfaces.cpp`, `DrawRecorder/Storage.cpp`, `DrawRecorder/Sampling.cpp`, `DrawRecorder/Targets.cpp`, `DrawRecorder/Layouts.cpp`, `DrawRecorder/Ghosts.cpp` | records and their hand-over between shapes; storage images and how a record starts; sampled images; targets of a pass; layouts; shadows of old shapes |
+| Depth and compression data | `DrawRecorder/DepthRecords.cpp`, `DrawRecorder/MetadataPasses.cpp` | depth records of a draw, clear and expand passes |
+| Order inside a batch | `DrawRecorder/Hazards.cpp`, `DrawRecorder/Wakes.cpp` | readers and writers of the same memory, sleeping pages woken for a read |
+| Back to memory | `DrawRecorder/Landings.cpp`, `DrawRecorder/HostCopies.cpp`, `DrawRecorder/MirrorStores.cpp`, `DrawRecorder/GdsTransfers.cpp`, `GdsMemory.cpp` | what a batch wrote goes into guest memory, stores and copies in the mirror, the GDS |
+| Pictures shown | `DrawRecorder/FlipRecords.cpp`, `DriverFlips.cpp` | the image behind a flip |
+| Reports | `DrawRecorder/Reports.cpp`, `DrawRecorder/Captures.cpp` | the `[recode-record]` line, traces, dumps, census of image contents |
+| Vulkan calls on their own thread | `CommandEncoder.cpp` | the encoder's ring; a command without an entry stops the recorder (I95) |
+| Completions | `Releases.cpp`, `LabelTable.cpp`, `LabelImports.cpp`, `PendingRanges.cpp` | what happens when a batch is done, labels |
+
+### 8.4 Memory
+
+| Piece | File | What it does |
+|---|---|---|
+| Page states | `PageTable/Regions.cpp`, `PageTable/States.cpp`, `PageTable/Registration.cpp`, `PageTable/Queries.cpp` | the table, the state of a page, registering memory, questions without a lock |
+| Changes of the game | `PageTable/Consume.cpp`, `PageTable/WriteFaults.cpp`, `PageTable/Sleeping.cpp` | collecting written pages, write faults, pages nobody reads (I68) |
+| Memory the card writes | `PageTable/GpuOwned.cpp`, `PageTable/GpuWritten.cpp`, `PageTable/Watches.cpp`, `GpuWritten.cpp` | pages owned by the card, shared pages, watched pages, written ranges with their batch |
+| Memory core | `MemoryCore/Setup.cpp`, `MemoryCore/Hashes.cpp`, `MemoryCore/Consume.cpp`, `MemoryCore/SharedRuns.cpp`, `MemoryCore/Faults.cpp`, `MemoryCore/HostWrites.cpp`, `MemoryCore/GpuWrites.cpp` | registering, page hashes, collecting, pages both sides write, faults, writes of the console's libraries, writes of the card |
+| Written by the card, read by the game | `MemoryCoreOwned/GpuWrites.cpp`, `MemoryCoreOwned/LandedPages.cpp`, `MemoryCoreOwned/OpenPieces.cpp`, `MemoryCoreOwned/OwnedReads.cpp`, `MemoryCoreOwned/Flushes.cpp`, `MemoryCoreOwned/LandAhead.cpp`, `MemoryCoreOwned/WriteBacks.cpp`, `MemoryCoreOwned/Mutexes.cpp` | noting them, landing them, read faults, flushes, landing ahead of the read, write-backs, the core's lock |
+| Read-backs ahead | `ReadbackAhead.cpp` | learns which pages the game reads after a fence |
+| Protection | `Protector.cpp`, `PageHash.hpp` | page protection calls, probing |
+| Notes of changes | `Events.cpp`, `PendingFilter.cpp` | who changed which memory when (I56) |
+| Publishing changes | `ConsumePublishes.cpp`, `RouteMemory.cpp` | uploads on another thread, the entry points of the memory core |
+| Mirror | `Residency.cpp`, `VulkanResidency.cpp`, `ResidentUploads.cpp`, `UploadScatter.cpp`, `MirrorHost.cpp`, `DataRing.cpp`, `AllocationRanges.hpp` | the sparse buffer whose offset is the guest address, its uploads, reads of it by the processor |
+| Residency service | `ResidencyService/Attachment.cpp`, `ResidencyService/Serving.cpp`, `ResidencyService/ReadBacks.cpp`, `ResidencyService/Uses.cpp`, `ResidencyService/Records.cpp`, `ResidencyService/Spaces.cpp` | which memory is in the mirror, copies back, use and release, uploads in a batch, the ledger of ranges |
+
+### 8.5 Images
+
+| Piece | File | What it does |
+|---|---|---|
+| Table of image records | `SurfaceTable/Keys.cpp`, `SurfaceTable/Find.cpp`, `SurfaceTable/Creation.cpp`, `SurfaceTable/Overlaps.cpp`, `SurfaceTable/Occupancy.cpp` | key of an image, finding, making, what lies over the same memory |
+| Life of a record | `SurfaceTable/Changes.cpp`, `SurfaceTable/ChangeLogs.cpp`, `SurfaceTable/Retirement.cpp`, `SurfaceTable/Burials.cpp`, `SurfaceTable/Eviction.cpp`, `SurfaceTable/Parking.cpp` | newer or older than memory, retiring, records of freed textures (I76), giving memory back, records kept for later |
+| Vulkan images | `VulkanImages.cpp`, `ImagePool.cpp`, `ImageDetile.cpp`, `WriteBackParts.cpp`, `Targets.cpp`, `Ranges.cpp` | images and views, their memory, tiling both ways, targets of a draw |
+| Depth records | `DepthRecords.cpp`, `HtileClears.cpp` | depth images, layered arrays, HTILE |
+| Compression data of colour images | `MetadataClears/Spans.cpp`, `MetadataClears/Writes.cpp`, `MetadataClears/Apply.cpp`, `MetadataClears/OptimalPasses.cpp`, `MetadataClears/Pipelines.cpp`, `MetadataClears/Colors.cpp` | clears through DCC and CMASK, noted early and applied when the image is used |
+
+### 8.6 Small parts, reports, tests
+
+| Piece | File | What it does |
+|---|---|---|
+| Locks, thread data, waiting | `FastLock.cpp`, `LockTurns.hpp`, `Waits.cpp`, `TickClock.cpp`, `GpuClock.cpp`, `CpuCacheProfile.cpp` | short locks, a processor core for the recorder, sleeping, clocks of processor and card, processor features found at run time |
+| Reports | `Reports.cpp`, `Downgrades.cpp`, `StageCosts.cpp`, `FrameTimeline.cpp`, `BuildNotes.cpp`, `HeapSampler.cpp`, `FaultSites.cpp` | the `[recode-...]` lines, quiet fallbacks, frame stages |
+| Overlay | `PerformanceOverlay.cpp` and the files beginning with `Overlay` | figures on the screen |
+| Shaders of ours | `Unified/shaders` | clears, tiling, arguments, scatter |
+| Offline replay of captured submissions (a test tool) | `Replay.cpp` | |
+| Tests | `Unified/tests` | `execution/` needs a graphics card, `cmake/` registers them |
+| Samplers | `Execution/src/WorkerSampler.cpp` | `APS5_SAMPLE_LOOP`, `_LANE`, `_BUILDER`, `_COMMITTER`, `_HOST_COPY`, `_THREADS`, `_NAMED` |
+
+### 8.7 Outside our folder
+
+| Piece | File | What it does |
+|---|---|---|
+| Vulkan recorder and device (both cores) | `Graphics/src/Recorder.cpp`, `Execution/src/VulkanDevice.cpp` | command buffers, batches, passes; ours behind `ANYPS5_UNIFIED` |
+| Guest memory, second view | `Execution/src/GuestMemory.cpp`, `Execution/include/GuestMemory.hpp` | reads and writes of guest memory by the driver |
+| Host writes, fault entry, protection, mapping lock | `libs/prx/libc/src/GuestArena.cpp`, `libs/prx/libc/include/WindowsMappings.hpp` | |
+| Evaluation of descriptors for a capture | `shader/recompiler/Optimization/src/SrtWalker` | `SrtDescriptorEvaluation`, `SrtWalker`, `SrtTape` |
+| Shader compiler | `shader/recompiler` | shared by both cores |
+| Relinker and red zone | `relinker` | shared by both cores |

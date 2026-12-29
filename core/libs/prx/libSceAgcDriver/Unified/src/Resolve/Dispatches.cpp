@@ -1,0 +1,223 @@
+#include "prx/libSceAgcDriver/Unified/src/Resolve/Resolver.hpp"
+
+namespace AgcDriver::Unified::Resolve {
+
+namespace {
+
+bool resolvesEarly(std::uint32_t queue) {
+    return queue != 0u && queue < LaneQueues;
+}
+
+void awaitOwnRecord(std::uint32_t queue) {
+    if (queue == 0u) return;
+    auto& state = catchUp();
+    std::pair<std::uint64_t, std::uint32_t> last;
+    {
+        std::lock_guard lock(state.mutex);
+        const auto found = state.lastPushed.find(queue);
+        if (found == state.lastPushed.end()) return;
+        last = found->second;
+    }
+    if (Loop::Passed(queue, last.first, last.second)) return;
+    state.waits.fetch_add(1, std::memory_order_relaxed);
+    const LaneStage watched(queue, "awaiting its own record"); 
+    for (std::uint32_t round = 0; round < 10u; ++round) {
+        if (Loop::WaitPassed(queue, last.first, last.second, std::chrono::milliseconds(2000))) return;
+    }
+    if (state.timeouts.fetch_add(1, std::memory_order_relaxed) < 20u) std::fprintf(stderr, "[recode-resolve-after-record] queue 0x%x waited 2 s for submission %llu offset %u to be recorded\n", queue, static_cast<unsigned long long>(last.first), last.second);
+}
+
+std::uint64_t computeProgram(const QueueState& state) {
+    return (static_cast<std::uint64_t>(DriverDetail::readRegister(state.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(DriverDetail::readRegister(state.shader, 0x20d) & 0xffu) << 40u);
+}
+
+inline void Resolver::awaitTurn(std::uint32_t queue) {
+    if (resolvesEarly(queue)) drainQueue(queue, 0u, false, "awaiting builds: before an operation that keeps its turn");
+    awaitOwnRecord(queue);
+}
+
+inline SharedBanks& Resolver::banksFor(std::uint32_t queue) {
+    static FastTls<SharedBanks> elsewhere;
+    return queue < LaneQueues ? sharedBanks[queue] : elsewhere.Get();
+}
+
+inline std::shared_ptr<BuiltDrawJob> Resolver::newJob(std::uint32_t queue) {
+    if (queue >= LaneQueues) return std::make_shared<BuiltDrawJob>();
+    auto job = laneJobs[queue].Take();
+    job->Renew();
+    return job;
+}
+
+inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& operation, const ResolveInput& state) {
+    auto job = std::make_shared<BuiltDrawJob>();
+    job->operation = operation;
+    job->state.Take(state.Live(), state.versions, banksFor(operation.queue));
+    job->submission = state.CurrentSubmission();
+    job->item.submission = state.Held();
+    job->targets = buildTargets.load(std::memory_order_acquire);
+    job->dispatch = true;
+    return job;
+}
+
+inline std::shared_ptr<BuiltDrawJob> Resolver::drawJob(const Operation& operation, const ResolveInput& state) {
+    auto job = newJob(operation.queue);
+    job->state.Take(state.Live(), state.versions, banksFor(operation.queue));
+    job->submission = state.CurrentSubmission();
+    job->item = loopItem(operation, nullptr, state);
+    job->targets = buildTargets.load(std::memory_order_acquire);
+    return job;
+}
+
+inline void Resolver::holdDraw(const Operation& operation, const ResolveInput& state) {
+    auto job = drawJob(operation, state);
+    const auto patch = state.Patch();
+    job->patch.assign(patch.begin(), patch.end());
+    job->replay = &Resolver::replayHeld;
+    job->replayer = this;
+    auto& held = heldDraws[operation.queue];
+    held.Hold(std::move(job), true);
+    if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
+}
+
+inline bool Resolver::holdMarker(const Operation& operation, const ResolveInput& state) {
+    if (operation.kind != OpKind::Marker || operation.queue >= LaneQueues || heldDraws[operation.queue].Empty()) return false;
+    auto job = newJob(operation.queue);
+    job->passthrough = true;
+    job->item = loopItem(operation, nullptr, state);
+    job->done.store(true, std::memory_order_release);
+    auto& held = heldDraws[operation.queue];
+    held.Hold(std::move(job), false);
+    if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
+    return true;
+}
+
+inline void Resolver::pushBehindBuilds(const Operation& operation, Loop::Item item) {
+    auto job = newJob(operation.queue);
+    job->passthrough = true;
+    job->item = std::move(item);
+    job->done.store(true, std::memory_order_release);
+    if (auto& held = heldDraws[operation.queue]; !held.Empty()) {
+        held.Hold(std::move(job), false);
+        if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
+        return;
+    }
+    {
+        std::lock_guard pendingLock(pendingMutex);
+        pushPendingLocked(operation.queue, std::move(job));
+    }
+    askCommit(operation.queue);
+}
+
+inline void Resolver::sendHeldDraws(std::uint32_t queue) {
+    if (queue >= LaneQueues || heldDraws[queue].Empty()) return;
+    auto taken = heldDraws[queue].Take();
+    {
+        std::lock_guard pendingLock(pendingMutex);
+        for (auto& job : taken.ordered) pushPendingLocked(queue, std::move(job));
+    }
+    auto first = std::move(taken.work.front());
+    taken.work.erase(taken.work.begin());
+    first->followers = std::move(taken.work);
+    builderPool.Submit(std::move(first), [this](std::uint32_t asked) { askCommit(asked); }, [this](ProgramSet& programs) { prepareTables(programs); });
+    drainQueue(queue, PendingLimit, false, "awaiting builds: pending limit at a batch of draws");
+}
+
+inline bool Resolver::replayHeld(void* resolver, BuiltDrawJob& job) {
+    auto& self = *static_cast<Resolver*>(resolver);
+    ResolveInput state;
+    state.shader = &job.state.Shader();
+    state.submission = job.submission;
+    state.patch = job.patch;
+    auto attempt = self.attemptReplay(job.operation, state, false, false, job.item.parameters ? &*job.item.parameters : nullptr);
+    if (attempt.resolved == nullptr) {
+        takeAttempt(job, std::move(attempt));
+        return false;
+    }
+    if (job.item.parameters) job.item.offsetRefusal = ApplyDrawOffsets(*attempt.resolved, *job.item.parameters);
+    job.item.resolved = std::move(attempt.resolved);
+    job.item.pack = std::move(attempt.packed.pack);
+    job.item.packDraw = attempt.packed.index;
+    job.passthrough = true;
+    job.replayed = true;
+    job.item.prepared = Record::PrepareOnBuilder(*job.item.resolved, job.operation.submission);
+    return true;
+}
+
+inline std::shared_ptr<EarlyDispatch> Resolver::earlyDispatch(const Operation& operation, const ResolveInput& state) {
+    const auto queue = operation.queue;
+    if (!resolvesEarly(queue)) {
+        awaitOwnRecord(queue);
+        return nullptr;
+    }
+    auto& waited = orderingWaits[queue];
+    if (!waited.has_value()) return nullptr;
+    if (Loop::Passed(queue, waited->first, waited->second)) {
+        waited.reset();
+        return nullptr;
+    }
+    const auto program = computeProgram(state.Live());
+    if (tableMissed[queue] == operation.submission || EarlyResolve::Keepers().Keeps(program)) {
+        awaitTurn(queue);
+        return nullptr;
+    }
+    auto early = std::make_shared<EarlyDispatch>();
+    early->program = program;
+    early->again = dispatchJob(operation, state);
+    EarlyResolve::NoteEarly();
+    return early;
+}
+
+inline Resolver::PlanAttempt Resolver::attemptDispatch(const Operation& operation, const ResolveInput& state, EarlyDispatch* early) {
+    if (!Plans::Enabled()) return {};
+    auto attempt = attemptReplay(operation, state, true);
+    if (early == nullptr || attempt.resolved == nullptr) return attempt;
+    early->witness = EarlyResolve::Witness::Take(readsOf(*attempt.resolved), EarlyResolve::GuestAccess());
+    attempt = attemptReplay(operation, state, true, true);
+    if (attempt.resolved != nullptr && !early->witness.Covers(readsOf(*attempt.resolved))) attempt = {};
+    return attempt;
+}
+
+inline bool Resolver::EarlyHolds(const Loop::Item& item) {
+    auto& early = *item.early;
+    if (early.again == nullptr) return true;
+    const auto verdict = EarlyResolve::CheckAtRecord(early.witness);
+    if (verdict == EarlyResolve::Verdict::Holds) return true;
+    EarlyResolve::NoteRenewed(early.program, verdict);
+    auto job = std::move(early.again);
+    early.again.reset();
+    job->renew = [this, held = std::weak_ptr<EarlyDispatch>(item.early)](BuiltDrawJob& built) {
+        if (const auto target = held.lock()) renewDispatch(built, *target);
+    };
+    builderPool.Submit(std::move(job), [this](std::uint32_t queue) { askCommit(queue); }, [this](ProgramSet& programs) { prepareTables(programs); });
+    return false;
+}
+
+inline void Resolver::renewDispatch(BuiltDrawJob& job, EarlyDispatch& early) {
+    std::shared_ptr<const ResolvedDraw> dispatch;
+    std::shared_ptr<VulkanDevice> device;
+    const Graphics::Context* bound = nullptr;
+    const auto previous = currentResolvingQueue();
+    setResolvingQueue(job.operation.queue);
+    try {
+        const TableUpdates::PointScope tablePoint({job.operation.queue, job.operation.submission, job.operation.packetOffset});
+        {
+            std::lock_guard lock(mutex);
+            dispatch = finishBuiltDispatch(job);
+            device = attached;
+            bound = context.get();
+        }
+        noteWriters(job.operation, dispatch.get());
+        if (dispatch != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *dispatch);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[recode-resolve] decoding a dispatch again threw: %s\n", error.what());
+        dispatch = nullptr;
+    }
+    setResolvingQueue(previous);
+    early.renewed = std::move(dispatch);
+    early.done.store(true, std::memory_order_release);
+    Loop::Wake();
+}
+
+}
+
+}

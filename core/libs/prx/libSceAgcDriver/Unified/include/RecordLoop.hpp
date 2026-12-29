@@ -63,6 +63,8 @@ private:
     std::atomic<const void*> owner{nullptr};
     std::uint32_t depth = 0;
     std::atomic<std::uint32_t> waiters{0};
+    std::atomic<std::uint32_t> timedWaiters{0};
+    std::atomic<std::uint32_t> timedTurns{0};
 };
 
 RecordMutexType& RecordMutex();

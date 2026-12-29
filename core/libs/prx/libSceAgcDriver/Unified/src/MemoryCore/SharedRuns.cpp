@@ -1,0 +1,404 @@
+#include "prx/libSceAgcDriver/Unified/src/MemoryCore/Shared.hpp"
+
+namespace AgcDriver::Unified {
+
+namespace {
+
+bool writeWatchEnabled() {
+    static const bool on = [] {
+#ifdef _WIN32
+        return GuestArena::GuestArenaWriteWatched_nid_postfix();
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
+}
+
+std::vector<DirtyRange> MemoryCore::withoutUnlandedWrites(std::vector<DirtyRange> ranges) {
+    if (ranges.empty() || written.Empty()) return ranges;
+    std::vector<DirtyRange> kept;
+    kept.reserve(ranges.size());
+    const auto keep = [&](std::uint64_t begin, std::uint64_t stop) {
+        if (stop <= begin) return;
+        if (!kept.empty() && kept.back().address + kept.back().size == begin) kept.back().size += stop - begin;
+        else kept.push_back({begin, stop - begin});
+    };
+    for (const auto& range : ranges) {
+        auto cursor = range.address;
+        const auto end = range.address + range.size;
+        if (!written.Any(cursor, range.size)) {
+            keep(cursor, end);
+            continue;
+        }
+        const auto allPieces = written.In(cursor, range.size);
+        std::size_t pieceIndex = 0;
+        while (cursor < end) {
+            const auto next = std::min<std::uint64_t>(end, (cursor & ~(PageBytes - 1)) + PageBytes);
+            while (pieceIndex < allPieces.size() && allPieces[pieceIndex].end <= cursor) ++pieceIndex;
+            if (pieceIndex >= allPieces.size() || allPieces[pieceIndex].begin >= next) {
+                keep(cursor, next);
+            } else {
+                keptGpuPages.fetch_add(1, std::memory_order_relaxed);
+                auto at = cursor;
+                for (std::size_t k = pieceIndex; k < allPieces.size() && allPieces[k].begin < next; ++k) {
+                    const auto pieceBegin = std::max(allPieces[k].begin, cursor);
+                    const auto pieceEnd = std::min(allPieces[k].end, next);
+                    if (pieceBegin > at) {
+                        keep(at, pieceBegin);
+                        uploadedBesideGpuBytes.fetch_add(pieceBegin - at, std::memory_order_relaxed);
+                    }
+                    at = std::max(at, pieceEnd);
+                }
+                if (at < next) {
+                    keep(at, next);
+                    uploadedBesideGpuBytes.fetch_add(next - at, std::memory_order_relaxed);
+                }
+            }
+            cursor = next;
+        }
+    }
+    static std::atomic<std::int64_t> lastReport{0};
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (auto last = lastReport.load(std::memory_order_relaxed); now - last >= 10 && lastReport.compare_exchange_strong(last, now)) {
+        std::fprintf(stderr, "[recode-memory] CPU-dirty pages with unlanded GPU writes %llu, CPU bytes uploaded beside those writes %llu\n", static_cast<unsigned long long>(keptGpuPages.load(std::memory_order_relaxed)), static_cast<unsigned long long>(uploadedBesideGpuBytes.load(std::memory_order_relaxed)));
+    }
+    return kept;
+}
+
+bool MemoryCore::copiesWithoutProbe(std::uint64_t page) const {
+    if (!probesBeforeGuardedHash()) {
+        const auto state = pages.StateOf(page);
+        if (state == PageState::CpuClean || state == PageState::CpuDirty) return true;
+    }
+    return Protector::Readable(page);
+}
+
+static std::size_t sharedRunUnit() {
+    static const std::size_t unit = sizeof(std::uint32_t);
+    return unit;
+}
+
+std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges, bool useView) {
+    if (!anySharedPage() && sharedPreImages.empty()) return ranges;
+    auto* currentHost = useView ? host.load(std::memory_order_acquire) : nullptr;
+    std::vector<DirtyRange> narrowed;
+    narrowed.reserve(ranges.size());
+    const auto emit = [&](std::uint64_t addr, std::uint64_t len) {
+        if (len == 0u) return;
+        if (!narrowed.empty() && narrowed.back().address + narrowed.back().size == addr) narrowed.back().size += len;
+        else narrowed.push_back({addr, len});
+    };
+    for (const auto& range : ranges) {
+        const auto end = range.address + range.size;
+        for (auto at = range.address; at < end;) {
+            const std::uint64_t page = at & ~(PageBytes - 1u);
+            const auto stop = std::min(end, page + PageBytes);
+            if (!isSharedPage(page)) {
+                emit(at, stop - at);
+                at = stop;
+                continue;
+            }
+            const auto found = sharedPreImages.find(page);
+            static FastTls<std::array<std::byte, PageBytes>> pageCopyTls;
+            auto& pageCopy = pageCopyTls.Get();
+            const auto* src = useView ? (currentHost != nullptr ? currentHost->View(page, PageBytes) : nullptr) : reinterpret_cast<const std::byte*>(page);
+            const bool readable = src != nullptr && (useView || copiesWithoutProbe(page)) && tryCopyGuest(reinterpret_cast<std::uintptr_t>(src), pageCopy.data(), PageBytes);
+            const auto landed = landedInShared.find(page);
+            if (found == sharedPreImages.end() || !readable) {
+                emit(at, stop - at);
+                if (landed != landedInShared.end()) landedInShared.erase(landed);
+                if (found == sharedPreImages.end() && readable && pages.StateOf(page) == PageState::CpuDirty) {
+                    sharedPreImages[page].assign(pageCopy.data(), pageCopy.data() + PageBytes);
+                }
+                at = stop;
+                continue;
+            }
+            const auto* now = pageCopy.data();
+            if (pages.TakeMirrorAhead(page)) {
+                for (std::size_t offset = 0; offset < PageBytes; ++offset) found->second[offset] = ~now[offset];
+                mirrorAheadUploads.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (landed != landedInShared.end()) {
+                for (const auto& [first, last] : landed->second) {
+                    for (auto offset = first; offset < last; ++offset) found->second[offset] = ~now[offset];
+                }
+                landedInShared.erase(landed);
+            }
+            const auto& before = found->second;
+            const auto beginOff = static_cast<std::size_t>(at - page);
+            const auto endOff = static_cast<std::size_t>(stop - page);
+            const bool stillDirty = pages.StateOf(page) == PageState::CpuDirty;
+            if (std::memcmp(now + beginOff, before.data() + beginOff, endOff - beginOff) == 0) {
+                if (stillDirty) {
+                    if (beginOff == 0u && endOff == PageBytes && stagedHashesActive.load(std::memory_order_acquire)) {
+                        std::uint64_t hash = 0;
+                        if (hashBytes(now, hash)) {
+                            const auto pageIndex = page / PageBytes;
+                            std::lock_guard busyLock(busyMutex);
+                            if (const auto entry = busyHashes.find(pageIndex); entry != busyHashes.end() && !entry->second.has_value()) {
+                                entry->second = hash;
+                                busyHashFast[(pageIndex * 0x9e3779b97f4a7c15ull) >> FastCacheShift] = {pageIndex, hash};
+                            }
+                        }
+                    }
+                } else {
+                    sharedPreImages.erase(found);
+                }
+                at = stop;
+                continue;
+            }
+            const auto unit = sharedRunUnit();
+            const auto gpuPieces = written.Any(page, PageBytes) ? written.In(page, PageBytes) : std::vector<WrittenRange>{};
+            const auto holdsGpu = [&](std::size_t first, std::size_t last) {
+                return std::ranges::any_of(gpuPieces, [&](const WrittenRange& piece) { return piece.begin < page + last && page + first < piece.end; });
+            };
+            auto offset = beginOff;
+            while (offset < endOff) {
+                while (offset + 8u <= endOff && std::memcmp(now + offset, before.data() + offset, 8u) == 0) offset += 8u;
+                while (offset < endOff && now[offset] == before[offset]) ++offset;
+                if (offset >= endOff) break;
+                const auto word = offset & ~(unit - 1u);
+                auto first = std::max(beginOff, word);
+                auto last = std::min(endOff, word + unit);
+                if (holdsGpu(first, last)) {
+                    first = offset;
+                    const auto wordEnd = last;
+                    for (last = offset + 1u; last < wordEnd && now[last] != before[last];) ++last;
+                } else {
+                    for (auto next = last; last < endOff; last = next) {
+                        next = std::min(endOff, last + unit);
+                        if (std::memcmp(now + last, before.data() + last, next - last) == 0 || holdsGpu(last, next)) break;
+                    }
+                }
+                emit(page + first, last - first);
+                offset = last;
+            }
+            if (stillDirty) {
+                std::memcpy(found->second.data() + beginOff, now + beginOff, endOff - beginOff);
+            } else {
+                sharedPreImages.erase(found);
+            }
+            at = stop;
+        }
+    }
+    return narrowed;
+}
+
+void MemoryCore::NoteMirrorAhead(std::uint64_t address, std::uint64_t size) {
+    if (size != 0u && address + size > address) pages.NoteMirrorAhead(address, size);
+}
+
+void MemoryCore::NoteStoredBeside(std::uint64_t address, std::uint64_t size) {
+    if (size == 0u || address + size < address || CoreMutex::HeldByThisThread()) return;
+    const auto end = address + size;
+    const auto isTracked = [&](std::uint64_t page) {
+        const auto state = pages.StateOf(page);
+        return state != PageState::Untracked && state != PageState::Reserved;
+    };
+    auto page = address & ~(PageBytes - 1u);
+    while (page < end && !isTracked(page)) page += PageBytes;
+    if (page >= end) return;
+    MemoryCoreHold lock(mutex);
+    for (; page < end; page += PageBytes) {
+        if (!isTracked(page)) continue;
+        auto first = static_cast<std::size_t>(std::max(page, address) - page);
+        auto last = static_cast<std::size_t>(std::min(page + PageBytes, end) - page);
+        auto& ranges = landedInShared[page];
+        std::erase_if(ranges, [&](const auto& range) {
+            if (range.second < first || last < range.first) return false;
+            first = std::min<std::size_t>(first, range.first);
+            last = std::max<std::size_t>(last, range.second);
+            return true;
+        });
+        ranges.emplace_back(first, last);
+    }
+}
+
+bool MemoryCore::HoldsStoredBeside(std::uint64_t address, std::uint64_t size) {
+    if (size == 0u || address + size < address) return false;
+    std::vector<DirtyRange> stored;
+    {
+        MemoryCoreHold lock(mutex);
+        const auto end = address + size;
+        const auto collect = [&](std::uint64_t page, const auto& ranges) {
+            for (const auto& [first, last] : ranges) {
+                const auto begin = std::max(page + first, address);
+                const auto stop = std::min(page + last, end);
+                if (begin < stop) stored.push_back({begin, stop - begin});
+            }
+        };
+        const auto firstPage = address & ~(PageBytes - 1u);
+        if (landedInShared.size() < (end - firstPage) / PageBytes) {
+            for (const auto& [page, ranges] : landedInShared) collect(page, ranges);
+        } else {
+            for (auto page = firstPage; page < end; page += PageBytes) {
+                if (const auto found = landedInShared.find(page); found != landedInShared.end()) collect(page, found->second);
+            }
+        }
+    }
+    return std::ranges::any_of(stored, [&](const DirtyRange& range) { return !WithoutGpuWritten({&range, 1u}).empty(); });
+}
+
+void MemoryCore::TrackGpuShared(std::uint64_t address, std::uint64_t size) {
+    if (size == 0) return;
+    MemoryCoreHold lock(mutex);
+    const std::uint64_t startPage = address & ~(PageBytes - 1u);
+    const std::uint64_t endPage = (address + size + PageBytes - 1u) & ~(PageBytes - 1u);
+    if (const auto marked = pages.MarkShared(startPage, endPage - startPage); marked != 0u) sharedPageCount.fetch_add(marked, std::memory_order_acq_rel);
+    if (pages.AnyWatched()) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{startPage, endPage - startPage}}};
+        const auto watchedRuns = pages.WatchedRunsIn(span);
+        if (!watchedRuns.empty()) {
+            std::vector<DirtyRange> watchedRanges;
+            std::vector<ProtectionChange> fallbackRearm;
+            pollWatchedRuns(watchedRuns, watchedRanges, fallbackRearm);
+            std::unordered_set<std::uint64_t> dirtyPages;
+            for (const auto& range : watchedRanges) {
+                const auto rangeBegin = range.address & ~(PageBytes - 1u);
+                const auto rangeEnd = (range.address + range.size + PageBytes - 1u) & ~(PageBytes - 1u);
+                for (std::uint64_t p = rangeBegin; p < rangeEnd; p += PageBytes) dirtyPages.insert(p);
+            }
+            std::vector<ProtectionChange> demote;
+            for (const auto& [runAddress, runBytes] : watchedRuns) {
+                for (std::uint64_t page = runAddress; page < runAddress + runBytes; page += PageBytes) {
+                    if (dirtyPages.contains(page)) {
+                        std::vector<ProtectionChange> ignored;
+                        static_cast<void>(pages.HandleWrite(page, ignored));
+                    } else if (!demote.empty() && demote.back().address + demote.back().size == page) {
+                        demote.back().size += PageBytes;
+                    } else {
+                        demote.push_back({page, PageBytes, Protection::ReadOnly});
+                    }
+                }
+                pages.ClearWatched(runAddress, runBytes);
+            }
+            if (!demote.empty()) protector.Apply(demote);
+            if (!dirtyPages.empty()) {
+                consumeEpoch.fetch_add(1, std::memory_order_release);
+                writeFaultEpoch.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
+}
+
+MemoryCore::SharedFaultCounts MemoryCore::SharedFaults() const {
+    return {sharedFaults.load(std::memory_order_relaxed), sharedPageCount.load(std::memory_order_relaxed)};
+}
+
+void MemoryCore::keepSharedPreImage(std::uint64_t page) {
+    if (!isSharedPage(page) || sharedPreImages.contains(page) || !Protector::Readable(page)) return;
+    std::vector<std::byte> image(PageBytes);
+    if (!tryCopyGuest(page, image.data(), PageBytes)) return;
+    sharedPreImages.emplace(page, std::move(image));
+}
+
+void MemoryCore::pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm, const ConsumeHooks& hooks) {
+    if (runs.empty()) return;
+#ifdef _WIN32
+    static FastTls<std::vector<void*>> pageBufTls;
+    auto& pageBuf = pageBufTls.Get();
+    const auto frame = watchFrame.load(std::memory_order_relaxed);
+    for (const auto& run : runs) {
+        const auto maxPages = static_cast<std::size_t>(run.size / PageBytes);
+        if (maxPages == 0u) continue;
+        if (pageBuf.size() < maxPages) pageBuf.resize(maxPages);
+        std::size_t count = maxPages;
+        if (!GuestArena::GuestArenaCoreWatchPoll_nid_no_patch(run.address, run.size, pageBuf.data(), &count, true)) {
+            dirtyRanges.push_back(run);
+            if (hooks.takesRanges != nullptr) hooks.takesRanges(hooks.context, std::span<const DirtyRange>(&run, 1u));
+            pages.ClearWatched(run.address, run.size);
+            fallbackRearm.push_back({run.address, run.size, Protection::ReadOnly});
+            continue;
+        }
+        if (count == 0u) continue;
+        std::sort(pageBuf.begin(), pageBuf.begin() + static_cast<std::ptrdiff_t>(count));
+        std::uint64_t runBegin = 0;
+        std::uint64_t runEnd = 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto pageAddr = reinterpret_cast<std::uintptr_t>(pageBuf[index]) & ~(PageBytes - 1u);
+            pages.NoteWatchedWrite(pageAddr / PageBytes, frame);
+            if (runEnd == 0u) {
+                runBegin = pageAddr;
+                runEnd = pageAddr + PageBytes;
+            } else if (pageAddr == runEnd) {
+                runEnd += PageBytes;
+            } else if (pageAddr > runEnd) {
+                dirtyRanges.push_back({runBegin, runEnd - runBegin});
+                runBegin = pageAddr;
+                runEnd = pageAddr + PageBytes;
+            }
+        }
+        if (runEnd > runBegin) dirtyRanges.push_back({runBegin, runEnd - runBegin});
+    }
+#else
+    static_cast<void>(runs);
+    static_cast<void>(dirtyRanges);
+    static_cast<void>(fallbackRearm);
+    static_cast<void>(hooks);
+#endif
+}
+
+void MemoryCore::tryPromoteToWatch(std::vector<ProtectionChange>& changes) {
+    if (!writeWatchEnabled() || changes.empty()) return;
+#ifdef _WIN32
+    const auto frame = watchFrame.load(std::memory_order_relaxed);
+    std::size_t kept = 0;
+    bool anyWatched = false;
+    for (std::size_t index = 0; index < changes.size(); ++index) {
+        const auto& change = changes[index];
+        bool hasShared = false;
+        if (anySharedPage() && change.protection == Protection::ReadOnly && change.size != 0u) {
+            const std::uint64_t startPage = change.address & ~(PageBytes - 1u);
+            const std::uint64_t stopPage = (change.address + change.size + PageBytes - 1u) & ~(PageBytes - 1u);
+            for (std::uint64_t page = startPage; page < stopPage; page += PageBytes) {
+                if (isSharedPage(page)) {
+                    hasShared = true;
+                    break;
+                }
+            }
+        }
+        if (!hasShared && change.protection == Protection::ReadOnly && change.size != 0u && GuestArena::GuestArenaCoreWatchReset_nid_no_patch(change.address, change.size)) {
+            pages.MarkWatched(change.address, change.size, frame);
+            anyWatched = true;
+            continue;
+        }
+        if (kept != index) changes[kept] = change;
+        ++kept;
+    }
+    if (anyWatched) writeFaultEpoch.fetch_add(1, std::memory_order_release);
+    changes.resize(kept);
+#else
+    static_cast<void>(changes);
+#endif
+}
+
+void MemoryCore::MarkGpuOwned(std::uint64_t address, std::uint64_t size) {
+    MemoryCoreHold lock(mutex);
+    std::vector<DirtyRange> watchedRuns;
+    if (pages.HasWatchedIn(address, size)) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, size}}};
+        watchedRuns = pages.WatchedRunsIn(span);
+    }
+    readableGen.fetch_add(1, std::memory_order_release);
+    protector.Apply(pages.MarkGpuOwned(address, size));
+    if (!watchedRuns.empty()) {
+        std::vector<DirtyRange> watchedRanges;
+        std::vector<ProtectionChange> fallbackRearm;
+        pollWatchedRuns(watchedRuns, watchedRanges, fallbackRearm);
+        if (!fallbackRearm.empty()) {
+            std::vector<ProtectionChange> rearm;
+            for (const auto& change : fallbackRearm) {
+                const auto stop = change.address + change.size;
+                for (auto page = change.address & ~(PageBytes - 1u); page < stop; page += PageBytes) {
+                    if (pages.StateOf(page) == PageState::CpuClean) rearm.push_back({page, PageBytes, change.protection});
+                }
+            }
+            if (!rearm.empty()) protector.Apply(rearm);
+        }
+    }
+}
+
+}

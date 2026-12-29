@@ -32,7 +32,7 @@ The order of items 2 to 4 is judged from the code and from Windows profiles; nob
 
 - **Files:**
   - `core/libs/prx/libc/src/GuestArena.cpp` (`notifyHostWriteDone`, `GuestArenaEndHostWrite_nid_postfix`)
-  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore.cpp` (`NoteHostWriteBegin`, `FinishHostWrite`)
+  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore/HostWrites.cpp` (`NoteHostWriteBegin`, `FinishHostWrite`)
 - **What Windows does:**
   - An overlapped read lands without a fault even after a consume has re-protected its pages, so the end of the write reopens the range when a consume ran during it. On pages the GPU shares, exactly the covered bytes are sent.
 - **What Linux does today:**
@@ -51,24 +51,24 @@ The order of items 2 to 4 is judged from the code and from Windows profiles; nob
 - **Linux equivalent needed:**
   - Commit the heap from `memfd_create` chunks, mapped `MAP_SHARED` at the guest address and once more as an always writable view, and answer for them in `GuestViewAddress_nid_no_patch`. `BackFlexibleMapping` does this for flexible memory. Give pages back with `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`. Labels then work without further changes.
 
-### 1.3 Direct SEH/VEH Guarded Page Hashing (`probesBeforeGuardedHash` / `APS5_RECODE_PROBE_BEFORE_HASH`)
+### 1.3 Direct SEH/VEH Guarded Page Hashing (`probesBeforeGuardedHash`)
 
 - **Files:**
-  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore.cpp` (`probesBeforeGuardedHash`, `readableHash`, `changedSinceHashed`, `ConsumeDirty`, `storeHashes`, `ConsumeDirtyIn`)
+  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore/Hashes.cpp` (`readableHash`, `changedSinceHashed`), `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore/Consume.cpp` (`ConsumeDirty`, `storeHashes`, `ConsumeDirtyIn`), `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore/Shared.hpp` (`probesBeforeGuardedHash`)
 - **What Windows does:**
-  - Because Windows `hashBytes()` runs `GuestArenaPageHashGuarded_nid_no_patch` under `ProbeReadGuard` (with `GuestArenaRecoverRead_nid_no_patch` catching `EXCEPTION_ACCESS_VIOLATION` / `EXCEPTION_IN_PAGE_ERROR` directly), `probesBeforeGuardedHash()` defaults to `false` on `_WIN32`, skipping `Protector::Readable` / `Protector::QueryReadableBatch` (`K32QueryWorkingSetEx` + `VirtualQuery`) kernel syscalls on non-`GpuOwned` pages. Set `APS5_RECODE_PROBE_BEFORE_HASH=1` to restore pre-hash readability probes. `MemoryCore::copiesWithoutProbe` skips the probe the same way before copying a GPU-shared page in `narrowShared`.
+  - Because Windows `hashBytes()` runs `GuestArenaPageHashGuarded_nid_no_patch` under `ProbeReadGuard` (with `GuestArenaRecoverRead_nid_no_patch` catching `EXCEPTION_ACCESS_VIOLATION` / `EXCEPTION_IN_PAGE_ERROR` directly), `probesBeforeGuardedHash()` defaults to `false` on `_WIN32`, skipping `Protector::Readable` / `Protector::QueryReadableBatch` (`K32QueryWorkingSetEx` + `VirtualQuery`) kernel syscalls on non-`GpuOwned` pages. `MemoryCore::copiesWithoutProbe` skips the probe the same way before copying a GPU-shared page in `narrowShared`.
 - **What Linux does today:**
   - `probesBeforeGuardedHash()` returns `true` on non-Windows so Linux keeps `Protector::QueryReadableBatch` (`/proc/self/maps` VMA stepping) and `Protector::probe` (`process_vm_readv`) before `hashBytes()`.
 - **Linux equivalent needed:**
   - Add a `SIGSEGV` recovery PC range around Linux SSE4.2 `pageHashCrc32` (similar to `GuestArenaRecoverRead_nid_no_patch` / `GuestFaultCopy`) if `process_vm_readv` / VMA probing becomes hot on Linux.
 
-### 1.4 `MEM_WRITE_WATCH` Core Dirty Tracking (`APS5_RECODE_WRITE_WATCH`)
+### 1.4 `MEM_WRITE_WATCH` Core Dirty Tracking (`writeWatchEnabled`)
 
 - **Files:**
   - `core/libs/prx/libc/include/WindowsMappings.hpp` (`CoreWatchReset`, `CoreWatchPoll`, `coreWatchSpanEnd`)
   - `core/libs/prx/libc/src/GuestArena.cpp` (`GuestArenaCoreWatchReset_nid_no_patch`, `GuestArenaCoreWatchPoll_nid_no_patch`)
-  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore.cpp` (`writeWatchEnabled`, `pollWatchedRuns`, `tryPromoteToWatch`, `Register`, `MakeResident`)
-  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCoreOwned.cpp` (`tryPromoteToWatch` across `Reclaim` paths)
+  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore/SharedRuns.cpp` (`writeWatchEnabled`, `pollWatchedRuns`, `tryPromoteToWatch`), `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore/Setup.cpp` (`Register`, `MakeResident`)
+  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCoreOwned/` (`tryPromoteToWatch` across `Reclaim` paths: `OwnedReads.cpp`, `Flushes.cpp`, `LandAhead.cpp`, `WriteBacks.cpp`)
 - **What Windows does:**
   - Promotes `Protection::ReadOnly` changes (on consume re-arm, `Register`, `MakeResident`, and `Reclaim`) on private and watched resident `MEM_WRITE_WATCH` guest spans (`coreWatchSpanEnd` allows watched resident spans even after past host imports) into `PageTable` watched bits (`ResetWriteWatch` before lifting `CapNoAccess`/`CapReadOnly` to `CapNone` so concurrent guest writes after reclaim are never lost), and polls modified pages via `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` in `ConsumeDirty` / `ConsumeDirtyIn` / `TakeForGpu` / `NoteDriverWrite` / `DemoteIdleWatched` / `CollectWrites`, eliminating `VirtualProtect` + page-fault traps on those pages.
 - **What Linux does today:**
@@ -94,17 +94,14 @@ The order of items 2 to 4 is judged from the code and from Windows profiles; nob
 
 - **Files:**
   - `core/libs/prx/libSceAgcDriver/Unified/src/FaultSites.cpp` (`Install`, `Describe`)
-  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCoreOwned.cpp` (the per-thread fault tallies)
 - **What Windows does:**
   - `FaultSites::Install()` hooks `GuestArenaSetGpuFaultSiteHook_nid_no_patch(noteSite)` to capture the faulting instruction pointer (`RIP`) for `[recode-owned-sites]` and `[recode-page-fault]` diagnostics.
   - `FaultSites::Describe()` resolves `module+offset` via `GetModuleHandleExW` + `GetModuleFileNameA`.
-  - `MemoryCoreOwned.cpp` logs `GetCurrentThreadId()` and `GetThreadDescription()`.
 - **What Linux does today:**
-  - `FaultSites::Install()` is a no-op; `FaultSites::Describe()` formats raw hex addresses; `MemoryCoreOwned.cpp` logs `thread = 0` and empty thread name.
+  - `FaultSites::Install()` is a no-op; `FaultSites::Describe()` formats raw hex addresses.
 - **Linux equivalent needed:**
   - Forward `SIGSEGV` `ucontext_t` PC/RIP into `GuestArenaSetGpuFaultSiteHook_nid_no_patch`.
   - Use `dladdr()` in `FaultSites::Describe()` to resolve `<soname>+<offset>`.
-  - Use `syscall(SYS_gettid)` / `gettid()` and `pthread_getname_np(pthread_self(), ...)` in `MemoryCoreOwned.cpp`.
 
 ### 2.2 Heap Sampler (`APS5_RECODE_HEAP_SAMPLE`)
 
@@ -140,9 +137,9 @@ The order of items 2 to 4 is judged from the code and from Windows profiles; nob
 
 These recode components already have Linux implementations or are OS-independent:
 
-- **Linux host writes and page protection** (`ProtectionOwner.hpp`, `GuestArena.cpp`, `MemoryCore.cpp`). The owner tracks guest permissions separately from the GPU cap. Host writes pin their pages and report a refused arm again on release. Active guest thread and fiber stacks stay writable according to their guest permissions. The fast preparation hook requires this owner. Set `APS5_RECODE_FAST_HOST_WRITES=0` to test slow preparation with the same pins, or set `APS5_RECODE_NO_PROTECT_OWNER` to disable the owner and fast preparation.
+- **Linux host writes and page protection** (`ProtectionOwner.hpp`, `GuestArena.cpp`, `MemoryCore/HostWrites.cpp`). The owner tracks guest permissions separately from the GPU cap. Host writes pin their pages and report a refused arm again on release. Active guest thread and fiber stacks stay writable according to their guest permissions. The fast preparation hook requires this owner.
 - **`Protector::Open`, `protect`, `ReadableRanges`, `ReadableSpan`, `RegionKind`, `SectionBacked`, `QueryReadableBatch`** (`Protector.cpp`): Uses `mprotect` and `#elif defined(__linux__)` `linuxQueryVma` (`/proc/self/maps` VMA-extent stepping and `ENOMEM` range splitting).
-- **`CoreMutex`** (`MemoryCore.hpp`, `MemoryCoreOwned.cpp`) and **`SrwMutex` / `SrwCondVar` / `FastTls` / `FastTlsScalar` / `CurrentThreadIdFast`** (`FastLock.hpp`, `FastLock.cpp`): Use native `SRWLOCK`, `CONDITION_VARIABLE`, `GetCurrentThreadId`, and Win32 TEB/FLS (`FastTls` / `FastTlsScalar`) on Windows, with portable `std::mutex`, `std::shared_mutex`, `std::condition_variable`, and `thread_local` implementations on Linux.
+- **`CoreMutex`** (`MemoryCore.hpp`, `MemoryCoreOwned/Mutexes.cpp`) and **`SrwMutex` / `SrwCondVar` / `FastTls` / `FastTlsScalar` / `CurrentThreadIdFast`** (`FastLock.hpp`, `FastLock.cpp`): Use native `SRWLOCK`, `CONDITION_VARIABLE`, `GetCurrentThreadId`, and Win32 TEB/FLS (`FastTls` / `FastTlsScalar`) on Windows, with portable `std::mutex`, `std::shared_mutex`, `std::condition_variable`, and `thread_local` implementations on Linux.
 - **`CommandEncoder`** (`CommandEncoder.cpp`): Uses portable `std::condition_variable` (`wakeMutex`, `headCv`, `tailCv`) and `fitsInRing` direct-submission fallback for >16 MiB command payloads.
 - **`LabelImports.cpp`**: Coherent Vulkan memory import (`#if defined(_WIN32) || defined(__linux__)`).
 - **`BuildBudget.cpp`**: Uses `sysconf(_SC_AVPHYS_PAGES)` and `sysconf(_SC_PAGESIZE)` on non-Windows.
@@ -151,15 +148,15 @@ These recode components already have Linux implementations or are OS-independent
 - **Second view of guest memory** (`libkernel/DirectMemory/GuestView.cpp`, `DirectMemory.cpp`): Windows builds it from placeholder mappings (`VirtualAlloc2`, `MapViewOfFile3`); Linux maps the same `memfd` pages a second time with `MAP_SHARED`. `GuestView.cpp` itself is Windows-only on purpose.
 - **`MirrorHost.cpp`** (`FaultView`): Linux only. The `SIGSEGV` path waits a bounded time for the second view; Windows does not need it.
 - **`ResidentUploads.cpp`**: Copies guest bytes with `MemoryCore::TryCopyGuest` on Windows and `process_vm_readv` on Linux.
-- **Vertex page hash reuse** (`DrawRecorder.cpp`, `VertexPageHashes` in `MemoryCore.hpp`): Linux only, off unless `APS5_RECODE_VERTEX_HASH_REUSE=1`.
-- **`WriteFaultMessage`** (`MemoryCoreOwned.cpp`): Writes fault lines without `stdio`, through `WriteFile` on Windows and `write` on Linux.
+- **Vertex page hash reuse** (`DrawRecorder/Inputs.hpp`, `VertexPageHashes` in `MemoryCore.hpp`): Linux only, off unless `APS5_RECODE_VERTEX_HASH_REUSE=1`.
+- **`WriteFaultMessage`** (`MemoryCoreOwned/GpuWrites.cpp`): Writes fault lines without `stdio`, through `WriteFile` on Windows and `write` on Linux.
 - **`InterfaceHistory.cpp`**: Only Windows needs `NativeCachePath_nid_no_patch` to get a native path; Linux uses the cache folder as it is.
 - **`StoryWait.cpp`**: Thread ids and per-thread CPU time through `GetThreadTimes` on Windows and `gettid` with `pthread_getcpuclockid` on Linux.
 - **`ReadbackAhead.cpp`**: Uses `pthread_getname_np` on non-Windows.
-- **SSE4.2 CRC32C Hashing** (`MemoryCore.cpp` `PageHash` / `tryPageHash`, `GuestArena.cpp` `GuestArenaPageHashGuarded_nid_no_patch` / `GuardedPageHashCrc32`, `DrawRecorder.cpp` `digestKnownBytes`): Guarded by `#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))` with `__builtin_cpu_supports("sse4.2")`, working on both Windows and Linux.
-- **`CpuCacheProfile.cpp` (`APS5_RECODE_CPU_CACHE_OPT` / `CACHE_LOCALITY` / `STAGE_PIN` / `NT_UPLOAD` / `SIMD`)**: Probes L1D/L2/L3 cache sizes and L3 domains via `GetLogicalProcessorInformationEx` on Windows and `/sys/devices/system/cpu/cpu0/cache/` + `CpuTopology::SysfsCpuSets` on Linux; CPUID ISA detection (`SSE2`, `AVX2`, `PREFETCHT0`), non-temporal streaming copies, and AVX2 `PageTable` scans (`AllBytesEqual`/`AnyBitSet64`) work on both OSes.
-- **Reserved core of the record thread** (`CpuCacheProfile.cpp` `reserveCore`, `APS5_RECODE_RESERVE_CORE`): Windows only, through the default processor set of the process (`SetProcessDefaultCpuSets`). Linux has no such default; there it would take a pin of every other thread, so `rc record` is pinned but shares its core as before.
-- **Core Recode Pipeline**: Structural key decode, lane replay, record tape/replay, GPU image table (`DeviceTable`/`Directory`), stream memory (`StreamMemory`), grow write faults (`growsFaults`), prefix-max interval scans (`SurfaceTable::StaleOverlappingIn`, `MetadataClears::noteWriteLocked`), and blocking wait queues (`Waits.cpp`).
+- **SSE4.2 CRC32C Hashing** (`MemoryCore/Hashes.cpp` `PageHash` / `tryPageHash`, `GuestArena.cpp` `GuestArenaPageHashGuarded_nid_no_patch` / `GuardedPageHashCrc32`, `DrawRecorder/KnownBuffers.cpp` `digestKnownBytes`): Guarded by `#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))` with `__builtin_cpu_supports("sse4.2")`, working on both Windows and Linux.
+- **`CpuCacheProfile.cpp`**: Probes L1D/L2/L3 cache sizes and L3 domains via `GetLogicalProcessorInformationEx` on Windows and `/sys/devices/system/cpu/cpu0/cache/` + `CpuTopology::SysfsCpuSets` on Linux; CPUID ISA detection (`SSE2`, `AVX2`, `PREFETCHT0`), non-temporal streaming copies, and AVX2 `PageTable` scans (`AllBytesEqual`/`AnyBitSet64`) work on both OSes.
+- **Reserved core of the record thread** (`CpuCacheProfile.cpp` `reserveCore`): Windows only, through the default processor set of the process (`SetProcessDefaultCpuSets`). Linux has no such default; there it would take a pin of every other thread, so `rc record` is pinned but shares its core as before.
+- **Core Recode Pipeline**: Structural key decode, lane replay, record tape/replay, GPU image table (`DeviceTable`/`Directory`), prefix-max interval scans (`SurfaceTable::StaleOverlappingIn`, `MetadataClears::noteWriteLocked`), and blocking wait queues (`Waits.cpp`).
 - **`GuestCopyOut_nid_no_patch` / `GuestCopyOutRows_nid_no_patch`** (`core/libs/prx/libc/src/General.cpp`): On Windows (`#ifdef _WIN32`), both fall back to `WatchedWritable` on committed non-guard pages (matching `WritableRun`) so concurrent `MemoryCore::ConsumeDirty()` re-arms do not cause spurious copy-out failures; Linux already handles watched pages via `GuestFaultCopy::Copy` / `process_vm_writev`.
 
 ---
@@ -171,7 +168,7 @@ These recode components already have Linux implementations or are OS-independent
    cmake -S . -B <build-dir> -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DANYPS5_GPU_BACKEND=unified -DBUILD_TESTING=ON
    cmake --build <build-dir> --parallel
    ```
-2. **Unit tests** (recode/SRT tests, including `agc_unified_cpu_cache_profile_tests`, `agc_unified_protector`, `agc_unified_host_writes_fast`, `agc_unified_gpu_owned`, `agc_unified_landing_labels`, `agc_unified_readback_ahead`):
+2. **Unit tests** (recode/SRT tests, including `agc_unified_cpu_cache_profile_tests`, `agc_unified_protector`, `agc_unified_host_writes`, `agc_unified_gpu_owned`, `agc_unified_landing_labels`, `agc_unified_readback_ahead`):
    ```bash
    ctest --test-dir <build-dir> -R "^agc_unified|Srt" --output-on-failure
    ```

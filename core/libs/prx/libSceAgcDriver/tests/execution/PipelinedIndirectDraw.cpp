@@ -320,7 +320,7 @@ void CheckAttachmentExclusion() {
 }
 
 void CheckTriangle(std::string_view mode) {
-    Require(std::getenv("APS5_RECODE_NOTE_RECORD_RANGES") == nullptr && !Unified::Record::IdleStores(), "expected default image ownership");
+    Require(!Unified::Record::IdleStores(), "expected default image ownership");
     Require(Unified::Intake::Takes() && Unified::Record::RecordActive() && Unified::Loop::OwnsLoop(), "expected unified intake, recording and loop");
     alignas(256) static constexpr std::array<std::uint32_t, 8> greyPixel{
         0x7e0002ffu, 0x3e800000u, 0x7e0202f2u, 0xf800180fu, 0x01000000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,

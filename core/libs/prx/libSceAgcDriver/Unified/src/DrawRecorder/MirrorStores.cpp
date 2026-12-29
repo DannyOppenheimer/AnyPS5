@@ -1,0 +1,260 @@
+#include "prx/libSceAgcDriver/Unified/src/DrawRecorder/Recorder.hpp"
+
+namespace AgcDriver::Unified::Record {
+
+namespace {
+
+void queueHostCopy(std::function<void()> landing) {
+    auto& copies = hostCopies();
+    {
+        std::lock_guard lock(copies.mutex);
+        copies.queue.push_back(HostCopyItem{std::move(landing), nullptr});
+        if (!copies.started) {
+            copies.started = true;
+            std::thread(hostCopyLoop).detach();
+        }
+    }
+    copies.wake.notify_one();
+}
+
+}
+
+bool CapturesLoopEvents() {
+    return frameCapture().ops != 0u;
+}
+
+void NoteCaptureEvent(std::string line) {
+    auto& events = captureEvents();
+    std::lock_guard lock(events.mutex);
+    if (events.lines.size() < 65536u) events.lines.push_back(std::move(line));
+}
+
+void AfterLandings(std::function<void()> action) {
+    if (!usesHostCopyThread()) {
+        action();
+        return;
+    }
+    batchLandings().pending.fetch_add(1, std::memory_order_acq_rel);
+    queueHostCopy(std::move(action));
+}
+
+bool OnHostCopyThread() {
+    return onHostCopyThreadTls.Get() != 0u;
+}
+
+void WaitForPriorHostCopies() {
+    if (!usesHostCopyThread() || onHostCopyThreadTls.Get() != 0u || batchLandings().pending.load(std::memory_order_acquire) == 0u) return;
+    auto marker = std::make_shared<std::promise<void>>();
+    auto reached = marker->get_future();
+    AfterLandings([marker] { marker->set_value(); });
+    reached.get();
+}
+
+void DrainHostCopies() {
+    if (!usesHostCopyThread()) return;
+    auto& copies = hostCopies();
+    std::unique_lock lock(copies.mutex);
+    copies.drained.wait(lock, [&] { return copies.queue.empty() && !copies.running; });
+}
+
+void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing) {
+    auto& landings = batchLandings();
+    landings.pending.fetch_add(1, std::memory_order_acq_rel);
+    landings.scheduled.fetch_add(1, std::memory_order_relaxed);
+    if (usesHostCopyThread()) {
+        recorder.OnComplete([landing = std::move(landing)]() mutable { queueHostCopy(std::move(landing)); });
+        return;
+    }
+    recorder.OnComplete([landing = std::move(landing)] { runLanding(landing); });
+}
+
+struct SampleLandingSlots {
+    static constexpr std::uint64_t SlotBytes = 256;
+    static constexpr std::uint64_t Slots = 4096;
+    std::shared_ptr<Graphics::Buffer> buffer;
+    std::uint64_t next = 0;
+    SrwMutex mutex;
+};
+
+SampleLandingSlots& sampleLandingSlots() {
+    static SampleLandingSlots slots;
+    return slots;
+}
+
+bool DumpSamplesToMirror(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks) {
+    const auto span = ResidencyService::Get().MirrorSpan(address, bytes);
+    if (!span || span->address == 0u || bytes > SampleLandingSlots::SlotBytes || !context.bufferDeviceAddress) {
+        static std::atomic<std::uint32_t> missing{0};
+        if (missing.fetch_add(1, std::memory_order_relaxed) < 8u) std::fprintf(stderr, "[recode-fatal] occlusion dump at 0x%llx+0x%llx dropped: no mirror span or landing slot\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
+        return false;
+    }
+    auto& slots = sampleLandingSlots();
+    std::shared_ptr<Graphics::Buffer> buffer;
+    std::uint64_t slot = 0;
+    {
+        std::lock_guard lock(slots.mutex);
+        if (slots.buffer == nullptr) slots.buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(SampleLandingSlots::SlotBytes * SampleLandingSlots::Slots), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        buffer = slots.buffer;
+        slot = slots.next++ % SampleLandingSlots::Slots;
+    }
+    const auto offset = slot * SampleLandingSlots::SlotBytes;
+    if (!recorder.DumpSamples(span->address, address, blocks)) return false;
+    if (!recorder.DumpSamples(buffer->DeviceAddress() + offset, address, blocks)) return false;
+    recorder.Keep(buffer);
+    const std::array written{std::pair{address, address + bytes}};
+    RouteMemory::NoteGpuWrites(written);
+    Events::NoteRanges(written, 0, "sample dumps");
+    LandAfterBatch(recorder, [buffer, offset, address, bytes] {
+        buffer->Invalidate();
+        MemoryCore::Get().LandGpuWrite(address, std::span<const std::byte>(buffer->Bytes().data() + offset, static_cast<std::size_t>(bytes)));
+    });
+    sampleDumpsLanded.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+int StoreToMirror(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue) {
+    if (recorder.Idle()) {
+        storesAtOnce.fetch_add(1, std::memory_order_relaxed);
+        return 1;
+    }
+    const auto span = ResidencyService::Get().MirrorSpan(address, bytes.size());
+    const auto imported = LabelImports::For(context, address, bytes.size());
+    if (imported) {
+        if (span && span->handle != 0u) {
+            shared().ClobberPendingGhosts(address, bytes.size());
+            recorder.RecordStore(reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle)), static_cast<VkDeviceSize>(span->offset), bytes, address);
+            std::vector<std::byte> before(bytes.size());
+            const bool readable = Protector::Readable(address) && Protector::Readable(address + bytes.size() - 1u);
+            if (readable) std::memcpy(before.data(), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), bytes.size());
+            const auto sequence = readable ? MemoryCore::Get().NoteStoredBytes(address, before, recorder.OpenBatchSerial()) : MemoryCore::Get().NoteWrittenBytes(address, bytes.size(), recorder.OpenBatchSerial());
+            LandAfterBatch(recorder, [address, sequence, stored = std::vector<std::byte>(bytes.begin(), bytes.end())] {
+                MemoryCore::Get().ReleaseStoredBytes(address, stored.size(), sequence);
+                if (!GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), stored.size(), false)) return;
+                if (std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), stored.data(), stored.size()) == 0) return;
+                const std::array changed{DirtyRange{address, stored.size()}};
+                ResidencyService::Get().NoteDirty(changed);
+                storesRewrittenByCpu.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        recorder.RecordStore(imported->buffer, imported->offset, bytes, address);
+        recorder.NoteLabel(address, bytes, stamp, queue);
+        storesThroughImports.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    if (!span || span->handle == 0u) {
+        storesBesideMirror.fetch_add(1, std::memory_order_relaxed);
+        recorder.NoteLabel(address, bytes, stamp, queue);
+        LandAfterBatch(recorder, [address, stored = std::vector<std::byte>(bytes.begin(), bytes.end())] { MemoryCore::Get().LandGpuWrite(address, stored); });
+        return 0;
+    }
+    shared().ClobberPendingGhosts(address, bytes.size());
+    recorder.RecordStore(reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle)), static_cast<VkDeviceSize>(span->offset), bytes, address);
+    const std::array written{std::pair{address, address + bytes.size()}};
+    std::uint64_t sequence = 0;
+    {
+        RouteMemory::NoteGpuWrites(written);
+        const auto mark = MemoryCore::Get().NoteGpuWrite(address, bytes.size(), recorder.OpenBatchSerial(), true);
+        if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
+        sequence = mark.sequence;
+    }
+    Events::NoteRanges(written, 0, "packet stores");
+    recorder.NoteLabel(address, bytes, stamp, queue);
+    const auto batchSerial = recorder.OpenBatchSerial();
+    LandAfterBatch(recorder, [address, sequence, batchSerial, recorded = TickClock::now(), stored = std::vector<std::byte>(bytes.begin(), bytes.end())] {
+        auto& core = MemoryCore::Get();
+        core.LandGpuWrite(address, stored, nullptr, batchSerial);
+        core.ReleaseLandedWrite(address, stored.size(), sequence);
+        const auto waited = elapsed(recorded);
+        storeLandingNanoseconds.fetch_add(waited, std::memory_order_relaxed);
+        storeLandings.fetch_add(1, std::memory_order_relaxed);
+        auto seen = storeLandingMaxNanoseconds.load(std::memory_order_relaxed);
+        while (waited > seen && !storeLandingMaxNanoseconds.compare_exchange_weak(seen, waited, std::memory_order_relaxed)) {
+        }
+    });
+    storesToMirror.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+std::shared_ptr<Graphics::Buffer> ReadMirrorAfterBatch(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) {
+    shared().FlushPendingGhosts(context, recorder, address, bytes);
+    const auto from = ResidencyService::Get().MirrorSpan(address, bytes);
+    if (!from || from->handle == 0u) return nullptr;
+    auto landing = std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const auto commands = recorder.Commands();
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    const VkBufferCopy region{from->offset, 0, bytes};
+    context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(from->handle)), landing->Handle(), 1, &region);
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    recorder.Keep(landing);
+    return landing;
+}
+
+static void bringCopySource(const Context& context, Graphics::Recorder& recorder, const Pm4::MemoryCopy& copy) {
+    if (recorder.HasQueuedKeyStores()) recorder.FlushKeyStores();
+    if (recorder.HasQueuedStores()) recorder.FlushStores();
+    const std::array read{std::pair{copy.source, static_cast<std::uint64_t>(copy.bytes)}};
+    static_cast<void>(RouteMemory::ConsumeIn(read, nullptr, MemoryCore::Get().BusyCheckFloor()));
+    shared().YieldToCopy(context, copy);
+}
+
+static void recordCopyUploads(Graphics::Recorder& recorder, RouteMemory::GuestRanges ranges) {
+    if (!RouteMemory::UploadsPendingBeside(ranges)) return;
+    std::vector<std::shared_ptr<void>> kept;
+    static_cast<void>(RouteMemory::RecordPendingUploads(recorder.Commands(), kept));
+    for (auto& object : kept) recorder.Keep(std::move(object));
+}
+
+std::shared_ptr<Graphics::Buffer> ReadForCopy(const Context& context, Graphics::Recorder& recorder, const Pm4::MemoryCopy& copy) {
+    RouteMemory::OwnedSpan served;
+    const bool tracked = RouteMemory::ServeOwned(context, copy.source, copy.bytes, &served);
+    bringCopySource(context, recorder, copy);
+    if (!tracked) return nullptr;
+    recordCopyUploads(recorder, std::array{std::pair{copy.source, copy.source + copy.bytes}});
+    return ReadMirrorAfterBatch(context, recorder, copy.source, copy.bytes);
+}
+
+bool CopyInMirror(const Context& context, Graphics::Recorder& recorder, const Pm4::MemoryCopy& copy) {
+    if (copy.source < copy.destination + copy.bytes && copy.destination < copy.source + copy.bytes) return false;
+    auto& residency = ResidencyService::Get();
+    RouteMemory::OwnedSpan served;
+    const bool tracked = RouteMemory::ServeOwned(context, copy.source, copy.bytes, &served) && RouteMemory::ServeOwned(context, copy.destination, copy.bytes, &served);
+    const auto from = tracked ? residency.MirrorSpan(copy.source, copy.bytes) : std::nullopt;
+    const auto to = tracked ? residency.MirrorSpan(copy.destination, copy.bytes) : std::nullopt;
+    if (!from || !to || from->handle == 0u || to->handle == 0u) {
+        copiesBesideMirror.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    bringCopySource(context, recorder, copy);
+    shared().FlushPendingGhosts(context, recorder, copy.source, copy.bytes);
+    shared().ClobberPendingGhosts(copy.destination, copy.bytes);
+    const std::array written{std::pair{copy.destination, copy.destination + copy.bytes}};
+    GpuWriteMark mark;
+    RouteMemory::NoteGpuWrites(written);
+    mark = MemoryCore::Get().NoteGpuWrite(copy.destination, copy.bytes, recorder.OpenBatchSerial());
+    if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
+    recordCopyUploads(recorder, std::array{std::pair{copy.source, copy.source + copy.bytes}, written.front()});
+    auto landing = std::make_shared<Graphics::Buffer>(context, copy.bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const auto commands = recorder.Commands();
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    const auto record = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+    const auto source = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(from->handle));
+    const auto destination = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(to->handle));
+    const VkBufferCopy inMirror{from->offset, to->offset, copy.bytes};
+    record(commands, source, destination, 1, &inMirror);
+    const VkBufferCopy toLanding{from->offset, 0, copy.bytes};
+    record(commands, source, landing->Handle(), 1, &toLanding);
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+    recorder.Keep(landing);
+    static_cast<void>(Events::Shared().NoteCpu(copy.destination, copy.bytes, "packet copies"));
+    const auto copySerial = recorder.OpenBatchSerial();
+    LandAfterBatch(recorder, [landing, sequence = mark.sequence, copySerial, address = copy.destination, bytes = copy.bytes] {
+        landing->Invalidate();
+        auto& core = MemoryCore::Get();
+        core.LandGpuWrite(address, std::span<const std::byte>(landing->Bytes().data(), bytes), nullptr, copySerial);
+        core.ReleaseLandedWrite(address, bytes, sequence);
+    });
+    copiesInMirror.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+}

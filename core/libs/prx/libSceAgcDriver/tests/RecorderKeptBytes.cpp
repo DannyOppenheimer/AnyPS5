@@ -594,13 +594,11 @@ int main(int argc, char** argv) {
     try {
 #ifdef AGC_LABEL_SEQUENCE_TEST
         if (argc == 2 && std::string_view(argv[1]) == "--feedback-release") {
-            if (std::getenv("APS5_RECODE_LOOP_MIRROR_LABELS") != nullptr) return 2;
             CheckFeedbackRelease(false);
             CheckFeedbackRelease(true);
             return failures == 0 ? 0 : 1;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--label-sequence") {
-            if (std::getenv("APS5_RECODE_LOOP_MIRROR_LABELS") != nullptr) return 2;
             CheckLabelSequence({0, 0, 0}, "AAA");
             CheckLabelSequence({0, 0, 1}, "AAB");
             CheckLabelSequence({0, 1, 0}, "ABA");
