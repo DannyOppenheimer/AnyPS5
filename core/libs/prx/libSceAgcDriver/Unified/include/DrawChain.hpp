@@ -97,6 +97,7 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] Miss SameShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);
 [[nodiscard]] std::uint64_t ShapeOf(const Resolve::ResolvedDraw& draw);
 [[nodiscard]] Miss SamePass(const Graphics::State& open, const Graphics::State& next);
+[[nodiscard]] std::uint64_t PassShapeOf(const Graphics::State& state);
 [[nodiscard]] Mode ShortDispatches();
 [[nodiscard]] std::uint32_t CompareDispatchEvery();
 [[nodiscard]] bool ShortStores();

@@ -25,6 +25,8 @@ struct WakeSignal {
 constexpr std::size_t ItemAhead = 5;
 constexpr std::size_t DrawAhead = 3;
 constexpr std::size_t ListAhead = 1;
+constexpr std::size_t PackAhead = 4;
+constexpr std::size_t AskedAhead = 2;
 
 [[nodiscard]] bool takesArguments(const Item& item) { return item.parameters.has_value() && item.parameters->indirect.has_value(); }
 
@@ -132,6 +134,9 @@ void RecordQueue::LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const
     if (taken.size() > from + ItemAhead) upcoming.item = &taken[from + ItemAhead];
     if (taken.size() > from + DrawAhead) upcoming.draw = taken[from + DrawAhead].resolved.get();
     if (taken.size() > from + ListAhead && !taken[from + ListAhead].follows) upcoming.listed = taken[from + ListAhead].resolved.get();
+    const auto beginning = [&](std::size_t at) { return at < taken.size() && taken[at].packDraw == 0u ? taken[at].pack.get() : nullptr; };
+    upcoming.pack = beginning(from + PackAhead);
+    upcoming.asked = beginning(from + AskedAhead);
 }
 
 std::size_t RecordQueue::Following(const Item& first, std::span<const Item*> out, bool crosses) const {

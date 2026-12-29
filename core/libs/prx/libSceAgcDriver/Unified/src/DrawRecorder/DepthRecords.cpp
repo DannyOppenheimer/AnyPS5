@@ -32,7 +32,9 @@ inline void DrawRecorder::prepareDepth(const Context& context, Graphics::Recorde
     if (served) {
         const auto commands = recorder.Commands();
         std::vector<std::shared_ptr<void>> kept;
-        if (RouteMemory::RecordUploads(commands, kept) != 0u) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> tiles{{{target.htileAddress, target.htileAddress + bytes}}};
+        RouteMemory::AwaitPublishesOver(tiles);
+        if (RouteMemory::RecordPendingUploads(commands, kept) != 0u) {
             for (auto& object : kept) recorder.Keep(std::move(object));
         }
     }

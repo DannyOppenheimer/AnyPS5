@@ -6,7 +6,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -18,25 +17,16 @@ namespace AgcDriver::Unified::Labels {
 
 inline constexpr std::size_t History = 4;
 
-struct Entry {
-    std::uint64_t stamp = 0;
-    std::uint32_t value = 0;
-    std::uint32_t queue = ~0u;
-    bool pending = false;
-};
-
 struct Issued {
     std::uint64_t stamp = 0;
-    std::uint32_t queue = 0;
     std::uint64_t value = 0;
 };
 
 class LabelTable {
 public:
-    std::uint64_t Note(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t queue);
-    std::uint64_t ReserveTimestamp(std::uint64_t address, std::size_t bytes, std::uint32_t queue);
+    std::uint64_t Note(std::uint64_t address, std::span<const std::byte> bytes);
+    std::uint64_t ReserveTimestamp(std::uint64_t address, std::size_t bytes);
     void FinishTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t stamp, std::optional<std::uint64_t> value);
-    [[nodiscard]] std::optional<Issued> IssuedAfter(std::uint64_t address, std::size_t bytes, std::uint64_t after, const std::function<bool(std::uint64_t value)>& compares) const;
     [[nodiscard]] std::optional<Issued> Latest(std::uint64_t address, std::size_t bytes) const;
     [[nodiscard]] std::uint64_t Serial() const { return serial.load(std::memory_order_acquire); }
     void Clear();
@@ -46,15 +36,31 @@ public:
 private:
     struct Block {
         std::uint64_t stamp = 0;
-        std::uint32_t queue = ~0u;
         std::vector<std::byte> bytes;
     };
+    struct Entry {
+        std::uint64_t stamp = 0;
+        std::uint32_t value = 0;
+        bool pending = false;
+    };
+    struct alignas(64) Word {
+        std::uint64_t key = 0;
+        std::array<std::uint64_t, History> marks{};
+        std::array<std::uint32_t, History> values{};
 
-    std::vector<Entry> storesOf(std::uint64_t address) const;
+        void Push(std::uint64_t mark, std::uint32_t value);
+        void Drop(std::size_t at);
+    };
+    static_assert(sizeof(Word) == 64u);
+
+    [[nodiscard]] std::size_t placeOf(std::uint64_t address) const;
+    [[nodiscard]] const Word* find(std::uint64_t address) const;
+    Word& wordAt(std::uint64_t address);
     Entry latestOf(std::uint64_t address) const;
 
     mutable SrwMutex mutex;
-    std::unordered_map<std::uint64_t, std::array<Entry, History>> words;
+    std::vector<Word> words;
+    std::size_t used = 0;
     std::map<std::uint64_t, Block> blocks;
     std::uint64_t widest = 0;
     std::atomic<std::uint64_t> serial{0};

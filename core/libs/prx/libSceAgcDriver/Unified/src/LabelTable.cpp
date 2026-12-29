@@ -4,99 +4,107 @@
 
 namespace AgcDriver::Unified::Labels {
 
-std::uint64_t LabelTable::Note(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t queue) {
+namespace {
+
+constexpr std::size_t FirstWords = 4096;
+
+std::uint64_t markOf(std::uint64_t stamp, bool pending) {
+    return (stamp << 1u) | (pending ? 1u : 0u);
+}
+
+}
+
+void LabelTable::Word::Push(std::uint64_t mark, std::uint32_t value) {
+    std::shift_right(marks.begin(), marks.end(), 1);
+    std::shift_right(values.begin(), values.end(), 1);
+    marks[0] = mark;
+    values[0] = value;
+}
+
+void LabelTable::Word::Drop(std::size_t at) {
+    std::shift_left(marks.begin() + static_cast<std::ptrdiff_t>(at), marks.end(), 1);
+    std::shift_left(values.begin() + static_cast<std::ptrdiff_t>(at), values.end(), 1);
+    marks.back() = 0u;
+    values.back() = 0u;
+}
+
+std::size_t LabelTable::placeOf(std::uint64_t address) const {
+    const auto pairs = words.size() / 2u;
+    const auto key = address + 1u;
+    const auto half = static_cast<std::size_t>((address >> 2u) & 1u);
+    for (auto pair = static_cast<std::size_t>(((address >> 3u) * 0x9e3779b97f4a7c15ull) >> 32u) & (pairs - 1u);; pair = (pair + 1u) & (pairs - 1u)) {
+        const auto at = pair * 2u + half;
+        if (words[at].key == key || words[at].key == 0u) return at;
+    }
+}
+
+const LabelTable::Word* LabelTable::find(std::uint64_t address) const {
+    if (words.empty()) return nullptr;
+    const auto& word = words[placeOf(address)];
+    return word.key != 0u ? &word : nullptr;
+}
+
+LabelTable::Word& LabelTable::wordAt(std::uint64_t address) {
+    if (words.empty()) words.resize(FirstWords);
+    auto at = placeOf(address);
+    if (words[at].key != 0u) return words[at];
+    if ((used + 1u) * 4u > words.size()) {
+        std::vector<Word> larger(words.size() * 2u);
+        larger.swap(words);
+        for (const auto& word : larger) {
+            if (word.key != 0u) words[placeOf(word.key - 1u)] = word;
+        }
+        at = placeOf(address);
+    }
+    ++used;
+    words[at].key = address + 1u;
+    return words[at];
+}
+
+std::uint64_t LabelTable::Note(std::uint64_t address, std::span<const std::byte> bytes) {
     std::lock_guard lock(mutex);
     const auto stamp = serial.fetch_add(1, std::memory_order_acq_rel) + 1u;
     if (bytes.size() > BlockFromBytes) {
         auto& block = blocks[address];
         block.stamp = stamp;
-        block.queue = queue;
         block.bytes.assign(bytes.begin(), bytes.end());
         widest = std::max<std::uint64_t>(widest, bytes.size());
         return stamp;
     }
     for (std::size_t offset = 0; offset + sizeof(std::uint32_t) <= bytes.size(); offset += sizeof(std::uint32_t)) {
-        auto& history = words[address + offset];
-        std::shift_right(history.begin(), history.end(), 1);
-        history[0].pending = false;
-        history[0].stamp = stamp;
-        history[0].queue = queue;
-        std::memcpy(&history[0].value, bytes.data() + offset, sizeof(std::uint32_t));
+        std::uint32_t value = 0;
+        std::memcpy(&value, bytes.data() + offset, sizeof(value));
+        wordAt(address + offset).Push(markOf(stamp, false), value);
     }
     return stamp;
 }
 
-std::uint64_t LabelTable::ReserveTimestamp(std::uint64_t address, std::size_t bytes, std::uint32_t queue) {
+std::uint64_t LabelTable::ReserveTimestamp(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(mutex);
     const auto stamp = serial.fetch_add(1, std::memory_order_acq_rel) + 1u;
-    for (std::size_t offset = 0; offset < bytes; offset += 4) {
-        auto& history = words[address + offset];
-        std::shift_right(history.begin(), history.end(), 1);
-        history[0] = {stamp, 0, queue, true};
-    }
+    for (std::size_t offset = 0; offset < bytes; offset += sizeof(std::uint32_t)) wordAt(address + offset).Push(markOf(stamp, true), 0u);
     return stamp;
 }
 
 void LabelTable::FinishTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t stamp, std::optional<std::uint64_t> value) {
     std::lock_guard lock(mutex);
-    for (std::size_t offset = 0; offset < bytes; offset += 4) {
-        const auto found = words.find(address + offset);
-        if (found == words.end()) continue;
-        auto& history = found->second;
-        const auto entry = std::find_if(history.begin(), history.end(), [&](const Entry& word) { return word.stamp == stamp && word.pending; });
-        if (entry == history.end()) continue;
+    if (words.empty()) return;
+    for (std::size_t offset = 0; offset < bytes; offset += sizeof(std::uint32_t)) {
+        auto& word = words[placeOf(address + offset)];
+        const auto at = static_cast<std::size_t>(std::ranges::find(word.marks, markOf(stamp, true)) - word.marks.begin());
+        if (word.key == 0u || at == word.marks.size()) continue;
         if (value) {
-            entry->value = static_cast<std::uint32_t>(*value >> (offset * 8));
-            entry->pending = false;
+            word.values[at] = static_cast<std::uint32_t>(*value >> (offset * 8));
+            word.marks[at] = markOf(stamp, false);
         } else {
-            std::shift_left(entry, history.end(), 1);
-            history.back() = {};
+            word.Drop(at);
         }
     }
 }
 
-std::vector<Entry> LabelTable::storesOf(std::uint64_t address) const {
-    std::vector<Entry> stores;
-    if (const auto found = words.find(address); found != words.end()) {
-        for (const auto& entry : found->second) {
-            if (entry.stamp != 0u && !entry.pending) stores.push_back(entry);
-        }
-    }
-    for (auto block = blocks.upper_bound(address); block != blocks.begin();) {
-        --block;
-        const auto offset = address - block->first;
-        if (offset >= widest) break;
-        if (offset + sizeof(std::uint32_t) > block->second.bytes.size() || offset % sizeof(std::uint32_t) != 0u) continue;
-        Entry entry{block->second.stamp, 0u, block->second.queue};
-        std::memcpy(&entry.value, block->second.bytes.data() + offset, sizeof(std::uint32_t));
-        stores.push_back(entry);
-    }
-    std::sort(stores.begin(), stores.end(), [](const Entry& left, const Entry& right) { return left.stamp > right.stamp; });
-    return stores;
-}
-
-std::optional<Issued> LabelTable::IssuedAfter(std::uint64_t address, std::size_t bytes, std::uint64_t after, const std::function<bool(std::uint64_t value)>& compares) const {
-    std::lock_guard lock(mutex);
-    const auto low = storesOf(address);
-    if (low.empty()) return std::nullopt;
-    const auto high = bytes == 8u ? storesOf(address + 4u) : std::vector<Entry>{};
-    if (bytes == 8u && high.empty()) return std::nullopt;
-    for (const auto& entry : low) {
-        if (entry.stamp <= after) continue;
-        std::uint64_t value = entry.value;
-        if (bytes == 8u) {
-            const auto upper = std::find_if(high.begin(), high.end(), [&](const Entry& other) { return other.stamp == entry.stamp; });
-            if (upper == high.end()) continue;
-            value |= static_cast<std::uint64_t>(upper->value) << 32u;
-        }
-        if (compares(value)) return Issued{entry.stamp, entry.queue, value};
-    }
-    return std::nullopt;
-}
-
-Entry LabelTable::latestOf(std::uint64_t address) const {
+LabelTable::Entry LabelTable::latestOf(std::uint64_t address) const {
     Entry latest;
-    if (const auto found = words.find(address); found != words.end()) latest = found->second[0];
+    if (const auto* const word = find(address); word != nullptr) latest = {word->marks[0] >> 1u, word->values[0], (word->marks[0] & 1u) != 0u};
     for (auto block = blocks.upper_bound(address); block != blocks.begin();) {
         --block;
         const auto offset = address - block->first;
@@ -104,7 +112,6 @@ Entry LabelTable::latestOf(std::uint64_t address) const {
         if (block->second.stamp <= latest.stamp || offset + sizeof(std::uint32_t) > block->second.bytes.size() || offset % sizeof(std::uint32_t) != 0u) continue;
         latest.pending = false;
         latest.stamp = block->second.stamp;
-        latest.queue = block->second.queue;
         std::memcpy(&latest.value, block->second.bytes.data() + offset, sizeof(std::uint32_t));
     }
     return latest;
@@ -121,12 +128,13 @@ std::optional<Issued> LabelTable::Latest(std::uint64_t address, std::size_t byte
         if (high.pending || high.stamp != entry.stamp) return std::nullopt;
         value |= static_cast<std::uint64_t>(high.value) << 32u;
     }
-    return Issued{entry.stamp, entry.queue, value};
+    return Issued{entry.stamp, value};
 }
 
 void LabelTable::Clear() {
     std::lock_guard lock(mutex);
     words.clear();
+    used = 0;
     blocks.clear();
     widest = 0;
 }

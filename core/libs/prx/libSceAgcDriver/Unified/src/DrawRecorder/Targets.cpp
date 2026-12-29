@@ -54,7 +54,6 @@ inline bool DrawRecorder::recordTargetsFromMemo(Graphics::Recorder& recorder, co
 inline void DrawRecorder::rememberRecordTargets(const Graphics::Recorder& recorder, const Graphics::State& state, std::span<const VkImageView> views, const std::vector<std::shared_ptr<Images::Surface>>& targetRecords, const std::shared_ptr<Images::DepthRecord>& depthRecord) {
     auto* table = Resolve::Surfaces();
     if (table == nullptr || !recorder.RenderPassOpen() || views.size() != targetRecords.size() + (state.depth ? 1u : 0u)) return;
-    if (targetRecords.empty() && depthRecord == nullptr) return;
     auto& memo = recordTargetMemo;
     ++recordTargetMemoEpoch;
     memo.valid = true;

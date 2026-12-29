@@ -74,7 +74,9 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDraw(BuiltDrawJo
     totals.targetUses += draw.uses.size() - beforeTargets;
     draw.targetBegin = beforeTargets;
     draw.targetEnd = draw.uses.size();
-    draw.state = std::make_shared<const Graphics::State>(job.Programs().decode.state);
+    auto state = std::make_shared<Graphics::State>(job.Programs().decode.state);
+    state->passShape = DrawChain::PassShapeOf(*state);
+    draw.state = std::move(state);
     draw.offsets = frontOffsets(job.Programs());
     return resolveStages(totals, std::move(draw), job.Programs(), job.Whole(), beforeTargets, slotsStarted, learned);
 }

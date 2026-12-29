@@ -256,6 +256,9 @@ struct State {
     std::uint8_t colorRop = 0xccu;
     std::uint32_t samples = 1;
     std::array<std::uint8_t, 32> sampleLocations{};
+#if ANYPS5_UNIFIED
+    std::uint64_t passShape = 0;
+#endif
     bool customSampleLocations = false;
     bool sampleLocationGrid = false;
     std::uint32_t paClVsOutCntl = 0;

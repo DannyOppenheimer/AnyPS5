@@ -10,6 +10,10 @@ namespace AgcDriver::Unified::Resolve {
 struct ResolvedDraw;
 }
 
+namespace AgcDriver::Unified::DrawPacks {
+struct Pack;
+}
+
 namespace AgcDriver::Unified::Touches {
 
 class List {
@@ -30,6 +34,8 @@ struct Upcoming {
     const void* item = nullptr;
     const Resolve::ResolvedDraw* draw = nullptr;
     const Resolve::ResolvedDraw* listed = nullptr;
+    const DrawPacks::Pack* pack = nullptr;
+    const DrawPacks::Pack* asked = nullptr;
 };
 
 [[nodiscard]] bool Enabled();

@@ -5,6 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace AgcDriver::Unified::DrawChain {
 
@@ -50,6 +53,20 @@ bool sameTargets(const Graphics::State& left, const Graphics::State& right) {
     return left.colors.size() == right.colors.size() && left.depth.has_value() == right.depth.has_value() && (!left.depth.has_value() || *left.depth == *right.depth) && std::equal(left.colors.begin(), left.colors.end(), right.colors.begin());
 }
 
+bool sameNumber(const Graphics::State& left, const Graphics::State& right) {
+    return left.passShape != 0u && left.passShape == right.passShape;
+}
+
+bool sameExtent(const Graphics::State& left, const Graphics::State& right) {
+    return left.renderExtent.width == right.renderExtent.width && left.renderExtent.height == right.renderExtent.height && left.renderLayers == right.renderLayers;
+}
+
+bool sameSamples(const Graphics::State& left, const Graphics::State& right) {
+    return left.samples == right.samples && left.mergedCoverage == right.mergedCoverage && left.truncatedCoverage == right.truncatedCoverage &&
+        left.customSampleLocations == right.customSampleLocations && left.sampleLocationGrid == right.sampleLocationGrid && left.sampleLocations == right.sampleLocations &&
+        left.provokingVertexMode == right.provokingVertexMode && left.rasterizerDiscard == right.rasterizerDiscard;
+}
+
 bool samePassState(const Graphics::State& left, const Graphics::State& right) {
     return left.renderExtent.width == right.renderExtent.width && left.renderExtent.height == right.renderExtent.height && left.renderLayers == right.renderLayers &&
         left.depthWrite == right.depthWrite && left.stencilTest == right.stencilTest && sameFace(left.stencilFront, right.stencilFront) && sameFace(left.stencilBack, right.stencilBack) &&
@@ -77,7 +94,7 @@ Miss samePipeline(const RecordAhead::PipelineSlot& left, const RecordAhead::Pipe
 Miss sameState(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next) {
     if (opener.state == next.state) return PlainStages(*next.state) ? Miss::None : Miss::State;
     if (!PlainStages(*next.state) || !PlainStages(*opener.state)) return Miss::State;
-    if (!sameTargets(*opener.state, *next.state)) return Miss::Targets;
+    if (!sameNumber(*opener.state, *next.state) && !sameTargets(*opener.state, *next.state)) return Miss::Targets;
     return samePassState(*opener.state, *next.state) ? Miss::None : Miss::State;
 }
 
@@ -264,13 +281,41 @@ std::uint64_t ShapeOf(const Resolve::ResolvedDraw& draw) {
 }
 
 Miss SamePass(const Graphics::State& open, const Graphics::State& next) {
-    if (!PlainStages(open) || !PlainStages(next)) return Miss::State;
-    if (!sameTargets(open, next) || open.blends.size() != next.blends.size()) return Miss::Targets;
-    if (open.renderExtent.width != next.renderExtent.width || open.renderExtent.height != next.renderExtent.height || open.renderLayers != next.renderLayers) return Miss::Targets;
-    const bool same = open.samples == next.samples && open.mergedCoverage == next.mergedCoverage && open.truncatedCoverage == next.truncatedCoverage &&
-        open.customSampleLocations == next.customSampleLocations && open.sampleLocationGrid == next.sampleLocationGrid && open.sampleLocations == next.sampleLocations &&
-        open.provokingVertexMode == next.provokingVertexMode && open.rasterizerDiscard == next.rasterizerDiscard;
-    return same && (writesDepth(open) || !writesDepth(next)) ? Miss::None : Miss::State;
+    if (!sameNumber(open, next)) {
+        if (!PlainStages(open) || !PlainStages(next)) return Miss::State;
+        if (!sameTargets(open, next) || open.blends.size() != next.blends.size() || !sameExtent(open, next)) return Miss::Targets;
+        if (!sameSamples(open, next)) return Miss::State;
+    }
+    return writesDepth(open) || !writesDepth(next) ? Miss::None : Miss::State;
+}
+
+std::uint64_t PassShapeOf(const Graphics::State& state) {
+    if (!PlainStages(state)) return 0u;
+    constexpr std::size_t MostShapes = 1024;
+    struct Shapes {
+        SrwMutex mutex;
+        std::unordered_map<std::uint64_t, std::vector<Graphics::State>> held;
+        std::size_t count = 0;
+        std::uint64_t last = 0;
+    };
+    static auto& shapes = *new Shapes();
+    ShapeHash hash;
+    for (const auto& color : state.colors) hash.Add(color.address);
+    hash.Add(state.depth.has_value() ? state.depth->address : 0u);
+    hash.Add((static_cast<std::uint64_t>(state.renderExtent.width) << 32u) | state.renderExtent.height);
+    std::lock_guard lock(shapes.mutex);
+    if (shapes.count >= MostShapes) {
+        shapes.held.clear();
+        shapes.count = 0;
+    }
+    auto& alike = shapes.held[hash.Value()];
+    for (const auto& held : alike) {
+        if (sameTargets(held, state) && held.blends.size() == state.blends.size() && sameExtent(held, state) && sameSamples(held, state)) return held.passShape;
+    }
+    alike.push_back(state);
+    alike.back().passShape = ++shapes.last;
+    ++shapes.count;
+    return shapes.last;
 }
 
 Mode ShortDispatches() {

@@ -1284,6 +1284,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passReadsScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passWritesScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> drawTargetsScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> startWritesScratch;
     std::vector<Graphics::PassAttachment> attachmentsScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenRangesScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writerRangesScratch;

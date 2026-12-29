@@ -78,8 +78,9 @@ inline PassStartMiss DrawRecorder::passFits(const Resolve::ResolvedDraw& draw) {
     const auto* const made = draw.aheadPipeline.Get();
     if (!draw.complete || draw.state == nullptr || draw.stages.empty()) return PassStartMiss::Shape;
     if (made == nullptr || made->shape == 0u) return PassStartMiss::Pipeline;
-    if ((draw.state->colors.empty() && !draw.state->depth.has_value()) || layoutUsesGds(draw.layout)) return PassStartMiss::Shape;
+    if (layoutUsesGds(draw.layout)) return PassStartMiss::Shape;
     passReadsScratch.clear();
+    startWritesScratch.clear();
     drawTargetsScratch.clear();
     const auto& state = *draw.state;
     const auto written = depthWritesOf(state);
@@ -91,7 +92,8 @@ inline PassStartMiss DrawRecorder::passFits(const Resolve::ResolvedDraw& draw) {
             const bool readOnlyDepth = state.depth.has_value() && (((written & 1u) == 0u && state.depth->address != 0u && use.address == state.depth->address) || ((written & 2u) == 0u && state.depth->stencilAddress != 0u && use.address == state.depth->stencilAddress) || (written == 0u && state.depth->htileAddress != 0u && use.address == state.depth->htileAddress));
             if (!readOnlyDepth) drawTargetsScratch.push_back(range);
         } else if (use.write) {
-            return PassStartMiss::BufferWrites;
+            if (index >= draw.imageBegin || passStepOf(draw) == 0u || !isRegisteredWrite(range)) return PassStartMiss::BufferWrites;
+            startWritesScratch.push_back(range);
         } else if (index >= draw.imageBegin) {
             passReadsScratch.push_back(range);
         }
@@ -213,7 +215,7 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     if (!crossPassTargetsFromCache(context, *recorder, state, views, owners, targetRecords, depthRecord) && !findTargets(context, *recorder, draw, views, owners, targetRecords, depthRecord, reason)) return refusesStart(PassStartMiss::Targets);
     if (table->HasWork()) drain();
     if (depthRecord != nullptr && depthRecord->HasPendingUpdates()) return refusesStart(PassStartMiss::DepthUpdates);
-    if (targetsTouched(*recorder, state, depthRecord)) return refusesStart(PassStartMiss::QueuedStores);
+    if (targetsTouched(*recorder, state, depthRecord) || (!startWritesScratch.empty() && queuedStoresTouch(*recorder, startWritesScratch))) return refusesStart(PassStartMiss::QueuedStores);
     if (RouteMemory::UploadsPendingNow()) recordUploads(*recorder);
     const auto framebuffer = pipeline->AcquireFramebuffer(views, owners, state.renderExtent, state.renderLayers);
     recorder->OpenBatch();
@@ -230,7 +232,7 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     passTargets.assign(drawTargetsScratch.begin(), drawTargetsScratch.end());
     passDepth = {depthRecord, 0u, 0u};
     recorder->PrepareSampleSlot();
-    if (start.barrier) orderPass(context, start.commands);
+    if (start.barrier || !startWritesScratch.empty()) orderPass(context, start.commands);
     std::array<VkImageLayout, 8> layouts{};
     layouts.fill(VK_IMAGE_LAYOUT_GENERAL);
     Graphics::Pipeline::BeginOps beginOps{};

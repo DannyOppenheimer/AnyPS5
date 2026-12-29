@@ -74,10 +74,11 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     }
     for (const auto span : hand.packCopies) static_cast<void>(askChain(hand, pack.spans[span].address, pack.spans[span].bytes, Level::Ordered));
     DrawPacks::Pack::ReadBits reads{};
+    const auto readWords = (std::size_t{to.readsEnd} + 63u) / 64u;
     for (auto draw = index; draw <= last; ++draw) {
-        for (std::size_t word = 0; word < reads.size(); ++word) reads[word] |= pack.readBits[draw][word];
+        for (std::size_t word = 0; word < readWords; ++word) reads[word] |= pack.readBits[draw][word];
     }
-    for (std::size_t word = 0; word < reads.size(); ++word) {
+    for (std::size_t word = 0; word < readWords; ++word) {
         reads[word] &= ~use.askedReads[word];
         use.askedReads[word] |= reads[word];
         for (auto bits = reads[word]; bits != 0u; bits &= bits - 1u) {
@@ -132,7 +133,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
             place.failed = true;
         }
     }
-    for (std::size_t word = 0; word < reads.size() && !whole; ++word) {
+    for (std::size_t word = 0; word < readWords && !whole; ++word) {
         for (auto bits = reads[word]; bits != 0u; bits &= bits - 1u) {
             const auto& read = pack.reads[word * 64u + static_cast<std::size_t>(std::countr_zero(bits))];
             if (!hand.chainRanges.Holds(read.address, read.bytes, read.level)) use.failedReads[word] |= bits & (~bits + 1u);

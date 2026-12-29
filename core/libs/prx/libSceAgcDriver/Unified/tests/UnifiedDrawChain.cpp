@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PassHazards.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -259,6 +260,10 @@ void testSamePass() {
         auto next = makeState();
         change(open, next);
         Expect(DrawChain::SamePass(open, next) == expected, what);
+        open.passShape = DrawChain::PassShapeOf(open);
+        next.passShape = DrawChain::PassShapeOf(next);
+        const bool sameTargets = expected == Miss::None || open.depthWrite != next.depthWrite;
+        Expect(open.passShape != 0u && (open.passShape == next.passShape) == sameTargets && DrawChain::SamePass(open, next) == expected, what);
     };
     check(Miss::None, "a draw with the pass state of an open setup joins its pass", [](auto&, auto&) {});
     check(Miss::None, "another blend joins the pass", [](auto&, auto& next) {
@@ -430,9 +435,16 @@ void testReadPages() {
 void testUpcomingDrawsAreNamed() {
     Loop::RecordQueue queue;
     constexpr std::uint64_t Count = 40;
+    constexpr std::uint64_t PackDraws = 7;
     std::vector<const Resolve::ResolvedDraw*> pushed;
+    std::vector<std::shared_ptr<DrawPacks::Pack>> packs;
     for (std::uint64_t index = 0; index < Count; ++index) {
         Loop::Item item;
+        if (index % PackDraws == 0u) packs.push_back(std::make_shared<DrawPacks::Pack>());
+        packs.back()->draws[index % PackDraws].readsEnd = 20u;
+        packs.back()->ready.store(static_cast<std::uint32_t>(index % PackDraws) + 1u, std::memory_order_release);
+        item.pack = packs.back();
+        item.packDraw = static_cast<std::uint32_t>(index % PackDraws);
         item.operation.kind = OpKind::Draw;
         item.operation.sequence = index;
         if (index % 3u != 0u) {
@@ -453,6 +465,8 @@ void testUpcomingDrawsAreNamed() {
         const auto item = queue.TryPop(&upcoming);
         const auto at = [&](std::uint64_t ahead) { return index + ahead < Count ? pushed[index + ahead] : nullptr; };
         named = named && item.has_value() && item->operation.sequence == index && item->resolved.get() == pushed[index] && upcoming.draw == at(4u) && upcoming.listed == at(2u) && (upcoming.item != nullptr) == (index + 6u < Count);
+        const auto beginning = [&](std::uint64_t ahead) { return index + ahead < Count && (index + ahead) % PackDraws == 0u ? packs[static_cast<std::size_t>((index + ahead) / PackDraws)].get() : nullptr; };
+        named = named && upcoming.pack == beginning(5u) && upcoming.asked == beginning(3u);
         Touches::Prefetch(upcoming);
         if (!named || item->resolved == nullptr) continue;
         const auto lines = item->resolved->touches.Lines();
