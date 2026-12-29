@@ -86,4 +86,20 @@ private:
 #endif
 };
 
+template<typename TValue, typename TTag>
+class ThreadVariable {
+public:
+    [[nodiscard]] TValue Get() const noexcept { return HostThreadSlot<TValue, TTag>::Get(); }
+    operator TValue() const noexcept { return Get(); }
+    ThreadVariable& operator=(TValue value) noexcept {
+        HostThreadSlot<TValue, TTag>::Set(value);
+        return *this;
+    }
+    [[nodiscard]] TValue Exchange(TValue value) noexcept {
+        const auto held = Get();
+        HostThreadSlot<TValue, TTag>::Set(value);
+        return held;
+    }
+};
+
 #endif

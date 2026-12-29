@@ -179,6 +179,7 @@ inline void DrawRecorder::noteDrawWritten(const Context& context, Graphics::Reco
                 }
                 if (record->key.tileMode == static_cast<std::uint32_t>(Graphics::TextureTileMode::kLinear)) {
                     record->targetGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                    Images::NoteLinearTarget();
                     record->published.clear();
                 }
             }

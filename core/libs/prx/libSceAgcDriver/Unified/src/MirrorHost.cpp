@@ -303,6 +303,7 @@ bool packedColour(const Images::VulkanSurface& image, const Images::SurfaceKey& 
 }
 
 void flushLinearTarget(std::uint64_t address, std::size_t bytes) {
+    if (!Images::LinearTargetsDrawn()) return;
     if (!bytes || address + bytes < address || Graphics::Recorder::InCompletion() || Record::OnHostCopyThread() ||
         GuestMemory::GpuMutex().HeldByThisThread() || Loop::RecordMutex().HeldByThisThread()) return;
     {

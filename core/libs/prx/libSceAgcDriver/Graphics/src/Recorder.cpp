@@ -871,10 +871,18 @@ bool SnapshotOverlaps(const WriteRanges* snapshot, std::uint64_t address, std::s
     return it != snapshot->end() && it->first < address + bytes;
 }
 
+#if ANYPS5_UNIFIED
+bool ThreadSnapshotOverlaps(std::uint64_t address, std::size_t bytes);
+#endif
+
 bool SnapshotOverlaps(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0) return false;
+#if ANYPS5_UNIFIED
+    return ThreadSnapshotOverlaps(address, bytes);
+#else
     const auto snapshot = pendingWrites.load(std::memory_order_acquire);
     return SnapshotOverlaps(snapshot.get(), address, bytes);
+#endif
 }
 
 bool HookClearAccess() {
@@ -885,6 +893,10 @@ bool HookClearAccess() {
 struct ThreadWriteRanges {
     std::uint64_t generation = ~std::uint64_t{0};
     std::shared_ptr<const WriteRanges> ranges;
+#if ANYPS5_UNIFIED
+    std::uint64_t clearFrom = 0;
+    std::uint64_t clearTo = 0;
+#endif
 };
 struct ThreadWriteRangesTag {};
 
@@ -894,8 +906,23 @@ bool ThreadSnapshotOverlaps(std::uint64_t address, std::size_t bytes) {
     if (copy.generation != generation) {
         copy.ranges = pendingWrites.load(std::memory_order_acquire);
         copy.generation = generation;
+#if ANYPS5_UNIFIED
+        copy.clearFrom = 0;
+        copy.clearTo = 0;
+#endif
     }
+#if ANYPS5_UNIFIED
+    if (address >= copy.clearFrom && address < copy.clearTo && bytes <= copy.clearTo - address) return false;
+    static const WriteRanges none;
+    const auto& ranges = copy.ranges != nullptr ? *copy.ranges : none;
+    const auto next = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& range) { return range.second <= address; });
+    if (next != ranges.end() && next->first < address + bytes) return bytes != 0;
+    copy.clearFrom = next != ranges.begin() ? std::prev(next)->second : 0u;
+    copy.clearTo = next != ranges.end() ? next->first : ~std::uint64_t{0};
+    return false;
+#else
     return SnapshotOverlaps(copy.ranges.get(), address, bytes);
+#endif
 }
 
 struct ClearAccessesTag {};

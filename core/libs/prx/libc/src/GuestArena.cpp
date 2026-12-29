@@ -27,6 +27,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #endif
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
@@ -50,7 +51,47 @@ std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuHostWriteHook{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteGate{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteFastHook{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuHostWriteDoneHook{nullptr};
-std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(HostWriteCount::Count)> hostWriteCounts{};
+constexpr std::size_t HostWriteCountKinds = static_cast<std::size_t>(HostWriteCount::Count);
+
+struct HostWriteThread;
+
+struct HostWriteThreads {
+    std::mutex mutex;
+    std::vector<HostWriteThread*> live;
+    std::array<std::uint64_t, HostWriteCountKinds> ended{};
+
+    static HostWriteThreads& Get() {
+        static auto& threads = *new HostWriteThreads();
+        return threads;
+    }
+};
+
+struct HostWriteThread {
+    std::array<std::pair<std::uintptr_t, std::uintptr_t>, 8> open{};
+    std::size_t opened = 0;
+    std::uint32_t tick = 0;
+    std::array<std::atomic<std::uint64_t>, HostWriteCountKinds> counts{};
+
+    HostWriteThread() {
+        auto& threads = HostWriteThreads::Get();
+        std::lock_guard lock(threads.mutex);
+        threads.live.push_back(this);
+    }
+    ~HostWriteThread() {
+        auto& threads = HostWriteThreads::Get();
+        std::lock_guard lock(threads.mutex);
+        for (std::size_t kind = 0; kind < counts.size(); ++kind) threads.ended[kind] += counts[kind].load(std::memory_order_relaxed);
+        std::erase(threads.live, this);
+    }
+    HostWriteThread(const HostWriteThread&) = delete;
+    HostWriteThread& operator=(const HostWriteThread&) = delete;
+
+    void Count(HostWriteCount kind, std::uint64_t value = 1) {
+        auto& count = counts[static_cast<std::size_t>(kind)];
+        count.store(count.load(std::memory_order_relaxed) + value, std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool Sampled() { return (++tick & 7u) == 0u; }
+};
 
 bool fastHostWrites() {
 #if ANYPS5_UNIFIED
@@ -60,9 +101,6 @@ bool fastHostWrites() {
 #endif
 }
 
-void countHostWrite(HostWriteCount kind, std::uint64_t value = 1) {
-    hostWriteCounts[static_cast<std::size_t>(kind)].fetch_add(value, std::memory_order_relaxed);
-}
 std::atomic<std::uint8_t* (*)(std::uintptr_t, std::size_t)> viewResolver{nullptr};
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> hostReadHook{nullptr};
@@ -1007,13 +1045,7 @@ struct ResolveGuardedReadTrapsGuard {
     ~ResolveGuardedReadTrapsGuard() { resolveGuardedReadTraps = previous; }
 };
 
-struct StackWrites {
-    std::array<std::pair<std::uintptr_t, std::uintptr_t>, 8> open{};
-    std::size_t count = 0;
-};
-
-thread_local StackWrites stackWrites;
-thread_local std::uint32_t hostWriteTick = 0;
+struct HostWriteThreadTag {};
 
 std::uint64_t hostWriteClock() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1024,26 +1056,26 @@ void notifyHostWriteDone(std::uintptr_t address, std::size_t bytes) {
 }
 
 bool beginFastHostWrite(void* pointer, std::size_t bytes) {
-    const bool sampled = (++hostWriteTick & 7u) == 0u;
+    auto& thread = HostThreadLocal<HostWriteThread, HostWriteThreadTag>();
+    const bool sampled = thread.Sampled();
     const auto started = sampled ? hostWriteClock() : 0u;
     const auto finish = [&](HostWriteCount kind, bool open) {
-        countHostWrite(kind);
+        thread.Count(kind);
         if (sampled) {
-            countHostWrite(HostWriteCount::SampledBegins);
-            countHostWrite(HostWriteCount::BeginNanoseconds, hostWriteClock() - started);
+            thread.Count(HostWriteCount::SampledBegins);
+            thread.Count(HostWriteCount::BeginNanoseconds, hostWriteClock() - started);
         }
         return open;
     };
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-    countHostWrite(HostWriteCount::Calls);
+    thread.Count(HostWriteCount::Calls);
     if (ownStack(address, bytes)) {
-        auto& stack = stackWrites;
-        if (stack.count < stack.open.size()) {
+        if (thread.opened < thread.open.size()) {
             Hooks::PrepareHostWrite(pointer, bytes);
-            stack.open[stack.count++] = {address, address + bytes};
+            thread.open[thread.opened++] = {address, address + bytes};
             return finish(HostWriteCount::Stack, true);
         }
-        countHostWrite(HostWriteCount::SlowStackDepth);
+        thread.Count(HostWriteCount::SlowStackDepth);
     }
     bool fast = true;
     const auto gate = gpuHostWriteGate.load(std::memory_order_acquire);
@@ -1051,7 +1083,7 @@ bool beginFastHostWrite(void* pointer, std::size_t bytes) {
         const auto quick = gpuHostWriteFastHook.load(std::memory_order_acquire);
         if (quick == nullptr || !quick(address, bytes)) {
             fast = false;
-            countHostWrite(HostWriteCount::SlowCore);
+            thread.Count(HostWriteCount::SlowCore);
             if (gate != nullptr && !gate(address, bytes)) return finish(HostWriteCount::Slow, false);
             if (prepare != nullptr) prepare(address, bytes);
         }
@@ -1060,7 +1092,7 @@ bool beginFastHostWrite(void* pointer, std::size_t bytes) {
     GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
     auto& mappings = WindowsMappings::Get();
     if (mappings.TryBeginPlainHostWrite(address, bytes)) return finish(fast ? HostWriteCount::Plain : HostWriteCount::Slow, true);
-    countHostWrite(HostWriteCount::SlowMappings);
+    thread.Count(HostWriteCount::SlowMappings);
     try {
         if (mappings.BeginHostWrite(address, bytes)) return finish(HostWriteCount::Slow, true);
     } catch (...) {
@@ -1072,16 +1104,16 @@ bool beginFastHostWrite(void* pointer, std::size_t bytes) {
 }
 
 bool endFastHostWrite(void* pointer, std::size_t bytes) {
-    const bool sampled = (++hostWriteTick & 7u) == 0u;
+    auto& thread = HostThreadLocal<HostWriteThread, HostWriteThreadTag>();
+    const bool sampled = thread.Sampled();
     const auto started = sampled ? hostWriteClock() : 0u;
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     const auto end = address + bytes;
     bool ended = false;
-    auto& stack = stackWrites;
-    for (auto index = stack.count; index > 0; --index) {
-        if (stack.open[index - 1] != std::pair{address, end}) continue;
-        stack.open[index - 1] = stack.open[stack.count - 1];
-        --stack.count;
+    for (auto index = thread.opened; index > 0; --index) {
+        if (thread.open[index - 1] != std::pair{address, end}) continue;
+        thread.open[index - 1] = thread.open[thread.opened - 1];
+        --thread.opened;
         ended = true;
         break;
     }
@@ -1091,8 +1123,8 @@ bool endFastHostWrite(void* pointer, std::size_t bytes) {
         ended = true;
     }
     if (ended && sampled) {
-        countHostWrite(HostWriteCount::SampledEnds);
-        countHostWrite(HostWriteCount::EndNanoseconds, hostWriteClock() - started);
+        thread.Count(HostWriteCount::SampledEnds);
+        thread.Count(HostWriteCount::EndNanoseconds, hostWriteClock() - started);
     }
     return ended;
 }
@@ -1722,7 +1754,12 @@ bool GuestArenaFastHostWrites_nid_no_patch() {
 }
 
 void GuestArenaHostWriteCounts_nid_no_patch(std::uint64_t* values, std::size_t count) {
-    for (std::size_t index = 0; index < count && index < hostWriteCounts.size(); ++index) values[index] = hostWriteCounts[index].load(std::memory_order_relaxed);
+    auto& threads = HostWriteThreads::Get();
+    std::lock_guard lock(threads.mutex);
+    for (std::size_t index = 0; index < count && index < HostWriteCountKinds; ++index) {
+        values[index] = threads.ended[index];
+        for (const auto* const thread : threads.live) values[index] += thread->counts[index].load(std::memory_order_relaxed);
+    }
 }
 
 std::uint64_t GuestArenaBeginWrite_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool hostWrite, bool* ranged) noexcept {

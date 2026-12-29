@@ -16,6 +16,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if ANYPS5_UNIFIED && defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace Agc::Command {
 
@@ -100,6 +106,22 @@ std::uint32_t* StoreRegisterRange(CommandBuffer* buffer, std::uint32_t opcode, s
     return packet;
 }
 
+#if ANYPS5_UNIFIED && defined(_WIN32)
+class StripeMutex {
+public:
+    void lock() { AcquireSRWLockExclusive(&held); }
+    bool try_lock() { return TryAcquireSRWLockExclusive(&held) != 0; }
+    void unlock() { ReleaseSRWLockExclusive(&held); }
+
+private:
+    SRWLOCK held = SRWLOCK_INIT;
+};
+using StripeCondition = std::condition_variable_any;
+#elif ANYPS5_UNIFIED
+using StripeMutex = std::mutex;
+using StripeCondition = std::condition_variable;
+#endif
+
 struct Allocating {
     const CommandBuffer* buffer;
     std::thread::id thread;
@@ -107,15 +129,25 @@ struct Allocating {
 };
 
 struct AllocationStripe {
+#if ANYPS5_UNIFIED
+    StripeMutex mutex;
+    StripeCondition available;
+#else
     std::mutex mutex;
     std::condition_variable available;
+#endif
     std::vector<Allocating> allocating;
 
     std::vector<Allocating>::iterator find(const CommandBuffer* buffer) {
         return std::find_if(allocating.begin(), allocating.end(), [buffer](const Allocating& entry) { return entry.buffer == buffer; });
     }
 
+#if ANYPS5_UNIFIED
+    void wait(std::unique_lock<StripeMutex>& lock, const CommandBuffer* buffer) {
+        if (allocating.empty()) return;
+#else
     void wait(std::unique_lock<std::mutex>& lock, const CommandBuffer* buffer) {
+#endif
         available.wait(lock, [&] {
             const auto entry = find(buffer);
             return entry == allocating.end() || entry->thread == std::this_thread::get_id();
@@ -146,7 +178,11 @@ AllocationStripe& allocationStripe(const CommandBuffer* buffer) {
 
 class GrowScope {
 public:
+#if ANYPS5_UNIFIED
+    GrowScope(AllocationStripe& stripe, std::unique_lock<StripeMutex>& lock, const CommandBuffer* buffer) : stripe(stripe), lock(lock), buffer(buffer) {
+#else
     GrowScope(AllocationStripe& stripe, std::unique_lock<std::mutex>& lock, const CommandBuffer* buffer) : stripe(stripe), lock(lock), buffer(buffer) {
+#endif
         stripe.enter(buffer);
         lock.unlock();
     }
@@ -161,7 +197,11 @@ public:
 
 private:
     AllocationStripe& stripe;
+#if ANYPS5_UNIFIED
+    std::unique_lock<StripeMutex>& lock;
+#else
     std::unique_lock<std::mutex>& lock;
+#endif
     const CommandBuffer* buffer;
 };
 
@@ -219,7 +259,11 @@ Space availableSpace(const CommandBuffer& buffer, const char* function) {
 }
 
 const char* reserveWords(CommandBuffer* buffer, std::uint32_t count, const char* function,
+#if ANYPS5_UNIFIED
+                         AllocationStripe& stripe, std::unique_lock<StripeMutex>& lock, Space& space) {
+#else
                          AllocationStripe& stripe, std::unique_lock<std::mutex>& lock, Space& space) {
+#endif
     space = availableSpace(*buffer, function);
     if (space.words >= count) return nullptr;
     if (buffer->callback == nullptr) return "command buffer exhausted";

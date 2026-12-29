@@ -3314,7 +3314,12 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
 #endif
 }
 
+#if ANYPS5_UNIFIED
+struct OwnHostWriteTag {};
+ThreadVariable<bool, OwnHostWriteTag> ownHostWrite;
+#else
 thread_local bool ownHostWrite = false;
+#endif
 std::atomic<std::uint64_t> hostWritesInFlight{0};
 std::atomic<bool> hostWritesStopped{false};
 
@@ -3328,7 +3333,11 @@ public:
 
 class OwnHostWrite {
 public:
+#if ANYPS5_UNIFIED
+    OwnHostWrite() : outer(ownHostWrite.Exchange(true)) {}
+#else
     OwnHostWrite() : outer(std::exchange(ownHostWrite, true)) {}
+#endif
     ~OwnHostWrite() { ownHostWrite = outer; }
     OwnHostWrite(const OwnHostWrite&) = delete;
     OwnHostWrite& operator=(const OwnHostWrite&) = delete;
@@ -3983,7 +3992,12 @@ struct NoteViewWrite {
 
 #endif
 static std::atomic<bool> ownStoreCompare{false};
+#if ANYPS5_UNIFIED
+struct StoreGuardTag {};
+static ThreadVariable<void (*)(std::uint64_t, std::size_t), StoreGuardTag> storeGuard;
+#else
 static thread_local void (*storeGuard)(std::uint64_t, std::size_t) = nullptr;
+#endif
 
 void SetStoreGuard(void (*guard)(std::uint64_t address, std::size_t bytes)) {
     storeGuard = guard;
@@ -4010,7 +4024,11 @@ using OwnStoreRanges = std::span<const OwnStoreRange>;
 
 std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true) {
     if (bytes == 0) return 0;
+#if ANYPS5_UNIFIED
+    if (const auto guard = storeGuard.Get(); guard != nullptr) guard(address, bytes);
+#else
     if (storeGuard != nullptr) storeGuard(address, bytes);
+#endif
     const auto pinned = pinStoreRanges(address, bytes);
     const OpenStore openStore{address, bytes, StoreSite::OwnStore, true};
 #if ANYPS5_UNIFIED
@@ -4955,7 +4973,12 @@ std::atomic<bool (*)(void*, std::uint64_t, std::size_t)> mirrorUnwrittenReadHook
 std::atomic<bool> flushHookRetired{false};
 std::atomic<std::uint32_t> flushHooksRunning{0};
 std::atomic<std::uint64_t> flushHookGeneration{0};
+#if ANYPS5_UNIFIED
+struct FlushHookRetiringTag {};
+ThreadVariable<std::uint64_t, FlushHookRetiringTag> flushHookRetiringGeneration;
+#else
 thread_local std::uint64_t flushHookRetiringGeneration = 0;
+#endif
 std::atomic<ReadGuard> readGuard{nullptr};
 std::atomic<ReadGuard> observationGuard{nullptr};
 std::atomic<bool (*)(std::uint64_t, std::size_t)> queuedWriteRecorder{nullptr};
@@ -5057,7 +5080,11 @@ void MaterializeCommitted_nid_no_patch(std::uint64_t address, std::size_t bytes)
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
     if (flushHook.load(std::memory_order_relaxed) == nullptr && mirrorFlushHook.load(std::memory_order_relaxed) == nullptr) return;
     struct Pause {
+#if ANYPS5_UNIFIED
+        void (*guard)(std::uint64_t, std::size_t) = storeGuard.Exchange(nullptr);
+#else
         void (*guard)(std::uint64_t, std::size_t) = std::exchange(storeGuard, nullptr);
+#endif
         ~Pause() { storeGuard = guard; }
     } pause;
     if (flushHookRetiringGeneration != 0 && flushHookRetiringGeneration == flushHookGeneration.load(std::memory_order_seq_cst)) {

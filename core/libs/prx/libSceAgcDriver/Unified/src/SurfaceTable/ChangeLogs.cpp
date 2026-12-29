@@ -21,6 +21,20 @@ ChangedSurfaceLog& changedSurfaceLog() {
 
 }
 
+namespace {
+
+std::atomic<bool> linearTargetsDrawn{false};
+
+}
+
+void NoteLinearTarget() {
+    linearTargetsDrawn.store(true, std::memory_order_release);
+}
+
+bool LinearTargetsDrawn() {
+    return linearTargetsDrawn.load(std::memory_order_acquire);
+}
+
 std::uint64_t NextGeneration() {
     static std::atomic<std::uint64_t> next{1};
     return next.fetch_add(1, std::memory_order_relaxed);

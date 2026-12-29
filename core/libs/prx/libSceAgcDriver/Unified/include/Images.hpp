@@ -237,6 +237,8 @@ private:
 };
 
 [[nodiscard]] std::uint64_t NextGeneration();
+void NoteLinearTarget();
+[[nodiscard]] bool LinearTargetsDrawn();
 void RaiseGeneration(Surface& surface);
 void LogChangedSurfaces(bool on);
 [[nodiscard]] bool HasChangedSurfaces();
