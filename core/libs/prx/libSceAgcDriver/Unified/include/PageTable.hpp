@@ -93,10 +93,24 @@ struct GpuTake {
     std::vector<DirtyRange> open;
 };
 
+enum class EarlyCheck : std::uint8_t { Unknown, Same, Changed };
+
+struct EarlyChecks {
+    std::vector<std::uint64_t> pages;
+    std::vector<EarlyCheck> results;
+
+    [[nodiscard]] EarlyCheck Of(std::uint64_t page, std::size_t& at) const {
+        while (at < pages.size() && pages[at] < page) ++at;
+        return at < pages.size() && pages[at] == page ? results[at] : EarlyCheck::Unknown;
+    }
+};
+
 struct ConsumeSlice {
     std::size_t most = 0;
     std::uint64_t walk = 0;
     bool more = false;
+    const EarlyChecks* early = nullptr;
+    std::size_t earlyAt = 0;
 };
 
 struct TakeNotice {
@@ -398,6 +412,10 @@ private:
         regionDirtyClearSeq.store(seq + 2u, std::memory_order_release);
     }
 
+    enum class Fate : std::uint8_t { Taken, LeftForFrame, Unchanged };
+    static constexpr std::size_t LooksPerTaken = 64;
+
+    [[nodiscard]] Fate fateOf(const Region& region, std::uint64_t page, ConsumeSlice* slice) const;
     Region* regionOf(std::uint64_t page, bool create);
     const Region* regionOf(std::uint64_t page) const;
     Region* tracked(std::uint64_t page) const;
@@ -547,6 +565,8 @@ private:
     std::vector<UnprovenPage> rearmedUnproven;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> consumeSpansScratch;
     std::vector<std::uint64_t> consumePagesScratch;
+    std::vector<Fate> consumeFatesScratch;
+    std::vector<std::uint64_t> consumeTakenScratch;
     std::vector<Region*> consumeRegionsScratch;
     std::vector<std::uint16_t> consumeSlotsScratch;
     std::vector<std::uint8_t> consumeCheckScratch;

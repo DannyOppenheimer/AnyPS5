@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/ConsumePublishes.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ConsumeTickets.hpp"
+#include "prx/libSceAgcDriver/Unified/include/HelperCrew.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include <algorithm>
@@ -337,6 +338,27 @@ void testAwaitedMemoryIsCollected() {
     Expect(stale == 0u, "whoever waited for a ticket sees the memory collected");
 }
 
+void testCrewDoesEveryPartOnce() {
+    constexpr std::size_t Most = 40u;
+    HelperCrew crew(3u);
+    std::atomic<std::uint64_t> wrong{0};
+    const auto rounds = [&](std::size_t count) {
+        for (std::size_t round = 0; round < count; ++round) {
+            std::array<std::atomic<std::uint32_t>, Most> done{};
+            const auto parts = round % (Most + 1u);
+            crew.Run(parts, [&](std::size_t part) { done[part].fetch_add(1u, std::memory_order_relaxed); });
+            for (std::size_t part = 0; part < Most; ++part) {
+                if (done[part].load(std::memory_order_relaxed) != (part < parts ? 1u : 0u)) wrong.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+    };
+    rounds(5000u);
+    std::thread other([&] { rounds(3000u); });
+    rounds(3000u);
+    other.join();
+    Expect(wrong.load() == 0u, "a crew does every part once and returns when all are done");
+}
+
 void testOneWaitCoversASubmission() {
     const ConsumePublishes::Cover first{1001u, 7u};
     Expect(!ConsumePublishes::Covered(first), "a submission is not covered before its first wait");
@@ -502,6 +524,7 @@ int main() {
     testFramesEndWithTheirConsume();
     testWorkWaitsForItsTicket();
     testAwaitedMemoryIsCollected();
+    testCrewDoesEveryPartOnce();
     testOneWaitCoversASubmission();
     testCoveredOperationsSeeTheirSubmission();
     testPageTableAnnouncesBeforeItCleans();

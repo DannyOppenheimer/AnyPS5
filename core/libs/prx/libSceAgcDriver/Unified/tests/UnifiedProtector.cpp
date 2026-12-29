@@ -11,6 +11,7 @@
 #include <string_view>
 #include <cstring>
 #include <latch>
+#include <span>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -973,6 +974,76 @@ void testTryCopyGuestAndStageBusyFilter() {
     VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
 }
 
+void testHelpersFindEveryChangedPage() {
+    constexpr std::uint64_t Pages = 1200u;
+    constexpr std::uint64_t Rounds = 400u;
+    auto* block = VirtualAlloc(nullptr, Pages * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Expect(block != nullptr, "VirtualAlloc for the helper test");
+    if (block == nullptr) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(block);
+    const auto wordOf = [&](std::uint64_t page) { return reinterpret_cast<volatile std::uint64_t*>(base + page * PageBytes + (page % 500u) * 8u); };
+    std::vector<std::byte> mirror(Pages * PageBytes);
+    auto& core = MemoryCore::Get();
+    core.SetStagedHashes(true);
+    core.Register(base, Pages * PageBytes);
+    _putenv_s("APS5_NO_PROTECT_TRACKING", "");
+    _putenv_s("APS5_PROTECT_TRACKING", "1");
+    Expect(core.Install(), "install write faults for the helper test");
+    core.Pages().SetSleeping(false);
+    core.Protection().Track(nullptr);
+    void* handler = AddVectoredExceptionHandler(1, routeToGuestArena);
+    const auto publish = [&](const std::vector<DirtyRange>& ranges) {
+        for (const auto& range : ranges) {
+            const auto part = std::span(mirror).subspan(static_cast<std::size_t>(range.address - base), static_cast<std::size_t>(range.size));
+            Expect(MemoryCore::TryCopyGuest(range.address, part.data(), part.size()), "a changed page can be read");
+            core.StageBusy(range.address, part);
+        }
+    };
+    const auto held = [&](std::uint64_t page) {
+        std::uint64_t value = 0;
+        std::memcpy(&value, mirror.data() + page * PageBytes + (page % 500u) * 8u, sizeof(value));
+        return value;
+    };
+    for (std::uint64_t frame = 1; frame <= 6u; ++frame) {
+        core.AdvanceFrame();
+        for (std::uint64_t page = 0; page < Pages; ++page) *wordOf(page) = frame;
+        publish(core.ConsumeDirty());
+    }
+    std::uint64_t busy = 0;
+    for (std::uint64_t page = 0; page < Pages; ++page) busy += core.Pages().StateOf(base + page * PageBytes) == PageState::CpuDirty ? 1u : 0u;
+    Expect(busy == Pages, "pages written in every frame stay open");
+    std::uint64_t missed = 0;
+    for (std::uint64_t round = 0; round < 40u; ++round) {
+        core.AdvanceFrame();
+        for (std::uint64_t page = round % 7u; page < Pages; page += 7u) *wordOf(page) = 100u + round;
+        publish(core.ConsumeDirty());
+        for (std::uint64_t page = round % 7u; page < Pages; page += 7u) missed += held(page) == 100u + round ? 0u : 1u;
+    }
+    Expect(missed == 0u, "every page written before a consume is found by it");
+    core.AdvanceFrame();
+    Expect(core.ConsumeDirty().empty(), "nothing is found when nothing was written");
+    std::atomic<bool> stops{false};
+    std::thread writer([&] {
+        for (std::uint64_t step = 1; !stops.load(std::memory_order_acquire); ++step) *wordOf(step * 131u % Pages) = 1000u + step;
+    });
+    for (std::uint64_t round = 0; round < Rounds; ++round) {
+        core.AdvanceFrame();
+        publish(core.ConsumeDirty());
+    }
+    stops.store(true, std::memory_order_release);
+    writer.join();
+    core.AdvanceFrame();
+    publish(core.ConsumeDirty());
+    std::uint64_t stale = 0;
+    for (std::uint64_t page = 0; page < Pages; ++page) stale += held(page) == *wordOf(page) ? 0u : 1u;
+    Expect(stale == 0u, "writes beside a running consume are found by the next one at the latest");
+    RemoveVectoredExceptionHandler(handler);
+    core.Uninstall();
+    core.Unregister(base, Pages * PageBytes);
+    core.SetStagedHashes(false);
+    VirtualFree(block, 0, MEM_RELEASE);
+}
+
 void testConsumeAnnouncesWhatItReturns() {
     auto* block = VirtualAlloc(nullptr, 4u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     Expect(block != nullptr, "VirtualAlloc for the consume announcement test");
@@ -1441,6 +1512,7 @@ int main() {
     testListedDirtyTransitionsBumpDirtyEpoch();
     testPageHashGuarded();
     testTryCopyGuestAndStageBusyFilter();
+    testHelpersFindEveryChangedPage();
     testConsumeAnnouncesWhatItReturns();
     testConsumeDirtyDoesNotPoisonConsumeDirtyIn();
     testHostWriteScopedBusyInvalidation();

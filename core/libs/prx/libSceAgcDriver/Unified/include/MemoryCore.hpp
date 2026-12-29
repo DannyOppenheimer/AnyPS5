@@ -284,8 +284,8 @@ public:
     };
     struct ConsumeWalk {
         ConsumeSlice slice;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> hashes;
-        std::size_t next = 0;
+        EarlyChecks early;
+        std::size_t earlyAt = 0;
     };
     std::vector<DirtyRange> ConsumeDirty(DeferredConsumeWork* deferred = nullptr, const ConsumeHooks& hooks = {}, ConsumeWalk* walk = nullptr);
     void LetWaitersPass();
@@ -504,7 +504,8 @@ private:
     void applyStagedReclaimChanges(std::vector<ProtectionChange>& changes);
     bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {}, std::byte* preResolvedView = nullptr, std::vector<ProtectionChange>* deferredChanges = nullptr);
     void resolverLoop();
-    [[nodiscard]] bool sameAsStored(std::uint64_t page, std::uint64_t hash) const;
+    [[nodiscard]] EarlyCheck compareStored(std::uint64_t page, std::uint64_t hash) const;
+    void checkBusyEarly(EarlyChecks& early);
 
     CountedMutex hashMutex;
     SrwMutex collectMutex;

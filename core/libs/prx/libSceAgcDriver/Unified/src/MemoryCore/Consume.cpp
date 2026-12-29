@@ -1,3 +1,6 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
+#include "prx/libSceAgcDriver/Unified/include/HelperCrew.hpp"
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/Shared.hpp"
 
 namespace AgcDriver::Unified {
@@ -54,46 +57,63 @@ void MemoryCore::LetWaitersPass() {
     for (std::uint32_t pause = 0; pause < MostPauses && (hashMutex.Waiting() != 0u || mutex.Waiting() != 0u); ++pause) Waits::Pause();
 }
 
-bool MemoryCore::sameAsStored(std::uint64_t page, std::uint64_t hash) const {
+EarlyCheck MemoryCore::compareStored(std::uint64_t page, std::uint64_t hash) const {
     const auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-    if (page != 0u && fast.page == page) return fast.hash == hash;
+    if (fast.page == page) return fast.hash == hash ? EarlyCheck::Same : EarlyCheck::Changed;
     const auto found = busyHashes.find(page);
-    return found != busyHashes.end() && found->second == hash;
+    if (found == busyHashes.end()) return EarlyCheck::Unknown;
+    return found->second == hash ? EarlyCheck::Same : EarlyCheck::Changed;
+}
+
+void MemoryCore::checkBusyEarly(EarlyChecks& early) {
+    constexpr std::size_t Part = 128;
+    constexpr std::size_t WorthHelp = 4;
+    early.pages = pages.BusyPages();
+    std::erase_if(early.pages, [&](std::uint64_t page) { return page == 0u || pages.StateOf(page * PageBytes) == PageState::GpuOwned; });
+    early.results.assign(early.pages.size(), EarlyCheck::Unknown);
+    if (early.pages.empty()) return;
+    std::vector<std::uint8_t> readable;
+    if (probesBeforeGuardedHash()) {
+        std::vector<std::uint64_t> addresses;
+        addresses.reserve(early.pages.size());
+        for (const auto page : early.pages) addresses.push_back(page * PageBytes);
+        Protector::QueryReadableBatch(addresses, readable);
+    }
+    const auto check = [&](std::size_t part) {
+        const auto first = part * Part;
+        const auto count = std::min(Part, early.pages.size() - first);
+        std::array<std::uint64_t, Part> hashes{};
+        std::array<bool, Part> known{};
+        {
+            const ProbeReadGuard probeGuard;
+            for (std::size_t index = 0; index < count; ++index) known[index] = (readable.empty() || readable[first + index] != 0u) && tryPageHash(early.pages[first + index], hashes[index], nullptr, true);
+        }
+        std::shared_lock lock(busyMutex);
+        for (std::size_t index = 0; index < count; ++index) {
+            if (known[index]) early.results[first + index] = compareStored(early.pages[first + index], hashes[index]);
+        }
+    };
+    const auto parts = (early.pages.size() + Part - 1u) / Part;
+    if (parts < WorthHelp) {
+        for (std::size_t part = 0; part < parts; ++part) check(part);
+        return;
+    }
+    static auto& crew = *new HelperCrew(std::min(3u, std::thread::hardware_concurrency() / 4u), [](std::size_t helper) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "rc check %zu", helper);
+        AgcDriver::DriverDetail::NameDriverThread(name);
+        HostStall::MarkGuestBlockingThread();
+    });
+    crew.Run(parts, check);
 }
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, const ConsumeHooks& hooks, ConsumeWalk* walk) {
     ConsumeWalk whole;
     auto& current = walk != nullptr ? *walk : whole;
-    auto& precomputed = current.hashes;
     const bool begins = current.slice.walk == 0u;
     if (begins && stagedHashesActive.load(std::memory_order_acquire) && pages.BusyHashDue()) {
-        const auto busyPages = pages.BusyPages();
-        struct BusyBatchScratch {
-            std::vector<std::uint64_t> addrs;
-            std::vector<std::uint8_t> readable;
-        };
-        static FastTls<BusyBatchScratch> busyScratchTls;
-        auto& busyScratch = busyScratchTls.Get();
-        auto& busyAddrs = busyScratch.addrs;
-        auto& busyReadable = busyScratch.readable;
-        busyAddrs.clear();
-        busyAddrs.reserve(busyPages.size());
-        for (const auto page : busyPages) {
-            if (page != 0u && pages.StateOf(page * PageBytes) != PageState::GpuOwned) busyAddrs.push_back(page * PageBytes);
-        }
-        if (!busyAddrs.empty()) {
-            const bool probeFirst = probesBeforeGuardedHash();
-            if (probeFirst) Protector::QueryReadableBatch(busyAddrs, busyReadable);
-            precomputed.reserve(busyAddrs.size());
-            const ProbeReadGuard probeGuard;
-            for (std::size_t index = 0; index < busyAddrs.size(); ++index) {
-                if (probeFirst && busyReadable[index] == 0u) continue;
-                const auto page = busyAddrs[index] / PageBytes;
-                std::uint64_t hash = 0;
-                if (!tryPageHash(page, hash, nullptr, true)) continue;
-                precomputed.emplace_back(page, hash);
-            }
-        }
+        checkBusyEarly(current.early);
+        current.slice.early = &current.early;
     }
     bool publishEntered = false;
     const auto enterPublish = [&] {
@@ -103,7 +123,6 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
         }
     };
     std::unique_lock hashLock(hashMutex);
-    std::vector<std::pair<std::uint64_t, bool>> hashed;
     std::uint64_t okBegin = 0;
     std::uint64_t okEnd = 0;
     MemoryCoreTimedMutex timedMutex(mutex);
@@ -115,38 +134,24 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     if (begins && pages.AnyWatched()) pollWatchedRuns(pages.WatchedRuns(), watchedRanges, fallbackRearm, hooks);
     std::vector<ProtectionChange> changes;
     std::vector<std::uint64_t> unchanged;
-    std::size_t hashedCursor = 0;
     const int directReadableHint = probesBeforeGuardedHash() ? -1 : 1;
     std::shared_lock<SrwMutex> busySharedLock(busyMutex, std::defer_lock);
-    const PageTable::WriteCheck written = [this, &current, &precomputed, &busySharedLock, &hashed, &hashedCursor, &unchanged, &okBegin, &okEnd, directReadableHint](std::uint64_t page, bool proven) {
-        bool changed = false;
-        bool matched = false;
+    const PageTable::WriteCheck written = [this, &current, &busySharedLock, &unchanged, &okBegin, &okEnd, directReadableHint](std::uint64_t page, bool proven) {
+        const auto early = proven ? EarlyCheck::Unknown : current.early.Of(page, current.earlyAt);
+        if (early != EarlyCheck::Unknown) earlyHashesKept.fetch_add(1, std::memory_order_relaxed);
+        if (early == EarlyCheck::Changed) return true;
+        if (early == EarlyCheck::Same) {
+            unchanged.push_back(page);
+            return false;
+        }
         if (!busySharedLock.owns_lock()) busySharedLock.lock();
-        if (!proven && stagedHashes && !precomputed.empty()) {
-            while (current.next < precomputed.size() && precomputed[current.next].first < page) ++current.next;
-            if (current.next < precomputed.size() && precomputed[current.next].first == page && sameAsStored(page, precomputed[current.next].second)) {
-                earlyHashesKept.fetch_add(1, std::memory_order_relaxed);
-                unchanged.push_back(page);
-                return false;
-            }
-        }
-        if (!proven && !hashed.empty()) {
-            while (hashedCursor < hashed.size() && hashed[hashedCursor].first < page) ++hashedCursor;
-            if (hashedCursor < hashed.size() && hashed[hashedCursor].first == page) {
-                changed = hashed[hashedCursor].second;
-                matched = true;
-            }
-        }
-        if (!matched) {
-            changed = rehash(page, proven, okBegin, okEnd, directReadableHint, nullptr, nullptr, nullptr, nullptr, true, &busySharedLock);
-            consumeHashes.fetch_add(1, std::memory_order_relaxed);
-        }
+        consumeHashes.fetch_add(1, std::memory_order_relaxed);
+        const bool changed = rehash(page, proven, okBegin, okEnd, directReadableHint, nullptr, nullptr, nullptr, nullptr, true, &busySharedLock);
         if (!changed) unchanged.push_back(page);
         return changed;
     };
     auto ranges = [&] {
         const ProbeReadGuard probeGuard;
-        static const PageTable::WriteCheck unchecked;
         return pages.ConsumeDirty(changes, written, TakeNotice{hooks.context, hooks.takesPages}, &current.slice);
     }();
     if (busySharedLock.owns_lock()) busySharedLock.unlock();

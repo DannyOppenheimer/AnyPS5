@@ -1383,6 +1383,60 @@ void testReadersNeverMissAWrite() {
     Expect(table.Counts().fellAsleep > Pages && asleep > Pages, "pages fall asleep and are read asleep during the test");
 }
 
+void testPagesCheckedEarlyCostNoSlice() {
+    constexpr std::uint64_t Pages = 40u;
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    const auto addressOf = [](std::uint64_t page) { return Base + page * 32u * PageBytes; };
+    for (std::uint64_t page = 0; page < Pages; ++page) table.Register(addressOf(page), PageBytes);
+    table.AdvanceFrame();
+    static_cast<void>(table.ConsumeDirty(changes));
+    for (int frame = 0; frame < 3; ++frame) {
+        table.AdvanceFrame();
+        for (std::uint64_t page = 0; page < Pages; ++page) {
+            if (table.StateOf(addressOf(page)) == PageState::CpuClean) table.HandleWrite(addressOf(page), changes);
+        }
+        static_cast<void>(table.ConsumeDirty(changes, [](std::uint64_t, bool) { return true; }));
+    }
+    table.NoteGpuWritten(addressOf(3u), PageBytes);
+    table.AdvanceFrame();
+    EarlyChecks early;
+    early.pages = table.BusyPages();
+    Expect(early.pages.size() == Pages, "every page written in three frames is busy");
+    if (early.pages.size() != Pages) return;
+    early.results.assign(Pages, EarlyCheck::Same);
+    early.results[7] = EarlyCheck::Changed;
+    early.results[30] = EarlyCheck::Unknown;
+    std::vector<std::uint64_t> asked;
+    std::vector<std::uint64_t> announced;
+    const PageTable::WriteCheck written = [&](std::uint64_t page, bool isProven) {
+        if (!isProven) asked.push_back(page);
+        return true;
+    };
+    const TakeNotice notice{&announced, [](void* context, std::span<const std::uint64_t> pages) {
+        auto& seen = *static_cast<std::vector<std::uint64_t>*>(context);
+        seen.insert(seen.end(), pages.begin(), pages.end());
+    }};
+    const std::vector<std::uint64_t> needed{early.pages[3], early.pages[7], early.pages[30]};
+    ConsumeSlice slice{3u};
+    slice.early = &early;
+    Expect(table.ConsumeDirty(changes, written, notice, &slice).size() == 3u && asked == needed && announced == needed, "a slice takes only pages not known to be unchanged, and those the GPU wrote");
+    Expect(slice.more, "the pages behind the last one taken are left");
+    Expect(table.ConsumeDirty(changes, written, notice, &slice).empty() && !slice.more && asked == needed && announced == needed, "unchanged pages are passed over in one step");
+    Expect(table.StateOf(addressOf(20u)) == PageState::CpuDirty && !table.BusyHashDue(), "unchanged pages stay open and are done for this frame");
+    asked.clear();
+    int frames = 0;
+    for (; frames < 16 && !table.BusyPages().empty(); ++frames) {
+        table.AdvanceFrame();
+        early.pages = table.BusyPages();
+        early.results.assign(early.pages.size(), EarlyCheck::Same);
+        ConsumeSlice whole;
+        whole.early = &early;
+        static_cast<void>(table.ConsumeDirty(changes, [](std::uint64_t, bool) { return false; }, {}, &whole));
+    }
+    Expect(table.BusyPages().empty() && table.StateOf(addressOf(20u)) == PageState::CpuClean, "pages that stay unchanged are watched by faults again");
+}
+
 int main() {
     testUnreadPagesFallAsleep();
     testSleepingPagesWakeForReads();
@@ -1401,6 +1455,7 @@ int main() {
     testSlicesTakeEveryPageOnce();
     testWholeConsumeTakesOverAWalk();
     testSlicesHashEveryBusyPage();
+    testPagesCheckedEarlyCostNoSlice();
     testBusyCheckServesEarlierFloors();
     testLaterWritesNeedNoCheck();
     testUnprovenPageMarkedBusyCheckedInSameEpoch();

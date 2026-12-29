@@ -2,6 +2,17 @@
 
 namespace AgcDriver::Unified {
 
+PageTable::Fate PageTable::fateOf(const Region& region, std::uint64_t page, ConsumeSlice* slice) const {
+    const auto slot = slotOf(page);
+    const auto bit = std::uint64_t{1} << (slot % 64);
+    if (((region.gpuWritten[slot / 64].load(std::memory_order_acquire) | region.unproven[slot / 64].load(std::memory_order_acquire)) & bit) != 0u) return Fate::Taken;
+    if (walkLeavesBusy && region.busyUntil[slot] > frameEpoch) return Fate::LeftForFrame;
+    if (slice == nullptr || slice->early == nullptr) return Fate::Taken;
+    const auto epoch = framePaced ? frameEpoch : consumeEpoch;
+    if (region.busyUntil[slot] <= epoch || epoch - region.lastConsume[slot] >= (framePaced && windowed ? HistoryFrames : QuietEpochs)) return Fate::Taken;
+    return slice->early->Of(page, slice->earlyAt) == EarlyCheck::Same ? Fate::Unchanged : Fate::Taken;
+}
+
 std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written, const TakeNotice& notice, ConsumeSlice* slice) {
     std::lock_guard lock(mutex);
     if (slice != nullptr) slice->more = false;
@@ -45,29 +56,25 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         ++walkSerial;
         if (slice != nullptr) slice->walk = walkSerial;
     }
-    const bool leavesBusy = walkLeavesBusy;
     const auto rest = walkRest();
-    const auto pages = slice != nullptr && slice->most != 0u ? rest.first(std::min(rest.size(), slice->most)) : rest;
+    const bool sliced = slice != nullptr && slice->most != 0u;
+    const auto mostLooks = sliced ? std::min(rest.size(), slice->most * LooksPerTaken) : rest.size();
+    auto& fates = consumeFatesScratch;
+    auto& taken = consumeTakenScratch;
+    fates.clear();
+    taken.clear();
+    while (fates.size() < mostLooks && !(sliced && taken.size() == slice->most)) {
+        const auto page = rest[fates.size()];
+        const auto* region = regionOf(page, false);
+        const auto fate = region != nullptr ? fateOf(*region, page, slice) : Fate::Taken;
+        if (region != nullptr && fate == Fate::Taken) taken.push_back(page);
+        fates.push_back(fate);
+    }
+    const auto pages = rest.first(fates.size());
     walkNext += pages.size();
     if (slice != nullptr) slice->more = walkNext < walkPages.size();
+    if (notice.takes != nullptr && !taken.empty()) notice.takes(notice.context, taken);
     std::vector<DirtyRange> ranges;
-    const auto staysBusy = [&](const Region& region, std::size_t slot, std::uint64_t bit) {
-        return leavesBusy && region.busyUntil[slot] > frameEpoch && (region.gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) == 0u && (region.unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0u;
-    };
-    std::vector<std::uint8_t> left;
-    if (notice.takes != nullptr && !pages.empty()) {
-        left.assign(pages.size(), 0u);
-        std::vector<std::uint64_t> taken;
-        taken.reserve(pages.size());
-        for (std::size_t index = 0; index < pages.size(); ++index) {
-            const auto* region = regionOf(pages[index], false);
-            if (region == nullptr) continue;
-            const auto slot = slotOf(pages[index]);
-            if (staysBusy(*region, slot, std::uint64_t{1} << (slot % 64))) left[index] = 1u;
-            else taken.push_back(pages[index]);
-        }
-        if (!taken.empty()) notice.takes(notice.context, taken);
-    }
     for (std::size_t index = 0; index < pages.size(); ++index) {
         const auto page = pages[index];
         auto* region = regionOf(page, false);
@@ -80,9 +87,14 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
             continue;
         }
         const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
-        if (left.empty() ? staysBusy(*region, slot, bit) : left[index] != 0u) {
+        if (fates[index] == Fate::LeftForFrame) {
             ++counts.busyLeftForFrame;
             parkedBusy.push_back(page);
+            continue;
+        }
+        if (fates[index] == Fate::Unchanged) {
+            ++counts.unchangedBusy;
+            dirty.push_back(page);
             continue;
         }
         if ((region->unproven[slot / 64].load(std::memory_order_acquire) & bit) != 0) {
