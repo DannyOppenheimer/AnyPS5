@@ -505,7 +505,7 @@ private:
     bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {}, std::byte* preResolvedView = nullptr, std::vector<ProtectionChange>* deferredChanges = nullptr);
     void resolverLoop();
     [[nodiscard]] EarlyCheck compareStored(std::uint64_t page, std::uint64_t hash) const;
-    void checkBusyEarly(EarlyChecks& early);
+    void checkBusyEarly(EarlyChecks& early, bool onlyRead);
 
     CountedMutex hashMutex;
     SrwMutex collectMutex;

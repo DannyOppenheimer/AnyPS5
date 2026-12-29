@@ -193,7 +193,12 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                                 auto dirtyBits = region.listed[word].load(std::memory_order_acquire);
                                 if (hasSkip) {
                                     const auto checkedBits = region.busyChecked[word].load(std::memory_order_acquire);
-                                    if ((dirtyBits & checkedBits) != 0u) maskedAny = true;
+                                    if (auto answered = dirtyBits & checkedBits; answered != 0u) {
+                                        maskedAny = true;
+                                        if (word == firstWord) answered &= ~std::uint64_t{0} << (slot % 64u);
+                                        if (word == lastWord) answered &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
+                                        if (sleeps) noteRead(region, word, answered);
+                                    }
                                     dirtyBits &= ~checkedBits;
                                 }
                                 written |= dirtyBits;

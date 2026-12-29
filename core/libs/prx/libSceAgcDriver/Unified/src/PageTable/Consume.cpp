@@ -6,11 +6,11 @@ PageTable::Fate PageTable::fateOf(const Region& region, std::uint64_t page, Cons
     const auto slot = slotOf(page);
     const auto bit = std::uint64_t{1} << (slot % 64);
     if (((region.gpuWritten[slot / 64].load(std::memory_order_acquire) | region.unproven[slot / 64].load(std::memory_order_acquire)) & bit) != 0u) return Fate::Taken;
-    if (walkLeavesBusy && region.busyUntil[slot] > frameEpoch) return Fate::LeftForFrame;
-    if (slice == nullptr || slice->early == nullptr) return Fate::Taken;
+    const auto early = slice != nullptr && slice->early != nullptr ? slice->early->Of(page, slice->earlyAt) : EarlyCheck::Unknown;
+    if (walkLeavesBusy && region.busyUntil[slot] > frameEpoch) return early == EarlyCheck::Changed ? Fate::Taken : early == EarlyCheck::Same ? Fate::LeftChecked : Fate::LeftForFrame;
     const auto epoch = framePaced ? frameEpoch : consumeEpoch;
-    if (region.busyUntil[slot] <= epoch || epoch - region.lastConsume[slot] >= (framePaced && windowed ? HistoryFrames : QuietEpochs)) return Fate::Taken;
-    return slice->early->Of(page, slice->earlyAt) == EarlyCheck::Same ? Fate::Unchanged : Fate::Taken;
+    if (early != EarlyCheck::Same || region.busyUntil[slot] <= epoch || epoch - region.lastConsume[slot] >= (framePaced && windowed ? HistoryFrames : QuietEpochs)) return Fate::Taken;
+    return Fate::Unchanged;
 }
 
 std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written, const TakeNotice& notice, ConsumeSlice* slice) {
@@ -87,14 +87,17 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
             continue;
         }
         const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
-        if (fates[index] == Fate::LeftForFrame) {
+        const auto checkedEpoch = slice != nullptr ? slice->checkedEpoch : std::uint64_t{0};
+        if (fates[index] == Fate::LeftForFrame || fates[index] == Fate::LeftChecked) {
             ++counts.busyLeftForFrame;
             parkedBusy.push_back(page);
+            if (fates[index] == Fate::LeftChecked) markCollected(*region, slot, checkedEpoch);
             continue;
         }
         if (fates[index] == Fate::Unchanged) {
             ++counts.unchangedBusy;
             dirty.push_back(page);
+            markCollected(*region, slot, checkedEpoch);
             continue;
         }
         if ((region->unproven[slot / 64].load(std::memory_order_acquire) & bit) != 0) {
@@ -148,6 +151,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         const auto streak = noteWritten(*region, page, epoch);
         if (!pageGpuWritten && busyUntil > epoch) {
             dirty.push_back(page);
+            markCollected(*region, slot, checkedEpoch);
             continue;
         }
         if (!pageGpuWritten && busyUntil == 0 && streak >= BusyAfterWrites) {

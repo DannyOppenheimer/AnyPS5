@@ -1437,6 +1437,84 @@ void testPagesCheckedEarlyCostNoSlice() {
     Expect(table.BusyPages().empty() && table.StateOf(addressOf(20u)) == PageState::CpuClean, "pages that stay unchanged are watched by faults again");
 }
 
+struct BusyTable {
+    static constexpr std::uint64_t Pages = 6u;
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    EarlyChecks early;
+
+    static std::uint64_t AddressOf(std::uint64_t page) { return Base + page * 32u * PageBytes; }
+    static std::vector<std::pair<std::uint64_t, std::uint64_t>> SpanOf(std::uint64_t page) { return {{AddressOf(page), PageBytes}}; }
+
+    explicit BusyTable(bool sleeps = false) {
+        table.SetSleeping(sleeps);
+        for (std::uint64_t page = 0; page < Pages; ++page) table.Register(AddressOf(page), PageBytes);
+        table.AdvanceFrame();
+        static_cast<void>(table.ConsumeDirty(changes));
+        for (int frame = 0; frame < 3; ++frame) {
+            table.AdvanceFrame();
+            for (std::uint64_t page = 0; page < Pages; ++page) {
+                if (table.StateOf(AddressOf(page)) == PageState::CpuClean) table.HandleWrite(AddressOf(page), changes);
+            }
+            static_cast<void>(table.ConsumeDirty(changes, [](std::uint64_t, bool) { return true; }));
+        }
+        Expect(table.BusyPages().size() == Pages, "every page written in three frames is busy");
+    }
+
+    std::vector<DirtyRange> Collect(std::uint64_t epoch, std::vector<EarlyCheck> results) {
+        early.pages.clear();
+        for (std::uint64_t page = 0; page < Pages; ++page) early.pages.push_back(AddressOf(page) / PageBytes);
+        early.results = std::move(results);
+        ConsumeSlice slice;
+        slice.early = &early;
+        slice.checkedEpoch = epoch;
+        std::size_t at = 0;
+        return table.ConsumeDirty(changes, [&](std::uint64_t page, bool) { return early.Of(page, at) == EarlyCheck::Changed; }, {}, &slice);
+    }
+};
+
+void testChecksOfTheCollectionCount() {
+    using enum EarlyCheck;
+    BusyTable busy;
+    auto& table = busy.table;
+    table.AdvanceFrame();
+    Expect(busy.Collect(40u, {Same, Changed, Unknown, Same, Same, Same}).size() == 1u, "the first collection of a frame hands on what changed");
+    Expect(table.AlreadyCheckedIn(BusyTable::SpanOf(0u), 40u) && table.AlreadyCheckedIn(BusyTable::SpanOf(1u), 40u), "its pages count as checked for submissions made before it, unchanged or handed on");
+    Expect(!table.AlreadyCheckedIn(BusyTable::SpanOf(2u), 40u), "a page it could not judge does not");
+    Expect(!table.AlreadyCheckedIn(BusyTable::SpanOf(0u), 41u) && !table.AlreadyCheckedIn(BusyTable::SpanOf(1u), 41u), "a later submission needs its own check");
+    Expect(busy.Collect(50u, {Same, Unknown, Unknown, Changed, Unknown, Unknown}) == std::vector<DirtyRange>{{BusyTable::AddressOf(3u), PageBytes}}, "a later collection of the frame hands on a page it knows changed");
+    Expect(table.AlreadyCheckedIn(BusyTable::SpanOf(0u), 50u) && table.AlreadyCheckedIn(BusyTable::SpanOf(3u), 50u) && !table.AlreadyCheckedIn(BusyTable::SpanOf(4u), 50u), "it counts for the pages it checked");
+    Expect(table.BusyPages().size() == BusyTable::Pages, "all of them stay open");
+    const PageTable::ConsumeCallbacks operation{nullptr, [](void*, std::uint64_t, bool, std::size_t) { return false; }, nullptr, 60u, 60u};
+    static_cast<void>(table.ConsumeDirtyIn(BusyTable::SpanOf(5u), busy.changes, operation));
+    Expect(table.AlreadyCheckedIn(BusyTable::SpanOf(5u), 60u), "an operation checks a page for a later submission");
+    static_cast<void>(busy.Collect(55u, {Unknown, Unknown, Unknown, Unknown, Same, Unknown}));
+    Expect(!table.AlreadyCheckedIn(BusyTable::SpanOf(4u), 60u) && table.AlreadyCheckedIn(BusyTable::SpanOf(5u), 60u), "a collection that began before that adds nothing to the later checks");
+}
+
+void testReadsAnsweredByChecksKeepPagesAwake() {
+    using enum EarlyCheck;
+    BusyTable busy(true);
+    auto& table = busy.table;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> dirty;
+    std::uint64_t quiet = 0;
+    std::uint64_t locked = 0;
+    bool answered = true;
+    for (std::uint64_t frame = 1; frame <= 6u * PageTable::UnreadFrames; ++frame) {
+        table.AdvanceFrame();
+        for (std::uint64_t page = 0; page < BusyTable::Pages; ++page) {
+            if (table.StateOf(BusyTable::AddressOf(page)) == PageState::CpuClean) table.HandleWrite(BusyTable::AddressOf(page), busy.changes);
+        }
+        static_cast<void>(busy.Collect(100u + frame, std::vector<EarlyCheck>(BusyTable::Pages, Changed)));
+        const std::vector<std::pair<std::uint64_t, std::uint64_t>> read{{BusyTable::AddressOf(1u) + 16u, 64u}};
+        table.DirtyRangesIn(read, true, dirty, quiet, locked, 100u + frame);
+        answered = answered && dirty.empty();
+    }
+    Expect(answered, "a check of the collection answers the operation that reads the page");
+    Expect(!table.SleepingIn(BusyTable::AddressOf(1u), PageBytes), "a page whose reads are answered that way stays awake");
+    Expect(table.SleepingIn(BusyTable::AddressOf(4u), PageBytes), "a page nobody reads falls asleep");
+}
+
 int main() {
     testUnreadPagesFallAsleep();
     testSleepingPagesWakeForReads();
@@ -1456,6 +1534,8 @@ int main() {
     testWholeConsumeTakesOverAWalk();
     testSlicesHashEveryBusyPage();
     testPagesCheckedEarlyCostNoSlice();
+    testChecksOfTheCollectionCount();
+    testReadsAnsweredByChecksKeepPagesAwake();
     testBusyCheckServesEarlierFloors();
     testLaterWritesNeedNoCheck();
     testUnprovenPageMarkedBusyCheckedInSameEpoch();

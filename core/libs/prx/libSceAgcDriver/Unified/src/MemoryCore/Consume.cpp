@@ -65,10 +65,10 @@ EarlyCheck MemoryCore::compareStored(std::uint64_t page, std::uint64_t hash) con
     return found->second == hash ? EarlyCheck::Same : EarlyCheck::Changed;
 }
 
-void MemoryCore::checkBusyEarly(EarlyChecks& early) {
+void MemoryCore::checkBusyEarly(EarlyChecks& early, bool onlyRead) {
     constexpr std::size_t Part = 128;
     constexpr std::size_t WorthHelp = 4;
-    early.pages = pages.BusyPages();
+    early.pages = pages.BusyPages(onlyRead);
     std::erase_if(early.pages, [&](std::uint64_t page) { return page == 0u || pages.StateOf(page * PageBytes) == PageState::GpuOwned; });
     early.results.assign(early.pages.size(), EarlyCheck::Unknown);
     if (early.pages.empty()) return;
@@ -111,8 +111,9 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     ConsumeWalk whole;
     auto& current = walk != nullptr ? *walk : whole;
     const bool begins = current.slice.walk == 0u;
-    if (begins && stagedHashesActive.load(std::memory_order_acquire) && pages.BusyHashDue()) {
-        checkBusyEarly(current.early);
+    if (begins && stagedHashesActive.load(std::memory_order_acquire)) {
+        current.slice.checkedEpoch = busyCheckEpoch.load(std::memory_order_acquire);
+        checkBusyEarly(current.early, !pages.BusyHashDue());
         current.slice.early = &current.early;
     }
     bool publishEntered = false;

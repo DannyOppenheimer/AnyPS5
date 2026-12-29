@@ -111,6 +111,7 @@ struct ConsumeSlice {
     bool more = false;
     const EarlyChecks* early = nullptr;
     std::size_t earlyAt = 0;
+    std::uint64_t checkedEpoch = 0;
 };
 
 struct TakeNotice {
@@ -180,7 +181,7 @@ public:
     [[nodiscard]] bool HasReserved(std::uint64_t address, std::uint64_t size) const;
     std::vector<ProtectionChange> Unregister(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool OwnedBy(std::uint64_t address, std::uint64_t size) const;
-    [[nodiscard]] std::vector<std::uint64_t> BusyPages() const;
+    [[nodiscard]] std::vector<std::uint64_t> BusyPages(bool onlyRead = false) const;
     [[nodiscard]] bool BusyHashDue() const;
     void SetSleeping(bool enabled, SleepRules rules = {}) {
         sleeps = enabled;
@@ -412,7 +413,7 @@ private:
         regionDirtyClearSeq.store(seq + 2u, std::memory_order_release);
     }
 
-    enum class Fate : std::uint8_t { Taken, LeftForFrame, Unchanged };
+    enum class Fate : std::uint8_t { Taken, LeftForFrame, LeftChecked, Unchanged };
     static constexpr std::size_t LooksPerTaken = 64;
 
     [[nodiscard]] Fate fateOf(const Region& region, std::uint64_t page, ConsumeSlice* slice) const;
@@ -443,6 +444,10 @@ private:
         }
         const auto bit = std::uint64_t{1} << (slot % 64u);
         if ((region.busyChangedInEpoch[slot / 64u] & bit) == 0u) region.busyChecked[slot / 64u].fetch_or(bit, std::memory_order_release);
+    }
+    static void markCollected(Region& region, std::size_t slot, std::uint64_t epoch) {
+        if (epoch == 0u || region.busyCheckedEpoch.load(std::memory_order_relaxed) > epoch) return;
+        markBusyChecked(region, slot, epoch, epoch);
     }
     static void markBusyChanged(Region& region, std::size_t slot, std::uint64_t epoch, std::uint64_t floor) {
         if (region.busyCheckedEpoch.load(std::memory_order_relaxed) < floor) {
