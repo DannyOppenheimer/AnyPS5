@@ -431,6 +431,13 @@ bool DiffersInData(const Resolve::ResolvedDraw& last, const Resolve::ResolvedDra
     return true;
 }
 
+bool NamesBuffers(const Resolve::ResolvedDraw& draw) {
+    return std::ranges::all_of(draw.stages, [](const auto& stage) {
+        const auto count = stage.program.variant != nullptr ? stage.program.variant->info.bindings.knownBufferCount : 0u;
+        return stage.knownBuffers.size() == count && std::ranges::all_of(stage.knownBuffers, [](const auto& known) { return known.empty || (known.address != 0u && known.bytes != 0u); });
+    });
+}
+
 void SortReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::size_t sorted) {
     constexpr std::size_t InsertLimit = 16;
     if (reads.size() < 2u) return;

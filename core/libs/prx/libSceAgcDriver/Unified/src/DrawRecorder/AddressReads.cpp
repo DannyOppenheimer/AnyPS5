@@ -115,6 +115,20 @@ inline DrawRecorder::UnattributedBdaAccess DrawRecorder::shaderUnattributedBdaAc
     return {unattributedRead, unattributedStore, bindlessDescriptorRead};
 }
 
+inline DrawRecorder::UnattributedBdaAccess DrawRecorder::unnamedAccessOf(const Resolve::ResolvedDraw& draw, const RecordAhead::FoundPipeline& made) {
+    auto& entry = unnamedAccesses[static_cast<std::size_t>((made.hash * 0x9e3779b97f4a7c15ull) >> 54u)];
+    if (made.namesBuffers && entry.hash == made.hash && !entry.pipeline.owner_before(made.pipeline) && !made.pipeline.owner_before(entry.pipeline)) return entry.access;
+    UnattributedBdaAccess all;
+    for (const auto& stage : draw.stages) {
+        const auto access = shaderUnattributedBdaAccess(stage);
+        all.reads |= access.reads;
+        all.stores |= access.stores;
+        all.bindlessRead |= access.bindlessRead;
+    }
+    if (made.namesBuffers) entry = {made.pipeline, made.hash, all};
+    return all;
+}
+
 inline bool DrawRecorder::shaderHasUnattributedBdaAccess(const Resolve::ResolvedStage& stage) {
     const auto access = shaderUnattributedBdaAccess(stage);
     return access.reads || access.stores || access.bindlessRead;

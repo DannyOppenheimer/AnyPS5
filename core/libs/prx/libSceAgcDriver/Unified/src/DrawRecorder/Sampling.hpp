@@ -46,6 +46,12 @@ struct SampledMemo {
     Images::VulkanSurface* vulkan = nullptr;
     std::weak_ptr<Images::DepthArray> array;
     bool gathered = false;
+    const void* place = nullptr;
+};
+
+struct alignas(64) SampledFast {
+    SampledMemoKey key;
+    SampledMemo* memo = nullptr;
 };
 
 struct SampledHoist {

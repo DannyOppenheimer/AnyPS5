@@ -198,14 +198,13 @@ inline bool DrawRecorder::trySampledMemoHit(const Context& context, const Resolv
     const auto codeAddress = program.codeAddress;
     const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
     const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::Depths().Generation());
-    const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 48u) & (sampledFastPtrs.size() - 1u);
+    const std::size_t fastSlot = sampledPlace(memoKey);
     SampledMemo* memoEntry = nullptr;
-    if (sampledFastPtrs[fastSlot] != nullptr && sampledFastKeys[fastSlot] == memoKey) {
-        memoEntry = sampledFastPtrs[fastSlot];
+    if (sampledFast[fastSlot].memo != nullptr && sampledFast[fastSlot].key == memoKey) {
+        memoEntry = sampledFast[fastSlot].memo;
     } else if (const auto found = sampledMemos.find(memoKey); found != sampledMemos.end()) {
         memoEntry = &found->second;
-        sampledFastKeys[fastSlot] = memoKey;
-        sampledFastPtrs[fastSlot] = memoEntry;
+        sampledFast[fastSlot] = {memoKey, memoEntry};
     }
     if (memoEntry == nullptr) return false;
     if (memoEntry->gathered) {
@@ -218,7 +217,7 @@ inline bool DrawRecorder::trySampledMemoHit(const Context& context, const Resolv
             totals.sampledMemoHits++;
             return true;
         }
-        sampledFastPtrs[fastSlot] = nullptr;
+        sampledFast[fastSlot].memo = nullptr;
         sampledMemos.erase(memoKey);
         return false;
     }
@@ -271,7 +270,7 @@ inline bool DrawRecorder::trySampledMemoHit(const Context& context, const Resolv
                 return true;
             }
         }
-        sampledFastPtrs[fastSlot] = nullptr;
+        sampledFast[fastSlot].memo = nullptr;
         sampledMemos.erase(memoKey);
     } else {
         auto record = memoEntry->record.lock();
@@ -365,7 +364,7 @@ inline bool DrawRecorder::trySampledMemoHit(const Context& context, const Resolv
                 return true;
             }
         }
-        sampledFastPtrs[fastSlot] = nullptr;
+        sampledFast[fastSlot].memo = nullptr;
         sampledMemos.erase(memoKey);
     }
     return false;
@@ -379,7 +378,7 @@ inline bool DrawRecorder::ownedSampledSlot(const Context& context, const Resolve
     const bool memoizes = hoist != nullptr ? hoist->memoizes : !Downgrades::Watching();
     const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
     const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::Depths().Generation());
-    const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 48u) & (sampledFastPtrs.size() - 1u);
+    const std::size_t fastSlot = sampledPlace(memoKey);
     std::string why;
     std::optional<Images::ImageKey> decoded;
     const Images::ImageKey* key = predecoded;
@@ -456,8 +455,7 @@ inline bool DrawRecorder::ownedSampledSlot(const Context& context, const Resolve
             if (depthView != VK_NULL_HANDLE && Resolve::BindViewSlot(deferred.request, reinterpret_cast<std::uint64_t>(depthView), depthSampleLayout, depth, depthSlot)) {
                 if (memoizes && !depthFeedback && depthAt != 0u) {
                     if (sampledMemos.size() >= SampledMemosKept) {
-                        sampledMemos.clear();
-                        sampledFastPtrs.fill(nullptr);
+                        forgetSampled();
                     }
                     SampledMemo memo;
                     memo.depth = depth;
@@ -468,8 +466,7 @@ inline bool DrawRecorder::ownedSampledSlot(const Context& context, const Resolve
                     memo.slot = depthSlot;
                     memo.heap = Resolve::HeapDevice();
                     auto& stored = (sampledMemos[memoKey] = std::move(memo));
-                    sampledFastKeys[fastSlot] = memoKey;
-                    sampledFastPtrs[fastSlot] = &stored;
+                    sampledFast[fastSlot] = {memoKey, &stored};
                 }
                 boundSlot = depthSlot;
                 if (bound != nullptr) *bound = depth;
@@ -543,14 +540,12 @@ inline bool DrawRecorder::ownedSampledSlot(const Context& context, const Resolve
     boundSlot = slot;
     if (memoizes && record->seeded && !record->retired) {
         if (sampledMemos.size() >= SampledMemosKept) {
-            sampledMemos.clear();
-            sampledFastPtrs.fill(nullptr);
+            forgetSampled();
         }
         const auto sharedNow = hoist != nullptr ? hoist->currentShared : Events::Shared().SettledSerial();
         const auto cleanNow = (!record->gpuNewer && !record->mirrorStale) ? sharedNow : 0u;
         auto& stored = (sampledMemos[memoKey] = SampledMemo{record, view, depthGeneration, 0u, sharedNow, ResidencyService::Get().Frame(), slot, Resolve::HeapDevice(), {}, 0, false, 0u, VK_NULL_HANDLE, cleanNow, record->generation});
-        sampledFastKeys[fastSlot] = memoKey;
-        sampledFastPtrs[fastSlot] = &stored;
+        sampledFast[fastSlot] = {memoKey, &stored};
     }
     if (bound != nullptr) *bound = record->device;
     if (boundRecord != nullptr) *boundRecord = record;

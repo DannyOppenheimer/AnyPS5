@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_LABELTABLE_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_LABELTABLE_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -52,7 +53,7 @@ private:
     std::vector<Entry> storesOf(std::uint64_t address) const;
     Entry latestOf(std::uint64_t address) const;
 
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     std::unordered_map<std::uint64_t, std::array<Entry, History>> words;
     std::map<std::uint64_t, Block> blocks;
     std::uint64_t widest = 0;

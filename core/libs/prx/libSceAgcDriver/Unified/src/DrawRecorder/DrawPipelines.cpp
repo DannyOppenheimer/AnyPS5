@@ -284,7 +284,7 @@ inline bool DrawRecorder::findPipeline(const Context& context, const Resolve::Re
     auto& cache = cacheTls.Get();
     const auto publish = [&](VkDescriptorSetLayout main, VkDescriptorSetLayout fragment, std::uint64_t hash, const std::shared_ptr<Graphics::Pipeline>& pipeline) {
         auto made = std::make_unique<RecordAhead::FoundPipeline>();
-        *made = {handleBits(context.device), handleBits(heap->Layout()), handleBits(main), handleBits(fragment), hash, pipeline, DrawChain::ShapeOf(draw)};
+        *made = {handleBits(context.device), handleBits(heap->Layout()), handleBits(main), handleBits(fragment), hash, pipeline, DrawChain::ShapeOf(draw), DrawChain::NamesBuffers(draw)};
         draw.aheadPipeline.Publish(std::move(made));
         return true;
     };

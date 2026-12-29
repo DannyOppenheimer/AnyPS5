@@ -35,13 +35,6 @@ struct BankVersions {
     std::uint64_t shader = 0;
 };
 
-struct WaitEdge {
-    std::uint32_t queue = 0;
-    std::uint64_t sequence = 0;
-
-    [[nodiscard]] bool Present() const { return sequence != 0; }
-};
-
 struct DrawFacts {
     std::uint64_t indexAddress = 0;
     std::uint32_t indexCount = 0;
@@ -109,11 +102,9 @@ struct PatchWord {
 struct StructureFacts {
     std::uint64_t key = 0;
     std::uint64_t run = 0;
-    std::uint32_t ordinal = 0;
     std::uint32_t position = 0;
     std::uint64_t patchFirst = 0;
     std::uint32_t patchCount = 0;
-    bool closesRun = false;
 
     [[nodiscard]] bool Present() const { return key != 0; }
 };
@@ -128,7 +119,6 @@ struct Operation {
     std::uint32_t packetOffset = 0;
     std::uint32_t barrierEpoch = 0;
     SnapshotIds snapshots;
-    WaitEdge after;
     std::uint64_t address = 0;
     std::uint64_t size = 0;
     std::uint64_t value = 0;

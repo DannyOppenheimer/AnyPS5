@@ -63,7 +63,7 @@ public:
                 batch.clear();
             }
         }
-        wake.notify_one();
+        rest.Wake(mutex, wake, [] {});
     }
 
     void RetirePassed(std::list<std::deque<Item>>& passed) {
@@ -72,7 +72,7 @@ public:
             std::lock_guard lock(mutex);
             pendingPassed.splice(pendingPassed.end(), passed);
         }
-        wake.notify_one();
+        rest.Wake(mutex, wake, [] {});
     }
 
 private:
@@ -83,7 +83,7 @@ private:
         for (;;) {
             {
                 std::unique_lock lock(mutex);
-                wake.wait(lock, [&] { return !pending.empty() || !pendingPassed.empty(); });
+                rest.Wait(lock, wake, [&] { return !pending.empty() || !pendingPassed.empty(); });
                 local.swap(pending);
                 localPassed.swap(pendingPassed);
             }
@@ -94,6 +94,7 @@ private:
 
     std::mutex mutex;
     std::condition_variable wake;
+    Waits::SleepFlag rest;
     std::vector<Item> pending;
     std::list<std::deque<Item>> pendingPassed;
 };
@@ -154,6 +155,7 @@ inline void Runner::Step(Item&& item, bool inPlace) {
         if (parkNext) {
             parkNext = false;
             parked = std::move(item);
+            if (parked->operation.kind == OpKind::Wait) waitedIn = parked->operation.submission;
             if (!parkedForPipeline && parked->operation.kind == OpKind::RenderingWait) QueueFor(queue).HoldAhead(true);
             if (parkedForPipeline) {
                 setPipelineHostStall(true);

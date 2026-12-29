@@ -345,15 +345,47 @@ inline DrawChain::Miss DrawRecorder::chainCurrent(Hand& hand, const Context& con
     return Miss::None;
 }
 
-inline SampledMemo* DrawRecorder::sampledMemoFor(const Heap::DeferredImage& deferred) {
+inline SampledMemo* DrawRecorder::sampledMemoFor(const Heap::DeferredImage& deferred, std::size_t slot) {
     const SampledMemoKey key{deferred.request.kind, deferred.request.words};
-    const auto slot = static_cast<std::size_t>((SampledMemoHash{}(key) * 11400714819323198485ull) >> 48u) & (sampledFastPtrs.size() - 1u);
-    if (sampledFastPtrs[slot] != nullptr && sampledFastKeys[slot] == key) return sampledFastPtrs[slot];
+    auto& fast = sampledFast[slot];
+    if (fast.memo != nullptr && fast.key == key) return fast.memo;
     const auto found = sampledMemos.find(key);
     if (found == sampledMemos.end()) return nullptr;
-    sampledFastKeys[slot] = key;
-    sampledFastPtrs[slot] = &found->second;
+    fast = {key, &found->second};
     return &found->second;
+}
+
+inline void DrawRecorder::seekImages(const Resolve::ResolvedDraw& draw) {
+    directSeen.clear();
+    for (const auto& stage : draw.stages) {
+        for (const auto& deferred : stage.deferredImages) {
+            if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) continue;
+            const auto slot = sampledPlace({deferred.request.kind, deferred.request.words});
+            CpuCacheProfile::PrefetchRead(&sampledFast[slot]);
+            directSeen.push_back({slot, nullptr});
+        }
+    }
+}
+
+inline void DrawRecorder::seekMemos(const Resolve::ResolvedDraw& draw) {
+    std::size_t at = 0;
+    for (const auto& stage : draw.stages) {
+        for (const auto& deferred : stage.deferredImages) {
+            if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) continue;
+            auto& seen = directSeen[at++];
+            seen.memo = sampledMemoFor(deferred, seen.slot);
+            if (seen.memo == nullptr) return;
+            const auto* const lines = reinterpret_cast<const std::byte*>(seen.memo);
+            for (std::size_t offset = 0; offset < sizeof(SampledMemo); offset += 64u) CpuCacheProfile::PrefetchRead(lines + offset);
+        }
+    }
+    for (const auto& seen : directSeen) {
+        const auto* const place = static_cast<const std::byte*>(seen.memo->place);
+        if (place == nullptr) continue;
+        for (std::size_t offset = 0; offset < sizeof(Images::Surface); offset += 64u) CpuCacheProfile::PrefetchRead(place + offset);
+        CpuCacheProfile::PrefetchRead(place - 16);
+        CpuCacheProfile::PrefetchRead(seen.memo->vulkan);
+    }
 }
 
 inline bool DrawRecorder::metadataPlaceOpen(const Images::Surface& record, std::span<const std::uint32_t, 8> words) const {
@@ -372,10 +404,7 @@ inline void DrawRecorder::keepArray(Graphics::Recorder& recorder, SampledMemo& m
 }
 
 inline void DrawRecorder::rememberArray(const SampledMemoKey& key, std::size_t fast, const std::shared_ptr<Images::DepthArray>& array, std::uint32_t slot, std::uint64_t depths) {
-    if (sampledMemos.size() >= SampledMemosKept) {
-        sampledMemos.clear();
-        sampledFastPtrs.fill(nullptr);
-    }
+    if (sampledMemos.size() >= SampledMemosKept) forgetSampled();
     SampledMemo memo;
     memo.array = array;
     memo.gathered = true;
@@ -383,8 +412,7 @@ inline void DrawRecorder::rememberArray(const SampledMemoKey& key, std::size_t f
     memo.slot = slot;
     memo.heap = Resolve::HeapDevice();
     auto& stored = (sampledMemos[key] = std::move(memo));
-    sampledFastKeys[fast] = key;
-    sampledFastPtrs[fast] = &stored;
+    sampledFast[fast] = {key, &stored};
 }
 
 inline bool DrawRecorder::directArray(Graphics::Recorder& recorder, SampledMemo& memo) {
@@ -411,6 +439,7 @@ inline bool DrawRecorder::recordReady(const std::shared_ptr<Images::Surface>& re
     if (record == nullptr || !record->seeded || record->retired || record->device == nullptr || memo.surfaceGeneration != record->generation) return false;
     if (metadataPlaceOpen(*record, words) || (metadataClears != nullptr && metadataClears->AnyPending() && metadataClears->Pending(record->key.address, record->key.bytes))) return false;
     if (memo.cachedDevice != record->device.get()) {
+        memo.place = record.get();
         memo.cachedDevice = record->device.get();
         memo.vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
     }
@@ -486,10 +515,13 @@ inline bool DrawRecorder::directStorage(Graphics::Recorder& recorder, Images::Su
     return true;
 }
 
-inline DrawChain::Miss DrawRecorder::directImages(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw) {
+inline DrawChain::Miss DrawRecorder::directImages(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, bool sought) {
     using DrawChain::Miss;
+    if (!sought) seekImages(draw);
+    seekMemos(draw);
     auto* table = Resolve::Surfaces();
     const auto* heap = Resolve::HeapDevice();
+    std::size_t at = 0;
     if (hand.directSlots.size() < draw.stages.size()) hand.directSlots.resize(draw.stages.size());
     for (std::size_t index = 0; index < draw.stages.size(); ++index) {
         const auto& stage = draw.stages[index];
@@ -504,7 +536,7 @@ inline DrawChain::Miss DrawRecorder::directImages(Hand& hand, Graphics::Recorder
                 if (deferred.index >= slots.size() || !directStorage(recorder, *table, deferred, slots[deferred.index])) return Miss::ImageNotReady;
                 continue;
             }
-            auto* memo = sampledMemoFor(deferred);
+            auto* const memo = directSeen[at++].memo;
             if (memo == nullptr || deferred.index >= slots.size() || memo->slot == Heap::NoSlot || memo->heap != heap) return Miss::ImageNotReady;
             if (!(memo->gathered ? directArray(recorder, *memo) : memo->depthAddress != 0u ? directDepth(recorder, *memo) : directColor(recorder, *table, *memo, deferred.request.words))) return Miss::ImageNotReady;
             slots[deferred.index] = memo->slot;
@@ -524,10 +556,13 @@ inline VkImageLayout DrawRecorder::depthLayoutFor(const Images::DepthRecord& rec
 inline bool DrawRecorder::directDepthFits(Hand& hand, const Resolve::ResolvedDraw& draw) {
     const auto& record = recordTargetMemo.depthRecord;
     if (record == nullptr || (!record->OneLayout() && record->CurrentLayout() == VK_IMAGE_LAYOUT_GENERAL)) return true;
+    const auto planes = planeRangesOf(*record);
+    const auto reads = [&](const std::pair<std::uint64_t, std::uint64_t>& plane, const GuestUse& use) { return use.address < plane.first + plane.second && plane.first < use.address + use.size; };
     bool sampled = false;
     for (std::size_t index = 0; index < draw.uses.size() && !sampled; ++index) {
         const auto& use = draw.uses[index];
-        if (use.size != 0u && !use.write && (index < draw.targetBegin || index >= draw.targetEnd)) sampled = readsDepth(*record, {use.address, use.address + use.size});
+        if (use.size == 0u || use.write || (index >= draw.targetBegin && index < draw.targetEnd)) continue;
+        sampled = std::ranges::any_of(planes, [&](const auto& plane) { return plane.first != 0u && plane.second != 0u && reads(plane, use); });
     }
     const auto& state = *draw.state;
     if (!sampled && depthWritesOf(state) == 0u && gpuImagesProgram(draw) != nullptr) {
@@ -679,6 +714,7 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     if (made == nullptr || made->shape == 0u) return Miss::Pipeline;
     if (!draw.complete || draw.state == nullptr || draw.stages.empty() || ringAddress == 0u || layoutUsesGds(draw.layout)) return Miss::Stages;
     const Chain* base = nullptr;
+    seekImages(draw);
     if (const auto miss = directPlace(hand, draw, base); miss != Miss::None) return miss;
     if (made->device != handleBits(context.device) || made->heap != handleBits(hand.chain->heap->Layout())) return Miss::Pipeline;
     if (Downgrades::Watching() || nanCensus().draws != 0u || frameCapture().ops != 0u) return shape;
@@ -686,14 +722,8 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     if (picksImages) {
         if (const auto miss = readyGpuImages(hand, context, draw); miss != Miss::None) return miss;
     }
-    bool readsUnnamed = false;
-    bool readsImagesUnnamed = false;
-    for (const auto& stage : draw.stages) {
-        const auto access = shaderUnattributedBdaAccess(stage);
-        readsUnnamed |= access.reads;
-        readsImagesUnnamed |= access.bindlessRead;
-        if (access.stores) return Miss::Written;
-    }
+    const auto access = unnamedAccessOf(draw, *made);
+    if (access.stores) return Miss::Written;
     std::string reason;
     if (!precheck(draw, parameters, nullptr, reason)) return Miss::Stages;
     if (const auto miss = directUses(hand, draw); miss != Miss::None) return miss;
@@ -707,7 +737,7 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     for (std::uint32_t set = 0; set < (draw.layout.split ? 2u : 1u); ++set) {
         if (!directSet(hand, context, draw, set, handleFrom<VkDescriptorSetLayout>(set == 0u ? made->mainLayout : made->fragmentLayout), pageTable, fault, sets[set])) return Miss::Set;
     }
-    if (const auto miss = directImages(hand, recorder, draw); miss != Miss::None) return miss;
+    if (const auto miss = directImages(hand, recorder, draw, true); miss != Miss::None) return miss;
     auto next = hand.chainsUsed < limit ? hand.chainsUsed : (hand.chainNext + 1u) % limit;
     if (&hand.chains[next] == base) next = (next + 1u) % limit;
     hand.chainNext = next;
@@ -740,8 +770,8 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     held.samplesDepth = hand.directSamplesDepth;
     held.anyReads = pageTable != VK_NULL_HANDLE || picksImages;
     held.picksImages = picksImages;
-    held.unnamedReads = readsUnnamed;
-    held.unnamedImages = readsImagesUnnamed || picksImages;
+    held.unnamedReads = access.reads;
+    held.unnamedImages = access.bindlessRead || picksImages;
     held.split = draw.layout.split;
     held.opener = offer;
     held.pipeline = pipeline;

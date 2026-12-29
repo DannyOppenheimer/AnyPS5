@@ -791,7 +791,7 @@ void testCalls() {
     const auto make = [&](std::uint32_t seed) {
         auto draw = makeDraw(programs, seed);
         setReads(draw, {{pages.At(0), 64}});
-        draw.operation.structure = {seed + 100u, 4u, 0u, seed, 0u, 0u, false};
+        draw.operation.structure = {seed + 100u, 4u, seed, 0u, 0u};
         return draw;
     };
     const auto callOf = [](const Added& added) { return added.reference.pack->calls[added.reference.index]; };

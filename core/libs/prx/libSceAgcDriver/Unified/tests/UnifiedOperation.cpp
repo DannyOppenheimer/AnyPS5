@@ -59,7 +59,6 @@ void testOperationKinds() {
     Expect(IsDraw(OpKind::Draw) && IsDraw(OpKind::DrawIndirect) && !IsDraw(OpKind::Dispatch), "draw kinds");
     Expect(IsDispatch(OpKind::Dispatch) && IsDispatch(OpKind::DispatchIndirect) && !IsDispatch(OpKind::Wait), "dispatch kinds");
     Operation operation;
-    Expect(!operation.after.Present(), "an operation has no wait edge by default");
 }
 
 void testRingOrderAndCapacity() {

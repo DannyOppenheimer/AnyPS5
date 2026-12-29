@@ -137,7 +137,7 @@ inline void Resolver::commitJob(std::uint32_t queue, BuiltDrawJob& job) {
     job.item.resolved = std::move(draw);
     if (!job.dispatch && job.item.resolved != nullptr) {
         job.item.prepared = Record::PrepareOnBuilder(*job.item.resolved, job.operation.submission);
-        if (job.item.parameters && job.item.offsetRefusal == nullptr) DrawPacks::NoteCall({job.item.pack, job.item.packDraw}, job.item.resolved, *job.item.parameters);
+        if (job.item.parameters && job.item.offsetRefusal == nullptr) job.item.follows = DrawPacks::NoteCall({job.item.pack, job.item.packDraw}, job.item.resolved, *job.item.parameters);
     }
     Loop::QueueFor(queue).Push(std::move(job.item));
     notePushed(job.operation);

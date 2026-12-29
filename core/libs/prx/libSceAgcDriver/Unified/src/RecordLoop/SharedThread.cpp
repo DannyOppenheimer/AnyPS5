@@ -157,7 +157,7 @@ void runSharedThread() {
                 if (runner->Parked()) continue;
                 const auto& queue = QueueFor(runner->Queue());
                 const auto expected = queue.ExpectedSubmission();
-                if (expected && *expected < awaited && !queue.FrontSubmission()) awaited = *expected;
+                if (expected && *expected < awaited && *expected != runner->WaitedIn() && !queue.FrontSubmission()) awaited = *expected;
             }
             holding = awaited < lowest && earlier.Holds(awaited, std::chrono::steady_clock::now());
             if (holding) chosen = nullptr;

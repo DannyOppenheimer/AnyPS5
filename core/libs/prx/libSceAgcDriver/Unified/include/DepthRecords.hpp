@@ -2,6 +2,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 
 #include <algorithm>
@@ -542,7 +543,7 @@ private:
     void overlapping(std::uint64_t address, std::uint64_t bytes, std::vector<std::size_t>& orders) const;
     void recordEarlyGpuHtileWrite(std::uint64_t address, std::uint64_t bytes);
 
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     std::map<DepthKey, std::shared_ptr<DepthRecord>> records;
     std::map<std::uint64_t, std::set<DepthKey>> byStencil;
     std::map<std::tuple<std::uint64_t, std::uint32_t, VkFormat, std::uint32_t, std::uint32_t>, std::shared_ptr<DepthArray>> arrays;

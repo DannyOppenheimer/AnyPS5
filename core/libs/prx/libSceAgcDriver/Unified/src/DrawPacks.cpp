@@ -786,27 +786,28 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     return {pack, draws - 1u};
 }
 
-void Writer::NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters) {
-    if (pack == nullptr || reference.pack.get() != pack.get()) return;
+bool Writer::NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters) {
+    if (pack == nullptr || reference.pack.get() != pack.get()) return false;
     const auto before = std::exchange(called, draw);
     const auto last = std::exchange(calledAt, reference.index);
     const auto& facts = draw->operation.structure;
     const auto& entry = pack->draws[reference.index];
     auto& call = pack->calls[reference.index];
     call = {parameters.indexCount, parameters.instanceCount, parameters.firstVertex, parameters.firstInstance, parameters.indexed ? parameters.indexSize : 0u, facts.position, facts.run, facts.Present() ? facts.key : reinterpret_cast<std::uintptr_t>(draw->lanePlan.get())};
-    if (draw->state == nullptr || draw->state->stages.mesh.has_value() || draw->state->stages.tessellation.has_value() || draw->aheadPipeline.Get() == nullptr) return;
+    if (draw->state == nullptr || draw->state->stages.mesh.has_value() || draw->state->stages.tessellation.has_value() || draw->aheadPipeline.Get() == nullptr) return false;
     call.plain = !parameters.indirect.has_value() && entry.writesBegin == entry.writesEnd && entry.writtenBegin == entry.writtenEnd;
-    if (!call.plain || before == nullptr || last + 1u != reference.index || !pack->calls[last].plain) return;
+    if (!call.plain || before == nullptr || last + 1u != reference.index || !pack->calls[last].plain) return false;
     const auto& first = pack->draws[last];
     call.follows = first.step == entry.step && first.layout == entry.layout && first.decodes == entry.decodes && DrawChain::DiffersInData(*before, *draw);
+    return call.follows;
 }
 
 Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
     return Chosen() == DrawChain::Mode::Off ? Reference{} : threadWriter().Add(draw, parameters);
 }
 
-void NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters) {
-    if (reference && draw != nullptr) threadWriter().NoteCall(reference, draw, parameters);
+bool NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters) {
+    return reference && draw != nullptr && threadWriter().NoteCall(reference, draw, parameters);
 }
 
 bool TakesDispatch(const Resolve::ResolvedDraw& dispatch) {
@@ -836,6 +837,7 @@ void CollectTouches(const Reference& reference, Resolve::ResolvedDraw& draw) {
     list.Clear();
     const auto add = [&](const auto* first, std::size_t count, std::uint64_t most = TouchedDataBytes) { list.Add(reinterpret_cast<std::uintptr_t>(first), count * sizeof(*first), most); };
     add(&entry, 1u);
+    add(&pack.calls[reference.index], 1u);
     add(pack.inputs.data() + entry.inputsBegin, entry.vertexCount + (entry.indexed ? 1u : 0u));
     add(pack.known.data() + entry.knownBegin, entry.copiedBegin - entry.knownBegin);
     add(pack.data.data() + entry.dataBegin, alignUp(entry.pushBytes, WordsAlignment) + entry.wordBytes);

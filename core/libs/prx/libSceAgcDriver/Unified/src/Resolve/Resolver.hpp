@@ -114,7 +114,7 @@ private:
     std::shared_ptr<const ResolvedDraw> finishBuiltDraw(BuiltDrawJob& job, std::vector<Plans::StageLearn>* learned = nullptr);
 
     std::array<Plans::HeldBatch<BuiltDrawJob>, LaneQueues> heldDraws;
-    std::array<Plans::Recycled<BuiltDrawJob>, LaneQueues> laneJobs;
+    std::array<Plans::Recycled<BuiltDrawJob, 2u * PendingLimit>, LaneQueues> laneJobs;
     std::array<SharedBanks, LaneQueues> sharedBanks;
     std::array<std::uint64_t, LaneQueues> tableAwaited{};
     std::array<std::uint64_t, LaneQueues> tableMissed{};

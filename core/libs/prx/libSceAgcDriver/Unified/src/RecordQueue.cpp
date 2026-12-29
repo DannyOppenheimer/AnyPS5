@@ -131,7 +131,7 @@ void RecordQueue::LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const
     const auto from = cursor + skip;
     if (taken.size() > from + ItemAhead) upcoming.item = &taken[from + ItemAhead];
     if (taken.size() > from + DrawAhead) upcoming.draw = taken[from + DrawAhead].resolved.get();
-    if (taken.size() > from + ListAhead) upcoming.listed = taken[from + ListAhead].resolved.get();
+    if (taken.size() > from + ListAhead && !taken[from + ListAhead].follows) upcoming.listed = taken[from + ListAhead].resolved.get();
 }
 
 std::size_t RecordQueue::Following(const Item& first, std::span<const Item*> out, bool crosses) const {

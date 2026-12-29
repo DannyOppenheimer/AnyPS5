@@ -309,10 +309,10 @@ private:
     std::vector<std::shared_ptr<Job>> work;
 };
 
-template <typename Object>
+template <typename Object, std::size_t Most = 4096u>
 class Recycled {
 public:
-    explicit Recycled(std::size_t most = 4096) : most(most) {}
+    explicit Recycled(std::size_t most = Most) : most(most) {}
 
     [[nodiscard]] std::shared_ptr<Object> Take() {
         for (std::size_t tried = 0; tried < std::min(MostPassed, kept.size()); ++tried) {

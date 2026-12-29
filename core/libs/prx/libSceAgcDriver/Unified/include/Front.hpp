@@ -2,7 +2,6 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_FRONT_HPP
 
 #include "prx/libSceAgcDriver/Unified/include/Decoder.hpp"
-#include "prx/libSceAgcDriver/Unified/include/Order.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SpscRing.hpp"
 #include <atomic>
 #include <chrono>
@@ -41,8 +40,8 @@ public:
     }
     void NoteSuspend() { graphicsReset.store(true, std::memory_order_relaxed); }
     void Flush();
+    [[nodiscard]] bool Behind(std::uint32_t queue);
     [[nodiscard]] std::vector<LaneTotals> Totals(bool flush = true);
-    [[nodiscard]] Order& Ordering() { return order; }
 
 private:
     static constexpr std::size_t LaneDepth = 256;
@@ -65,7 +64,6 @@ private:
     bool resolve;
     bool snapshots;
     UseSink uses;
-    Order order;
     std::mutex lanesMutex;
     std::map<std::uint32_t, std::unique_ptr<Lane>> lanes;
 };

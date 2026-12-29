@@ -120,7 +120,7 @@ private:
     bool splitPrepare = false;
 };
 
-constexpr std::size_t PendingLimit = 2048;
+constexpr std::size_t PendingLimit = 6144;
 
 std::size_t poolWorkers() {
     static const std::size_t workers = [] {

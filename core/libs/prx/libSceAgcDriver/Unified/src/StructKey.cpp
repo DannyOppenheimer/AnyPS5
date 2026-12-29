@@ -6,15 +6,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <utility>
 
 namespace AgcDriver::Unified {
 
 namespace {
-
-constexpr std::uint64_t RunSeed = 0x72756e5f6b657931ull;
-constexpr std::size_t FrameLimit = std::size_t{1} << 17u;
 
 std::uint64_t mix(std::uint64_t hash, std::uint64_t value) {
     hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
@@ -95,74 +91,14 @@ std::uint64_t wideAt(const Registers& registers, std::uint32_t low, std::uint32_
     return mix(present(registers, low), present(registers, high));
 }
 
-struct Census {
-    std::mutex mutex;
-    ReplayTally total;
-};
-
-Census& census() {
-    static auto& shared = *new Census();
-    return shared;
-}
-
-std::atomic<std::uint64_t>& flips() {
-    static std::atomic<std::uint64_t> shared{0};
-    return shared;
-}
-
-}
-
-void ReplayTally::Add(const ReplayTally& other) {
-    frames += other.frames;
-    for (std::size_t index = 0; index < OpClasses; ++index) {
-        operations[index] += other.operations[index];
-        seen[index] += other.seen[index];
-    }
-    distinctKeys += other.distinctKeys;
-    runs += other.runs;
-    workRuns += other.workRuns;
-    runsAtOrdinal += other.runsAtOrdinal;
-    runsAnywhere += other.runsAnywhere;
-    workInRunsAtOrdinal += other.workInRunsAtOrdinal;
-    workInRunsAnywhere += other.workInRunsAnywhere;
-    for (std::size_t index = 0; index < MissBuckets; ++index) missedParts[index] += other.missedParts[index];
-}
-
-ReplayShares Summarize(const ReplayTally& tally) {
-    ReplayShares shares;
-    shares.frames = static_cast<double>(tally.frames);
-    const auto each = [&](std::uint64_t value) { return tally.frames == 0u ? 0.0 : static_cast<double>(value) / static_cast<double>(tally.frames); };
-    const auto share = [](std::uint64_t part, std::uint64_t whole) { return whole == 0u ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole); };
-    std::uint64_t operations = 0;
-    std::uint64_t seen = 0;
-    for (std::size_t index = 0; index < OpClasses; ++index) {
-        operations += tally.operations[index];
-        seen += tally.seen[index];
-        shares.operationsPerFrame[index] = each(tally.operations[index]);
-        shares.keysSeenByClass[index] = share(tally.seen[index], tally.operations[index]);
-        shares.missesPerFrame[index] = each(tally.operations[index] - std::min(tally.seen[index], tally.operations[index]));
-    }
-    const auto work = tally.operations[static_cast<std::size_t>(OpClass::Draw)] + tally.operations[static_cast<std::size_t>(OpClass::Dispatch)];
-    shares.runsPerFrame = each(tally.runs);
-    shares.workRunsPerFrame = each(tally.workRuns);
-    shares.distinctKeysPerFrame = each(tally.distinctKeys);
-    shares.keysSeen = share(seen, operations);
-    shares.runsAtOrdinal = share(tally.runsAtOrdinal, tally.runs);
-    shares.runsAnywhere = share(tally.runsAnywhere, tally.runs);
-    shares.workInRunsAtOrdinal = share(tally.workInRunsAtOrdinal, work);
-    shares.workInRunsAnywhere = share(tally.workInRunsAnywhere, work);
-    for (std::size_t index = 0; index < MissBuckets; ++index) shares.missedPartsPerFrame[index] = each(tally.missedParts[index]);
-    return shares;
 }
 
 namespace StructKey {
 
 bool Enabled() {
     static const bool on = [] {
-        const auto set = [](const char* value) { return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0; };
         const char* recordReplay = std::getenv("APS5_RECODE_RECORD_REPLAY");
-        const bool rrOn = recordReplay == nullptr || *recordReplay == '\0' || std::strcmp(recordReplay, "0") != 0;
-        return rrOn || set(nullptr) || set(nullptr);
+        return recordReplay == nullptr || std::strcmp(recordReplay, "0") != 0;
     }();
     return on;
 }
@@ -171,86 +107,9 @@ std::span<const std::uint32_t> TargetAddressRegisters() {
     return targetAddresses;
 }
 
-void Publish(const ReplayTally& frame) {
-    auto& held = census();
-    std::lock_guard lock(held.mutex);
-    held.total.Add(frame);
 }
 
-ReplayTally TakeCensus() {
-    auto& held = census();
-    std::lock_guard lock(held.mutex);
-    return std::exchange(held.total, ReplayTally{});
-}
-
-std::string FormatCensus(const ReplayTally& tally) {
-    const auto shares = Summarize(tally);
-    const auto& ops = shares.operationsPerFrame;
-    const auto& seen = shares.keysSeenByClass;
-    const auto& misses = shares.missesPerFrame;
-    const auto& parts = shares.missedPartsPerFrame;
-    char text[1024];
-    std::snprintf(text, sizeof(text),
-        "[recode-replay] %llu frames; per frame: operations %.1f (draws %.1f, dispatches %.1f, other %.1f), runs %.1f (%.1f with draws or dispatches), distinct keys %.1f; keys seen in the frame before %.1f %% (draws %.1f %%, dispatches %.1f %%, other %.1f %%); runs equal to the run at the same ordinal of the frame before %.1f %%, to any run of it %.1f %%; draws and dispatches in such runs %.1f %% and %.1f %%; misses a frame: draws %.1f, dispatches %.1f, other %.1f; first differing part: packet %.1f, program %.1f, shader %.1f, context %.1f, user config %.1f, layout %.1f, scalars %.1f, no counterpart %.1f\n",
-        static_cast<unsigned long long>(tally.frames), ops[0] + ops[1] + ops[2], ops[0], ops[1], ops[2], shares.runsPerFrame, shares.workRunsPerFrame, shares.distinctKeysPerFrame, shares.keysSeen, seen[0], seen[1], seen[2], shares.runsAtOrdinal, shares.runsAnywhere, shares.workInRunsAtOrdinal, shares.workInRunsAnywhere, misses[0], misses[1], misses[2],
-        parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7]);
-    return text;
-}
-
-std::string CensusLine() {
-    if (!Enabled()) return {};
-    ReplayTally tally;
-    {
-        auto& held = census();
-        std::lock_guard lock(held.mutex);
-        if (held.total.frames == 0u) return {};
-        tally = std::exchange(held.total, ReplayTally{});
-    }
-    return FormatCensus(tally);
-}
-
-}
-
-bool StructKeys::KeySet::Insert(std::uint64_t key) {
-    if (key == 0u) key = 1u;
-    if ((count + 1u) * 2u > slots.size()) grow();
-    const auto mask = slots.size() - 1u;
-    for (auto index = static_cast<std::size_t>(key ^ (key >> 29u)) & mask;; index = (index + 1u) & mask) {
-        if (slots[index] == key) return false;
-        if (slots[index] != 0u) continue;
-        slots[index] = key;
-        ++count;
-        return true;
-    }
-}
-
-bool StructKeys::KeySet::Contains(std::uint64_t key) const {
-    if (key == 0u) key = 1u;
-    const auto mask = slots.size() - 1u;
-    for (auto index = static_cast<std::size_t>(key ^ (key >> 29u)) & mask;; index = (index + 1u) & mask) {
-        if (slots[index] == key) return true;
-        if (slots[index] == 0u) return false;
-    }
-}
-
-void StructKeys::KeySet::Clear() {
-    if (count == 0u) return;
-    std::fill(slots.begin(), slots.end(), 0u);
-    count = 0;
-}
-
-void StructKeys::KeySet::grow() {
-    auto old = std::move(slots);
-    slots.assign(old.size() * 2u, 0u);
-    count = 0;
-    for (const auto key : old) {
-        if (key != 0u) Insert(key);
-    }
-}
-
-StructKeys::StructKeys() : runHash(RunSeed), flipsSeen(flips().load(std::memory_order_relaxed)) {
-    currentOps.reserve(4096);
-    previousOps.reserve(4096);
+StructKeys::StructKeys() {
     context.words.reserve(TargetAddressCount);
     drawShader.words.reserve(128);
     dispatchShader.words.reserve(16);
@@ -451,94 +310,19 @@ void StructKeys::Other(Operation& operation) {
     finish(operation, OpClass::Other);
 }
 
-std::size_t StructKeys::missedPart(const OpParts& now, std::uint32_t position) const {
-    if (runOrdinal >= previousRunStarts.size()) return KeyParts;
-    const auto at = previousRunStarts[runOrdinal] + position;
-    const auto end = runOrdinal + 1u < previousRunStarts.size() ? previousRunStarts[runOrdinal + 1u] : previousOps.size();
-    if (at >= end) return KeyParts;
-    const auto& before = previousOps[at];
-    if (before.kind != now.kind) return static_cast<std::size_t>(KeyPart::Packet);
-    for (std::size_t index = 0; index < KeyParts; ++index) {
-        if (before.parts[index] != now.parts[index]) return index;
-    }
-    return KeyParts;
-}
-
 void StructKeys::finish(Operation& operation, OpClass kind) {
     auto key = mix(0x6b6579ull, static_cast<std::uint64_t>(kind));
     for (const auto part : parts) key = mix(key, part);
     if (key == 0u) key = 1u;
     auto& facts = operation.structure;
     facts.key = key;
-    facts.run = runSerial;
-    facts.ordinal = runOrdinal;
-    facts.position = runPosition++;
+    facts.run = run;
+    facts.position = position++;
     facts.patchFirst = patchFirst;
     facts.patchCount = static_cast<std::uint32_t>(written - patchFirst);
-    facts.closesRun = CutsRun(operation.kind);
-    runHash = mix(runHash, key);
-    if (kind != OpClass::Other) ++runWork;
-    const auto index = static_cast<std::size_t>(kind);
-    ++tally.operations[index];
-    if (currentKeys.Insert(key)) ++tally.distinctKeys;
-    const OpParts now{parts, kind};
-    if (havePrevious) {
-        if (previousKeys.Contains(key)) ++tally.seen[index];
-        else ++tally.missedParts[missedPart(now, facts.position)];
-    }
-    currentOps.push_back(now);
-    if (!facts.closesRun) return;
-    closeRun();
-    if (operation.kind == OpKind::Flip) endFrame(true);
-    else if (flips().load(std::memory_order_relaxed) != flipsSeen || currentOps.size() >= FrameLimit) endFrame(false);
-}
-
-void StructKeys::closeRun() {
-    const auto key = runHash == 0u ? 1u : runHash;
-    ++tally.runs;
-    if (runWork != 0u) ++tally.workRuns;
-    if (havePrevious) {
-        if (runOrdinal < previousRuns.size() && previousRuns[runOrdinal] == key) {
-            ++tally.runsAtOrdinal;
-            tally.workInRunsAtOrdinal += runWork;
-        }
-        if (previousRunSet.Contains(key)) {
-            ++tally.runsAnywhere;
-            tally.workInRunsAnywhere += runWork;
-        }
-    }
-    currentRuns.push_back(key);
-    currentRunStarts.push_back(runStart);
-    currentRunSet.Insert(key);
-    ++runSerial;
-    ++runOrdinal;
-    runPosition = 0;
-    runHash = RunSeed;
-    runWork = 0;
-    runStart = currentOps.size();
-}
-
-void StructKeys::endFrame(bool flipped) {
-    flipsSeen = flipped ? flips().fetch_add(1, std::memory_order_relaxed) + 1u : flips().load(std::memory_order_relaxed);
-    if (havePrevious) {
-        tally.frames = flipped ? 1u : 0u;
-        StructKey::Publish(tally);
-    }
-    tally = {};
-    std::swap(previousKeys, currentKeys);
-    currentKeys.Clear();
-    std::swap(previousRunSet, currentRunSet);
-    currentRunSet.Clear();
-    std::swap(previousRuns, currentRuns);
-    currentRuns.clear();
-    std::swap(previousRunStarts, currentRunStarts);
-    currentRunStarts.clear();
-    std::swap(previousOps, currentOps);
-    currentOps.clear();
-    havePrevious = true;
-    runOrdinal = 0;
-    runStart = 0;
-    ++framesEnded;
+    if (!CutsRun(operation.kind)) return;
+    ++run;
+    position = 0;
 }
 
 std::span<const PatchWord> StructKeys::Patch(const Operation& operation) const {
@@ -546,10 +330,6 @@ std::span<const PatchWord> StructKeys::Patch(const Operation& operation) const {
     if (!facts.Present() || facts.patchCount == 0u) return {};
     if (facts.patchFirst + facts.patchCount > written || written - facts.patchFirst > PatchCapacity) return {};
     return {ring.data() + static_cast<std::size_t>(facts.patchFirst & (PatchCapacity - 1u)), facts.patchCount};
-}
-
-std::uint64_t StructKeys::PreviousRun(std::uint32_t ordinal) const {
-    return ordinal < previousRuns.size() ? previousRuns[ordinal] : 0u;
 }
 
 }

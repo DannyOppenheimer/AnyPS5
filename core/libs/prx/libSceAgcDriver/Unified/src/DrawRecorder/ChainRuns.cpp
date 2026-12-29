@@ -97,11 +97,12 @@ inline bool DrawRecorder::followDraw(Hand& hand, const Context& context, Graphic
     if (comparesNext()) return endsRun(follow, RunEnd::Compared);
     const bool otherState = draw.state.get() != follow.state;
     if (otherState) {
-        if (draw.state->stages.mesh.has_value() || draw.state->stages.tessellation.has_value()) return endsRun(follow, RunEnd::Stages);
+        follow.placesStages = draw.state->stages.mesh.has_value() || draw.state->stages.tessellation.has_value();
         const auto written = depthWritesOf(*draw.state);
         if ((written & ~follow.allowed) != 0u) return endsRun(follow, RunEnd::DepthAspects);
         follow.written = written;
     }
+    if (follow.placesStages && !DrawChain::MeshFits(*draw.state, *item.parameters)) return endsRun(follow, RunEnd::Stages);
     auto shape = Miss::None;
     if (const auto miss = chainCurrent(hand, context, draw, shape); miss != Miss::None) return endsRun(follow, RunEnd::Items, miss);
     if (shape == Miss::None && hand.chain->picksImages) return endsRun(follow, RunEnd::PicksImages);
@@ -138,6 +139,7 @@ inline bool DrawRecorder::followOnSetup(Hand& hand, const Context& context, Grap
         next.argumentCopy = 0;
         next.mesh.reset();
         if (buildPacked(hand, context, *source.pack, *packed, parameters, next, recorder.CompletedThrough()) != Miss::None) return endsRun(follow, RunEnd::Data);
+        if (follow.placesStages && (!placeTessellationLevels(*draw.state, draw.stages, next.block) || !placeChainMesh(hand, context, draw, parameters))) return endsRun(follow, RunEnd::Stages);
     }
     if (!continueFollowed(hand, recorder, draw, follow)) return endsRun(follow, RunEnd::Pass);
     follow.emitted = true;

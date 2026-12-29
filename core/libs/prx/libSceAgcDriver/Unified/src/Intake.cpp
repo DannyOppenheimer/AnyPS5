@@ -15,6 +15,8 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
@@ -52,10 +54,27 @@ ConsumeTickets& consumeTickets() {
     return tickets;
 }
 
-void consumeSubmitted() {
+bool consumesAhead() {
+    static const bool ahead = [] {
+        const char* const value = std::getenv("APS5_RECODE_CONSUME_AHEAD");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return ahead;
+}
+
+void consumeSubmitted(bool ahead) {
     const auto started = FrameTimeline::Tracing() ? FrameTimeline::SteadyNow() : std::int64_t{0};
     RouteMemory::ConsumeInSlices();
-    if (started != 0) FrameTimeline::Trace(FrameTimeline::Event::Consumed, static_cast<std::uint64_t>(FrameTimeline::SteadyNow() - started));
+    if (ahead) RouteMemory::Counts().consumesAhead.fetch_add(1, std::memory_order_relaxed);
+    if (started != 0) FrameTimeline::Trace(FrameTimeline::Event::Consumed, static_cast<std::uint64_t>(FrameTimeline::SteadyNow() - started), ahead ? 1u : 0u);
+}
+
+ConsumeAhead& consumeHelper() {
+    static auto& helper = *new ConsumeAhead(consumeTickets(), [] { consumeSubmitted(true); }, [] {
+        AgcDriver::DriverDetail::NameDriverThread("rc consume");
+        HostStall::MarkGuestBlockingThread();
+    });
+    return helper;
 }
 
 bool recordsDeviceWork(const DriverDetail::Submission& submission) {
@@ -137,7 +156,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
     } else {
         static const bool hooked = [] {
             Lanes().SetPrepare([](std::uint64_t ticket, bool frameEnd) {
-                if (!consumeTickets().Cover(ticket, [] { consumeSubmitted(); })) RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
+                if (!consumeTickets().Cover(ticket, [] { consumeSubmitted(false); })) RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
                 MemoryCore::Get().BumpStateEpoch();
                 if (frameEnd) RouteMemory::AdvanceFrame();
             });
@@ -147,9 +166,12 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         MemoryCore::Get().BumpStateEpoch();
         const bool hasFlips = !submission.flips.empty();
         Loop::QueueFor(submission.queue).Expect(submission.serial);
+        const bool behind = consumesAhead() && Lanes().Behind(submission.queue);
         auto taken = take();
         TableUpdates::NotePushed(taken);
-        Lanes().Push(std::move(taken), consumeTickets().Take(), hasFlips);
+        const auto ticket = consumeTickets().Take();
+        Lanes().Push(std::move(taken), ticket, hasFlips);
+        if (behind) consumeHelper().Want(ticket);
         Reports::Report();
         return;
     }

@@ -280,7 +280,7 @@ public:
     Writer& operator=(const Writer&) = delete;
 
     [[nodiscard]] Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
-    void NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters);
+    bool NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters);
     void Close();
 
 private:
@@ -378,7 +378,7 @@ private:
 };
 
 [[nodiscard]] Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
-void NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters);
+bool NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters);
 [[nodiscard]] bool TakesDispatch(const Resolve::ResolvedDraw& dispatch);
 [[nodiscard]] Reference AddDispatch(const Resolve::ResolvedDraw& dispatch);
 void Close();

@@ -119,12 +119,6 @@ inline std::string DrawRecorder::Line() {
     std::lock_guard lock(mutex);
     printExistingPackets();
     std::fprintf(stderr, "%s\n", StageCosts::Line(ResidencyService::Get().Frame()).c_str());
-    if (auto replay = StructKey::CensusLine(); !replay.empty()) {
-        while (!replay.empty() && replay.back() == '\n') replay.pop_back();
-        replay += Resolve::Plans::CensusText();
-        replay += '\n';
-        std::fputs(replay.c_str(), stderr);
-    }
     if (const auto lists = ReadLists::CensusLine(ResidencyService::Get().Frame()); !lists.empty()) std::fputs(lists.c_str(), stderr);
     if (const auto planned = RecordPlans::CensusLine(); !planned.empty()) std::fputs(planned.c_str(), stderr);
     if (DrawChain::Chosen() != DrawChain::Mode::Off) {

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -245,6 +246,34 @@ void testCoveredSubmissionsSeeTheirWrites() {
     Expect(consumes.load() <= Rounds * Lanes, "no submission consumes twice");
 }
 
+void testAheadCoversWaitingSubmissions() {
+    constexpr std::uint64_t Rounds = 30000u;
+    ConsumeTickets tickets;
+    std::atomic<std::uint64_t> written{0};
+    std::atomic<std::uint64_t> consumed{0};
+    const auto consume = [&] { consumed.store(written.load(std::memory_order_acquire), std::memory_order_release); };
+    std::uint64_t stale = 0;
+    std::uint64_t late = 0;
+    {
+        ConsumeAhead ahead(tickets, consume, nullptr);
+        for (std::uint64_t round = 1; round <= Rounds; ++round) {
+            written.store(round, std::memory_order_release);
+            const auto ticket = tickets.Take();
+            ahead.Want(ticket);
+            if (round % 3u == 0u) static_cast<void>(tickets.Cover(ticket, consume));
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (tickets.Covered() < ticket && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+            if (tickets.Covered() < ticket) {
+                ++late;
+                break;
+            }
+            if (consumed.load(std::memory_order_acquire) < round) ++stale;
+        }
+    }
+    Expect(late == 0u, "the helper wakes for every submission that waits");
+    Expect(stale == 0u, "a consume made ahead sees what was written before the submission");
+}
+
 void testOneWaitCoversASubmission() {
     const ConsumePublishes::Cover first{1001u, 7u};
     Expect(!ConsumePublishes::Covered(first), "a submission is not covered before its first wait");
@@ -406,6 +435,7 @@ int main() {
     testCleanedPagesAreQueuedAfterTheWait();
     testTicketsShareAConsume();
     testCoveredSubmissionsSeeTheirWrites();
+    testAheadCoversWaitingSubmissions();
     testOneWaitCoversASubmission();
     testCoveredOperationsSeeTheirSubmission();
     testPageTableAnnouncesBeforeItCleans();

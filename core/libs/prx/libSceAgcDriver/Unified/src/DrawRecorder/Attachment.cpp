@@ -54,8 +54,7 @@ inline void DrawRecorder::Detach(const Context& context) {
     knownWrites.clear();
     writtenRecords.clear();
     stageStorageImages.clear();
-    sampledMemos.clear();
-    sampledFastPtrs.fill(nullptr);
+    forgetSampled();
     storageMemos.clear();
     storageFastPtrs.fill(nullptr);
     depthPrimaryGeneration = ~std::uint64_t{0};

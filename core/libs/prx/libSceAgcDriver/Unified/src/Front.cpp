@@ -23,27 +23,13 @@ struct Front::Lane {
         Forward(Front& front, Lane& lane) : front(front), lane(lane) {}
         void Emit(const Operation& operation) override {
             lane.state.RetireBefore(operation.snapshots);
-            if (operation.kind == OpKind::Wait) {
-                Operation wait = operation;
-                static_cast<void>(front.order.Resolve(wait));
-                deliver(wait);
-                return;
-            }
-            static_cast<void>(front.order.Note(operation));
             deliver(operation);
         }
         void MakeRoom() override { std::this_thread::yield(); }
 
     private:
         void deliver(const Operation& operation) {
-            if (!front.consumer) return;
-            if (!lane.timesDecode) {
-                front.consumer(operation, lane.state);
-                return;
-            }
-            const auto start = std::chrono::steady_clock::now();
-            front.consumer(operation, lane.state);
-            lane.consumerNanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+            if (front.consumer) front.consumer(operation, lane.state);
         }
         Front& front;
         Lane& lane;
@@ -64,8 +50,6 @@ struct Front::Lane {
     std::mutex publishedMutex;
     LaneTotals published;
     std::thread thread;
-    bool timesDecode = StructKey::Enabled();
-    std::uint64_t consumerNanoseconds = 0;
 };
 
 namespace {
@@ -152,6 +136,11 @@ void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, std
     lane.wake.notify_one();
 }
 
+bool Front::Behind(std::uint32_t queue) {
+    const auto& lane = laneFor(queue);
+    return lane.pushed.load(std::memory_order_acquire) > lane.decoded.load(std::memory_order_acquire);
+}
+
 void Front::run(Lane& lane) {
     Lane::Forward sink(*this, lane);
     const auto sleep = [&lane] {
@@ -192,7 +181,7 @@ void Front::run(Lane& lane) {
             if (callback) callback(next->ticket, next->frameEnd);
         }
         lane.state.Hold(next->submission);
-        const auto decodeStart = lane.timesDecode ? std::chrono::steady_clock::now() : start;
+        const auto decodeStart = std::chrono::steady_clock::now();
         const auto decodedBefore = lane.state.Counts().operations;
         FrameTimeline::Trace(FrameTimeline::Event::LaneBegins, next->submission->serial, next->submission->queue);
         DecodeSubmission(*next->submission, lane.state, sink);
@@ -206,11 +195,7 @@ void Front::run(Lane& lane) {
         lane.state.Hold(nullptr);
         FrameTimeline::Trace(FrameTimeline::Event::LaneEnds, next->submission->serial, lane.state.Counts().operations - decodedBefore);
         const auto finished = std::chrono::steady_clock::now();
-        if (lane.timesDecode) {
-            const auto decoding = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - decodeStart).count());
-            StageCosts::Note(StageCosts::Stage::Decode, decoding - std::min(decoding, lane.consumerNanoseconds), lane.state.Counts().operations - decodedBefore + 1u);
-            lane.consumerNanoseconds = 0;
-        }
+        StageCosts::Note(StageCosts::Stage::Decode, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - decodeStart).count()), lane.state.Counts().operations - decodedBefore + 1u);
         const auto spent = std::chrono::duration_cast<std::chrono::nanoseconds>(finished - start).count();
         lane.decodeNanoseconds.fetch_add(static_cast<std::uint64_t>(spent), std::memory_order_relaxed);
         next->submission.reset();

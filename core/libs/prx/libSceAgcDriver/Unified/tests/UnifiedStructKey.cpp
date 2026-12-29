@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -321,118 +320,13 @@ void testRunsAreCutAtSyncPoints() {
     Expect(decoded.operations.size() == kinds.size(), "every packet gives its operation");
     if (decoded.operations.size() != kinds.size()) return;
     const std::vector<std::uint64_t> runs{1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 6};
-    const std::vector<std::uint32_t> ordinals{0, 0, 1, 1, 2, 2, 2, 3, 3, 4, 4, 0, 0};
     const std::vector<std::uint32_t> positions{0, 1, 0, 1, 0, 1, 2, 0, 1, 0, 1, 0, 1};
-    const std::vector<bool> closes{false, true, false, true, false, false, true, false, true, false, true, false, true};
     for (std::size_t index = 0; index < kinds.size(); ++index) {
         const auto& operation = decoded.operations[index];
         Expect(operation.kind == kinds[index], "operations come in packet order");
         Expect(operation.structure.run == runs[index], "a wait, a label store, a rendering wait, a flip and the submission end each end a run; a fill does not");
-        Expect(operation.structure.ordinal == ordinals[index], "run ordinals count from the frame start");
         Expect(operation.structure.position == positions[index], "positions count from the run start");
-        Expect(operation.structure.closesRun == closes[index], "the sync operation closes its run");
     }
-    Expect(state.Structure() != nullptr && state.Structure()->FramesEnded() == 1u, "the flip ends the frame");
-    Expect(state.Structure() != nullptr && state.Structure()->PreviousRun(4) != 0u && state.Structure()->PreviousRun(5) == 0u, "the frame before keeps its five run keys");
-}
-
-void addFrame(Stream& stream, const DrawFrame& frame, std::uint32_t label, std::uint32_t handle) {
-    addDraw(stream, frame);
-    stream.Draw(3);
-    stream.Release(0x2000, label);
-    stream.Dispatch(4 + label, 1, 1);
-    stream.Wait(0x2000, label);
-    stream.Draw(6);
-    stream.Flip(handle);
-}
-
-void testRunKeysAreStableAcrossFrames() {
-    DecodeState state(0);
-    state.EnableStructure();
-    const auto* structure = state.Structure();
-    std::vector<std::vector<std::uint64_t>> frames;
-    for (std::uint32_t round = 0; round < 3; ++round) {
-        Stream stream;
-        DrawFrame frame;
-        frame.pointerLow = 0x4000 + round * 0x100;
-        frame.colorBase = 0x123400 + round * 0x10000;
-        frame.indexCount = 300 + round;
-        addFrame(stream, frame, round + 1, round);
-        static_cast<void>(decode(stream, state));
-        frames.push_back({structure->PreviousRun(0), structure->PreviousRun(1), structure->PreviousRun(2), structure->PreviousRun(3)});
-    }
-    Expect(frames[0][0] != 0u && frames[0][2] != 0u && frames[0][3] == 0u, "a frame of a label, a wait and a flip has three runs");
-    Expect(frames[0] == frames[1] && frames[1] == frames[2], "run keys repeat across frames whose data words differ");
-    Expect(frames[0][0] != frames[0][1], "different runs have different keys");
-    Stream stream;
-    DrawFrame changed;
-    changed.program = 0x3000;
-    addFrame(stream, changed, 4, 4);
-    static_cast<void>(decode(stream, state));
-    Expect(structure->PreviousRun(0) != frames[0][0] && structure->PreviousRun(2) != frames[0][2], "a changed program changes the keys of the runs whose draws use it");
-    Expect(structure->PreviousRun(1) == frames[0][1], "a run of dispatches keeps its key when a draw program changes");
-}
-
-void testCensusArithmetic() {
-    ReplayTally tally;
-    tally.frames = 4;
-    tally.operations = {400, 200, 100};
-    tally.seen = {392, 190, 100};
-    tally.distinctKeys = 300;
-    tally.runs = 80;
-    tally.workRuns = 60;
-    tally.runsAtOrdinal = 72;
-    tally.runsAnywhere = 76;
-    tally.workInRunsAtOrdinal = 540;
-    tally.workInRunsAnywhere = 570;
-    tally.missedParts[static_cast<std::size_t>(KeyPart::Program)] = 8;
-    tally.missedParts[KeyParts] = 10;
-    const auto shares = Summarize(tally);
-    const auto near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
-    Expect(near(shares.operationsPerFrame[0], 100.0) && near(shares.operationsPerFrame[1], 50.0) && near(shares.operationsPerFrame[2], 25.0), "operations a frame by kind");
-    Expect(near(shares.keysSeen, 100.0 * 682.0 / 700.0) && near(shares.keysSeenByClass[0], 98.0) && near(shares.keysSeenByClass[1], 95.0), "key hit shares by kind");
-    Expect(near(shares.runsPerFrame, 20.0) && near(shares.workRunsPerFrame, 15.0) && near(shares.distinctKeysPerFrame, 75.0), "runs and distinct keys a frame");
-    Expect(near(shares.runsAtOrdinal, 90.0) && near(shares.runsAnywhere, 95.0), "run hit shares");
-    Expect(near(shares.workInRunsAtOrdinal, 90.0) && near(shares.workInRunsAnywhere, 95.0), "draws and dispatches in repeated runs");
-    Expect(near(shares.missesPerFrame[0], 2.0) && near(shares.missesPerFrame[1], 2.5) && near(shares.missesPerFrame[2], 0.0), "misses a frame by kind");
-    Expect(near(shares.missedPartsPerFrame[static_cast<std::size_t>(KeyPart::Program)], 2.0) && near(shares.missedPartsPerFrame[KeyParts], 2.5), "misses by first differing part");
-    ReplayTally doubled = tally;
-    doubled.Add(tally);
-    Expect(doubled.frames == 8u && doubled.operations[0] == 800u && doubled.missedParts[KeyParts] == 20u, "tallies add");
-    const auto line = StructKey::FormatCensus(tally);
-    Expect(line.rfind("[recode-replay] 4 frames; per frame: operations 175.0 (draws 100.0, dispatches 50.0, other 25.0), runs 20.0 (15.0 with draws or dispatches)", 0) == 0, "the census line starts with frames, operations and runs");
-    Expect(line.find("same ordinal of the frame before 90.0 %, to any run of it 95.0 %") != std::string::npos, "the census line gives the run hit shares");
-}
-
-void testCensusCountsDecodedFrames() {
-    static_cast<void>(StructKey::TakeCensus());
-    DecodeState state(0);
-    state.EnableStructure();
-    const auto frameWith = [&](const DrawFrame& frame, std::uint32_t handle) {
-        Stream stream;
-        addDraw(stream, frame);
-        stream.Flip(handle);
-        static_cast<void>(decode(stream, state));
-    };
-    DrawFrame frame;
-    frameWith(frame, 1);
-    frame.pointerLow = 0x9000;
-    frame.colorBase = 0x55500;
-    frameWith(frame, 2);
-    frame.program = 0x7000;
-    frameWith(frame, 3);
-    frame.targetMask = 0x1;
-    frameWith(frame, 4);
-    const auto tally = StructKey::TakeCensus();
-    Expect(tally.frames == 3u, "frames after the first are published");
-    Expect(tally.operations[0] == 3u && tally.operations[2] == 3u, "each frame has one draw and one flip");
-    Expect(tally.seen[0] == 1u && tally.seen[2] == 3u, "only the draw with new data words repeats a key; flips with new handles always do");
-    Expect(tally.runs == 3u && tally.workRuns == 3u && tally.runsAtOrdinal == 1u && tally.runsAnywhere == 1u, "one run a frame, repeated once");
-    Expect(tally.workInRunsAtOrdinal == 1u && tally.workInRunsAnywhere == 1u, "one draw in a repeated run");
-    Expect(tally.distinctKeys == 6u, "two distinct keys a frame");
-    Expect(tally.missedParts[static_cast<std::size_t>(KeyPart::Program)] == 1u, "a changed program is named as the first differing part");
-    Expect(tally.missedParts[static_cast<std::size_t>(KeyPart::Context)] == 1u, "a changed target mask is named as a context difference");
-    Expect(std::ranges::count(tally.missedParts, 0u) == static_cast<long>(MissBuckets) - 2, "no other part is named");
 }
 
 void testPatchRingWraps() {
@@ -567,9 +461,6 @@ int main() {
     testClearWordsStayOutOfTheKey();
     testDispatchKeysAndPatches();
     testRunsAreCutAtSyncPoints();
-    testRunKeysAreStableAcrossFrames();
-    testCensusArithmetic();
-    testCensusCountsDecodedFrames();
     testPatchRingWraps();
     testKeptPartsEqualFreshOnes();
     benchmarkDecode();

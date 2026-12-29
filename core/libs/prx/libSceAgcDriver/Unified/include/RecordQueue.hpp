@@ -56,6 +56,7 @@ struct Item {
     std::vector<std::byte> payload;
     std::shared_ptr<const Graphics::ColorMetadataPass> colorMetadataPass;
     const char* offsetRefusal = nullptr;
+    bool follows = false;
     std::shared_ptr<const Graphics::DepthExpandPass> depthExpandPass;
     std::shared_ptr<Resolve::EarlyDispatch> early;
     std::shared_ptr<const DrawPacks::Pack> pack;

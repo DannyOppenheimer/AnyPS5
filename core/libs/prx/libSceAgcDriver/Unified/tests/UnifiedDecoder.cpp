@@ -1,5 +1,4 @@
 #include "prx/libSceAgcDriver/Unified/include/Decoder.hpp"
-#include "prx/libSceAgcDriver/Unified/include/Order.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Replay.hpp"
@@ -199,62 +198,6 @@ void testWaitsLabelsAndStores() {
     Expect(operations[0].function == 3 && operations[0].mask == 0xffffffffu, "a wait carries its compare function and mask");
 }
 
-Operation labelAt(std::uint32_t queue, std::uint64_t sequence, std::uint64_t address, std::uint64_t value) {
-    Operation store;
-    store.kind = OpKind::LabelStore;
-    store.queue = queue;
-    store.sequence = sequence;
-    store.address = address;
-    store.size = 4;
-    store.value = value;
-    return store;
-}
-
-Operation waitFor(std::uint32_t queue, std::uint64_t sequence, std::uint64_t address, std::uint64_t reference) {
-    Operation wait;
-    wait.kind = OpKind::Wait;
-    wait.queue = queue;
-    wait.sequence = sequence;
-    wait.address = address;
-    wait.size = 4;
-    wait.value = reference;
-    wait.mask = 0xffffffffu;
-    wait.function = 3;
-    return wait;
-}
-
-void testWaitEdgesFollowLabelStores() {
-    Order order;
-    static_cast<void>(order.Note(labelAt(0x20, 5, 0x1000, 7)));
-    auto met = waitFor(0, 1, 0x1000, 7);
-    Expect(order.Resolve(met) == Order::Verdict::Edge && met.after.queue == 0x20 && met.after.sequence == 5, "a wait already met by a decoded store depends on that store");
-    auto later = waitFor(0, 2, 0x1000, 8);
-    Expect(order.Resolve(later) == Order::Verdict::Pending && order.PendingWaits() == 1, "a wait no decoded store meets is pending");
-    Expect(order.Counts().crossEdges == 1 && order.Counts().crossPending == 1, "edges and pending waits behind another queue's store are counted");
-    Expect(order.Note(labelAt(0, 3, 0x1000, 8)).empty(), "a store from the waiting queue itself does not release the wait");
-    const auto released = order.Note(labelAt(0x20, 6, 0x1000, 8));
-    Expect(released.size() == 1 && released[0].sequence == 2 && released[0].after.queue == 0x20 && released[0].after.sequence == 6, "a store from another queue releases the pending wait with an edge");
-    Operation fill;
-    fill.kind = OpKind::Fill;
-    fill.queue = 0x20;
-    fill.sequence = 7;
-    fill.address = 0xff0;
-    fill.size = 0x20;
-    static_cast<void>(order.Note(fill));
-    auto afterFill = waitFor(0, 4, 0x1000, 8);
-    Expect(order.Resolve(afterFill) == Order::Verdict::Pending, "a fill over a label forgets its value");
-    order.Settled(afterFill);
-    Expect(order.PendingWaits() == 0, "a wait settled by polling leaves the pending list");
-    auto always = waitFor(0, 5, 0x2000, 0);
-    always.function = 0;
-    Expect(order.Resolve(always) == Order::Verdict::Passes, "an always-true wait needs no edge");
-    auto first = waitFor(0, 6, 0x3000, 1);
-    auto second = waitFor(0, 7, 0x3004, 1);
-    static_cast<void>(order.Resolve(first));
-    static_cast<void>(order.Resolve(second));
-    Expect(order.PendingWaits() == 1 && order.Counts().superseded == 1, "a queue's newer pending wait supersedes its older one");
-}
-
 void testFrontDecodesQueuesOnTheirOwnThreads() {
     constexpr std::uint32_t Rounds = 300;
     std::mutex seenMutex;
@@ -284,9 +227,6 @@ void testFrontDecodesQueuesOnTheirOwnThreads() {
             Expect(lane.submissions == Rounds, "every pushed submission is decoded, past the ring depth");
             Expect(lane.counts.operations == Rounds * 2, "each submission gives two operations");
         }
-        const auto counts = front.Ordering().Counts();
-        Expect(counts.edges + counts.released + counts.superseded + front.Ordering().PendingWaits() == Rounds, "every wait is ordered, released, superseded or still pending");
-        Expect(counts.edges + counts.released > 0, "waits across queues find the stores that meet them");
     }
     Expect(seen[0] == Rounds * 2 && seen[0x20] == Rounds * 2, "the consumer sees every operation of both queues");
     Expect(completed[0] == Rounds && completed[0x20] == Rounds, "the consumer sees a submission end for every submission");
@@ -351,8 +291,6 @@ void testReplayMatchesThePacketAnalysis() {
             dispatches += lane.counts.dispatches;
             conditionalDraws += lane.counts.conditionalDraws;
         }
-        const auto order = front.Ordering().Counts();
-        Expect(order.edges + order.released == 1, "the replayed cross-queue wait finds its release");
     }
     Expect(analysedDraws == 2 && analysedDispatches == 2, "the packet analysis sees two draws and two dispatches");
     Expect(draws == analysedDraws && dispatches == analysedDispatches, "the replayed decode counts match the packet analysis");
@@ -541,7 +479,6 @@ int main() {
     testConditionalRangesArePredicated();
     testFlipsAndIndirectRegisters();
     testFullRingAsksForRoom();
-    testWaitEdgesFollowLabelStores();
     testFrontDecodesQueuesOnTheirOwnThreads();
     testShadowCopyKeepsWhatTheDecoderReads();
     testReplayMatchesThePacketAnalysis();

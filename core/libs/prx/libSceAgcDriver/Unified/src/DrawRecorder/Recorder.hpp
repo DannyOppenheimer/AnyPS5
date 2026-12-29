@@ -906,7 +906,14 @@ private:
     void openChain(const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, Graphics::Recorder& recorder, const ChainStart& start);
     bool prepareChain(Hand& hand, const Context& context);
     DrawChain::Miss chainCurrent(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, DrawChain::Miss& shape);
-    [[nodiscard]] SampledMemo* sampledMemoFor(const Heap::DeferredImage& deferred);
+    [[nodiscard]] std::size_t sampledPlace(const SampledMemoKey& key) const { return static_cast<std::size_t>((SampledMemoHash{}(key) * 11400714819323198485ull) >> 48u) & (sampledFast.size() - 1u); }
+    [[nodiscard]] SampledMemo* sampledMemoFor(const Heap::DeferredImage& deferred, std::size_t slot);
+    void seekImages(const Resolve::ResolvedDraw& draw);
+    void seekMemos(const Resolve::ResolvedDraw& draw);
+    void forgetSampled() {
+        sampledMemos.clear();
+        for (auto& fast : sampledFast) fast.memo = nullptr;
+    }
     [[nodiscard]] bool metadataPlaceOpen(const Images::Surface& record, std::span<const std::uint32_t, 8> words) const;
     void keepArray(Graphics::Recorder& recorder, SampledMemo& memo, const std::shared_ptr<Images::DepthArray>& array);
     void rememberArray(const SampledMemoKey& key, std::size_t fast, const std::shared_ptr<Images::DepthArray>& array, std::uint32_t slot, std::uint64_t depths);
@@ -917,7 +924,7 @@ private:
     [[nodiscard]] bool directColor(Graphics::Recorder& recorder, Images::SurfaceTable& table, SampledMemo& memo, std::span<const std::uint32_t, 8> words);
     [[nodiscard]] SampledMemo* storageMemoFor(const Heap::DeferredImage& deferred);
     [[nodiscard]] bool directStorage(Graphics::Recorder& recorder, Images::SurfaceTable& table, const Heap::DeferredImage& deferred, std::uint32_t& slot);
-    [[nodiscard]] DrawChain::Miss directImages(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw);
+    [[nodiscard]] DrawChain::Miss directImages(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, bool sought = false);
 
     [[nodiscard]] static bool readsDepth(const Images::DepthRecord& record, const std::pair<std::uint64_t, std::uint64_t>& read) {
         return std::ranges::any_of(planeRangesOf(record), [&](const auto& plane) { return plane.first != 0u && plane.second != 0u && read.first < plane.first + plane.second && plane.first < read.second; });
@@ -1031,6 +1038,7 @@ private:
         bool fenced = false;
         bool anyReads = false;
         bool emitted = false;
+        bool placesStages = false;
         std::uint32_t taken = 1;
         RunEnd end = RunEnd::Items;
         DrawChain::Miss miss = DrawChain::Miss::None;
@@ -1233,6 +1241,13 @@ private:
     std::array<StoresThroughAddrEntry, 2048> storesThroughAddrCache{};
     std::array<StoresThroughAddrEntry, 2048> hasBdaPagetableCache{};
     std::array<UnattributedBdaEntry, 4096> unattributedBdaCache{};
+    struct UnnamedAccess {
+        std::weak_ptr<void> pipeline;
+        std::uint64_t hash = 0;
+        UnattributedBdaAccess access;
+    };
+    std::array<UnnamedAccess, 1024> unnamedAccesses{};
+    [[nodiscard]] UnattributedBdaAccess unnamedAccessOf(const Resolve::ResolvedDraw& draw, const RecordAhead::FoundPipeline& made);
     std::shared_ptr<void> keptMirrorTable;
     const Tables::Mirror* keptTableMap = nullptr;
     std::array<std::pair<std::uint64_t, std::uint32_t>, 512> knownNullNotedCache{};
@@ -1578,8 +1593,12 @@ private:
     std::uint64_t apartCreations = 0;
     std::uint64_t apartDepths = 0;
     std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> sampledMemos;
-    std::array<SampledMemoKey, SampledMemosKept> sampledFastKeys{};
-    std::array<SampledMemo*, SampledMemosKept> sampledFastPtrs{};
+    std::array<SampledFast, SampledMemosKept> sampledFast{};
+    struct SeenImage {
+        std::size_t slot = 0;
+        SampledMemo* memo = nullptr;
+    };
+    std::vector<SeenImage> directSeen;
     std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> storageMemos;
     std::array<SampledMemoKey, 2048> storageFastKeys{};
     std::array<SampledMemo*, 2048> storageFastPtrs{};

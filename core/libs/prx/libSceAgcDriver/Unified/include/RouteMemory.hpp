@@ -39,6 +39,7 @@ struct Totals {
     std::atomic<std::uint64_t> consumes{0};
     std::atomic<std::uint64_t> consumesSkipped{0};
     std::atomic<std::uint64_t> consumesCovered{0};
+    std::atomic<std::uint64_t> consumesAhead{0};
     std::atomic<std::uint64_t> ranges{0};
     std::atomic<std::uint64_t> dirtyBytes{0};
     std::atomic<std::uint64_t> consumeNanoseconds{0};
