@@ -1665,6 +1665,8 @@ Optimisations have broken these before, so:
   (d) Stores of the driver into guest memory (I42) are no change by the game: they neither keep the page open nor take the note of (c).
   (e) Only pages with a change are reported as changed by the game (`withoutQuietOpen`), otherwise every open page would wake its readers at every collection.
   (f) A page that the card has written and that is not marked as shared still closes at every collection: it has no old content to compare with.
+  (h) The third write opens, not the second. With the second write as the limit (29 Dec, switched every 16 frames, for all pages and for these alone) the user saw the picture of Stray fade to black and back; before that test there was nothing of the kind. The cause is not known, and it brought no frame time. Whoever lowers the limit
+  has to explain that first.
   (g) A store of the driver that settles an open page sends the changed words, no longer the whole page.
   Stray, switched inside one run: 0.81 ms a frame less (error 0.11), record thread 0.85 less, GPU 0.40 less; faults 860 to 445 a frame, the two threads spend 2.4 instead of 6.3 ms a frame in them. Counter: `[recode-memory]`, "shared pages left open". Tests: `testSharedPagesStayOpenWhileWritten` (`UnifiedPageTable.cpp`), `testSharedPagesStayOpenAndExact` (`UnifiedGpuOwned.cpp`: a random mix of stores, loads, results, landings,
   labels and write-backs; every word of both copies after every step). Seven faults put in on purpose were all found by it.
