@@ -494,9 +494,9 @@ Optimisations have broken these before, so:
   decode reads and, apart from them, the pages of its other reads. Together they hold every page of `uses` and `decodeReads`
   outside targets, writes and images, so the short path asks about the same memory as before (63 reads a draw become 10
   asks in Astro Bot). Whoever adds a kind of read to a draw after it is built has to add it to the lists.
-  The list is made where the draw is finished, and for many draws that is `rc commit`, one thread for all of them. A read
+  The list is made where the draw is finished. Until I118 that was `rc commit` for many draws, one thread for all of them. A read
   is therefore joined to the pages already listed before anything is sorted; sorting every read cost Age of Mythology 2.8 ms
-  of that thread a frame and starved the recorder. Work added to `finishBuiltDraw` has to be measured on `rc commit`.
+  of that thread a frame and starved the recorder. Work added to `finishReplayed` is still paid by that one thread.
   (q) The thread that finishes a draw lists up to 62 cache lines the recorder will read for it (`Touches::Collect`), and the
   recorder prefetches them two draws ahead, the draw object four ahead. A list only holds
   addresses for prefetching; nothing is read through it, so a stale address is harmless. Only the thread that pops a queue may
@@ -1589,6 +1589,15 @@ Optimisations have broken these before, so:
   of its inputs lies in memory that is mapped twice by now: a second mapping changes that answer without touching the block's own addresses, so it is asked again. An unknown list means the old way. A refusal is not remembered, because more draws may be ready later.
   Counter: "blocks kept over a change of the memory map elsewhere". Test: `agc_unified_draw_packs` (`testMapChanges`).
 
+- **I118. A draw without a plan is finished on the builder that built it.** `rc commit` resolved every such draw by itself, one after another: descriptors, table maps, the plan, the pack, the look ahead for the recorder. In the cutscene of 007 that were 1,330 draws a frame
+  at 22 us, because draws with image tables take no plan (`learnPlan`, "image tables"; comparing the table memory was tried on 11 Dec and missed too often). The thread was full (30.3 of 32.9 ms), the recorder waited for it and eight builders were idle for two thirds of the time.
+  Rule: (a) `finishJob` runs on the builder right after the build. What it needs for itself, counts, lists and the memo of layouts, belongs to the thread (`Finishing`); the report adds the threads up.
+  (b) The lock `mutex` covers the refill of descriptors, the table maps and the rectangle shaders, nothing else, and their pointers are read only under it: a change of the device takes them away.
+  (c) `rc commit` hands over in order and does for every draw what a replayed draw needs there (`finishReplayed`). Whatever is added to it is paid by one thread for all draws.
+  (d) Versions of a table map are no longer made in the order of the game. Each version is complete in itself; the list of changes against its predecessor only saves time.
+  (e) A batch goes into one pack, replayed and built draws alike, so the recorder sees fewer and longer blocks.
+  Result, 007 cutscene: 32.9 to 26.4 ms a frame, 1 % worst 88 to 44 ms, `rc commit` 30.3 to 6.6 ms. The memo of finished stages is gone: it answered 2 % of the stages. Tests: `agc_driver_image_table*`, `agc_driver_bindless*`, `agc_driver_heap_device_replacement`, `agc_driver_unified_*`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
@@ -1617,7 +1626,7 @@ game threads --submit (copy only)--> lane, one per queue
 |---|---|---|
 | Submit | game thread | Copies the submission and its register lists. |
 | Lane | `rc lane`, one per queue | Decode, structural key, read lists, replay, the consume of dirty memory. |
-| Builders | `rc builder`, a pool | Full resolve, capture and program build when there is no plan; texture tables. |
+| Builders | `rc builder`, a pool | Replay of plans; without a plan the capture, the program build and the whole resolve (I118); texture tables. |
 | Commit | `rc commit` | Hands finished builds to the recorder in order. |
 | Ahead | `rc ahead` | Prepares memory and pipelines for operations the recorder has not reached. |
 | Record | `rc record` | Barriers, images, passes, descriptor sets, draws and dispatches. |

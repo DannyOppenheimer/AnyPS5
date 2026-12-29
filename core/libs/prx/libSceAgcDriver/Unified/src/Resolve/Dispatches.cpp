@@ -57,6 +57,8 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& oper
     job->Item().submission = state.Held();
     job->targets = buildTargets.load(std::memory_order_acquire);
     job->memoryTicket = state.memoryTicket;
+    job->finish = &Resolver::finishJob;
+    job->resolver = this;
     job->dispatch = true;
     return job;
 }
@@ -70,6 +72,8 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::drawJob(const Operation& operatio
     job->held = loopItem(operation, nullptr, state);
     job->targets = buildTargets.load(std::memory_order_acquire);
     job->memoryTicket = state.memoryTicket;
+    job->finish = &Resolver::finishJob;
+    job->resolver = this;
     return job;
 }
 
@@ -89,7 +93,6 @@ inline void Resolver::poolDispatch(const Operation& operation, const ResolveInpu
     job->patch.assign(patch.begin(), patch.end());
     job->held = loopItem(operation, nullptr, state);
     job->replay = &Resolver::replayDispatch;
-    job->replayer = this;
     {
         std::lock_guard pendingLock(pendingMutex);
         pushPendingLocked(operation.queue, job);
@@ -120,7 +123,6 @@ inline bool Resolver::replayDispatch(void* resolver, BuiltDrawJob& job) {
 inline void Resolver::holdDraw(const Operation& operation, const ResolveInput& state) {
     auto job = drawJob(operation, state);
     job->replay = &Resolver::replayHeld;
-    job->replayer = this;
     auto& held = heldDraws[operation.queue];
     held.Hold(std::move(job), true);
     if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
@@ -233,6 +235,7 @@ inline bool Resolver::EarlyHolds(const Loop::Item& item) {
     EarlyResolve::NoteRenewed(early.program, verdict);
     auto job = std::move(early.again);
     early.again.reset();
+    job->finish = nullptr;
     job->renew = [this, held = std::weak_ptr<EarlyDispatch>(item.early)](BuiltDrawJob& built) {
         if (const auto target = held.lock()) renewDispatch(built, *target);
     };
@@ -242,20 +245,12 @@ inline bool Resolver::EarlyHolds(const Loop::Item& item) {
 
 inline void Resolver::renewDispatch(BuiltDrawJob& job, EarlyDispatch& early) {
     std::shared_ptr<const ResolvedDraw> dispatch;
-    std::shared_ptr<VulkanDevice> device;
-    const Graphics::Context* bound = nullptr;
     const auto previous = currentResolvingQueue();
     setResolvingQueue(job.Op().queue);
     try {
         const TableUpdates::PointScope tablePoint({job.Op().queue, job.Op().submission, job.Op().packetOffset});
-        {
-            std::lock_guard lock(mutex);
-            dispatch = finishBuiltDispatch(job);
-            device = attached;
-            bound = context.get();
-        }
-        noteWriters(job.Op(), dispatch.get());
-        if (dispatch != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *dispatch);
+        dispatch = finishBuiltDispatch(job);
+        if (dispatch != nullptr) finishReplayed(job.Op(), *dispatch, true);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[recode-resolve] decoding a dispatch again threw: %s\n", error.what());
         dispatch = nullptr;

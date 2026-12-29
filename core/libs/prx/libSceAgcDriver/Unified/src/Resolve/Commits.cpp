@@ -84,44 +84,35 @@ inline void Resolver::commitBatch(std::uint32_t queue, CommitBatch& batch) {
     batch.jobs.clear();
 }
 
-inline void Resolver::commitJob(BuiltDrawJob& job) {
-    if (job.passthrough) {
-        if (job.replayed && job.Item().resolved != nullptr) finishReplayed(job.Op(), *job.Item().resolved, job.dispatch);
-        return;
-    }
+inline void Resolver::finishJob(void* resolver, BuiltDrawJob& job) {
+    auto& self = *static_cast<Resolver*>(resolver);
+    auto& item = job.Item();
     StageCosts::Note(StageCosts::Stage::Resolve, 0u, 1u);
-    std::shared_ptr<const ResolvedDraw> draw;
-    std::shared_ptr<VulkanDevice> device;
-    const Graphics::Context* bound = nullptr;
-    {
-        std::lock_guard lock(mutex);
-        auto* learned = job.learn ? &job.learned : nullptr;
-        draw = job.dispatch ? finishBuiltDispatch(job, learned) : finishBuiltDraw(job, learned);
-        device = attached;
-        bound = context.get();
+    auto* learned = job.learn ? &job.learned : nullptr;
+    auto draw = job.dispatch ? self.finishBuiltDispatch(job, learned) : self.finishBuiltDraw(job, learned);
+    DrawPacks::Reference packed;
+    if (draw != nullptr && job.dispatch) packed = DrawPacks::AddDispatch(*draw);
+    else if (draw != nullptr && item.parameters) packed = DrawPacks::Add(*draw, *item.parameters);
+    item.pack = std::move(packed.pack);
+    item.packDraw = packed.index;
+    item.follows = false;
+    if (draw != nullptr) {
+        if (job.learn) self.learnPlan(job, *draw);
+        if (!job.dispatch) {
+            if (item.parameters) item.offsetRefusal = ApplyDrawOffsets(*draw, *item.parameters);
+            item.prepared = Record::PrepareOnBuilder(*draw, job.Op().submission);
+            if (item.parameters && item.offsetRefusal == nullptr) item.follows = DrawPacks::NoteCall({item.pack, item.packDraw}, draw, *item.parameters);
+        }
     }
-    if (job.learn && draw != nullptr) learnPlan(job, *draw);
-    noteWriters(job.Op(), draw.get());
-    if (draw != nullptr && device != nullptr && bound != nullptr) {
-        if (job.dispatch) Record::PrebuildDispatch(*bound, *device, *draw);
-        else static_cast<void>(Record::RecordDrawPipelinePending(*bound, *draw, false));
-    }
-    if (!job.dispatch && draw != nullptr && job.Item().parameters) {
-        auto packed = DrawPacks::Add(*draw, *job.Item().parameters);
-        job.Item().pack = std::move(packed.pack);
-        job.Item().packDraw = packed.index;
-        job.Item().offsetRefusal = ApplyDrawOffsets(*draw, *job.Item().parameters);
-    }
-    if (job.dispatch && draw != nullptr) {
-        auto packed = DrawPacks::AddDispatch(*draw);
-        job.Item().pack = std::move(packed.pack);
-        job.Item().packDraw = packed.index;
-    }
-    job.Item().resolved = std::move(draw);
-    if (!job.dispatch && job.Item().resolved != nullptr) {
-        job.Item().prepared = Record::PrepareOnBuilder(*job.Item().resolved, job.Op().submission);
-        if (job.Item().parameters && job.Item().offsetRefusal == nullptr) job.Item().follows = DrawPacks::NoteCall({job.Item().pack, job.Item().packDraw}, job.Item().resolved, *job.Item().parameters);
-    }
+    item.resolved = std::move(draw);
+    job.replayed = item.resolved != nullptr;
+    job.passthrough = true;
+    job.Release();
+}
+
+inline void Resolver::commitJob(BuiltDrawJob& job) {
+    if (!job.passthrough) finishJob(this, job);
+    if (job.replayed && job.Item().resolved != nullptr) finishReplayed(job.Op(), *job.Item().resolved, job.dispatch);
 }
 
 inline void Resolver::commitReady(std::uint32_t queue) {

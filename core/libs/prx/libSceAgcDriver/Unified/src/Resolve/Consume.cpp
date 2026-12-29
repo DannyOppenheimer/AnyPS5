@@ -25,7 +25,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
         if (Plans::Enabled()) Plans::NoteFlip();
     }
     if (IsDispatch(operation.kind)) {
-        if (attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
+        if (canResolve(state)) {
             if (poolsDispatch(operation, state)) {
                 poolDispatch(operation, state);
                 return;
@@ -51,23 +51,9 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
             drainQueue(operation.queue, 0u, true);
             return;
         }
-        awaitMemory(operation, state);
-        drainQueue(operation.queue, 0u, false, "awaiting builds: before a serial dispatch");
-        std::shared_ptr<const ResolvedDraw> dispatch;
-        std::shared_ptr<VulkanDevice> device;
-        const Graphics::Context* bound = nullptr;
-        awaitTurn(operation.queue);
-        {
-            std::lock_guard lock(mutex);
-            setResolvingQueue(operation.queue);
-            dispatch = resolveDispatch(operation, state);
-            setResolvingQueue(~0u);
-            device = attached;
-            bound = context.get();
-        }
-        noteWriters(operation, dispatch.get());
-        if (dispatch != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *dispatch);
-        Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(dispatch), state));
+        drainQueue(operation.queue, 0u, false, "awaiting builds: before a dispatch without a device");
+        noteNoDevice(true);
+        Loop::QueueFor(operation.queue).Push(loopItem(operation, nullptr, state));
         notePushed(operation);
         return;
     }
@@ -114,7 +100,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
             }
         }
     }
-    if (operation.resolved && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
+    if (operation.resolved && canResolve(state)) {
         if (poolsReplays(operation.queue)) {
             holdDraw(operation, state);
             return;
@@ -138,25 +124,10 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
         return;
     }
     sendHeldDraws(operation.queue);
-    awaitMemory(operation, state);
-    drainQueue(operation.queue, 0u, false, "awaiting builds: before a serial draw");
-    std::shared_ptr<const ResolvedDraw> draw;
-    std::shared_ptr<VulkanDevice> device;
-    const Graphics::Context* bound = nullptr;
-    if (operation.resolved) {
-        awaitTurn(operation.queue);
-        std::lock_guard lock(mutex);
-        setResolvingQueue(operation.queue);
-        draw = resolve(operation, state);
-        setResolvingQueue(~0u);
-        device = attached;
-        bound = context.get();
-    }
-    noteWriters(operation, draw.get());
-    if (draw != nullptr && device != nullptr && bound != nullptr) static_cast<void>(Record::RecordDrawPipelinePending(*bound, *draw, false));
-    Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(draw), state));
+    drainQueue(operation.queue, 0u, false, "awaiting builds: before a draw without a device");
+    if (operation.resolved) noteNoDevice(false);
+    Loop::QueueFor(operation.queue).Push(loopItem(operation, nullptr, state));
     notePushed(operation);
-    return;
 }
 
 inline void Resolver::ConsumeFailed(const Operation& operation, const char* what) {

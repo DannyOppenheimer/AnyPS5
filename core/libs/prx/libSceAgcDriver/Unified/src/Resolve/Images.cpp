@@ -130,7 +130,7 @@ inline std::optional<Heap::ResolvedImage> Resolver::surfaceImage(const Heap::Slo
     }
     if (found.has_value()) view = found->surface->device->View(key->view, request.kind, why);
     if (view == 0u) {
-        totals.surfaceRefusals++;
+        ++surfaceRefusals;
         noteSurfaceReason(why);
         fallback = true;
         return std::nullopt;

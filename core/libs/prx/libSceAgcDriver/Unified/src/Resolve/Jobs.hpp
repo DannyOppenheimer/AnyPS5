@@ -226,7 +226,8 @@ struct JobFacts {
     std::shared_ptr<EarlyDispatch> early;
     std::function<void(BuiltDrawJob&)> renew;
     bool (*replay)(void*, BuiltDrawJob&) = nullptr;
-    void* replayer = nullptr;
+    void (*finish)(void*, BuiltDrawJob&) = nullptr;
+    void* resolver = nullptr;
     std::vector<std::shared_ptr<BuiltDrawJob>> followers;
     std::vector<Plans::StageLearn> learned;
     std::unique_ptr<ProgramSet> programSet;

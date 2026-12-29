@@ -145,8 +145,6 @@ struct Totals {
     std::uint64_t fillNanoseconds = 0;
     std::uint64_t tableNanoseconds = 0;
     std::uint64_t mirrorNanoseconds = 0;
-    std::uint64_t tableMissNanoseconds = 0;
-    std::uint64_t tableMisses = 0;
     std::uint64_t mirrorUnchangedNanoseconds = 0;
     std::uint64_t mirrorInPlaceNanoseconds = 0;
     std::uint64_t layoutNanoseconds = 0;
@@ -161,13 +159,19 @@ struct Totals {
     std::uint64_t tableUses = 0;
     std::uint64_t tableTargetHolds = 0;
     std::uint64_t tablePlaceholders = 0;
-    std::uint64_t surfaceRefusals = 0;
-    std::uint64_t fastStageHits = 0;
-    std::uint64_t fastStageMisses = 0;
-    std::array<std::uint64_t, 8> fastStageWhy{};
     Bindings::SourceCounts sources;
     std::map<std::string, std::uint64_t> reasons;
     std::array<std::uint64_t, PhaseCount> phases{};
+
+    void Add(const Totals& other) {
+        for (const auto count : {&Totals::draws, &Totals::resolved, &Totals::refused, &Totals::noDevice, &Totals::stages, &Totals::slots, &Totals::programNanoseconds, &Totals::slotNanoseconds, &Totals::bufferNanoseconds,
+                 &Totals::requestNanoseconds, &Totals::fillNanoseconds, &Totals::tableNanoseconds, &Totals::mirrorNanoseconds, &Totals::mirrorUnchangedNanoseconds, &Totals::mirrorInPlaceNanoseconds, &Totals::layoutNanoseconds,
+                 &Totals::uses, &Totals::incomplete, &Totals::indirect, &Totals::targetUses, &Totals::bufferUses, &Totals::imageUses, &Totals::placeholderDraws, &Totals::tableStages, &Totals::tableUses, &Totals::tableTargetHolds,
+                 &Totals::tablePlaceholders}) this->*count += other.*count;
+        for (const auto count : {&Bindings::SourceCounts::words, &Bindings::SourceCounts::guest, &Bindings::SourceCounts::pageTable, &Bindings::SourceCounts::fault, &Bindings::SourceCounts::gds, &Bindings::SourceCounts::tableMap}) sources.*count += other.sources.*count;
+        for (const auto& [reason, count] : other.reasons) reasons[reason] += count;
+        for (std::size_t phase = 0; phase < PhaseCount; ++phase) phases[phase] += other.phases[phase];
+    }
 };
 
 struct BuiltDrawJob;

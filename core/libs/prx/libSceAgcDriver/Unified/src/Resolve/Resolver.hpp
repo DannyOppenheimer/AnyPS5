@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RESOLVE_RESOLVER_HPP
 
 #include "prx/libSceAgcDriver/Unified/src/Resolve/Builders.hpp"
+#include "prx/libSceAgcDriver/Unified/src/Resolve/Finishing.hpp"
 
 namespace AgcDriver::Unified::Resolve {
 
@@ -136,6 +137,7 @@ private:
     void commitBatch(std::uint32_t queue, CommitBatch& batch);
     void handOver(std::uint32_t queue, std::vector<Loop::ItemPtr>& items);
 
+    static void finishJob(void* resolver, BuiltDrawJob& job);
     void commitJob(BuiltDrawJob& job);
     void commitReady(std::uint32_t queue);
     void awaitRoom(std::uint32_t queue, std::size_t keepLimit);
@@ -143,11 +145,23 @@ private:
     bool lockForCommit(std::unique_lock<SrwMutex>& commitLock, std::uint32_t queue, std::size_t keepLimit);
     void drainQueue(std::uint32_t queue, std::size_t keepLimit = 0u, bool onlyReady = false, const char* why = nullptr);
     void drainAllQueues();
-    std::shared_ptr<const ResolvedDraw> resolve(const Operation& operation, const ResolveInput& state);
-    std::shared_ptr<const ResolvedDraw> resolveDispatch(const Operation& operation, const ResolveInput& state);
+    [[nodiscard]] bool canResolve(const ResolveInput& state);
+    void noteNoDevice(bool dispatch);
+    [[nodiscard]] Finishing& finishing();
+    [[nodiscard]] static Heap::Stamps stampsNow();
     static void prepareAnalysis(const StageProgram& stage);
+    [[nodiscard]] static bool readsTableMap(const StageProgram& stage);
     void prepareTables(ProgramSet& programs);
-    std::shared_ptr<const ResolvedDraw> resolveStages(Totals& counts, ResolvedDraw draw, ProgramSet& programs, const QueueState& queue, std::size_t beforeTargets, std::chrono::steady_clock::time_point slotsStarted, std::vector<Plans::StageLearn>* learned = nullptr);
+    [[nodiscard]] static bool stageRequests(const StageProgram& stage, const ProgramSet& programs, std::vector<Heap::SlotRequest>& requests, std::string& reason);
+    [[nodiscard]] static std::vector<std::pair<std::uint32_t, const char*>> noteSamplers(const StageProgram& stage, std::span<const Heap::SlotRequest> requests);
+    [[nodiscard]] bool fillSlots(Finishing& work, ResolvedStage& resolved, std::uint64_t& placeholders, std::string& reason);
+    [[nodiscard]] std::shared_ptr<const Tables::Mirror> buildTableMap(Totals& counts, const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, Tables::PreparedTables* prepared, std::vector<Heap::ImageUse>& uses, std::uint64_t& placeholders, std::string& reason);
+    [[nodiscard]] bool stageTables(Finishing& work, ResolvedStage& resolved, TableParts parts, StageOutcome& outcome, std::string& reason);
+    [[nodiscard]] static Plans::StageLearn learnStage(const Finishing& work, const ResolvedStage& resolved, StageOutcome outcome);
+    [[nodiscard]] bool finishStage(Finishing& work, ResolvedDraw& draw, const ProgramSet& programs, StageProgram& stage, std::string& reason);
+    static void addTableUses(Finishing& work, ResolvedDraw& draw, std::size_t targetsBegin, std::size_t targetsEnd);
+    [[nodiscard]] static bool describeLayout(LayoutMemo& layouts, ResolvedDraw& draw, std::string& reason);
+    std::shared_ptr<const ResolvedDraw> resolveStages(Finishing& work, ResolvedDraw draw, BuiltDrawJob& job, std::size_t beforeTargets);
 
 public:
     std::string Line();
@@ -163,8 +177,6 @@ private:
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
     }
 
-    static void noteProgram(std::uint64_t& total, std::chrono::steady_clock::time_point from);
-
     template <typename Counts>
     static void noteSlots(Counts& counts, std::chrono::steady_clock::time_point from);
     void noteRefusal(const std::string& reason);
@@ -173,7 +185,7 @@ public:
     std::string TakeRefusal();
 
 private:
-    void refuse(Totals& counts, const std::string& reason);
+    void refuse(Finishing& work, const std::string& reason);
     std::optional<Heap::ResolvedImage> image(const Heap::SlotRequest& request);
     std::optional<Heap::ResolvedImage> deferredImage(const Heap::SlotRequest& request);
 
@@ -229,56 +241,14 @@ private:
     std::unique_ptr<Tables::TableMirror> mirror;
     static std::size_t tableMemoBudgetBytes();
     Tables::TableResolutions resolutions{tableMemoBudgetBytes(), true, Tables::ResolutionIdleFinds};
-    struct FastTableEntry {
-        std::weak_ptr<const ShaderRecompiler::ResourceCapture> capture;
-        const ShaderRecompiler::ResourceCapture* capturePtr = nullptr;
-        const void* variantPtr = nullptr;
-        std::uint64_t memoKey = 0;
-        std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> tables;
-    };
-    std::array<FastTableEntry, 256> fastTables{};
-    std::uint64_t fastMisses = 0;
-    struct FastLayoutEntry {
-        std::uint32_t count = 0;
-        std::array<decltype(StageProgram::stage), 4> stages{};
-        std::array<const ShaderRecompiler::RecompileResult*, 4> results{};
-        std::array<std::weak_ptr<const ShaderRecompiler::RecompileResult>, 4> owners{};
-        Bindings::Layout layout;
-    };
     Rectangles rectangles;
-    std::array<FastLayoutEntry, 256> fastLayouts{};
-    struct FastStageEntry {
-        std::weak_ptr<const ShaderRecompiler::ResourceCapture> capture;
-        std::weak_ptr<const ShaderRecompiler::CompiledVariant> variant;
-        std::weak_ptr<const ShaderRecompiler::RecompileResult> result;
-        const ShaderRecompiler::ResourceCapture* capturePtr = nullptr;
-        const ShaderRecompiler::CompiledVariant* variantPtr = nullptr;
-        const ShaderRecompiler::RecompileResult* resultPtr = nullptr;
-        bool allowStorage = false;
-        bool hasTableMap = false;
-        bool gpuServed = false;
-        Heap::Stamps stamps{};
-        std::uint64_t storageWrittenVersion = 0;
-        std::vector<GuestUse> bufferUses;
-        std::vector<KnownBufferMemo> knownBuffers;
-        std::vector<std::uint32_t> slots;
-        std::vector<std::weak_ptr<const void>> owners;
-        std::vector<Heap::DeferredImage> deferredImages;
-        std::vector<Heap::ImageUse> imageUses;
-        std::vector<Heap::Span> nonDeferredImageSpans;
-        std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> tables;
-        std::vector<std::pair<std::uint32_t, const char*>> samplerDowngrades;
-    };
-    std::array<FastStageEntry, 2048> fastStages{};
-    std::vector<Heap::ImageUse> imageUsesScratch;
-    std::vector<Heap::ImageUse> tableUsesScratch;
-    std::vector<Heap::SlotRequest> requestsScratch;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> heldScratch;
+    std::atomic<std::uint64_t> attachments{0};
+    SrwMutex finishersMutex;
+    std::vector<std::shared_ptr<Finishing>> finishers;
     TemplateTable templates{templateBudget()};
     PacketTable<ResolvedDraw> handoff;
     PacketTable<ResolvedDraw> dispatchHandoff;
-    Totals totals;
-    Totals dispatchTotals;
+    std::uint64_t surfaceRefusals = 0;
     std::set<std::string> seenReasons;
     std::set<std::string> seenSurfaceReasons;
     struct RangePairHash {
@@ -293,7 +263,7 @@ private:
     std::map<std::uint64_t, std::uint64_t> storageWritten;
     std::atomic<std::uint64_t> storageWrittenVersion{0};
     std::map<std::string, std::uint64_t> surfaceReasons;
-    bool firstBuilt = false;
+    std::atomic<bool> firstBuilt{false};
     bool firstImage = false;
 };
 

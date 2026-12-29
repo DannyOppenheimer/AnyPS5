@@ -4,24 +4,52 @@ namespace AgcDriver::Unified::Resolve {
 
 namespace {
 
+inline Finishing& Resolver::finishing() {
+    static FastTls<std::shared_ptr<Finishing>> ownTls;
+    auto& own = ownTls.Get();
+    if (own == nullptr) {
+        own = std::make_shared<Finishing>();
+        std::lock_guard lock(finishersMutex);
+        finishers.push_back(own);
+    }
+    return *own;
+}
+
+inline bool Resolver::canResolve(const ResolveInput& state) {
+    const auto* submission = state.CurrentSubmission();
+    if (submission == nullptr || submission->shaders == nullptr) return false;
+    const auto ready = [&] { return attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire); };
+    if (ready()) return true;
+    { std::lock_guard attaching(mutex); }
+    return ready();
+}
+
+inline void Resolver::noteNoDevice(bool dispatch) {
+    auto& work = finishing();
+    std::lock_guard own(work.mutex);
+    auto& counts = work.Begin(dispatch, attachments.load(std::memory_order_acquire), nullptr);
+    counts.noDevice++;
+    noteRefusal("no device");
+}
+
 inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDispatch(BuiltDrawJob& job, std::vector<Plans::StageLearn>* learned) {
-    dispatchTotals.draws++;
-    if (refill == nullptr) {
-        dispatchTotals.noDevice++;
-        noteRefusal("no device");
+    if (!hasRefill.load(std::memory_order_acquire)) {
+        noteNoDevice(true);
         return nullptr;
     }
-    for (std::size_t phase = 0; phase < PhaseCount; ++phase) dispatchTotals.phases[phase] += job.Programs().nanoseconds[phase];
-    dispatchTotals.programNanoseconds += job.buildNanoseconds;
+    auto& work = finishing();
+    std::lock_guard own(work.mutex);
+    auto& counts = work.Begin(true, attachments.load(std::memory_order_acquire), learned);
+    for (std::size_t phase = 0; phase < PhaseCount; ++phase) counts.phases[phase] += job.Programs().nanoseconds[phase];
+    counts.programNanoseconds += job.buildNanoseconds;
     if (!job.built) {
-        refuse(dispatchTotals, job.reason);
+        refuse(work, job.reason);
         return nullptr;
     }
-    const auto slotsStarted = std::chrono::steady_clock::now();
     ResolvedDraw dispatch{job.Op(), {}, {}, true};
     const auto& facts = job.Op().dispatch;
     if (facts.indirect) {
-        dispatchTotals.indirect++;
+        counts.indirect++;
         if (facts.indirectAddress != 0u) dispatch.uses.push_back({facts.indirectAddress, 3u * sizeof(std::uint32_t), false});
         else dispatch.complete = false;
     }
@@ -30,36 +58,32 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDispatch(BuiltDr
         if (address != 0u && size != 0u) dispatch.uses.push_back({address, size, false});
     }
     const auto beforeTargets = dispatch.uses.size();
-    auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.Programs(), job.Whole(), beforeTargets, slotsStarted, learned);
-    return resolved;
+    return resolveStages(work, std::move(dispatch), job, beforeTargets);
 }
 
 inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDraw(BuiltDrawJob& job, std::vector<Plans::StageLearn>* learned) {
-    totals.draws++;
-    if (refill == nullptr) {
-        totals.noDevice++;
-        noteRefusal("no device");
+    if (!hasRefill.load(std::memory_order_acquire)) {
+        noteNoDevice(false);
         return nullptr;
     }
-    for (std::size_t phase = 0; phase < PhaseCount; ++phase) totals.phases[phase] += job.Programs().nanoseconds[phase];
-    totals.programNanoseconds += job.buildNanoseconds;
+    auto& work = finishing();
+    std::lock_guard own(work.mutex);
+    auto& counts = work.Begin(false, attachments.load(std::memory_order_acquire), learned);
+    for (std::size_t phase = 0; phase < PhaseCount; ++phase) counts.phases[phase] += job.Programs().nanoseconds[phase];
+    counts.programNanoseconds += job.buildNanoseconds;
     if (!job.built) {
         std::vector<GuestUse> targets;
         TargetUses(job.Whole(), targets);
         noteTargetWrites(targets);
-        refuse(totals, job.reason);
+        refuse(work, job.reason);
         return nullptr;
     }
-    const auto slotsStarted = std::chrono::steady_clock::now();
-    if (!firstBuilt) {
-        firstBuilt = true;
-        std::fprintf(stderr, "[recode-resolve] first program set: %zu stages\n", job.Programs().stages.size());
-    }
+    if (!firstBuilt.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[recode-resolve] first program set: %zu stages\n", job.Programs().stages.size());
     ResolvedDraw draw{job.Op(), {}, {}, true};
     const auto& facts = job.Op().draw;
     if (facts.indexed && facts.indexAddress != 0u) draw.uses.push_back({facts.indexAddress, static_cast<std::uint64_t>(facts.indexCount) * facts.indexSize, false});
     if (facts.indirect) {
-        totals.indirect++;
+        counts.indirect++;
         if (facts.indirectAddress != 0u && facts.indirectBytes != 0u) draw.uses.push_back({facts.indirectAddress, facts.indirectBytes, false});
         else draw.complete = false;
         if (facts.countAddress != 0u) draw.uses.push_back({facts.countAddress, sizeof(std::uint32_t), false});
@@ -71,14 +95,14 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDraw(BuiltDrawJo
     const auto beforeTargets = draw.uses.size();
     TargetUses(job.Programs().decode.state, draw.uses);
     noteTargetWrites(std::span<const GuestUse>(draw.uses).subspan(beforeTargets));
-    totals.targetUses += draw.uses.size() - beforeTargets;
+    counts.targetUses += draw.uses.size() - beforeTargets;
     draw.targetBegin = beforeTargets;
     draw.targetEnd = draw.uses.size();
     auto state = std::make_shared<Graphics::State>(job.Programs().decode.state);
     state->passShape.number = DrawChain::PassShapeOf(*state);
     draw.state = std::move(state);
     draw.offsets = frontOffsets(job.Programs());
-    return resolveStages(totals, std::move(draw), job.Programs(), job.Whole(), beforeTargets, slotsStarted, learned);
+    return resolveStages(work, std::move(draw), job, beforeTargets);
 }
 
 }

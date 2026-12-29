@@ -5,12 +5,22 @@ namespace AgcDriver::Unified::Resolve {
 namespace {
 
 inline std::string Resolver::Line() {
+    Totals totals;
+    Totals dispatchTotals;
+    {
+        std::lock_guard lock(finishersMutex);
+        for (const auto& work : finishers) {
+            std::lock_guard own(work->mutex);
+            totals.Add(std::exchange(work->draws, {}));
+            dispatchTotals.Add(std::exchange(work->dispatches, {}));
+        }
+    }
     std::lock_guard lock(mutex);
     char text[768];
     const auto perDraw = [&](std::uint64_t nanoseconds) { return totals.draws == 0 ? 0.0 : static_cast<double>(nanoseconds) / 1000.0 / static_cast<double>(totals.draws); };
     std::snprintf(text, sizeof(text), "[recode-resolve] %llu draws, %llu resolved, %llu refused, %llu without device; %llu stages, %llu slots; programs %.1f us, slots %.1f us per draw", static_cast<unsigned long long>(totals.draws), static_cast<unsigned long long>(totals.resolved), static_cast<unsigned long long>(totals.refused), static_cast<unsigned long long>(totals.noDevice), static_cast<unsigned long long>(totals.stages), static_cast<unsigned long long>(totals.slots), perDraw(totals.programNanoseconds), perDraw(totals.slotNanoseconds));
     std::string line = text;
-    std::snprintf(text, sizeof(text), " (buffers %.1f, requests %.1f, fill %.1f, image tables %.1f [%llu misses %.1f], mirror %.1f [unchanged %.1f, in place %.1f], layout %.1f)", perDraw(totals.bufferNanoseconds), perDraw(totals.requestNanoseconds), perDraw(totals.fillNanoseconds), perDraw(totals.tableNanoseconds), static_cast<unsigned long long>(totals.tableMisses), perDraw(totals.tableMissNanoseconds), perDraw(totals.mirrorNanoseconds), perDraw(totals.mirrorUnchangedNanoseconds), perDraw(totals.mirrorInPlaceNanoseconds), perDraw(totals.layoutNanoseconds));
+    std::snprintf(text, sizeof(text), " (buffers %.1f, requests %.1f, fill %.1f, image tables %.1f, mirror %.1f [unchanged %.1f, in place %.1f], layout %.1f)", perDraw(totals.bufferNanoseconds), perDraw(totals.requestNanoseconds), perDraw(totals.fillNanoseconds), perDraw(totals.tableNanoseconds), perDraw(totals.mirrorNanoseconds), perDraw(totals.mirrorUnchangedNanoseconds), perDraw(totals.mirrorInPlaceNanoseconds), perDraw(totals.layoutNanoseconds));
     line += text;
     if (refill != nullptr) {
         const auto refills = refill->Counts();
@@ -31,7 +41,7 @@ inline std::string Resolver::Line() {
         if (surfaces != nullptr) {
             const auto surfaceCounts = surfaces->TakeCounts();
             line += "; surfaces retired " + std::to_string(surfaceCounts.retired) + ", revived from a parked shape " + std::to_string(surfaceCounts.revived) + " (" + std::to_string(surfaceCounts.revivedElsewhere) + " at another address), recreated at a recently retired key " + std::to_string(surfaceCounts.recreatedSameKey) + " (" + std::to_string(surfaceCounts.recreatedSameDevice) + " on the same device), parked released for memory " + std::to_string(surfaceCounts.releasedForMemory) + " (" + std::to_string(surfaceCounts.retriedAfterRelease) + " creations then succeeded)";
-            std::snprintf(text, sizeof(text), "; surfaces %zu held (%llu MiB), %llu evicted (%llu GPU-written kept), %llu lookups, %llu created, %llu ready, %llu pending, %llu stale, %llu detiled, %llu GPU-written to the existing cache, %llu refused", surfaces->Size(), static_cast<unsigned long long>(surfaces->HeldBytes() >> 20u), static_cast<unsigned long long>(surfaceCounts.evicted), static_cast<unsigned long long>(surfaceCounts.evictionsKept), static_cast<unsigned long long>(surfaceCounts.lookups), static_cast<unsigned long long>(surfaceCounts.created), static_cast<unsigned long long>(surfaceCounts.ready), static_cast<unsigned long long>(surfaceCounts.pending), static_cast<unsigned long long>(surfaceCounts.stale), static_cast<unsigned long long>(surfaceCounts.detiled), static_cast<unsigned long long>(surfaceCounts.gpuWritten), static_cast<unsigned long long>(totals.surfaceRefusals));
+            std::snprintf(text, sizeof(text), "; surfaces %zu held (%llu MiB), %llu evicted (%llu GPU-written kept), %llu lookups, %llu created, %llu ready, %llu pending, %llu stale, %llu detiled, %llu GPU-written to the existing cache, %llu refused", surfaces->Size(), static_cast<unsigned long long>(surfaces->HeldBytes() >> 20u), static_cast<unsigned long long>(surfaceCounts.evicted), static_cast<unsigned long long>(surfaceCounts.evictionsKept), static_cast<unsigned long long>(surfaceCounts.lookups), static_cast<unsigned long long>(surfaceCounts.created), static_cast<unsigned long long>(surfaceCounts.ready), static_cast<unsigned long long>(surfaceCounts.pending), static_cast<unsigned long long>(surfaceCounts.stale), static_cast<unsigned long long>(surfaceCounts.detiled), static_cast<unsigned long long>(surfaceCounts.gpuWritten), static_cast<unsigned long long>(std::exchange(surfaceRefusals, 0u)));
             line += text;
             for (const auto& [why, count] : surfaceReasons) line += "; surface " + why + " " + std::to_string(count);
             surfaceReasons.clear();
@@ -81,36 +91,20 @@ inline std::string Resolver::Line() {
     std::snprintf(text, sizeof(text), "; bindings words %llu, guest %llu, page table %llu, fault %llu, gds %llu, table map %llu", static_cast<unsigned long long>(totals.sources.words), static_cast<unsigned long long>(totals.sources.guest), static_cast<unsigned long long>(totals.sources.pageTable), static_cast<unsigned long long>(totals.sources.fault), static_cast<unsigned long long>(totals.sources.gds), static_cast<unsigned long long>(totals.sources.tableMap));
     line += text;
     const auto shapes = templates.TakeCounts();
-    std::snprintf(text, sizeof(text), "; templates %llu hits, %llu builds (%llu stale), %llu evicted, %zu held, %.1f MiB; fast stages %llu hits, %llu misses", static_cast<unsigned long long>(shapes.hits), static_cast<unsigned long long>(shapes.builds), static_cast<unsigned long long>(shapes.rebuilds), static_cast<unsigned long long>(shapes.evictions), templates.Size(), static_cast<double>(templates.HeldBytes()) / 1048576.0, static_cast<unsigned long long>(totals.fastStageHits), static_cast<unsigned long long>(totals.fastStageMisses));
+    std::snprintf(text, sizeof(text), "; templates %llu hits, %llu builds (%llu stale), %llu evicted, %zu held, %.1f MiB", static_cast<unsigned long long>(shapes.hits), static_cast<unsigned long long>(shapes.builds), static_cast<unsigned long long>(shapes.rebuilds), static_cast<unsigned long long>(shapes.evictions), templates.Size(), static_cast<double>(templates.HeldBytes()) / 1048576.0);
     line += text;
-    {
-        const auto why = [](const auto& counts) {
-            char part[200];
-            std::snprintf(part, sizeof(part), "cannot %llu, empty %llu, same program other capture %llu, other program %llu, invalidated %llu; not stored: storage written %llu, placeholders %llu", static_cast<unsigned long long>(counts.fastStageWhy[0]), static_cast<unsigned long long>(counts.fastStageWhy[1]), static_cast<unsigned long long>(counts.fastStageWhy[2]), static_cast<unsigned long long>(counts.fastStageWhy[3]), static_cast<unsigned long long>(counts.fastStageWhy[4]), static_cast<unsigned long long>(counts.fastStageWhy[5]), static_cast<unsigned long long>(counts.fastStageWhy[6]));
-            return std::string(part);
-        };
-        line += std::string(" (draws: ") + why(totals) + "; dispatches: " + why(dispatchTotals) + ")";
-    }
     for (const auto& [reason, count] : totals.reasons) line += "; " + reason + " " + std::to_string(count);
     const auto& d = dispatchTotals;
     const auto perDispatch = [&](std::uint64_t nanoseconds) { return d.draws == 0 ? 0.0 : static_cast<double>(nanoseconds) / 1000.0 / static_cast<double>(d.draws); };
     std::snprintf(text, sizeof(text), "\n[recode-resolve] %llu dispatches, %llu resolved, %llu refused, %llu without device, %llu incomplete (%llu indirect, %llu placeholder); %llu slots, %.1f ranges per resolved dispatch [buffers %llu, images %llu]; programs %.1f us (capture %.1f, materialize %.1f), slots %.1f us per dispatch", static_cast<unsigned long long>(d.draws), static_cast<unsigned long long>(d.resolved), static_cast<unsigned long long>(d.refused), static_cast<unsigned long long>(d.noDevice), static_cast<unsigned long long>(d.incomplete), static_cast<unsigned long long>(d.indirect), static_cast<unsigned long long>(d.placeholderDraws), static_cast<unsigned long long>(d.slots), d.resolved == 0 ? 0.0 : static_cast<double>(d.uses) / static_cast<double>(d.resolved), static_cast<unsigned long long>(d.bufferUses), static_cast<unsigned long long>(d.imageUses), perDispatch(d.programNanoseconds), perDispatch(d.phases[PhaseCapture]), perDispatch(d.phases[PhaseMaterialize]), perDispatch(d.slotNanoseconds));
     line += text;
-    std::snprintf(text, sizeof(text), " (buffers %.1f, requests %.1f, fill %.1f, image tables %.1f [%llu misses %.1f], mirror %.1f [unchanged %.1f, in place %.1f], layout %.1f)", perDispatch(d.bufferNanoseconds), perDispatch(d.requestNanoseconds), perDispatch(d.fillNanoseconds), perDispatch(d.tableNanoseconds), static_cast<unsigned long long>(d.tableMisses), perDispatch(d.tableMissNanoseconds), perDispatch(d.mirrorNanoseconds), perDispatch(d.mirrorUnchangedNanoseconds), perDispatch(d.mirrorInPlaceNanoseconds), perDispatch(d.layoutNanoseconds));
+    std::snprintf(text, sizeof(text), " (buffers %.1f, requests %.1f, fill %.1f, image tables %.1f, mirror %.1f [unchanged %.1f, in place %.1f], layout %.1f)", perDispatch(d.bufferNanoseconds), perDispatch(d.requestNanoseconds), perDispatch(d.fillNanoseconds), perDispatch(d.tableNanoseconds), perDispatch(d.mirrorNanoseconds), perDispatch(d.mirrorUnchangedNanoseconds), perDispatch(d.mirrorInPlaceNanoseconds), perDispatch(d.layoutNanoseconds));
     line += text;
     const auto handed = dispatchHandoff.TakeCounts();
     std::snprintf(text, sizeof(text), "; hand-off %llu offered, %llu found, %llu waited, %llu missed, %llu released, %llu dropped, %llu pending", static_cast<unsigned long long>(handed.offered), static_cast<unsigned long long>(handed.found), static_cast<unsigned long long>(handed.waited), static_cast<unsigned long long>(handed.missed), static_cast<unsigned long long>(handed.released), static_cast<unsigned long long>(handed.dropped), static_cast<unsigned long long>(handed.pending));
     line += text;
     for (const auto& [reason, count] : d.reasons) line += "; " + reason + " " + std::to_string(count);
-    dispatchTotals = {};
-    totals = {};
     return line;
-}
-
-inline void Resolver::noteProgram(std::uint64_t& total, std::chrono::steady_clock::time_point from) {
-    const auto spent = elapsed(from);
-    total += spent;
-    StageCosts::Note(StageCosts::Stage::Resolve, spent, 1u);
 }
 
 template <typename Counts>
@@ -130,13 +124,16 @@ inline std::string Resolver::TakeRefusal() {
     return std::exchange(lastRefusal, {});
 }
 
-inline void Resolver::refuse(Totals& counts, const std::string& reason) {
-    counts.refused++;
-    noteRefusal(reason);
+inline void Resolver::refuse(Finishing& work, const std::string& reason) {
+    const char* const kind = work.counts == &work.dispatches ? "dispatch " : "";
+    const auto key = reason.substr(0, 60);
+    auto& reasons = work.counts->reasons;
+    work.counts->refused++;
+    if (reasons.size() < 16u || reasons.contains(key)) reasons[key]++;
     Downgrades::NoteCurrent(Downgrades::Kind::ExistingPath, 0u, "resolve: " + reason);
-    auto key = reason.substr(0, 60);
-    if (seenReasons.insert((&counts == &dispatchTotals ? "dispatch " : "") + key).second) std::fprintf(stderr, "[recode-resolve] first %srefusal: %s\n", &counts == &dispatchTotals ? "dispatch " : "", reason.c_str());
-    if (counts.reasons.size() < 16u || counts.reasons.contains(key)) counts.reasons[key]++;
+    std::lock_guard lock(refusalMutex);
+    lastRefusal = reason;
+    if (seenReasons.insert(kind + key).second) std::fprintf(stderr, "[recode-resolve] first %srefusal: %s\n", kind, reason.c_str());
 }
 
 }

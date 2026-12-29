@@ -136,17 +136,18 @@ private:
         setResolvingQueue(resolvingQueue);
         const TableUpdates::PointScope tablePoint({resolvingQueue, job->Op().submission, job->Op().packetOffset});
         try {
-            replayed = job->replay != nullptr && job->replay(job->replayer, *job);
+            replayed = job->replay != nullptr && job->replay(job->resolver, *job);
             if (replayed) job->built = false;
             else if (job->early != nullptr) buildWitnessed(*job);
             else build(*job);
             if (job->built && prepare) prepare(job->Programs());
+            job->buildNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startedAt).count());
+            if (!replayed && job->finish != nullptr) job->finish(job->resolver, *job);
         } catch (const std::exception& error) {
             job->built = false;
             job->reason = error.what();
         }
         setResolvingQueue(~0u);
-        job->buildNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startedAt).count());
         {
             std::lock_guard doneLock(job->doneMutex);
             job->done.store(true, std::memory_order_release);

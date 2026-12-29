@@ -27,10 +27,8 @@ inline void Resolver::Attach(const std::shared_ptr<VulkanDevice>& device) {
     published.store(nullptr, std::memory_order_release);
     publishedTable.store(nullptr, std::memory_order_release);
     mirror.reset();
-    fastTables.fill({});
-    fastLayouts.fill({});
     rectangles.Clear();
-    fastStages.fill({});
+    attachments.fetch_add(1, std::memory_order_release);
     heap.reset();
     GpuImages::Install(nullptr);
     Images::LogChangedSurfaces(false);
@@ -89,9 +87,6 @@ inline void Resolver::Attach(const std::shared_ptr<VulkanDevice>& device) {
         std::fprintf(stderr, "[recode-resolve] descriptor heap unavailable: %s\n", error.what());
         hasRefill.store(false, std::memory_order_release);
         mirror.reset();
-    fastTables.fill({});
-    fastLayouts.fill({});
-    fastStages.fill({});
         heap.reset();
         table.reset();
         memo.reset();
