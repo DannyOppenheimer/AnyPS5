@@ -142,6 +142,16 @@ struct Read {
     bool decode = false;
 };
 
+struct Run {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    bool reads = false;
+    bool settles = false;
+    bool decodes = false;
+
+    [[nodiscard]] bool SameKind(const Run& other) const { return reads == other.reads && settles == other.settles && decodes == other.decodes; }
+};
+
 struct Constant {
     std::uint64_t address = 0;
     std::uint64_t device = 0;
@@ -180,6 +190,7 @@ struct Draw {
     std::uint32_t pagesEnd = 0;
     std::uint32_t constantsEnd = 0;
     std::uint32_t chunksEnd = 0;
+    std::uint32_t runsEnd = 0;
     std::uint32_t inputsBegin = 0;
     std::uint32_t knownBegin = 0;
     std::uint32_t copiedBegin = 0;
@@ -217,6 +228,7 @@ struct Pack {
     static constexpr std::size_t Reads = 768;
     static constexpr std::size_t Pages = 256;
     static constexpr std::size_t Constants = 768;
+    static constexpr std::size_t Runs = 1024;
     static constexpr std::size_t Inputs = Draws * (MaxVertexBuffers + 1);
     static constexpr std::size_t Known = 1024;
     static constexpr std::size_t Writes = 64;
@@ -238,6 +250,7 @@ struct Pack {
     std::array<Read, Reads> reads;
     std::array<Span, Pages> pages;
     std::array<Constant, Constants> constants;
+    std::array<Run, Runs> runs;
     std::array<Input, Inputs> inputs;
     std::array<KnownWord, Known> known;
     std::array<Span, Writes> writes;
@@ -336,6 +349,7 @@ private:
     std::uint16_t addRead(std::uint64_t address, std::uint64_t bytes, DrawChain::Level level, bool decode);
     void markRead(std::uint16_t read);
     void addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte* words);
+    void addRuns(std::uint32_t spansFrom, std::uint32_t readsFrom, std::uint32_t constantsFrom);
     [[nodiscard]] Span notedPart(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::uint32_t constantFor(std::uint64_t address, std::uint32_t bytes, bool owned);
     [[nodiscard]] std::uint32_t spanFor(std::uint64_t first, std::uint64_t last, bool vertex);
@@ -362,6 +376,7 @@ private:
     std::uint32_t pages = 0;
     std::uint32_t pagesFrom = 0;
     std::uint32_t constants = 0;
+    std::uint32_t runs = 0;
     std::uint32_t chunks = 0;
     std::uint32_t inputs = 0;
     std::uint32_t known = 0;
@@ -419,6 +434,7 @@ struct Counts {
     std::uint64_t blockDraws = 0;
     std::uint64_t whole = 0;
     std::uint64_t wholeRanges = 0;
+    std::uint64_t taken = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(BlockStop::Count)> stops{};
     std::array<std::uint64_t, static_cast<std::size_t>(DrawChain::Miss::Count)> misses{};
 };

@@ -510,7 +510,30 @@ void CheckedRanges::Clear() {
     if (seenPages) seen.fill(0u);
     seenPages = false;
     seenAll = false;
+    if (!wide.empty()) wideMarks.fill(0u);
+    wideEverywhere = false;
     wide.clear();
+}
+
+bool CheckedRanges::wideMarked(std::uint64_t first, std::uint64_t last) const {
+    if (wideEverywhere || (last - first) >> WideShift > WideParts) return true;
+    for (auto part = first >> WideShift; part <= (last - 1u) >> WideShift; ++part) {
+        const auto bit = wideBitOf(part);
+        if ((wideMarks[bit / 64u] >> (bit % 64u) & 1u) != 0u) return true;
+    }
+    return false;
+}
+
+bool CheckedRanges::markWide(std::uint64_t first, std::uint64_t last) {
+    if (wideEverywhere || (last - first) >> WideShift > WideParts) return std::exchange(wideEverywhere, true);
+    bool marked = true;
+    for (auto part = first >> WideShift; part <= (last - 1u) >> WideShift; ++part) {
+        const auto bit = wideBitOf(part);
+        const auto mask = std::uint64_t{1} << (bit % 64u);
+        marked = marked && (wideMarks[bit / 64u] & mask) != 0u;
+        wideMarks[bit / 64u] |= mask;
+    }
+    return marked;
 }
 
 void CheckedRanges::See(std::uint64_t address, std::uint64_t bytes) {
@@ -518,7 +541,7 @@ void CheckedRanges::See(std::uint64_t address, std::uint64_t bytes) {
     const auto first = address & ~(Page - 1u);
     const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
     if (last - first > SeenPages * Page) {
-        if (std::ranges::any_of(wide, [&](const auto& span) { return span.first <= first && last <= span.second; })) return;
+        if (markWide(first, last) && std::ranges::any_of(wide, [&](const auto& span) { return span.first <= first && last <= span.second; })) return;
         if (wide.size() < WideSpans) wide.emplace_back(first, last);
         else seenAll = true;
         return;
@@ -535,7 +558,7 @@ bool CheckedRanges::Seen(std::uint64_t address, std::uint64_t bytes) const {
     if (seenAll) return true;
     const auto first = address & ~(Page - 1u);
     const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
-    if (std::ranges::any_of(wide, [&](const auto& span) { return span.first < last && first < span.second; })) return true;
+    if (wideMarked(first, last) && std::ranges::any_of(wide, [&](const auto& span) { return span.first < last && first < span.second; })) return true;
     if (!seenPages) return false;
     if (last - first > SeenPages * Page) return true;
     for (auto page = first; page < last; page += Page) {

@@ -468,7 +468,7 @@ Refusal Writer::inputsOf(const Resolve::ResolvedDraw& draw, const Pm4::DrawParam
 bool Writer::fits(const Resolve::ResolvedDraw& draw, std::size_t many) const {
     return draws < Pack::Draws && spans + wantedCount <= Pack::Spans && reads + draw.readPages.others.size() + draw.readPages.decode.size() + 2u * many + 2u + writeCount <= Pack::Reads &&
         writes + writeCount <= Pack::Writes && written + writtenCount <= Pack::Writes &&
-        pages + 2u * many <= Pack::Pages && constants + many <= Pack::Constants && inputs + wantedCount <= Pack::Inputs && known + 2u * many <= Pack::Known && data + layout.Bytes() <= Pack::DataBytes;
+        runs + wantedCount + draw.readPages.others.size() + draw.readPages.decode.size() + 3u * many + 2u + writeCount <= Pack::Runs && pages + 2u * many <= Pack::Pages && constants + many <= Pack::Constants && inputs + wantedCount <= Pack::Inputs && known + 2u * many <= Pack::Known && data + layout.Bytes() <= Pack::DataBytes;
 }
 
 void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations) {
@@ -487,7 +487,7 @@ void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations)
         constantEntries.fill({});
         stamp = 1u;
     }
-    draws = spans = reads = pages = pagesFrom = constants = chunks = inputs = known = writes = written = data = 0u;
+    draws = spans = reads = pages = pagesFrom = constants = runs = chunks = inputs = known = writes = written = data = 0u;
     full = false;
     largeReads.clear();
 }
@@ -727,6 +727,26 @@ void Writer::addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte*
     entry.writtenEnd = static_cast<std::uint8_t>(written);
 }
 
+void Writer::addRuns(std::uint32_t spansFrom, std::uint32_t readsFrom, std::uint32_t constantsFrom) {
+    using DrawChain::Level;
+    const auto first = pack->runs.begin() + runs;
+    auto last = first;
+    const auto add = [&](std::uint64_t address, std::uint64_t bytes, bool reads, bool settles, bool decodes) { *last++ = {address & ~(Page - 1u), alignUp(address + bytes, Page), reads, settles, decodes}; };
+    for (auto at = spansFrom; at < spans; ++at) add(pack->spans[at].address, pack->spans[at].bytes, !pack->spans[at].vertex, pack->spans[at].bytes > DrawInputs::InputCopyLimitBytes, false);
+    for (auto at = readsFrom; at < reads; ++at) add(pack->reads[at].address, pack->reads[at].bytes, true, pack->reads[at].level != Level::Ordered, pack->reads[at].decode);
+    for (auto at = constantsFrom; at < constants; ++at) {
+        const auto& constant = pack->constants[at];
+        if (constant.device == 0u) add(constant.address, constant.bytes, true, constant.bytes > DrawInputs::KnownCopyLimitBytes, false);
+    }
+    std::sort(first, last, [](const Run& left, const Run& right) { return left.begin < right.begin; });
+    auto kept = first;
+    for (auto at = first; at != last; ++at) {
+        if (kept != first && at->begin <= (kept - 1)->end && at->SameKind(*(kept - 1))) (kept - 1)->end = std::max((kept - 1)->end, at->end);
+        else *kept++ = *at;
+    }
+    runs = static_cast<std::uint32_t>(kept - pack->runs.begin());
+}
+
 Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
     const auto refuse = [](Refusal why) {
         tally().refusals[static_cast<std::size_t>(why)].fetch_add(1u, std::memory_order_relaxed);
@@ -757,6 +777,9 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     pack->calls[draws] = {};
     pack->readBits[draws] = {};
     pagesFrom = pages;
+    const auto spansFrom = spans;
+    const auto readsFrom = reads;
+    const auto constantsFrom = constants;
     addInputs(entry);
     entry.decodes = readsPageTable(draw);
     if (parameters.indirect.has_value()) addRead(parameters.indirect->arguments, parameters.indirect->RangeBytes(), DrawChain::Level::Ordered, false);
@@ -774,6 +797,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     auto* const words = pack->data.data() + data;
     FillWords(draw, layout, {words, layout.Bytes()});
     addKnown(draw, entry, words);
+    addRuns(spansFrom, readsFrom, constantsFrom);
     entry.dataBegin = data;
     entry.pushBytes = layout.pushBytes;
     entry.wordBytes = layout.wordBytes;
@@ -784,6 +808,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     entry.pagesEnd = pages;
     entry.constantsEnd = constants;
     entry.chunksEnd = chunks;
+    entry.runsEnd = runs;
     data = static_cast<std::uint32_t>(alignUp(data + layout.Bytes(), LineBytes));
     if (std::exchange(copied, false)) std::atomic_thread_fence(std::memory_order_seq_cst);
     pack->ready.store(++draws, std::memory_order_release);
@@ -894,12 +919,12 @@ std::string WriterLine() {
 
 bool TouchedBy(const Pack& pack, std::uint32_t draws, std::span<const std::pair<std::uint64_t, std::uint64_t>> changes) {
     if (draws == 0u) return true;
-    const auto touched = [&](std::uint64_t address, std::uint64_t bytes) {
-        return bytes != 0u && std::ranges::any_of(changes, [&](const auto& change) { return change.first < address + bytes && address < change.second; });
+    const auto touched = [&](std::uint64_t begin, std::uint64_t end) {
+        return begin < end && std::ranges::any_of(changes, [&](const auto& change) { return change.first < end && begin < change.second; });
     };
     const auto& last = pack.draws[draws - 1u];
-    const auto any = [&](const auto& ranges, std::size_t count) { return std::any_of(ranges.begin(), ranges.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& range) { return touched(range.address, range.bytes); }); };
-    return any(pack.spans, last.spansEnd) || any(pack.reads, last.readsEnd) || any(pack.pages, last.pagesEnd) || any(pack.constants, last.constantsEnd) || any(pack.writes, last.writesEnd) || any(pack.written, last.writtenEnd);
+    const auto any = [&](const auto& ranges, std::size_t count) { return std::any_of(ranges.begin(), ranges.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& range) { return touched(range.address, range.address + range.bytes); }); };
+    return std::any_of(pack.runs.begin(), pack.runs.begin() + last.runsEnd, [&](const Run& run) { return touched(run.begin, run.end); }) || any(pack.writes, last.writesEnd) || any(pack.written, last.writtenEnd);
 }
 
 bool ChecksBlocks() {
@@ -920,7 +945,7 @@ std::string Line(const Counts& now, const Counts& before) {
     char text[640];
     std::snprintf(text, sizeof(text), "[recode-draw-pack] %llu draws from packs with %llu checks, %llu of them split, %llu packs checked draw by draw, %llu packs older than a release by the CPU, %llu changed pages of constants, %llu draws from before a change of the memory map, %llu of another layout, %llu left to the usual checks; constants placed by the recorder %llu, used again %llu; left to the encoder thread %llu draws in %llu blocks", of(&Counts::packed), of(&Counts::checks), of(&Counts::split), of(&Counts::alone), of(&Counts::stale), of(&Counts::changed), of(&Counts::remapped), of(&Counts::unusable), of(&Counts::left), of(&Counts::placed), of(&Counts::repeated), of(&Counts::blockDraws), of(&Counts::blocks));
     std::string line = text;
-    line += "; " + std::to_string(of(&Counts::keptMapped)) + " blocks kept over a change of the memory map elsewhere; " + std::to_string(of(&Counts::whole)) + " blocks checked whole with " + std::to_string(of(&Counts::wholeRanges)) + " ranges, left to the check by range because of";
+    line += "; " + std::to_string(of(&Counts::keptMapped)) + " blocks kept over a change of the memory map elsewhere; " + std::to_string(of(&Counts::whole)) + " blocks checked whole with " + std::to_string(of(&Counts::wholeRanges)) + " ranges, of them " + std::to_string(of(&Counts::taken)) + " with changed memory; left to the check by range because of";
     for (std::size_t index = 0; index < now.stops.size(); ++index) {
         if (const auto count = now.stops[index] - before.stops[index]; count != 0u) line += " " + std::string(BlockStopName(static_cast<BlockStop>(index))) + " " + std::to_string(count);
     }

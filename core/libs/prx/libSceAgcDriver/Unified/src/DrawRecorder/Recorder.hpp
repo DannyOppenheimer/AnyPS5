@@ -701,6 +701,7 @@ private:
         std::uint32_t asked = 0;
         std::uint32_t pages = 0;
         std::uint32_t chunks = 0;
+        std::uint32_t runs = 0;
         bool stale = false;
         bool changed = false;
         bool alone = false;
@@ -765,10 +766,8 @@ private:
         const Resolve::ResolvedDraw* chainReader = nullptr;
         const Resolve::ResolvedDraw* packReader = nullptr;
         std::vector<std::uint32_t> packCopies;
-        std::vector<std::uint8_t> blockTakes;
-        std::vector<DrawChain::Served> blockPlaces;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> blockDecodes;
-        DrawPacks::Pack::ReadBits blockReads{};
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> blockChanged;
         std::vector<std::vector<std::uint32_t>> directSlots;
         DrawChain::CopiedRanges chainCopies;
         bool chainReusesCopies = false;
@@ -1031,7 +1030,13 @@ private:
     void askPack(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source);
     MapChanges mapChanges;
     [[nodiscard]] bool packStillMapped(const DrawPacks::Pack& pack, PackUse& use, std::uint32_t index, std::uint64_t allocations);
-    [[nodiscard]] std::optional<DrawPacks::BlockStop> gatherBlock(Hand& hand, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last);
+    struct BlockSeen {
+        std::array<std::uint64_t, DrawPacks::Pack::Spans / 64> spans;
+        std::array<std::uint64_t, DrawPacks::Pack::Constants / 64> constants;
+    };
+    [[nodiscard]] bool holdsGpuResults(const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] std::optional<DrawPacks::BlockStop> listBlock(Hand& hand, const Graphics::Recorder& recorder, std::span<const DrawPacks::Run> runs);
+    [[nodiscard]] std::optional<DrawPacks::BlockStop> placeBlockMemory(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last, BlockSeen& seen);
     [[nodiscard]] std::optional<DrawPacks::BlockStop> holdBlock(Hand& hand, const Graphics::Recorder& recorder);
     [[nodiscard]] bool askBlock(Hand& hand, const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last);
     bool packFails(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t index);

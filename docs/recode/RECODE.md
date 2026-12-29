@@ -1575,7 +1575,7 @@ Optimisations have broken these before, so:
 
 - **I116. A block of draws gets one check over all its new memory.** Found by the draw storm test before any game ran with it. Each block of 16 draws asked about 50 ranges one by one, 0.6 us each, 5.4 ms a frame on Stray's record
   thread. Keeping the answers over a new pass brings nothing (switch test of 29 Dec, +0.04 ms, error 0.12): blocks mostly read memory no block before them read.
-  Rule: (a) `askBlock` gathers what the block has not asked yet, looks up its places in the mirror and then holds the whole list against what is open: pass targets, ghosts, unsaved images, collections under way, copies not
+  Rule: (a) `askBlock` takes what the block has not asked yet (from the runs of I120), looks up its places in the mirror and then holds the whole list against what is open: pass targets, ghosts, unsaved images, collections under way, copies not
   recorded yet, queued stores. If anything in it is open, nothing is kept and the block takes the old check range by range, which knows what to do.
   (b) The places come before the question about open copies: looking up a range for the first time queues the copy that fills it.
   (c) The lists `packSpans`, `packCopies` and `packConstants` are what `sendPlaces` gives to the encoder thread. Every way through the check must fill them, or a block draws with the places of the block before it.
@@ -1602,6 +1602,16 @@ Optimisations have broken these before, so:
   Rule: the floor rises with a wait on a label that guest memory answered and with a wait for the display (`raiseCheckFloor`), nothing else. The other four only count the check number on (`BumpCheckEpoch`). A new way for the game to hand data to work already submitted has to raise the floor.
   What it changes: a game that writes into memory of submitted work without any wait is seen by its next submission, no longer within 8 ms.
   Stray, switched inside one run: 0.48 ms a frame less (error 0.10), record thread 0.81 ms less (error 0.09); rows of draws ended by their pack fall to about a fifth.
+
+- **I120. The builder lists the memory a block of draws asks about.** No picture fault behind it. I116 gave a block one check, but the record thread still collected the 25 ranges of a block from four lists, one by one, and remembered each of them: 5.1 ms a frame in Stray, 4.0 in
+  Astro Bot, 3.2 in 007, its largest part in all three. Skipping the questions as a test took 6.1 ms from that thread, so the asking had to become cheap.
+  Rule: (a) `Writer::addRuns` lists the new memory of every draw as page runs, neighbours of one kind joined, and marks what has to be asked: `reads` (unsaved images count), `settles` (has to be in the mirror), `decodes` (has to be mapped). A new kind of memory in a pack belongs into the runs,
+  or nobody asks about it. Runs of a draw that is ready never change.
+  (b) The recorder asks for the runs up to the last draw of the block. In a new scope it starts from the first run, also when the block starts in the middle of the pack: a later draw may use memory an earlier one listed.
+  (c) An input of up to 64 KiB in memory the game still writes is copied from the game's memory; larger inputs and pages read by address are taken by the check itself (`blockChanged`), except where the GPU has results. A finished collection does not mean that every page is settled:
+  busy pages are compared once a frame, and later collections of that frame leave them (`Fate::LeftForFrame`).
+  (d) `CheckedRanges::Seen`, which small stores between draws ask, looks at large ranges only when a mark for their 2 MiB says so.
+  Stray: that part 5.1 to 3.4 ms, 95 of 100 blocks pass whole. Tests: `agc_unified_draw_packs` (`testRuns`), `agc_unified_draw_chain`, `agc_driver_unified_draw_storm*`, `agc_driver_unified_block_checks*`.
 
 **Checking a change against these rules**
 

@@ -130,6 +130,9 @@ public:
     static constexpr std::uint64_t SeenPages = 64;
     static constexpr std::size_t SeenBits = 32768;
     static constexpr std::size_t WideSpans = 256;
+    static constexpr std::uint32_t WideShift = 21;
+    static constexpr std::uint64_t WideParts = 128;
+    static constexpr std::size_t WideBits = 4096;
 
     CheckedRanges() : pages(Slots) {}
 
@@ -163,10 +166,15 @@ private:
     }
 
     [[nodiscard]] static std::size_t seenBitOf(std::uint64_t page) { return static_cast<std::size_t>((page * 0x9e3779b97f4a7c15ull) >> 49u); }
+    [[nodiscard]] static std::size_t wideBitOf(std::uint64_t part) { return static_cast<std::size_t>((part * 0x9e3779b97f4a7c15ull) >> 52u); }
+    [[nodiscard]] bool wideMarked(std::uint64_t first, std::uint64_t last) const;
+    [[nodiscard]] bool markWide(std::uint64_t first, std::uint64_t last);
 
     std::vector<Slot> pages;
     std::array<std::uint64_t, SeenBits / 64u> seen{};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> wide;
+    std::array<std::uint64_t, WideBits / 64u> wideMarks{};
+    bool wideEverywhere = false;
     bool seenPages = false;
     bool seenAll = false;
     std::array<Large, LargeSpans> large{};

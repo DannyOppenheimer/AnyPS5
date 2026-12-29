@@ -1,6 +1,7 @@
 #include "CompiledVariant.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawInputs.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
 #include "prx/libSceAgcDriver/Unified/include/EncodedDraws.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -424,6 +425,45 @@ void testLeftToRecorder() {
     checkDraw(packed, draw, parameters, memory);
     const auto& entry = packed.pack->draws[0];
     Expect(entry.copiedBegin - entry.knownBegin == 2u && entry.knownEnd - entry.copiedBegin == 1u, "large constants and those on GPU pages are left to the recorder");
+}
+
+void testRuns() {
+    Arena arena;
+    const ArenaMemory memory(arena, 4);
+    const Programs programs;
+    PagesOf guest(16);
+    Writer writer(arena, TestMemory);
+    const auto drawOf = [&](std::size_t page) {
+        auto draw = makeDraw(programs);
+        draw.stages[0].knownBuffers[0] = knownAt(guest.At(page * Page), DrawPacks::CopyLimitBytes + 16u);
+        draw.stages[0].knownBuffers[1] = knownAt(guest.At((page + 4u) * Page), 64);
+        setReads(draw, {{Targets + 0x10000000u + page * Page, 100}, {Targets + 0x10000000u + (page + 1u) * Page, 100}});
+        return draw;
+    };
+    const auto first = writer.Add(drawOf(0), indexed());
+    const auto second = writer.Add(drawOf(1), indexed());
+    Expect(first && second && first.pack == second.pack, "two draws share a pack");
+    if (!first || first.pack != second.pack) return;
+    const auto& pack = *first.pack;
+    const auto held = [&](std::uint64_t address, std::uint64_t bytes, std::uint32_t runs, auto&& kind) {
+        for (auto page = address & ~(Page - 1u); page < address + bytes; page += Page) {
+            if (std::none_of(pack.runs.begin(), pack.runs.begin() + runs, [&](const DrawPacks::Run& run) { return run.begin <= page && page + Page <= run.end && kind(run); })) return false;
+        }
+        return true;
+    };
+    for (std::uint32_t draw = 0; draw < 2u; ++draw) {
+        const auto& entry = pack.draws[draw];
+        bool covered = true;
+        for (std::uint32_t at = 0; at < entry.spansEnd; ++at) covered = covered && held(pack.spans[at].address, pack.spans[at].bytes, entry.runsEnd, [&](const DrawPacks::Run& run) { return run.reads == !pack.spans[at].vertex && (run.settles || pack.spans[at].bytes <= DrawInputs::InputCopyLimitBytes); });
+        for (std::uint32_t at = 0; at < entry.readsEnd; ++at) covered = covered && held(pack.reads[at].address, pack.reads[at].bytes, entry.runsEnd, [&](const DrawPacks::Run& run) { return run.reads && (run.settles || pack.reads[at].level == DrawChain::Level::Ordered) && (run.decodes || !pack.reads[at].decode); });
+        for (std::uint32_t at = 0; at < entry.constantsEnd; ++at) covered = covered && held(pack.constants[at].address, pack.constants[at].bytes, entry.runsEnd, [&](const DrawPacks::Run& run) { return run.reads && (run.settles || pack.constants[at].bytes <= DrawInputs::KnownCopyLimitBytes); });
+        Expect(covered, "the runs up to a draw hold every page it reads, with what has to be asked about it");
+    }
+    const auto& entry = pack.draws[0];
+    bool apart = true;
+    for (std::uint32_t at = 1; at < entry.runsEnd; ++at) apart = apart && pack.runs[at - 1u].begin <= pack.runs[at].begin && (pack.runs[at - 1u].end < pack.runs[at].begin || !pack.runs[at - 1u].SameKind(pack.runs[at]));
+    Expect(apart && entry.runsEnd != 0u && entry.runsEnd < entry.spansEnd + entry.readsEnd + entry.constantsEnd, "neighbouring pages of one kind are one run");
+    Expect(pack.draws[1].runsEnd > entry.runsEnd, "a draw with new memory brings runs of its own");
 }
 
 void testMapChanges() {
@@ -1103,6 +1143,7 @@ int main() {
     testBlocks();
     testWordsAndInputs();
     testLeftToRecorder();
+    testRuns();
     testMapChanges();
     testNewPacks();
     testFullPack();
