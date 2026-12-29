@@ -159,6 +159,7 @@ struct InputSpan {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     bool vertex = false;
+    bool aliased = false;
 };
 
 struct KnownWord {
@@ -274,6 +275,7 @@ enum class Refusal : std::uint8_t {
 struct Memory {
     bool (*plain)(std::uint64_t address, std::uint64_t bytes) = nullptr;
     std::uint64_t (*changes)() = nullptr;
+    bool (*aliased)(std::uint64_t address, std::uint64_t bytes) = nullptr;
 };
 
 [[nodiscard]] const Memory& GuestMemoryView();
@@ -392,6 +394,10 @@ void CollectTouches(const Reference& reference, Resolve::ResolvedDraw& draw);
 
 [[nodiscard]] std::string WriterLine();
 
+enum class BlockStop : std::uint8_t { Input, Aliased, Changed, Feedback, Ghosts, Records, Uploads, Stores, Unmapped, Place, Count };
+[[nodiscard]] std::string_view BlockStopName(BlockStop stop);
+[[nodiscard]] bool ChecksBlocks();
+
 struct Counts {
     std::uint64_t packed = 0;
     std::uint64_t checks = 0;
@@ -408,6 +414,9 @@ struct Counts {
     std::uint64_t differed = 0;
     std::uint64_t blocks = 0;
     std::uint64_t blockDraws = 0;
+    std::uint64_t whole = 0;
+    std::uint64_t wholeRanges = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(BlockStop::Count)> stops{};
     std::array<std::uint64_t, static_cast<std::size_t>(DrawChain::Miss::Count)> misses{};
 };
 

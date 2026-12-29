@@ -1574,6 +1574,15 @@ Optimisations have broken these before, so:
   (e) 512 counted stretches to a pool, 4,096 stretches and 8,192 dumps to a run: a full pool or run ends the pass in the middle of a row.
   Tests: `agc_driver_unified_query_rows` (also with `APS5_RECODE_DRAW_CHAIN=compare`), `agc_unified_record_queue`, `agc_driver_unified_draw_dumps`.
 
+- **I116. A block of draws gets one check over all its new memory.** Found by the draw storm test before any game ran with it. Each block of 16 draws asked about 50 ranges one by one, 0.6 us each, 5.4 ms a frame on Stray's record
+  thread. Keeping the answers over a new pass brings nothing (switch test of 29 Dec, +0.04 ms, error 0.12): blocks mostly read memory no block before them read.
+  Rule: (a) `askBlock` gathers what the block has not asked yet, looks up its places in the mirror and then holds the whole list against what is open: pass targets, ghosts, unsaved images, collections under way, copies not
+  recorded yet, queued stores. If anything in it is open, nothing is kept and the block takes the old check range by range, which knows what to do.
+  (b) The places come before the question about open copies: looking up a range for the first time queues the copy that fills it.
+  (c) The lists `packSpans`, `packCopies` and `packConstants` are what `sendPlaces` gives to the encoder thread. Every way through the check must fill them, or a block draws with the places of the block before it.
+  (d) Whether an input lies in memory mapped twice is found out by the builder (`InputSpan::aliased`). It holds as long as the block does: every change of the mappings raises the allocation number a block is bound to.
+  `APS5_RECODE_BLOCK_CHECKS=0` brings the old way back. Tests: `agc_driver_unified_draw_storm*`, `agc_driver_unified_block_checks*`, `agc_driver_unified_draw_runs*`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

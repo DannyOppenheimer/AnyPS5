@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdio>
@@ -172,7 +173,7 @@ std::uint64_t CpuReleases() {
 }
 
 const Memory& GuestMemoryView() {
-    static constexpr Memory view{&plainMemory, [] { return Events::Shared().SettledSerial(); }};
+    static constexpr Memory view{&plainMemory, [] { return Events::Shared().SettledSerial(); }, [](std::uint64_t address, std::uint64_t bytes) { return DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes)); }};
     return view;
 }
 
@@ -517,7 +518,8 @@ std::uint32_t Writer::spanFor(std::uint64_t first, std::uint64_t last, bool vert
         const auto& held = pack->spans[index];
         if (held.vertex == vertex && held.address <= first && last <= held.address + held.bytes) return index;
     }
-    pack->spans[spans] = {first, last - first, vertex};
+    const auto page = first & ~(Page - 1u);
+    pack->spans[spans] = {first, last - first, vertex, memory.aliased != nullptr && memory.aliased(page, alignUp(last, Page) - page)};
     return spans++;
 }
 
@@ -890,11 +892,28 @@ std::string WriterLine() {
     return line;
 }
 
+bool ChecksBlocks() {
+    static const bool checks = [] {
+        const char* const value = std::getenv("APS5_RECODE_BLOCK_CHECKS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return checks;
+}
+
+std::string_view BlockStopName(BlockStop stop) {
+    static constexpr std::array<std::string_view, static_cast<std::size_t>(BlockStop::Count)> names{"input", "aliased input", "changed memory", "pass target", "ghost", "unsaved image", "upload", "queued store", "unmapped page", "no mirror place"};
+    return names[static_cast<std::size_t>(stop)];
+}
+
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
     char text[640];
     std::snprintf(text, sizeof(text), "[recode-draw-pack] %llu draws from packs with %llu checks, %llu of them split, %llu packs checked draw by draw, %llu packs older than a release by the CPU, %llu changed pages of constants, %llu draws from before a change of the memory map, %llu of another layout, %llu left to the usual checks; constants placed by the recorder %llu, used again %llu; left to the encoder thread %llu draws in %llu blocks", of(&Counts::packed), of(&Counts::checks), of(&Counts::split), of(&Counts::alone), of(&Counts::stale), of(&Counts::changed), of(&Counts::remapped), of(&Counts::unusable), of(&Counts::left), of(&Counts::placed), of(&Counts::repeated), of(&Counts::blockDraws), of(&Counts::blocks));
     std::string line = text;
+    line += "; " + std::to_string(of(&Counts::whole)) + " blocks checked whole with " + std::to_string(of(&Counts::wholeRanges)) + " ranges, left to the check by range because of";
+    for (std::size_t index = 0; index < now.stops.size(); ++index) {
+        if (const auto count = now.stops[index] - before.stops[index]; count != 0u) line += " " + std::string(BlockStopName(static_cast<BlockStop>(index))) + " " + std::to_string(count);
+    }
     bool any = false;
     for (std::size_t index = 1; index < now.misses.size(); ++index) {
         const auto count = now.misses[index] - before.misses[index];

@@ -757,6 +757,10 @@ private:
         const Resolve::ResolvedDraw* chainReader = nullptr;
         const Resolve::ResolvedDraw* packReader = nullptr;
         std::vector<std::uint32_t> packCopies;
+        std::vector<std::uint8_t> blockTakes;
+        std::vector<DrawChain::Served> blockPlaces;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> blockDecodes;
+        DrawPacks::Pack::ReadBits blockReads{};
         std::vector<std::vector<std::uint32_t>> directSlots;
         DrawChain::CopiedRanges chainCopies;
         bool chainReusesCopies = false;
@@ -1017,6 +1021,9 @@ private:
     void askPackConstant(Hand& hand, const DrawPacks::Constant& constant, PackPlace& place);
     void verifyPackPart(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::size_t begin, std::size_t end);
     void askPack(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source);
+    [[nodiscard]] std::optional<DrawPacks::BlockStop> gatherBlock(Hand& hand, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last);
+    [[nodiscard]] std::optional<DrawPacks::BlockStop> holdBlock(Hand& hand, const Graphics::Recorder& recorder);
+    [[nodiscard]] bool askBlock(Hand& hand, const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last);
     bool packFails(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t index);
     const DrawPacks::Draw* packedDraw(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source);
     std::uint64_t placePackConstant(Hand& hand, const Context& context, const DrawPacks::Constant& constant, PackPlace& place, std::uint64_t completed);
