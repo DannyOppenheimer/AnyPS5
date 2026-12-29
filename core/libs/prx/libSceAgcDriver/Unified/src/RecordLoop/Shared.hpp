@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GdsMemory.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PendingRanges.hpp"
@@ -110,6 +111,8 @@ struct Totals {
     std::atomic<std::uint64_t> waitsFromTable{0};
     std::atomic<std::uint64_t> waitsFromGuest{0};
     std::atomic<std::uint64_t> waitsFromOwnStores{0};
+    std::atomic<std::uint64_t> waitsHandedOver{0};
+    std::atomic<std::uint64_t> waitsHeldBack{0};
     std::atomic<std::uint64_t> waitPolls{0};
     std::atomic<std::uint64_t> copies{0};
     std::atomic<std::uint64_t> copiesOnCpu{0};

@@ -860,6 +860,16 @@ void testWritesAfterASubmissionWaitForTheNext() {
         const MemoryCore::RecordingSubmission recording(81u);
         Expect(core.ConsumeDirtyIn(span, nullptr, nullptr, core.BusyCheckFloor()).empty() && core.Pages().StateOf(page) == PageState::CpuDirty, "submission 81 leaves the page to submission 82");
     }
+    {
+        const auto handed = core.SubmissionEpochOf(82u);
+        const MemoryCore::RecordingSubmission recording(81u, handed);
+        Expect(handed > core.SubmissionEpochOf(81u) && core.BusyCheckFloor() == handed && !core.Pages().AlreadyCheckedIn(span, core.BusyCheckFloor()), "a signal of submission 82 makes submission 81 take the write");
+    }
+    {
+        const MemoryCore::RecordingSubmission recording(82u, core.SubmissionEpochOf(81u));
+        Expect(core.BusyCheckFloor() == core.SubmissionEpochOf(82u), "a signal of an earlier submission changes nothing");
+    }
+    Expect(core.SubmissionEpochOf(0u) == 0u && core.SubmissionEpochOf(80u) == 0u, "an unknown submission has no floor of its own");
     core.BumpConsumeEpoch();
     Expect(needsCheck(81u), "a finished wait makes submission 81 take the write as well");
     core.AdvanceFrame();

@@ -52,7 +52,7 @@ inline std::optional<EncodedDraws::Block> DrawRecorder::placeBlock(Hand& hand, c
     block.pack = static_cast<std::uint32_t>(hand.packUse - hand.packUses.data());
     block.first = first.packDraw;
     block.count = count;
-    block.patched = hand.packUse->stale || hand.packUse->changed;
+    block.patched = hand.packUse->changed;
     if (layout.wordBytes == 0u) return block;
     block.stride = static_cast<std::uint32_t>((layout.wordBytes + alignment - 1u) / alignment * alignment);
     const auto bytes = ring->Bytes();
@@ -106,7 +106,7 @@ inline void DrawRecorder::sendBlock(Hand& hand, const Context& context, Graphics
     if (!std::exchange(chain.encoded, true)) sendSetup(hand);
     chain.pipeline->Continue(recorder.GraphicsState(), *draw.state, chain.masked.has_value() ? &*chain.masked : nullptr);
     bindChainSet(hand, context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets"), commands, ShaderRecompiler::RuntimeAbi::DirectHeapSet, chain.heap->Set(), {});
-    for (; !use.stale && use.chunks < pack.draws[draws.back().packDraw].chunksEnd; ++use.chunks) recorder.Keep(std::const_pointer_cast<DrawPacks::Chunk>(pack.chunks[use.chunks]));
+    for (; use.chunks < pack.draws[draws.back().packDraw].chunksEnd; ++use.chunks) recorder.Keep(std::const_pointer_cast<DrawPacks::Chunk>(pack.chunks[use.chunks]));
     recorder.NoteSampledDraw(commands);
     const auto timing = recorder.BeginInPassGpuTiming(DrawTimingKey | (std::uint64_t{0x7ec} << 48u) | (chain.timedProgram & 0xffffffffffffull));
     block.commands = commands;

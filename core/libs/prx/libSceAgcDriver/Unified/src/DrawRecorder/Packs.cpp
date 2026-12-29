@@ -10,6 +10,23 @@ inline bool DrawRecorder::takePackBit(std::span<std::uint64_t> bits, std::uint32
     return (std::exchange(word, word | bit) & bit) == 0u;
 }
 
+inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end) {
+    auto& use = *hand.packUse;
+    if (use.renewed >= end) return;
+    const auto held = ring->Bytes();
+    for (; use.renewed < end; ++use.renewed) {
+        const auto& constant = pack.constants[use.renewed];
+        if (constant.device == 0u) continue;
+        if (!packCopyHolds(hand, constant)) {
+            use.renewedWhole = false;
+            continue;
+        }
+        std::memcpy(held.data() + (constant.device - ringAddress), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(constant.address)), constant.bytes);
+        ++packCounts.renewed;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
 inline bool DrawRecorder::packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp) {
     const auto& pages = MemoryCore::Get().Pages();
     return !gpuPending(page.address, page.bytes) && !recorder.PendingWriteOverlaps(page.address, static_cast<std::size_t>(page.bytes)) && pages.NoGpuOwnedIn(page.address, page.bytes) && !pages.GpuWrittenIn(page.address, page.bytes) &&
@@ -18,7 +35,7 @@ inline bool DrawRecorder::packPageCurrent(const Graphics::Recorder& recorder, co
 
 inline bool DrawRecorder::packCopyHolds(const Hand& hand, const DrawPacks::Constant& constant) const {
     const auto changed = [&](std::uint8_t page) { return (hand.packUse->changedPages[page / 64u] >> (page % 64u) & 1u) != 0u; };
-    return constant.device != 0u && !hand.packUse->stale && !changed(constant.pages[0]) && !changed(constant.pages[1]);
+    return constant.device != 0u && !changed(constant.pages[0]) && !changed(constant.pages[1]);
 }
 
 inline void DrawRecorder::askPackConstant(Hand& hand, const DrawPacks::Constant& constant, PackPlace& place) {
@@ -176,14 +193,15 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     while (!use.alone && last + 1u < ready && !use.Asked(last + 1u) && (!steps || pack.draws[last + 1u].step == pack.draws[index].step)) ++last;
     ++packCounts.checks;
     const auto& to = pack.draws[last];
-    for (auto at = use.pages; at < to.pagesEnd && !use.stale; ++at) {
+    for (auto at = use.pages; at < to.pagesEnd; ++at) {
         hand.chainRanges.See(pack.pages[at].address, pack.pages[at].bytes);
-        if (packPageCurrent(recorder, pack.pages[at], pack.stamp)) continue;
+        if ((!use.older || use.renews) && packPageCurrent(recorder, pack.pages[at], pack.stamp)) continue;
         use.changedPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
         use.changed = true;
         ++packCounts.changed;
     }
     use.pages = std::max(use.pages, to.pagesEnd);
+    if (use.renews) renewPack(hand, pack, to.constantsEnd);
     if (DrawPacks::ChecksBlocks() && !use.failed && askBlock(hand, context, recorder, pack, index, last)) {
         if (!hand.computes) sendPlaces(hand, context, source);
         hand.chainPairs.clear();
@@ -346,6 +364,17 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         return nullptr;
     }
     if (use.id != pack.id || use.epoch != hand.chainRangesEpoch) {
+        const auto releases = DrawPacks::CpuReleases();
+        const auto floor = MemoryCore::RecordingEpoch();
+        use.older = pack.releases != releases || pack.epoch < floor;
+        const bool renewed = use.id == pack.id && use.renews && use.renewedWhole && use.renewedReleases == releases && use.renewedEpoch >= floor;
+        use.renews = use.older && (renewed || source.index == 0u);
+        if (use.renews && !renewed) {
+            use.renewed = 0;
+            use.renewedWhole = true;
+            use.renewedReleases = releases;
+            use.renewedEpoch = MemoryCore::Get().BusyCheckEpoch();
+        }
         use.alone = use.alone && use.id == pack.id;
         use.id = pack.id;
         use.epoch = hand.chainRangesEpoch;
@@ -358,12 +387,11 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         use.unsendable = false;
         use.changed = false;
         use.changedPages = {};
-        use.stale = pack.releases != DrawPacks::CpuReleases();
         use.askedReads = {};
         use.failedReads = {};
         use.askedSpans = {};
         use.askedConstants = {};
-        if (use.stale) ++packCounts.stale;
+        if (use.older) ++packCounts.older;
     }
     if (!use.Asked(source.index)) askPack(hand, context, recorder, source);
     if (!packFails(hand, pack, source.index)) return &entry;
@@ -445,7 +473,7 @@ inline DrawChain::Miss DrawRecorder::buildPacked(Hand& hand, const Context& cont
             next.offsets[block.set][block.slot] = static_cast<std::uint32_t>(*placed + (block.at - layout.wordsBegin));
         }
     }
-    for (; !use.stale && use.chunks < entry.chunksEnd; ++use.chunks) context.recorder->Keep(std::const_pointer_cast<DrawPacks::Chunk>(pack.chunks[use.chunks]));
+    for (; use.chunks < entry.chunksEnd; ++use.chunks) context.recorder->Keep(std::const_pointer_cast<DrawPacks::Chunk>(pack.chunks[use.chunks]));
     ++packCounts.packed;
     return Miss::None;
 }

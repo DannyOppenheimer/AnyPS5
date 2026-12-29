@@ -240,6 +240,7 @@ struct Pack {
     std::uint64_t arena = 0;
     std::uint64_t stamp = 0;
     std::uint64_t releases = 0;
+    std::uint64_t epoch = 0;
     std::uint64_t allocations = 0;
     std::atomic<std::uint32_t> ready{0};
     std::array<Draw, Draws> draws;
@@ -291,6 +292,7 @@ struct Memory {
     bool (*plain)(std::uint64_t address, std::uint64_t bytes) = nullptr;
     std::uint64_t (*changes)() = nullptr;
     bool (*aliased)(std::uint64_t address, std::uint64_t bytes) = nullptr;
+    std::uint64_t (*epoch)() = nullptr;
 };
 
 [[nodiscard]] const Memory& GuestMemoryView();
@@ -420,7 +422,8 @@ struct Counts {
     std::uint64_t checks = 0;
     std::uint64_t split = 0;
     std::uint64_t alone = 0;
-    std::uint64_t stale = 0;
+    std::uint64_t older = 0;
+    std::uint64_t renewed = 0;
     std::uint64_t changed = 0;
     std::uint64_t remapped = 0;
     std::uint64_t keptMapped = 0;

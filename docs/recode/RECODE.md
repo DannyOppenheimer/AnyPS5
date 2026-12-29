@@ -326,7 +326,7 @@ Optimisations have broken these before, so:
   `MemoryCore::RecordingSubmission` to the operation's submission first. It may look past queued and parked
   label waits. A wait on a label the game wrote raises the floor before anything behind it is recorded, also
   when the order reaches another queue through GPU labels, so a check made too early no longer counts there;
-  999 of 1,000 waits are on GPU labels, which say nothing about game memory. It stops at a rendering wait,
+  999 of 1,000 waits are on GPU labels, which hand over the floor of the work that stored them (I122). It stops at a rendering wait,
   which always raises the floor. After a raised floor it looks again at queued work whose reads had busy
   pages. The record thread repeats every memory check, so a late or disabled helper changes nothing but
   time. Tests:
@@ -414,8 +414,8 @@ Optimisations have broken these before, so:
   `agc_unified_early_resolve`, `testBlockingWait` in `UnifiedTableUpdates.cpp`.
 - **I24. A check of the CPU-written pages may be skipped only without losing a write.** No picture fault
   stands behind this one; it holds the conditions under which two waits of the record thread were removed.
-  (a) A wait that a value the GPU itself stored has answered raises no floor (I16): the processor signals
-  its writes with a store of its own, never with ours. `Labels::WaitSources` calls a value ours only when
+  (a) A wait that a value the GPU itself stored has answered raises the floor only to that of the work that stored it (I122): the
+  processor signals its writes with a store of its own or by submitting the work that stores the label. `Labels::WaitSources` calls a value ours only when
   it equals the newest store in the label table and no earlier wait of the queue used that store. A store
   the processor was seen to overwrite counts as used, and an address the processor answered once is
   always checked.
@@ -1599,7 +1599,7 @@ Optimisations have broken these before, so:
 
 - **I119. Only a hand-over by the game makes the memory checks of submitted work start over.** I16 lets a draw skip a page the game wrote after the draw's submission. The end of every frame, every recorded flip, a parked pipeline and a step every 8 ms took that
   away from everything under way: each page written since was taken again by the record thread, uploaded in the middle of a pass, and the draw left its row. None of these four hands anything over: the memory of a submission is collected before its first operation is recorded.
-  Rule: the floor rises with a wait on a label that guest memory answered and with a wait for the display (`raiseCheckFloor`), nothing else. The other four only count the check number on (`BumpCheckEpoch`). A new way for the game to hand data to work already submitted has to raise the floor.
+  Rule: the floor of all work rises with a wait on a label that guest memory answered and with a wait for the display (`raiseCheckFloor`), that of one queue with a signal of later work (I122), nothing else. The other four only count the check number on (`BumpCheckEpoch`). A new way for the game to hand data to work already submitted has to raise the floor.
   What it changes: a game that writes into memory of submitted work without any wait is seen by its next submission, no longer within 8 ms.
   Stray, switched inside one run: 0.48 ms a frame less (error 0.10), record thread 0.81 ms less (error 0.09); rows of draws ended by their pack fall to about a fifth.
 
@@ -1618,6 +1618,17 @@ Optimisations have broken these before, so:
   Rule: (a) A dump of counters notes the open batch (`Runner::countersSerial`). The end of the submission sends that batch (`sendCounters`, `SubmitCause::Counters`), if it is still the open one.
   (b) Nothing is sent in the middle of a submission for this: that would split passes.
   In Stray it brings no frame time yet, because the record thread is still busy with the frame before. Test: `agc_driver_unified_query_rows` counts one sending for every submission with queries.
+
+- **I122. A signal hands over the memory of the work that sent it.** Symptom (Astro Bot, 29 Dec): part way through the flight a white pillar beside the tower and 173 ms a frame of work on the graphics card, until the end; one run in several, depending on timing. A game submits work that waits for a label, writes the numbers for it and only
+  then submits the work that stores the label. The wait was answered by our own store, and I16 and I24 took that as "says nothing about game memory": the waiting work kept the floor of its own submission, so it read old numbers, from the mirror or from the copies a builder had made ahead. Calculations that keep their state on the card never recover
+  from one wrong step. All drivers since I16 have the gap, I119 made it likely.
+  Rule: (a) Every store of a label notes the floor of the operation that made it (`Labels::Issued::floor`; for one word the highest floor of all its stores). A wait answered by that store takes it over for its queue (`Runner::takesOver`, `handedFloor`, second argument of `MemoryCore::RecordingSubmission`), for good: later submissions of the queue run after it.
+  (b) The wait passes only when a whole collection that began after the floor has ended (`MemoryCore::CollectedEpoch`), because images learn of changes in open pages only from a collection. The helper `rc consume` makes it (`Intake::CollectedFor`) and wakes the record thread; that thread never collects for a signal itself.
+  (c) A block of draws notes the check number before its copies (`Pack::epoch`). If the reader's floor is higher, the copies are made again before their first use (`renewPack`), in place and only while no draw of the block has been recorded; otherwise the numbers go into new room, because work in front of the wait keeps the old ones.
+  (d) A new way for queues to wait for each other has to hand over the floor as well.
+  Known limit: a draw or dispatch of queue 0 is decoded ahead of its waits without a witness (I23 covers the other queues). A descriptor in memory that changes between its decoding and the signal is read in the old state. Astro Bot and Stray never did that (0 of 37 million ranges compared).
+  Numbers: Astro Bot has about 20,000 such waits up to the flight, 4 of 2 million copied numbers were really old. Time between the waiting submission and the sending one 0.1 to 2.7 ms, from there to the signal 5 to 24 ms. Flight 22.0 ms (21.2 before), the worst 5 % 30 instead of 35 to 40 ms.
+  Tests: `agc_driver_unified_signal_handover` (10 cases; before the fix up to 16 of 16 rounds read old memory), `testASignalCarriesTheFloorOfItsWriter` (`UnifiedLabelTable.cpp`), `testWritesAfterASubmissionWaitForTheNext` (`UnifiedProtector.cpp`).
 
 **Checking a change against these rules**
 

@@ -303,9 +303,15 @@ public:
         }
     }
     void NoteSubmissionEpoch(std::uint64_t submission);
+    [[nodiscard]] std::uint64_t SubmissionEpochOf(std::uint64_t submission) const;
+    void NoteCollected(std::uint64_t epoch) {
+        for (auto held = collectedEpoch.load(std::memory_order_relaxed); held < epoch && !collectedEpoch.compare_exchange_weak(held, epoch, std::memory_order_release, std::memory_order_relaxed);) {
+        }
+    }
+    [[nodiscard]] std::uint64_t CollectedEpoch() const { return collectedEpoch.load(std::memory_order_acquire); }
     class RecordingSubmission {
     public:
-        explicit RecordingSubmission(std::uint64_t submission);
+        explicit RecordingSubmission(std::uint64_t submission, std::uint64_t handedFloor = 0);
         ~RecordingSubmission() { recordingEpoch().Get() = 0u; }
         RecordingSubmission(const RecordingSubmission&) = delete;
         RecordingSubmission& operator=(const RecordingSubmission&) = delete;
@@ -543,6 +549,7 @@ private:
     static constexpr std::size_t SubmissionEpochSlots = 4096u;
     std::atomic<std::uint64_t> busyCheckEpoch{1};
     std::atomic<std::uint64_t> busyFloorEpoch{1};
+    std::atomic<std::uint64_t> collectedEpoch{0};
     static FastTlsScalar& recordingEpoch();
     [[nodiscard]] std::uint64_t firstWriteEpoch() const;
     std::array<SubmissionEpoch, SubmissionEpochSlots> submissionEpochs{};

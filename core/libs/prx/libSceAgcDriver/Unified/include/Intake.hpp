@@ -25,6 +25,7 @@ namespace AgcDriver::Unified::Intake {
 bool Takes();
 [[nodiscard]] bool MemoryCollected(std::uint64_t ticket);
 void AwaitMemory(std::uint64_t ticket);
+[[nodiscard]] bool CollectedFor(std::uint64_t epoch);
 Front& Lanes();
 void AttachDevice(const std::shared_ptr<VulkanDevice>& device);
 std::shared_ptr<DriverDetail::Submission> Copy(const DriverDetail::Submission& submission);

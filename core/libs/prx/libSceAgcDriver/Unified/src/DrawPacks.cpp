@@ -173,7 +173,7 @@ std::uint64_t CpuReleases() {
 }
 
 const Memory& GuestMemoryView() {
-    static constexpr Memory view{&plainMemory, [] { return Events::Shared().SettledSerial(); }, [](std::uint64_t address, std::uint64_t bytes) { return DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes)); }};
+    static constexpr Memory view{&plainMemory, [] { return Events::Shared().SettledSerial(); }, [](std::uint64_t address, std::uint64_t bytes) { return DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes)); }, [] { return MemoryCore::Get().BusyCheckEpoch(); }};
     return view;
 }
 
@@ -478,6 +478,7 @@ void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations)
     pack->arena = facts.generation;
     pack->allocations = allocations;
     pack->releases = CpuReleases();
+    pack->epoch = memory.epoch != nullptr ? memory.epoch() : 0u;
     pack->stamp = memory.changes();
     state = draw.state;
     submission = draw.operation.submission;
@@ -924,7 +925,7 @@ bool TouchedBy(const Pack& pack, std::uint32_t draws, std::span<const std::pair<
     };
     const auto& last = pack.draws[draws - 1u];
     const auto any = [&](const auto& ranges, std::size_t count) { return std::any_of(ranges.begin(), ranges.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& range) { return touched(range.address, range.address + range.bytes); }); };
-    return std::any_of(pack.runs.begin(), pack.runs.begin() + last.runsEnd, [&](const Run& run) { return touched(run.begin, run.end); }) || any(pack.writes, last.writesEnd) || any(pack.written, last.writtenEnd);
+    return std::any_of(pack.runs.begin(), pack.runs.begin() + last.runsEnd, [&](const Run& run) { return touched(run.begin, run.end); }) || any(pack.pages, last.pagesEnd) || any(pack.writes, last.writesEnd) || any(pack.written, last.writtenEnd);
 }
 
 bool ChecksBlocks() {
@@ -943,8 +944,9 @@ std::string_view BlockStopName(BlockStop stop) {
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
     char text[640];
-    std::snprintf(text, sizeof(text), "[recode-draw-pack] %llu draws from packs with %llu checks, %llu of them split, %llu packs checked draw by draw, %llu packs older than a release by the CPU, %llu changed pages of constants, %llu draws from before a change of the memory map, %llu of another layout, %llu left to the usual checks; constants placed by the recorder %llu, used again %llu; left to the encoder thread %llu draws in %llu blocks", of(&Counts::packed), of(&Counts::checks), of(&Counts::split), of(&Counts::alone), of(&Counts::stale), of(&Counts::changed), of(&Counts::remapped), of(&Counts::unusable), of(&Counts::left), of(&Counts::placed), of(&Counts::repeated), of(&Counts::blockDraws), of(&Counts::blocks));
+    std::snprintf(text, sizeof(text), "[recode-draw-pack] %llu draws from packs with %llu checks, %llu of them split, %llu packs checked draw by draw, %llu packs older than the memory their draws need, %llu changed pages of constants, %llu draws from before a change of the memory map, %llu of another layout, %llu left to the usual checks; constants placed by the recorder %llu, used again %llu; left to the encoder thread %llu draws in %llu blocks", of(&Counts::packed), of(&Counts::checks), of(&Counts::split), of(&Counts::alone), of(&Counts::older), of(&Counts::changed), of(&Counts::remapped), of(&Counts::unusable), of(&Counts::left), of(&Counts::placed), of(&Counts::repeated), of(&Counts::blockDraws), of(&Counts::blocks));
     std::string line = text;
+    line += "; constants copied again in place " + std::to_string(of(&Counts::renewed));
     line += "; " + std::to_string(of(&Counts::keptMapped)) + " blocks kept over a change of the memory map elsewhere; " + std::to_string(of(&Counts::whole)) + " blocks checked whole with " + std::to_string(of(&Counts::wholeRanges)) + " ranges, of them " + std::to_string(of(&Counts::taken)) + " with changed memory; left to the check by range because of";
     for (std::size_t index = 0; index < now.stops.size(); ++index) {
         if (const auto count = now.stops[index] - before.stops[index]; count != 0u) line += " " + std::string(BlockStopName(static_cast<BlockStop>(index))) + " " + std::to_string(count);

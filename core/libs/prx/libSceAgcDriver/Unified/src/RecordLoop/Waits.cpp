@@ -66,6 +66,17 @@ inline std::uint64_t Runner::guestValue(const Operation& operation) {
     return readable && MemoryCore::Get().WriterAwaited(operation.address) == 0u ? Pm4::LoadLabel(operation.address, bytes) : 0u;
 }
 
+inline bool Runner::takesOver(const Operation& operation, const Labels::Issued& signal) {
+    if (signal.floor <= std::max(handedFloor, MemoryCore::Get().SubmissionEpochOf(operation.submission))) return true;
+    if (!Intake::CollectedFor(signal.floor)) {
+        if (std::exchange(heldBackFor, signal.floor) != signal.floor) totals().waitsHeldBack.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    handedFloor = signal.floor;
+    totals().waitsHandedOver.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 inline bool Runner::probeWait(const Operation& operation, TickClock::time_point started) {
     const auto compares = [&](std::uint64_t value) { return Pm4::WaitCompares(operation.function, operation.value, operation.mask, value); };
     const auto readable = [&] { return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size)); };
@@ -83,6 +94,7 @@ inline bool Runner::probeWait(const Operation& operation, TickClock::time_point 
             waitSources.Blocked(operation.address, guest, latest);
             return false;
         }
+        if (latest && latest->value == guest && !takesOver(operation, *latest)) return false;
         totals().waitsFromGuest.fetch_add(1, std::memory_order_relaxed);
         if (waitSources.OwnStore(operation.address, guest, latest)) {
             totals().waitsFromOwnStores.fetch_add(1, std::memory_order_relaxed);
@@ -96,7 +108,7 @@ inline bool Runner::probeWait(const Operation& operation, TickClock::time_point 
         noteWait(operation, 'g', guest, started);
         return true;
     }
-    if (const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)); latest && compares(latest->value)) {
+    if (const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)); latest && compares(latest->value) && takesOver(operation, *latest)) {
         totals().waitsFromTable.fetch_add(1, std::memory_order_relaxed);
         MemoryCore::Get().BumpStateEpoch();
         noteWait(operation, 't', latest->value, started);

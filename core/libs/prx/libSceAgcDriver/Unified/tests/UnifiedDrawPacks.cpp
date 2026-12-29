@@ -61,12 +61,13 @@ private:
 
 std::set<std::uint64_t> gpuPages;
 std::uint64_t changes = 5;
+std::uint64_t checks = 3;
 
 bool plain(std::uint64_t address, std::uint64_t bytes) {
     return std::ranges::none_of(gpuPages, [&](std::uint64_t page) { return page < address + bytes && address < page + Page; });
 }
 
-constexpr DrawPacks::Memory TestMemory{&plain, [] { return changes; }};
+constexpr DrawPacks::Memory TestMemory{&plain, [] { return changes; }, nullptr, [] { return checks; }};
 
 struct ArenaMemory {
     std::shared_ptr<std::vector<std::byte>> bytes;
@@ -528,10 +529,11 @@ void testNewPacks() {
     draw.operation.queue = 1;
     joins(false, "another queue begins a pack");
     changes = 9;
+    checks = 4;
     writer.Close();
     DrawPacks::NoteCpuRelease();
     joins(false, "a closed pack isn't continued");
-    Expect(last.pack->stamp == 9u && last.pack->releases == DrawPacks::CpuReleases(), "a pack notes the changes and releases before its copies");
+    Expect(last.pack->stamp == 9u && last.pack->releases == DrawPacks::CpuReleases() && last.pack->epoch == 4u, "a pack notes the changes, releases and checks before its copies");
     DrawPacks::NoteCpuRelease();
     Expect(last.pack->releases != DrawPacks::CpuReleases(), "a release after the pack's begin is seen");
     Expect(last.pack->allocations == GuestAllocations::GuestAllocationsGeneration_nid_postfix(), "a pack notes the memory map its ranges were taken from");

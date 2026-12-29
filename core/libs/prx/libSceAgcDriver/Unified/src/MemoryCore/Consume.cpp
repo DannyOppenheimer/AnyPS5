@@ -331,12 +331,15 @@ void MemoryCore::NoteSubmissionEpoch(std::uint64_t submission) {
     slot.submission.store(submission, std::memory_order_release);
 }
 
-MemoryCore::RecordingSubmission::RecordingSubmission(std::uint64_t submission) {
-    auto& core = Get();
-    const auto& slot = core.submissionEpochs[submission % SubmissionEpochSlots];
-    if (submission == 0u || slot.submission.load(std::memory_order_acquire) != submission) return;
+std::uint64_t MemoryCore::SubmissionEpochOf(std::uint64_t submission) const {
+    const auto& slot = submissionEpochs[submission % SubmissionEpochSlots];
+    if (submission == 0u || slot.submission.load(std::memory_order_acquire) != submission) return 0u;
     const auto epoch = slot.epoch.load(std::memory_order_acquire);
-    if (slot.submission.load(std::memory_order_acquire) == submission) recordingEpoch().Get() = epoch;
+    return slot.submission.load(std::memory_order_acquire) == submission ? epoch : 0u;
+}
+
+MemoryCore::RecordingSubmission::RecordingSubmission(std::uint64_t submission, std::uint64_t handedFloor) {
+    if (const auto epoch = Get().SubmissionEpochOf(submission); epoch != 0u) recordingEpoch().Get() = std::max(epoch, handedFloor);
 }
 
 FastTlsScalar& MemoryCore::recordingEpoch() {

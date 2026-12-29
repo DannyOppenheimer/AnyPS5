@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
@@ -176,7 +177,11 @@ std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk) {
 }
 
 void consumeMemory(std::size_t pagesPerSlice) {
-    if (!Installed()) return;
+    const auto through = MemoryCore::Get().BusyCheckEpoch();
+    if (!Installed()) {
+        MemoryCore::Get().NoteCollected(through);
+        return;
+    }
     const auto start = std::chrono::steady_clock::now();
     auto& totals = Counts();
     MemoryCore::ConsumeWalk walk;
@@ -190,6 +195,8 @@ void consumeMemory(std::size_t pagesPerSlice) {
         if (!walk.slice.more) break;
         MemoryCore::Get().LetWaitersPass();
     }
+    MemoryCore::Get().NoteCollected(through);
+    Loop::Wake();
     MemoryCore::Get().LandAhead();
     MemoryCore::Get().LandOpened();
     const auto nanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());

@@ -198,7 +198,7 @@ bool WaitPassed(std::uint32_t queue, std::uint64_t submission, std::uint32_t pac
 
 LoopCounts Counts() {
     const auto& held = totals();
-    return {held.draws.load(), held.dispatches.load(), held.refused.load(), held.labels.load(), held.labelsAtOnce.load(), held.interrupts.load(), held.waits.load(), held.waitsFromTable.load(), held.waitsFromGuest.load(), held.waitPolls.load(), held.copies.load(), held.copiesOnCpu.load(), held.flips.load(), held.waitsFromOwnStores.load(), held.countersSent.load()};
+    return {held.draws.load(), held.dispatches.load(), held.refused.load(), held.labels.load(), held.labelsAtOnce.load(), held.interrupts.load(), held.waits.load(), held.waitsFromTable.load(), held.waitsFromGuest.load(), held.waitPolls.load(), held.copies.load(), held.copiesOnCpu.load(), held.flips.load(), held.waitsFromOwnStores.load(), held.countersSent.load(), held.waitsHandedOver.load()};
 }
 
 bool KeepsRecorder() {
@@ -244,8 +244,8 @@ std::string Line() {
         handed = shared.handed.size();
         reached = shared.reached.size();
     }
-    char landingText[160];
-    std::snprintf(landingText, sizeof(landingText), "; clock stamps %llu, interrupts joined with a later one %llu, landings %llu", static_cast<unsigned long long>(totals().timestamps.load()), static_cast<unsigned long long>(totals().interruptsJoined.load()), static_cast<unsigned long long>(totals().landings.load()));
+    char landingText[320];
+    std::snprintf(landingText, sizeof(landingText), "; waits that took over the memory of a later submission %llu (%llu held back until it was collected); clock stamps %llu, interrupts joined with a later one %llu, landings %llu", static_cast<unsigned long long>(counts.waitsHandedOver), static_cast<unsigned long long>(totals().waitsHeldBack.load()), static_cast<unsigned long long>(totals().timestamps.load()), static_cast<unsigned long long>(totals().interruptsJoined.load()), static_cast<unsigned long long>(totals().landings.load()));
     const auto timed = totals().interruptsTimed.load();
     char interruptText[200];
     std::snprintf(interruptText, sizeof(interruptText), "; interrupts timed %llu, packet to batch done %.2f ms, batch done to delivered %.2f ms on average", static_cast<unsigned long long>(timed), timed == 0u ? 0.0 : static_cast<double>(totals().interruptToDoneNanoseconds.load()) / 1e6 / static_cast<double>(timed), timed == 0u ? 0.0 : static_cast<double>(totals().interruptDoneToDeliveredNanoseconds.load()) / 1e6 / static_cast<double>(timed));

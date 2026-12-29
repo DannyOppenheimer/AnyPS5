@@ -121,7 +121,7 @@ inline void Runner::Report() {
 inline void Runner::Step(Item&& item, bool inPlace) {
     if (renderingStopped) return;
     requireResidency(item.operation.submission);
-    const MemoryCore::RecordingSubmission recordingSubmission(item.operation.submission);
+    const MemoryCore::RecordingSubmission recordingSubmission(item.operation.submission, handedFloor);
     auto& progress = *busy;
     stage("operation");
     lastWork = TickClock::now();

@@ -87,6 +87,20 @@ ConsumeAhead& consumeHelper() {
     return helper;
 }
 
+std::atomic<std::uint64_t>& newestTicketEpoch() {
+    static std::atomic<std::uint64_t> newest{0};
+    return newest;
+}
+
+std::uint64_t takeTicket(bool endsFrame) {
+    const auto epoch = MemoryCore::Get().BusyCheckEpoch();
+    const auto ticket = consumeTickets().Take(endsFrame);
+    auto& newest = newestTicketEpoch();
+    for (auto held = newest.load(std::memory_order_relaxed); held < epoch && !newest.compare_exchange_weak(held, epoch, std::memory_order_release, std::memory_order_relaxed);) {
+    }
+    return ticket;
+}
+
 bool recordsDeviceWork(const DriverDetail::Submission& submission) {
     if (!submission.flips.empty()) return true;
     const auto& commands = submission.commands;
@@ -124,6 +138,13 @@ bool MemoryCollected(std::uint64_t ticket) {
 
 void AwaitMemory(std::uint64_t ticket) {
     consumeTickets().Await(ticket);
+}
+
+bool CollectedFor(std::uint64_t epoch) {
+    if (MemoryCore::Get().CollectedEpoch() >= epoch) return true;
+    if (!collectsBeside()) RouteMemory::ConsumeNow();
+    else if (newestTicketEpoch().load(std::memory_order_acquire) < epoch) consumeHelper().Want(takeTicket(false));
+    return MemoryCore::Get().CollectedEpoch() >= epoch;
 }
 
 void AttachDevice(const std::shared_ptr<VulkanDevice>& device) {
@@ -186,7 +207,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         Loop::QueueFor(submission.queue).Expect(submission.serial);
         auto taken = take();
         TableUpdates::NotePushed(taken);
-        const auto ticket = consumeTickets().Take(hasFlips);
+        const auto ticket = takeTicket(hasFlips);
         if (collectsBeside()) consumeHelper().Want(ticket);
         Lanes().Push(std::move(taken), ticket);
         Reports::Report();

@@ -702,7 +702,12 @@ private:
         std::uint32_t pages = 0;
         std::uint32_t chunks = 0;
         std::uint32_t runs = 0;
-        bool stale = false;
+        bool older = false;
+        bool renews = false;
+        bool renewedWhole = false;
+        std::uint32_t renewed = 0;
+        std::uint64_t renewedReleases = 0;
+        std::uint64_t renewedEpoch = 0;
         bool changed = false;
         bool alone = false;
         bool failed = false;
@@ -1021,8 +1026,9 @@ private:
     DrawChain::Miss buildChain(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed);
     static bool takePackBit(std::span<std::uint64_t> bits, std::uint32_t index);
     static bool packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp);
+    void renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end);
 
-    [[nodiscard]] std::uint32_t packKnownEnd(const Hand& hand, const DrawPacks::Draw& entry) const { return hand.packUse->stale || hand.packUse->changed ? entry.knownEnd : entry.copiedBegin; }
+    [[nodiscard]] std::uint32_t packKnownEnd(const Hand& hand, const DrawPacks::Draw& entry) const { return hand.packUse->changed ? entry.knownEnd : entry.copiedBegin; }
 
     [[nodiscard]] bool packCopyHolds(const Hand& hand, const DrawPacks::Constant& constant) const;
     void askPackConstant(Hand& hand, const DrawPacks::Constant& constant, PackPlace& place);

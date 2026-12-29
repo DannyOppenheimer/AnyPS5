@@ -116,6 +116,27 @@ void testManyLabelsKeepTheirStores() {
     Expect(table.Latest(addressOf(9), 4).value_or(Issued{}).stamp == first + 9u, "a timestamp that was not reserved changes nothing");
 }
 
+void testASignalCarriesTheFloorOfItsWriter() {
+    LabelTable table;
+    const auto one = bytesOf(1u);
+    const auto floorOf = [&](std::uint64_t address, std::size_t bytes) { return table.Latest(address, bytes).value_or(Issued{}).floor; };
+    static_cast<void>(table.Note(0x9000, std::span(one).first(4), 7u));
+    Expect(floorOf(0x9000, 4) == 7u, "a signal carries the floor of its writer");
+    static_cast<void>(table.Note(0x9000, std::span(one).first(4), 5u));
+    Expect(floorOf(0x9000, 4) == 7u, "a writer with an older floor takes nothing back");
+    static_cast<void>(table.Note(0x9000, one, 9u));
+    static_cast<void>(table.Note(0x9000, one, 8u));
+    Expect(floorOf(0x9000, 8) == 9u && floorOf(0x9004, 4) == 9u, "both words of a wide signal carry the floor");
+    const auto pending = table.ReserveTimestamp(0x9100, 8, 11u);
+    table.FinishTimestamp(0x9100, 8, pending, 5u);
+    Expect(floorOf(0x9100, 8) == 11u, "a timestamp carries the floor of its writer");
+    std::array<std::uint32_t, 64> large{};
+    static_cast<void>(table.Note(0x9000, std::as_bytes(std::span(large)), 13u));
+    Expect(floorOf(0x9000, 4) == 13u && floorOf(0x9000 + 63 * 4, 4) == 13u, "a large store carries the floor of its writer");
+    static_cast<void>(table.Note(0x9000, std::span(one).first(4), 12u));
+    Expect(floorOf(0x9000, 4) >= 12u, "a signal over a large store carries at least its own floor");
+}
+
 void testWaitOnAFreshStoreNeedsNoCheck() {
     LabelTable table;
     WaitSources sources;
@@ -149,6 +170,7 @@ void testWaitOnAFreshStoreNeedsNoCheck() {
 }
 
 int main() {
+    testASignalCarriesTheFloorOfItsWriter();
     testWaitOnAFreshStoreNeedsNoCheck();
     testTimestampOrder();
     testManyLabelsKeepTheirStores();

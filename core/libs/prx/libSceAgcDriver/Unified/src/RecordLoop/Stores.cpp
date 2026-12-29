@@ -13,7 +13,7 @@ void notePendingLabel(std::uint64_t address, std::uint64_t bytes) {
 
 inline void Runner::storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream, std::unique_lock<RecordMutexType>* heldLock) {
     notePendingLabel(address, bytes.size());
-    const auto stamp = Labels::Table().Note(address, bytes);
+    const auto stamp = Labels::Table().Note(address, bytes, MemoryCore::Get().BusyCheckFloor());
     noteLabelChange();
     if (bytes.size() >= 4u) {
         std::uint64_t value = 0;
@@ -220,7 +220,7 @@ inline void Runner::timestamp(VulkanDevice& device, const Pm4::TimestampWrite& w
     stamp.query = place.index;
     auto* const list = landingList(context, Joining::Label);
     if (list == nullptr) throw std::logic_error("a GPU timestamp was recorded into no batch");
-    stamp.serial = Labels::Table().ReserveTimestamp(write.address, write.bytes);
+    stamp.serial = Labels::Table().ReserveTimestamp(write.address, write.bytes, MemoryCore::Get().BusyCheckFloor());
     notePendingLabel(write.address, write.bytes);
     list->AddStamp(context, write.address, write.bytes, storeOpcode, stamp);
     totals().labels.fetch_add(1, std::memory_order_relaxed);

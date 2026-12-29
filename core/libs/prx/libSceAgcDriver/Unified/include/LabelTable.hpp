@@ -20,12 +20,13 @@ inline constexpr std::size_t History = 4;
 struct Issued {
     std::uint64_t stamp = 0;
     std::uint64_t value = 0;
+    std::uint64_t floor = 0;
 };
 
 class LabelTable {
 public:
-    std::uint64_t Note(std::uint64_t address, std::span<const std::byte> bytes);
-    std::uint64_t ReserveTimestamp(std::uint64_t address, std::size_t bytes);
+    std::uint64_t Note(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t floor = 0);
+    std::uint64_t ReserveTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t floor = 0);
     void FinishTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t stamp, std::optional<std::uint64_t> value);
     [[nodiscard]] std::optional<Issued> Latest(std::uint64_t address, std::size_t bytes) const;
     [[nodiscard]] std::uint64_t Serial() const { return serial.load(std::memory_order_acquire); }
@@ -36,10 +37,12 @@ public:
 private:
     struct Block {
         std::uint64_t stamp = 0;
+        std::uint64_t floor = 0;
         std::vector<std::byte> bytes;
     };
     struct Entry {
         std::uint64_t stamp = 0;
+        std::uint64_t floor = 0;
         std::uint32_t value = 0;
         bool pending = false;
     };
@@ -47,8 +50,9 @@ private:
         std::uint64_t key = 0;
         std::array<std::uint64_t, History> marks{};
         std::array<std::uint32_t, History> values{};
+        std::uint64_t floor = 0;
 
-        void Push(std::uint64_t mark, std::uint32_t value);
+        void Push(std::uint64_t mark, std::uint32_t value, std::uint64_t writerFloor);
         void Drop(std::size_t at);
     };
     static_assert(sizeof(Word) == 64u);

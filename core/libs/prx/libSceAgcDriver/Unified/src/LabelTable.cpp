@@ -14,11 +14,12 @@ std::uint64_t markOf(std::uint64_t stamp, bool pending) {
 
 }
 
-void LabelTable::Word::Push(std::uint64_t mark, std::uint32_t value) {
+void LabelTable::Word::Push(std::uint64_t mark, std::uint32_t value, std::uint64_t writerFloor) {
     std::shift_right(marks.begin(), marks.end(), 1);
     std::shift_right(values.begin(), values.end(), 1);
     marks[0] = mark;
     values[0] = value;
+    floor = std::max(floor, writerFloor);
 }
 
 void LabelTable::Word::Drop(std::size_t at) {
@@ -61,12 +62,13 @@ LabelTable::Word& LabelTable::wordAt(std::uint64_t address) {
     return words[at];
 }
 
-std::uint64_t LabelTable::Note(std::uint64_t address, std::span<const std::byte> bytes) {
+std::uint64_t LabelTable::Note(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t floor) {
     std::lock_guard lock(mutex);
     const auto stamp = serial.fetch_add(1, std::memory_order_acq_rel) + 1u;
     if (bytes.size() > BlockFromBytes) {
         auto& block = blocks[address];
         block.stamp = stamp;
+        block.floor = std::max(block.floor, floor);
         block.bytes.assign(bytes.begin(), bytes.end());
         widest = std::max<std::uint64_t>(widest, bytes.size());
         return stamp;
@@ -74,15 +76,15 @@ std::uint64_t LabelTable::Note(std::uint64_t address, std::span<const std::byte>
     for (std::size_t offset = 0; offset + sizeof(std::uint32_t) <= bytes.size(); offset += sizeof(std::uint32_t)) {
         std::uint32_t value = 0;
         std::memcpy(&value, bytes.data() + offset, sizeof(value));
-        wordAt(address + offset).Push(markOf(stamp, false), value);
+        wordAt(address + offset).Push(markOf(stamp, false), value, floor);
     }
     return stamp;
 }
 
-std::uint64_t LabelTable::ReserveTimestamp(std::uint64_t address, std::size_t bytes) {
+std::uint64_t LabelTable::ReserveTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t floor) {
     std::lock_guard lock(mutex);
     const auto stamp = serial.fetch_add(1, std::memory_order_acq_rel) + 1u;
-    for (std::size_t offset = 0; offset < bytes; offset += sizeof(std::uint32_t)) wordAt(address + offset).Push(markOf(stamp, true), 0u);
+    for (std::size_t offset = 0; offset < bytes; offset += sizeof(std::uint32_t)) wordAt(address + offset).Push(markOf(stamp, true), 0u, floor);
     return stamp;
 }
 
@@ -104,13 +106,14 @@ void LabelTable::FinishTimestamp(std::uint64_t address, std::size_t bytes, std::
 
 LabelTable::Entry LabelTable::latestOf(std::uint64_t address) const {
     Entry latest;
-    if (const auto* const word = find(address); word != nullptr) latest = {word->marks[0] >> 1u, word->values[0], (word->marks[0] & 1u) != 0u};
+    if (const auto* const word = find(address); word != nullptr) latest = {word->marks[0] >> 1u, word->floor, word->values[0], (word->marks[0] & 1u) != 0u};
     for (auto block = blocks.upper_bound(address); block != blocks.begin();) {
         --block;
         const auto offset = address - block->first;
         if (offset >= widest) break;
         if (block->second.stamp <= latest.stamp || offset + sizeof(std::uint32_t) > block->second.bytes.size() || offset % sizeof(std::uint32_t) != 0u) continue;
         latest.pending = false;
+        latest.floor = std::max(latest.floor, block->second.floor);
         latest.stamp = block->second.stamp;
         std::memcpy(&latest.value, block->second.bytes.data() + offset, sizeof(std::uint32_t));
     }
@@ -123,12 +126,14 @@ std::optional<Issued> LabelTable::Latest(std::uint64_t address, std::size_t byte
     const auto entry = latestOf(address);
     if (entry.stamp == 0u || entry.pending) return std::nullopt;
     std::uint64_t value = entry.value;
+    auto floor = entry.floor;
     if (bytes == sizeof(std::uint64_t)) {
         const auto high = latestOf(address + sizeof(std::uint32_t));
         if (high.pending || high.stamp != entry.stamp) return std::nullopt;
         value |= static_cast<std::uint64_t>(high.value) << 32u;
+        floor = std::max(floor, high.floor);
     }
-    return Issued{entry.stamp, value};
+    return Issued{entry.stamp, value, floor};
 }
 
 void LabelTable::Clear() {
