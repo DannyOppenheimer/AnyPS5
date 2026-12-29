@@ -73,6 +73,7 @@ struct ImageKey {
 
 [[nodiscard]] std::optional<ImageKey> KeyOf(std::span<const std::uint32_t, 8> words, std::string& reason);
 [[nodiscard]] std::optional<ImageKey> KeyOf(const Graphics::GuestTextureResource& resource, std::string& reason);
+[[nodiscard]] bool HoldsImage(const SurfaceKey& held, const SurfaceKey& wanted);
 [[nodiscard]] bool SameBacking(const SurfaceKey& left, const SurfaceKey& right);
 [[nodiscard]] bool SameBlockTexels(const SurfaceKey& left, const SurfaceKey& right);
 [[nodiscard]] bool CompressedSiblings(std::uint32_t left, std::uint32_t right);

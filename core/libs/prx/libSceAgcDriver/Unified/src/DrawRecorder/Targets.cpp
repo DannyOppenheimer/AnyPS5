@@ -119,6 +119,18 @@ inline void DrawRecorder::dropRetiredTargets() {
     }
 }
 
+inline bool DrawRecorder::promotedAlready(std::span<const Graphics::ColorTarget> colors, std::uint64_t creations, std::uint64_t clears) const {
+    if (colors.size() != colorPromoteCount || creations != colorPromoteCreations || clears != colorPromoteMetaGen) return false;
+    return std::equal(colors.begin(), colors.end(), colorPromoteKeys.begin(), [](const auto& color, const auto& known) { return known.address == color.address && known.bytes == color.bytes && known.format == color.format; });
+}
+
+inline bool DrawRecorder::targetsSettled(const Graphics::State& state) const {
+    const auto* const table = Resolve::Surfaces();
+    if (state.colors.empty() || metadataClears == nullptr || !metadataClears->AnyPending()) return true;
+    if (table == nullptr || !promotedAlready(state.colors, table->Creations(), metadataClears->PendingGeneration())) return false;
+    return std::ranges::none_of(recordTargetMemo.targetRecords, [&](const auto& record) { return record != nullptr && metadataClears->Pending(record->key.address, record->key.bytes); });
+}
+
 inline void DrawRecorder::promoteTargets(const Context& context, const Resolve::ResolvedDraw& draw) {
     auto* const surfaceTable = Resolve::Surfaces();
     if (draw.state == nullptr || draw.state->colors.empty() || surfaceTable == nullptr) return;
@@ -140,16 +152,7 @@ inline void DrawRecorder::promoteTargets(const Context& context, const Resolve::
     }
     const auto creations = surfaceTable->Creations();
     bool skipPromoteCheck = !anyMetaPending && !anyColorRead;
-    if (!skipPromoteCheck && !anyColorRead && anyMetaPending && draw.state->colors.size() <= colorPromoteKeys.size() && creations == colorPromoteCreations && metaGen == colorPromoteMetaGen && draw.state->colors.size() == colorPromoteCount) {
-        skipPromoteCheck = true;
-        for (std::size_t ci = 0; ci < draw.state->colors.size(); ++ci) {
-            const auto& c = draw.state->colors[ci];
-            if (colorPromoteKeys[ci].address != c.address || colorPromoteKeys[ci].bytes != c.bytes || colorPromoteKeys[ci].format != c.format) {
-                skipPromoteCheck = false;
-                break;
-            }
-        }
-    }
+    if (!skipPromoteCheck && !anyColorRead && anyMetaPending) skipPromoteCheck = promotedAlready(draw.state->colors, creations, metaGen);
     if (!skipPromoteCheck) {
         for (const auto& color : draw.state->colors) {
             if (color.address == 0u || color.bytes == 0u) continue;
@@ -164,15 +167,18 @@ inline void DrawRecorder::promoteTargets(const Context& context, const Resolve::
                 }
             }
             if (!colorRead && !anyMetaPending) continue;
+            std::string unknown;
+            const auto own = Images::KeyOf(targetSurfaceResource(color), unknown);
             surfaceTable->OverlappingInto(color.address, color.bytes, colorOverlapScratch);
             for (const auto& overlap : colorOverlapScratch) {
                 if (overlap == nullptr || overlap->retired || overlap->device == nullptr) continue;
                 auto* vulkan = dynamic_cast<Images::VulkanSurface*>(overlap->device.get());
                 if (vulkan == nullptr || (vulkan->SupportsStorage() && vulkan->AllowsAllFormats())) continue;
-                const bool needsFormatPromote = !vulkan->AllowsFormat(color.format);
+                const bool needsFormatPromote = own.has_value() && Images::HoldsImage(overlap->key, own->surface) && !vulkan->AllowsFormat(color.format);
                 const bool needsMetaPromote = anyMetaPending && metadataClears->Pending(overlap->key.address, overlap->key.bytes) && !metadataClears->CanApplyOptimal(overlap->key.address, *vulkan);
                 if (colorRead || needsFormatPromote || needsMetaPromote) {
                     promoteSurfaceToStorage(context, overlap, colorRead ? 1u : needsFormatPromote ? 2u : 0u);
+                    noteChainStep(context.recorder, colorRead ? "making an image over a target it reads readable" : needsFormatPromote ? "giving its target another format" : "readying an image over a target for its clear");
                 }
             }
         }

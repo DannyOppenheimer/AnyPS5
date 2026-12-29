@@ -21,6 +21,17 @@ std::optional<ImageKey> KeyOf(std::span<const std::uint32_t, 8> words, std::stri
     return KeyOf(resource, reason);
 }
 
+bool HoldsImage(const SurfaceKey& held, const SurfaceKey& wanted) {
+    if (held == wanted) return true;
+    auto part = held;
+    part.address = wanted.address;
+    part.bytes = wanted.bytes;
+    part.depth = wanted.depth;
+    part.dimension = wanted.dimension;
+    part.pipeBankXor = wanted.pipeBankXor;
+    return part == wanted && held.address <= wanted.address && wanted.address + wanted.bytes <= held.address + held.bytes;
+}
+
 std::optional<ImageKey> KeyOf(const Graphics::GuestTextureResource& resource, std::string& reason) {
     std::uint64_t bytes = 0;
     try {

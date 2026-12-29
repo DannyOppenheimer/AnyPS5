@@ -1088,8 +1088,47 @@ void testStaleAndNewerBloomFilterInvalidation() {
     Expect(!table.HasStaleOverlapping(probeSecond) && !table.HasGpuNewerOverlapping(probeSecond), "Retire clears second surface from stale and newer filters");
 }
 
+void testImagesOverATarget() {
+    SurfaceKey target;
+    target.address = 0x425c9e0000;
+    target.bytes = 0x3c0000;
+    target.format = 36u;
+    target.tileMode = 27u;
+    target.dimension = 9u;
+    target.width = 1280u;
+    target.height = 720u;
+    target.mips = 1u;
+    Expect(HoldsImage(target, target), "a target is not the image that holds it");
+    auto layers = target;
+    layers.address -= 2u * target.bytes;
+    layers.bytes = 6u * target.bytes;
+    layers.dimension = 13u;
+    layers.depth = 6u;
+    Expect(HoldsImage(layers, target), "an array does not hold the target that is one of its layers");
+    Expect(!HoldsImage(target, layers), "a layer holds its whole array");
+    auto shadow = target;
+    shadow.bytes = 0x200000;
+    shadow.format = 7u;
+    shadow.width = 1024u;
+    shadow.height = 1024u;
+    for (const std::uint64_t place : {0x425cd30000ull, 0x425c9e0000ull, 0x425c8e0000ull}) {
+        shadow.address = place;
+        Expect(!HoldsImage(shadow, target), "an older image over the memory of a target passes for the target");
+    }
+    auto larger = target;
+    larger.address -= 0x100000;
+    larger.bytes = 0x2000000;
+    larger.width = 3840u;
+    larger.height = 2160u;
+    Expect(!HoldsImage(larger, target), "a larger image around the memory of a target passes for the target");
+    auto beside = target;
+    beside.address += 0x10000;
+    Expect(!HoldsImage(beside, target), "an image that starts inside the target passes for the target");
+}
+
 int main() {
     testMultisampleKeys();
+    testImagesOverATarget();
     testBudgetDropsLeastRecentlyUsed();
     testCpuWrittenRecordIsDetiledAgain();
     testWaitersHearOfNewAndSeededRecords();

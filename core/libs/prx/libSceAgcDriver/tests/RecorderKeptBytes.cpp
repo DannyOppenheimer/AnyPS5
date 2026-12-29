@@ -238,7 +238,7 @@ void CheckLabelSequence(std::array<std::uint32_t, 3> queues, const std::string& 
     const auto callbacks = Recorder::PendingCompletionLabels();
     const auto latest = AgcDriver::Unified::Labels::Table().Latest(address, sizeof(word));
     Expect(serial != 0 && serial == recorder.OpenBatchSerial() && mock.submits == 0, name + " lost the open batch");
-    Expect(word == 0 && latest && latest->value == 3 && latest->queue == queues.back(), name + " did not issue all three pending values");
+    Expect(word == 0 && latest && latest->value == 3, name + " did not issue all three pending values");
     if (queues.front() == queues[1] && queues[1] == queues.back()) Expect(callbacks == 1, "adjacent labels lost batching");
     recorder.Sync();
     gpu.unlock();

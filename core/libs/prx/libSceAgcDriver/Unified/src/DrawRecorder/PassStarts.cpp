@@ -143,7 +143,7 @@ inline bool DrawRecorder::opensBase(Graphics::Recorder& recorder, const std::sha
     const auto generation = recorder.RenderPassGeneration();
     settleTargetMemo();
     const auto* const depth = recordTargetMemo.depthRecord.get();
-    if (!recordTargetMemo.valid || (depth != nullptr && (depth->PendingClear() || depth->HasPendingUpdates()))) return refusesStart(PassStartMiss::Unwanted);
+    if (!recordTargetMemo.valid || (depth != nullptr && (depth->PendingClear() || depth->HasPendingUpdates())) || !targetsSettled(*offer->state)) return refusesStart(PassStartMiss::Unwanted);
     dropChains();
     passBase.opener = offer;
     passBase.recorder = recorder.Id();

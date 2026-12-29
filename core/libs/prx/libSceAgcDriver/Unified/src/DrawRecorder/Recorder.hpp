@@ -1174,6 +1174,8 @@ private:
     [[nodiscard]] std::span<CrossPassTargetMemo> targetsUnder(std::uint64_t fingerprint);
     void dropRetiredTargets();
     void promoteTargets(const Context& context, const Resolve::ResolvedDraw& draw);
+    [[nodiscard]] bool promotedAlready(std::span<const Graphics::ColorTarget> colors, std::uint64_t creations, std::uint64_t clears) const;
+    [[nodiscard]] bool targetsSettled(const Graphics::State& state) const;
     [[nodiscard]] bool findTargets(const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord, std::string& reason);
     bool crossPassTargetsFromCache(const Context& context, Graphics::Recorder& recorder, const Graphics::State& state, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord);
 
