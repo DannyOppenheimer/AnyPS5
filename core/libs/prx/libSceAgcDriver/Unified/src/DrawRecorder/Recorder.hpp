@@ -97,7 +97,7 @@ public:
     [[nodiscard]] std::uint64_t PassesStarted();
     [[nodiscard]] std::uint64_t PassesTakenUp();
     [[nodiscard]] static bool startsPasses();
-    std::size_t RecordChainedRun(const Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches);
+    std::size_t RecordChainedRun(const Context& context, std::span<const RunDraw> run, RunSteps& steps);
     bool Record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason, const std::shared_ptr<const Resolve::ResolvedDraw>* offer = nullptr);
     void NoteLoopItem(std::uint32_t queue, std::uint64_t run, bool operation);
     void FlushRunNotes();
@@ -1068,7 +1068,9 @@ private:
     [[nodiscard]] bool followDraw(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::span<const RunDraw> rest, Follow& follow);
     [[nodiscard]] bool followOnSetup(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::span<const RunDraw> rest, bool opens, bool otherState, Follow& follow);
     void endRun(const Context& context, Graphics::Recorder& recorder, const Follow& follow, const Pm4::DrawParameters& parameters, std::size_t count);
-    std::size_t followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, const std::function<void(std::size_t)>& prefetches);
+    void passStores(const RunDraw& next, std::size_t index, RunSteps& steps, Follow& follow);
+    [[nodiscard]] bool storePasses(std::uint64_t address, std::uint64_t bytes, std::uint32_t count);
+    std::size_t followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, RunSteps& steps);
     void finishChained(Hand& hand, const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
     DrawChain::Miss recordChained(Hand& hand, const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool& emitted);
     DrawChain::Miss askUsual(Hand& hand, const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);

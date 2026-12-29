@@ -296,11 +296,15 @@ inline std::uint64_t DrawRecorder::StoresPassed() {
 
 inline bool DrawRecorder::StorePassesChains(std::uint64_t address, std::uint64_t bytes) {
     std::lock_guard lock(mutex);
+    return storePasses(address, bytes, 1u);
+}
+
+inline bool DrawRecorder::storePasses(std::uint64_t address, std::uint64_t bytes, std::uint32_t count) {
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
     const auto* table = Resolve::Surfaces();
     const auto written = [&](const auto& range) { return range.first < address + bytes && address < range.second; };
     const bool passes = table != nullptr && !main.chainRanges.Seen(address, bytes) && !table->OccupiedIn(span) && std::ranges::none_of(registeredWrites.ranges, written) && Images::Depths().OverlappingIn(span).empty();
-    ++(passes ? chainCounts.storesPassed : chainCounts.storesStopped);
+    (passes ? chainCounts.storesPassed : chainCounts.storesStopped) += count;
     return passes;
 }
 
@@ -309,19 +313,19 @@ inline std::uint64_t DrawRecorder::DrawsLeftToEncoder() {
     return packCounts.blockDraws;
 }
 
-inline std::size_t DrawRecorder::RecordChainedRun(const Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches) {
+inline std::size_t DrawRecorder::RecordChainedRun(const Context& context, std::span<const RunDraw> run, RunSteps& steps) {
     const auto& first = run.front();
     const bool follows = first.pack != nullptr && followsRuns();
     encoding = encodesDraws();
     if (follows && !first.parameters->indirect.has_value()) {
         std::lock_guard lock(mutex);
         const bool stoppedHere = std::exchange(runStopped, nullptr) == first.draw->get();
-        if (const auto done = stoppedHere ? std::size_t{0} : followRun(main, context, first.pack->draws[first.packDraw].step, run, 0u, prefetches); done != 0u) return done;
+        if (const auto done = stoppedHere ? std::size_t{0} : followRun(main, context, first.pack->draws[first.packDraw].step, run, 0u, steps); done != 0u) return done;
     }
     if (!RecordChained(context, *first.draw, *first.parameters, {first.pack, first.packDraw, first.owner})) return 0u;
     if (run.size() < 2u || !follows) return 1u;
     std::lock_guard lock(mutex);
-    return 1u + followRun(main, context, first.pack->draws[first.packDraw].step, run.subspan(1u), 1u, prefetches);
+    return 1u + followRun(main, context, first.pack->draws[first.packDraw].step, run.subspan(1u), 1u, steps);
 }
 
 inline bool DrawRecorder::Record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason, const std::shared_ptr<const Resolve::ResolvedDraw>* offer) {

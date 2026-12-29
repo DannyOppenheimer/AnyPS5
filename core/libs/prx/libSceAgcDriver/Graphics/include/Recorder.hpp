@@ -804,6 +804,7 @@ public:
     void AfterCompletions(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool storedOnGpu);
 #if ANYPS5_UNIFIED
     bool AfterRecordedWork(std::function<void()> action, bool urgent = false);
+    void NoteJoinedLabel();
 #else
     bool AfterRecordedWork(std::function<void()> action);
 #endif

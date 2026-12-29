@@ -40,7 +40,7 @@ inline std::uint32_t DrawRecorder::encodedDraws(const Hand& hand, std::span<cons
     std::uint32_t count = 1;
     for (; count < rest.size(); ++count) {
         const auto& next = rest[count];
-        if (next.pack != first.pack || next.packDraw != first.packDraw + count || !first.pack->calls[next.packDraw].follows || !use.Asked(next.packDraw)) break;
+        if (next.apart || next.pack != first.pack || next.packDraw != first.packDraw + count || !first.pack->calls[next.packDraw].follows || !use.Asked(next.packDraw)) break;
     }
     return count;
 }

@@ -65,8 +65,8 @@ std::uint64_t ShortDispatchesRecorded() {
     return shared().ShortDispatchesRecorded();
 }
 
-std::size_t RecordChainedRun(const Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches) {
-    return shared().RecordChainedRun(context, run, prefetches);
+std::size_t RecordChainedRun(const Context& context, std::span<const RunDraw> run, RunSteps& steps) {
+    return shared().RecordChainedRun(context, run, steps);
 }
 
 bool StartsPasses() {

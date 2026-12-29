@@ -192,7 +192,7 @@ inline bool Runner::evaluate(const OperationGuard& guard) {
 }
 
 inline void Runner::releaseFlip(const Item& item) {
-    openLabelBatch.reset();
+    openList.reset();
     stage("releasing a flip");
     FrameTimeline::Note(FrameTimeline::Point::RecordFlip);
     FrameTimeline::Trace(FrameTimeline::Event::FlipRecorded, item.operation.submission);

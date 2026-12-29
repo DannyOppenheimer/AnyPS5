@@ -114,6 +114,13 @@ void NoteCompareMapped(std::uint64_t address, std::size_t bytes);
 Compare CopyMapped(std::uint64_t address, std::span<std::byte> out);
 void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
 void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1, const std::function<void()>& stored = {});
+#if ANYPS5_UNIFIED
+struct StorePiece {
+    std::uint64_t address = 0;
+    std::span<const std::byte> bytes;
+};
+void WriteTogether(std::span<const StorePiece> pieces);
+#endif
 // Stores the parts of `current` that differ from `original` (the guest bytes the GPU started from), so
 // guest writes made meanwhile to untouched bytes survive. Compares in 256-byte blocks.
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
@@ -304,7 +311,7 @@ void SetGpuWriteHook(StoreHook hook);
 struct ViewWriteHooks {
     void (*begin)() = nullptr;
     void (*end)() = nullptr;
-    void (*stored)(std::uint64_t address, std::uint64_t bytes) = nullptr;
+    void (*stored)(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) = nullptr;
 };
 void SetViewWriteHooks(const ViewWriteHooks* hooks);
 #endif

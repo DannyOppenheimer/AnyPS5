@@ -1,0 +1,109 @@
+#ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RECORDLOOP_ROW_HPP
+#define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RECORDLOOP_ROW_HPP
+
+#include "prx/libSceAgcDriver/Unified/src/RecordLoop/Runner.hpp"
+
+namespace AgcDriver::Unified::Loop {
+
+namespace {
+
+class Runner::Row final : public Record::RunSteps {
+public:
+    Row(Runner& runner, VulkanDevice& device, const Item& first) : runner(runner), device(device), waiting(QueueFor(runner.queue)) {
+        items[0] = &first;
+        const auto most = 1u + (first.pack != nullptr && first.guards.empty() ? waiting.Following(first, std::span(items).subspan(1u), true, std::span(places).subspan(1u)) : std::size_t{0});
+        for (; count < most; ++count) {
+            auto& next = run[count];
+            next = {&items[count]->resolved, &*items[count]->parameters, items[count]->pack.get(), items[count]->packDraw, &items[count]->pack, {}, false};
+            if (count != 0u && !collect(next)) break;
+        }
+    }
+    Row(const Row&) = delete;
+    Row& operator=(const Row&) = delete;
+
+    [[nodiscard]] std::span<const Record::RunDraw> Draws() const { return std::span(run).first(count); }
+
+    void Prefetch(std::size_t index) override {
+        if (!Touches::Enabled()) return;
+        Touches::Upcoming upcoming;
+        if (stored == 0u) waiting.LookAhead(upcoming, index);
+        else lookAhead(upcoming, index);
+        Touches::Prefetch(upcoming);
+    }
+
+    void PassStores(std::size_t index) override {
+        runner.drawnSinceSeal = true;
+        runner.inRow = true;
+        for (std::size_t place = behind(index); place < places[index]; ++place) runner.passInRow(device, waiting.At(place));
+        runner.inRow = false;
+        passed = places[index];
+        reached = index;
+    }
+
+    void Leave(std::size_t recorded) {
+        if (reached != recorded) runner.drawnSinceSeal = true;
+        const auto done = std::max<std::size_t>(passed, behind(recorded));
+        if (done == 0u) return;
+        runner.reached = &waiting.At(done - 1u);
+        runner.opsSinceKeep += static_cast<std::uint32_t>(done);
+        waiting.Skip(done);
+    }
+
+private:
+    static constexpr std::size_t MostStores = 4 * Record::MostRunDraws;
+
+    [[nodiscard]] std::size_t behind(std::size_t index) const { return index < 2u ? 0u : places[index - 1u] + 1u; }
+
+    [[nodiscard]] bool collect(Record::RunDraw& next) {
+        const auto from = stored;
+        for (std::size_t place = behind(count); place < places[count]; ++place) {
+            const auto& item = waiting.At(place);
+            const auto& operation = item.operation;
+            next.apart = true;
+            if (operation.size == 0u || Pm4::PlainRelease(item.words)) continue;
+            if (stored != from) {
+                auto& last = stores[stored - 1u];
+                if (operation.address <= last.address + last.bytes && last.address <= operation.address + operation.size) {
+                    const auto end = std::max(last.address + last.bytes, operation.address + operation.size);
+                    last.address = std::min(last.address, operation.address);
+                    last.bytes = end - last.address;
+                    ++last.count;
+                    continue;
+                }
+            }
+            if (stored == stores.size()) return false;
+            stores[stored++] = {operation.address, operation.size, 1u};
+        }
+        next.stores = std::span<const Record::RunStore>(stores).subspan(from, stored - from);
+        return true;
+    }
+
+    void lookAhead(Touches::Upcoming& upcoming, std::size_t index) const {
+        constexpr std::size_t DrawAhead = 2;
+        constexpr std::size_t PackAhead = 3;
+        if (index + PackAhead < count) {
+            upcoming.item = items[index + PackAhead];
+            if (items[index + PackAhead]->packDraw == 0u) upcoming.pack = items[index + PackAhead]->pack.get();
+        }
+        if (index + DrawAhead < count) upcoming.draw = items[index + DrawAhead]->resolved.get();
+        if (index + 1u < count) upcoming.listed = items[index + 1u]->resolved.get();
+    }
+
+    Runner& runner;
+    VulkanDevice& device;
+    RecordQueue& waiting;
+    std::array<const Item*, Record::MostRunDraws> items{};
+    std::array<std::uint32_t, Record::MostRunDraws> places{};
+    std::array<Record::RunDraw, Record::MostRunDraws> run;
+    std::array<Record::RunStore, MostStores> stores;
+    std::size_t count = 0;
+    std::size_t stored = 0;
+    std::size_t passed = 0;
+    std::size_t reached = 0;
+};
+
+}
+
+}
+
+#endif

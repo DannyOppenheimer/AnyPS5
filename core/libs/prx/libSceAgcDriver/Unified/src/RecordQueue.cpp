@@ -205,15 +205,27 @@ void RecordQueue::LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const
     upcoming.asked = beginning(from + AskedAhead);
 }
 
-std::size_t RecordQueue::Following(const Item& first, std::span<const Item*> out, bool crosses) const {
+bool RecordQueue::StaysInRow(const Item& item) {
+    const auto& operation = item.operation;
+    if (operation.predicated || !item.guards.empty()) return false;
+    if (operation.kind == OpKind::Marker || operation.kind == OpKind::SampleDump) return true;
+    if (operation.kind != OpKind::LabelStore || operation.function != 0u || operation.size == 0u || item.words.size() < 3u) return false;
+    const auto interrupt = (item.words[2] >> 24u) & 7u;
+    return operation.opcode == 0x37u || (operation.opcode == 0x49u && (interrupt == 0u || interrupt == 3u));
+}
+
+std::size_t RecordQueue::Following(const Item& first, std::span<const Item*> out, bool crosses, std::span<std::uint32_t> places) const {
     std::size_t count = 0;
-    for (auto at = cursor; at < taken.size() && count < out.size(); ++at, ++count) {
+    const auto end = std::min(taken.size(), cursor + MostInRow);
+    for (auto at = cursor; at < end && count < out.size(); ++at) {
         const auto& item = *taken[at];
         const auto& operation = item.operation;
+        if (!places.empty() && operation.submission == first.operation.submission && StaysInRow(item)) continue;
         if (item.pack == nullptr || (!crosses && (item.pack != first.pack || item.packDraw != first.packDraw + count + 1u))) break;
         if (operation.kind != OpKind::Draw || operation.predicated || operation.submission != first.operation.submission) break;
         if (item.offsetRefusal != nullptr || !item.guards.empty() || item.ReplacesDraw() || item.resolved == nullptr || !item.parameters.has_value() || item.parameters->indirect.has_value()) break;
-        out[count] = &item;
+        if (!places.empty()) places[count] = static_cast<std::uint32_t>(at - cursor);
+        out[count++] = &item;
     }
     return count;
 }

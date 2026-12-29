@@ -166,36 +166,6 @@ inline std::string Runner::stageLine() {
     return line;
 }
 
-inline Runner::LabelLandingBatch* Runner::landingBatch(const Graphics::Context& context, bool urgent) {
-    auto& recorder = *context.recorder;
-    const auto tail = recorder.OpenCompletionTail();
-    if (openLabelBatch != nullptr && openLabelRecorder == recorder.Id() && openLabelTail == tail && tail.first != 0u) {
-        if (urgent) recorder.NoteUrgent();
-        return openLabelBatch.get();
-    }
-    auto held = std::make_shared<LabelLandingBatch>();
-    const auto land = [held] {
-        held->ReadStamps();
-        Record::AfterLandings([held, done = TickClock::now()] {
-            LabelLandingBatch landing;
-            {
-                std::lock_guard lock(held->mutex);
-                landing.entries.swap(held->entries);
-            }
-            landing.Land(done);
-        });
-    };
-    if (!recorder.AfterRecordedWork(land, urgent)) {
-        openLabelBatch.reset();
-        return nullptr;
-    }
-    totals().landings.fetch_add(1, std::memory_order_relaxed);
-    openLabelBatch = std::move(held);
-    openLabelRecorder = recorder.Id();
-    openLabelTail = recorder.OpenCompletionTail();
-    return openLabelBatch.get();
-}
-
 inline void Runner::setDispatchPipelineWait(bool active) {
     if (dispatchPipelineWaitNoted == active) return;
     dispatchPipelineWaitNoted = active;

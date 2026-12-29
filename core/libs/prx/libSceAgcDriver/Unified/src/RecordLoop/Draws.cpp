@@ -91,36 +91,36 @@ inline void Runner::convertArgumentsAhead(VulkanDevice& device, const Item& item
     Record::PrepatchIndirectArguments(drawContext, batch);
 }
 
+inline void Runner::passInRow(VulkanDevice& device, const Item& item) {
+    if (item.operation.kind == OpKind::Marker) {
+        sealPassWrites(device);
+        return;
+    }
+    if (!Pm4::PlainRelease(item.words)) Record::BreakDispatchChain();
+    try {
+        store(device, item);
+    } catch (const std::exception& error) {
+        Record::RefuseUnrecorded("loop operation", 0, std::string("record loop threw: ") + error.what());
+        totals().refused.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 inline bool Runner::drawChained(VulkanDevice& device, const Item& item) {
     const auto& context = device.graphicsContextRef();
     if ((!Record::DrawChainOpen() && !Record::StartsPasses()) || context.recorder == nullptr || item.offsetRefusal || (!context.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*item.parameters))) return false;
-    auto& waiting = QueueFor(queue);
-    std::array<const Item*, Record::MostRunDraws> items{&item};
-    const auto count = 1u + (item.pack != nullptr && item.guards.empty() ? waiting.Following(item, std::span(items).subspan(1u), true) : std::size_t{0});
-    std::array<Record::RunDraw, Record::MostRunDraws> run;
-    for (std::size_t index = 0; index < count; ++index) run[index] = {&items[index]->resolved, &*items[index]->parameters, items[index]->pack.get(), items[index]->packDraw, &items[index]->pack};
-    const auto prefetches = [&waiting](std::size_t index) {
-        if (!Touches::Enabled()) return;
-        Touches::Upcoming upcoming;
-        waiting.LookAhead(upcoming, index);
-        Touches::Prefetch(upcoming);
-    };
+    Row row(*this, device, item);
     std::lock_guard lock(RecordMutex());
     std::size_t recorded = 0;
     {
         EncoderBatchGuard encoderBatch(!parkable);
         stage("recording a chained draw");
-        recorded = Record::RecordChainedRun(context, std::span(run).first(count), prefetches);
+        recorded = Record::RecordChainedRun(context, row.Draws(), row);
         if (recorded == 0u) return false;
-        totals().draws.fetch_add(recorded, std::memory_order_relaxed);
-        drawnSinceSeal = true;
     }
+    totals().draws.fetch_add(recorded, std::memory_order_relaxed);
     context.recorder->BoundKeptBytes();
-    if (recorded > 1u) {
-        reached = items[recorded - 1u];
-        opsSinceKeep += static_cast<std::uint32_t>(recorded - 1u);
-        waiting.Skip(recorded - 1u);
-    }
+    row.Leave(recorded);
+    if (std::exchange(owesSubmit, false)) submitSoon(*context.recorder);
     return true;
 }
 

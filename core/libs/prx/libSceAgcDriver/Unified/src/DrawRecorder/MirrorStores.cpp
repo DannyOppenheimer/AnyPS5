@@ -38,6 +38,16 @@ void AfterLandings(std::function<void()> action) {
     queueHostCopy(std::move(action));
 }
 
+void NoteLandingsAwaited() {
+    batchLandings().pending.fetch_add(1, std::memory_order_acq_rel);
+    batchLandings().scheduled.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteLandingsDone() {
+    batchLandings().ran.fetch_add(1, std::memory_order_relaxed);
+    batchLandings().pending.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 bool OnHostCopyThread() {
     return onHostCopyThreadTls.Get() != 0u;
 }
@@ -68,52 +78,54 @@ void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing)
     recorder.OnComplete([landing = std::move(landing)] { runLanding(landing); });
 }
 
-struct SampleLandingSlots {
-    static constexpr std::uint64_t SlotBytes = 256;
-    static constexpr std::uint64_t Slots = 4096;
-    std::shared_ptr<Graphics::Buffer> buffer;
-    std::uint64_t next = 0;
-    SrwMutex mutex;
-};
+SampleSlots::SampleSlots(const Context& context, std::uint64_t count) : buffer(std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(SlotBytes * count), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)), count(count) {}
 
-SampleLandingSlots& sampleLandingSlots() {
-    static SampleLandingSlots slots;
+static const std::shared_ptr<SampleSlots>& freeSampleSlots(const Context& context) {
+    constexpr std::uint64_t FirstSlots = 16384;
+    constexpr std::uint64_t MostSlots = 262144;
+    static std::shared_ptr<SampleSlots> slots;
+    if (slots == nullptr) slots = std::make_shared<SampleSlots>(context, FirstSlots);
+    else if (slots->count < MostSlots && slots->taken - slots->landed.load(std::memory_order_acquire) >= slots->count) slots = std::make_shared<SampleSlots>(context, 2u * slots->count);
     return slots;
 }
 
-bool DumpSamplesToMirror(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks) {
+std::optional<SampleLanding> RecordSampleDump(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks) {
     auto& residency = ResidencyService::Get();
     auto mirror = residency.TranslateMapped(address, bytes);
     if (mirror == 0u) {
         const auto span = residency.MirrorSpan(address, bytes);
         mirror = span ? span->address : 0u;
     }
-    if (mirror == 0u || bytes > SampleLandingSlots::SlotBytes || !context.bufferDeviceAddress) {
+    if (mirror == 0u || bytes > SampleSlots::SlotBytes || !context.bufferDeviceAddress) {
         static std::atomic<std::uint32_t> missing{0};
         if (missing.fetch_add(1, std::memory_order_relaxed) < 8u) std::fprintf(stderr, "[recode-fatal] occlusion dump at 0x%llx+0x%llx dropped: no mirror span or landing slot\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
-        return false;
+        return std::nullopt;
     }
-    auto& slots = sampleLandingSlots();
-    std::shared_ptr<Graphics::Buffer> buffer;
-    std::uint64_t slot = 0;
-    {
-        std::lock_guard lock(slots.mutex);
-        if (slots.buffer == nullptr) slots.buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(SampleLandingSlots::SlotBytes * SampleLandingSlots::Slots), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-        buffer = slots.buffer;
-        slot = slots.next++ % SampleLandingSlots::Slots;
-    }
-    const auto offset = slot * SampleLandingSlots::SlotBytes;
-    if (!recorder.DumpSamples(mirror, address, blocks)) return false;
-    if (!recorder.DumpSamples(buffer->DeviceAddress() + offset, address, blocks)) return false;
-    recorder.Keep(buffer);
+    const auto& slots = freeSampleSlots(context);
+    const auto offset = (slots->taken % slots->count) * SampleSlots::SlotBytes;
+    if (!recorder.DumpSamples(mirror, address, blocks)) return std::nullopt;
+    if (!recorder.DumpSamples(slots->buffer->DeviceAddress() + offset, address, blocks)) return std::nullopt;
+    ++slots->taken;
+    if (const auto serial = recorder.OpenBatchSerial(); std::exchange(slots->kept, serial) != serial) recorder.Keep(slots->buffer);
     const std::array written{std::pair{address, address + bytes}};
     RouteMemory::NoteGpuWrites(written);
     Events::NoteRanges(written, 0, "sample dumps");
-    LandAfterBatch(recorder, [buffer, offset, address, bytes] {
-        buffer->Invalidate();
-        MemoryCore::Get().LandGpuWrite(address, std::span<const std::byte>(buffer->Bytes().data() + offset, static_cast<std::size_t>(bytes)));
-    });
     sampleDumpsLanded.fetch_add(1, std::memory_order_relaxed);
+    return SampleLanding{slots, offset};
+}
+
+bool DumpSamplesToMirror(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks) {
+    const auto landing = RecordSampleDump(context, recorder, address, bytes, blocks);
+    if (!landing) return false;
+    LandAfterBatch(recorder, [landing = *landing, address, blocks] {
+        landing.slots->buffer->Invalidate();
+        const auto dump = std::span<const std::byte>(landing.slots->buffer->Bytes()).subspan(static_cast<std::size_t>(landing.offset));
+        for (auto left = blocks; left != 0u; left &= left - 1u) {
+            const auto at = static_cast<std::size_t>(std::countr_zero(left)) * Pm4::SampleDumpStride;
+            MemoryCore::Get().LandGpuWrite(address + at, dump.subspan(at, Pm4::SampleDumpBlockBytes));
+        }
+        landing.slots->landed.fetch_add(1u, std::memory_order_acq_rel);
+    });
     return true;
 }
 

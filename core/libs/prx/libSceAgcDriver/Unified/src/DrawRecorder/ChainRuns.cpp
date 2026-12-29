@@ -194,7 +194,15 @@ inline void DrawRecorder::endRun(const Context& context, Graphics::Recorder& rec
     chainCounts.followed += count;
 }
 
-inline std::size_t DrawRecorder::followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, const std::function<void(std::size_t)>& prefetches) {
+inline void DrawRecorder::passStores(const RunDraw& next, std::size_t index, RunSteps& steps, Follow& follow) {
+    for (const auto& store : next.stores) {
+        if (!storePasses(store.address, store.bytes, store.count)) drawChainBreaks().fetch_add(1u, std::memory_order_acq_rel);
+    }
+    steps.PassStores(index);
+    follow.notes = Events::ThreadNotes();
+}
+
+inline std::size_t DrawRecorder::followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, RunSteps& steps) {
     const auto& pass = hand.chain->open ? *hand.chain : passBase;
     if (!pass.open || hand.chain->expecting || context.recorder == nullptr || !recordTargetMemo.valid) return 0u;
     auto& recorder = *context.recorder;
@@ -213,10 +221,11 @@ inline std::size_t DrawRecorder::followRun(Hand& hand, const Context& context, s
     std::string reason;
     try {
         while (done < run.size()) {
-            prefetches(done + ahead);
+            steps.Prefetch(done + ahead);
+            if (run[done].apart) passStores(run[done], done + ahead, steps, follow);
             follow.emitted = false;
             if (!followDraw(hand, context, recorder, run.subspan(done), follow)) break;
-            for (std::uint32_t at = 1; at < follow.taken; ++at) prefetches(done + at + ahead);
+            for (std::uint32_t at = 1; at < follow.taken; ++at) steps.Prefetch(done + at + ahead);
             done += follow.taken;
         }
     } catch (const std::exception& error) {

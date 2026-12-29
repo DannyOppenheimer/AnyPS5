@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -44,6 +45,22 @@ struct DisplaySource {
 [[nodiscard]] std::optional<DisplaySource> DisplayRecord(std::uint64_t address, std::uint64_t bytes);
 void PrepareDisplayRecord(const Graphics::Context& context, const std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut);
 [[nodiscard]] bool PresentsExistingResidents();
+struct SampleSlots {
+    static constexpr std::uint64_t SlotBytes = 256;
+
+    SampleSlots(const Graphics::Context& context, std::uint64_t count);
+
+    std::shared_ptr<Graphics::Buffer> buffer;
+    std::uint64_t count;
+    std::uint64_t taken = 0;
+    std::uint64_t kept = 0;
+    std::atomic<std::uint64_t> landed{0};
+};
+struct SampleLanding {
+    std::shared_ptr<SampleSlots> slots;
+    std::uint64_t offset = 0;
+};
+[[nodiscard]] std::optional<SampleLanding> RecordSampleDump(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks);
 [[nodiscard]] bool DumpSamplesToMirror(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks);
 void DeviceReplaced(const Graphics::Context& context, Graphics::Recorder& recorder);
 [[nodiscard]] std::shared_ptr<Graphics::Buffer> ReadMirrorAfterBatch(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes);
@@ -64,6 +81,8 @@ void NoteExistingPacket(std::span<const std::uint32_t> packet, std::uint32_t que
 void NoteCaptureEvent(std::string line);
 void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing);
 void AfterLandings(std::function<void()> action);
+void NoteLandingsAwaited();
+void NoteLandingsDone();
 [[nodiscard]] bool OnHostCopyThread();
 void WaitForPriorHostCopies();
 void DrainHostCopies();
@@ -80,12 +99,27 @@ bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters
 bool RecordResolved(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason);
 bool RecordResolved(const Graphics::Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters, std::string& reason);
 bool RecordChained(const Graphics::Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters, const DrawPacks::Pack* pack = nullptr, std::uint32_t packDraw = 0);
+struct RunStore {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    std::uint32_t count = 0;
+};
 struct RunDraw {
     const std::shared_ptr<const Resolve::ResolvedDraw>* draw = nullptr;
     const Pm4::DrawParameters* parameters = nullptr;
     const DrawPacks::Pack* pack = nullptr;
     std::uint32_t packDraw = 0;
     const std::shared_ptr<const DrawPacks::Pack>* owner = nullptr;
+    std::span<const RunStore> stores;
+    bool apart = false;
+};
+class RunSteps {
+public:
+    virtual void Prefetch(std::size_t index) = 0;
+    virtual void PassStores(std::size_t index) = 0;
+
+protected:
+    ~RunSteps() = default;
 };
 inline constexpr std::size_t MostRunDraws = 64;
 [[nodiscard]] bool PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission);
@@ -97,7 +131,7 @@ inline constexpr std::size_t MostRunDraws = 64;
 [[nodiscard]] std::uint64_t PassesStarted();
 [[nodiscard]] std::uint64_t PassesTakenUp();
 [[nodiscard]] std::uint64_t ShortDispatchesRecorded();
-[[nodiscard]] std::size_t RecordChainedRun(const Graphics::Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches);
+[[nodiscard]] std::size_t RecordChainedRun(const Graphics::Context& context, std::span<const RunDraw> run, RunSteps& steps);
 [[nodiscard]] bool DrawChainOpen();
 [[nodiscard]] bool StartsPasses();
 void BreakDrawChain();

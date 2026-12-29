@@ -462,6 +462,62 @@ void testRunsGoOnIntoTheNextBlock() {
     Expect(queue.Following(*first, out, false) == 2u, "or ends with its block when asked to");
 }
 
+void testRowsGoOnOverSmallStores() {
+    using AgcDriver::Unified::OpKind;
+    const auto owner = std::make_shared<int>(0);
+    const std::shared_ptr<const DrawPacks::Pack> pack(owner, reinterpret_cast<const DrawPacks::Pack*>(owner.get()));
+    const std::shared_ptr<const Resolve::ResolvedDraw> draw(owner, reinterpret_cast<const Resolve::ResolvedDraw*>(owner.get()));
+    const auto rowOf = [&](std::vector<Loop::Item> between) {
+        Loop::RecordQueue queue;
+        const auto pushDraw = [&](std::uint32_t index) {
+            Loop::Item item;
+            item.operation.kind = OpKind::Draw;
+            item.operation.submission = 1u;
+            item.resolved = draw;
+            item.parameters.emplace();
+            item.pack = pack;
+            item.packDraw = index;
+            queue.Push(std::move(item));
+        };
+        const auto count = static_cast<std::uint32_t>(between.size());
+        pushDraw(0u);
+        for (auto& item : between) queue.Push(std::move(item));
+        pushDraw(1u);
+        pushDraw(2u);
+        std::array<const Loop::Item*, 15> out{};
+        std::array<std::uint32_t, 15> places{};
+        const auto* first = queue.Next();
+        const auto apart = first != nullptr ? queue.Following(*first, out) : 0u;
+        const auto together = first != nullptr ? queue.Following(*first, out, true, places) : 0u;
+        const bool placed = together == 0u || (places[0] == count && places[1] == count + 1u && &queue.At(places[1]) == out[1] && out[1]->packDraw == 2u);
+        return std::array{apart, together, static_cast<std::size_t>(placed ? 1u : 0u)};
+    };
+    const auto storeOf = [](OpKind kind, std::uint8_t opcode, std::uint64_t size, std::vector<std::uint32_t> words) {
+        Loop::Item item;
+        item.operation.kind = kind;
+        item.operation.opcode = opcode;
+        item.operation.submission = 1u;
+        item.operation.address = 0x1000u;
+        item.operation.size = size;
+        item.words = std::move(words);
+        return item;
+    };
+    const std::array<std::size_t, 3> whole{0u, 2u, 1u}, cut{0u, 0u, 1u};
+    const std::vector<std::uint32_t> write{0u, 0u, 0u, 0u, 0u}, release{0u, 0u, 1u << 29u, 0u, 0u, 0u, 0u, 0u}, raising{0u, 0u, (1u << 29u) | (2u << 24u), 0u, 0u, 0u, 0u, 0u};
+    Expect(rowOf({storeOf(OpKind::LabelStore, 0x37u, 256u, write), storeOf(OpKind::SampleDump, 0x46u, 248u, write), storeOf(OpKind::LabelStore, 0x49u, 4u, release), storeOf(OpKind::Marker, 0x46u, 0u, write)}) == whole, "a cleared slot, a dump, a flag and a marker leave a row whole");
+    Expect(rowOf({storeOf(OpKind::LabelStore, 0x49u, 4u, raising)}) == cut, "a flag that raises an interrupt ends a row");
+    Expect(rowOf({storeOf(OpKind::Copy, 0x50u, 64u, write)}) == cut && rowOf({storeOf(OpKind::Wait, 0x3cu, 4u, write)}) == cut, "a copy or a wait ends a row");
+    auto carrier = storeOf(OpKind::LabelStore, 0x49u, 4u, release);
+    carrier.operation.function = 1u;
+    Expect(rowOf({std::move(carrier)}) == cut, "a flag that carries a flip ends a row");
+    auto conditional = storeOf(OpKind::SampleDump, 0x46u, 248u, write);
+    conditional.guards.emplace_back();
+    Expect(rowOf({std::move(conditional)}) == cut, "a store under a condition ends a row");
+    auto later = storeOf(OpKind::SampleDump, 0x46u, 248u, write);
+    later.operation.submission = 2u;
+    Expect(rowOf({std::move(later)}) == cut, "a store of another submission ends a row");
+}
+
 void testDrawsOfABlockFollow() {
     using AgcDriver::Unified::OpKind;
     const auto owner = std::make_shared<int>(0);
@@ -605,6 +661,7 @@ int main() {
     testCloseEndsAWait();
     testCollectLeadingDraws();
     testRunsGoOnIntoTheNextBlock();
+    testRowsGoOnOverSmallStores();
     testDrawsOfABlockFollow();
     testBlocksAreTakenWhileOthersPush();
     testExpectedSubmissionsEndInOrder();

@@ -257,9 +257,15 @@ std::atomic<std::uint64_t> nextRecorderId{1};
 std::atomic<std::uint64_t> samplesPassed{0};
 constexpr std::uint32_t SampleFoldCapacity = 64;
 constexpr std::uint32_t SampleCounterPushBytes = 28;
+#if ANYPS5_UNIFIED
+constexpr std::uint32_t SegmentSlots = 512;
+constexpr std::uint32_t SegmentFoldCapacity = 4096;
+constexpr std::uint32_t DumpFoldCapacity = 8192;
+#else
 constexpr std::uint32_t SegmentSlots = 128;
 constexpr std::uint32_t SegmentFoldCapacity = 1024;
 constexpr std::uint32_t DumpFoldCapacity = 1024;
+#endif
 constexpr std::uint32_t SampleDumpBytes = 15 * 16 + 8;
 constexpr VkDeviceSize DumpListOffset = 16 + 8 * SegmentFoldCapacity;
 constexpr std::uint32_t SampleDumpPushBytes = 40;
@@ -4414,6 +4420,8 @@ std::uint64_t Recorder::Batch::StoreRun::Queued::End() const {
 std::vector<std::size_t> Recorder::QueuedWriteOrder(std::span<const QueuedWrite> writes) {
     std::vector<std::size_t> order(writes.size());
     for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    const auto firstDump = std::find_if(writes.begin(), writes.end(), [](const QueuedWrite& write) { return write.computed; });
+    if (std::all_of(firstDump, writes.end(), [](const QueuedWrite& write) { return write.computed; })) return order;
     std::vector<bool> coveredLater(writes.size()), overLater(writes.size());
     std::map<std::uint64_t, std::uint64_t> later;
     for (auto i = writes.size(); i-- > 0;) {
@@ -4624,7 +4632,12 @@ void Recorder::recordQueuedDumps(VkCommandBuffer commands, std::span<const Batch
     foldsApart = sampleFold != nullptr && Unified::SampleFold::SlotsApart(foldTargets);
 #endif
     copySegments(commands, segments);
+#if ANYPS5_UNIFIED
+    constexpr std::size_t UpdateWords = 65536u / sizeof(std::uint32_t);
+    for (std::size_t from = 0; from < list.size(); from += UpdateWords) function(cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, sampleCounter->Handle(), DumpListOffset + from * sizeof(std::uint32_t), std::min(UpdateWords, list.size() - from) * sizeof(std::uint32_t), list.data() + from);
+#else
     function(cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, sampleCounter->Handle(), DumpListOffset, list.size() * sizeof(std::uint32_t), list.data());
+#endif
 }
 
 void Recorder::dispatchDumps(VkCommandBuffer commands, std::uint32_t firstDump, std::uint32_t dumps, std::uint32_t firstSegment, std::uint32_t lastSegment) {
@@ -6920,6 +6933,13 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
 }
 
 #if ANYPS5_UNIFIED
+void Recorder::NoteJoinedLabel() {
+    if (open == nullptr) return;
+    ++open->completionLabelCount;
+    completionLabels.fetch_add(1, std::memory_order_acq_rel);
+    if (activeRecorder == this) notePendingLabel(false);
+}
+
 bool Recorder::AfterRecordedWork(std::function<void()> action, bool urgent) {
 #else
 bool Recorder::AfterRecordedWork(std::function<void()> action) {

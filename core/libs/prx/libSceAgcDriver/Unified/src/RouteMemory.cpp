@@ -72,7 +72,7 @@ bool Installed() {
             static const GuestMemory::ViewWriteHooks hooks{
                 [] { MemoryCore::Get().BeginViewWrite(); },
                 [] { MemoryCore::Get().EndViewWrite(); },
-                +[](std::uint64_t address, std::uint64_t bytes) { MemoryCore::Get().NoteStoredBeside(address, bytes); },
+                +[](GuestRanges ranges) { MemoryCore::Get().NoteStoredBeside(ranges); },
             };
             GuestMemory::SetViewWriteHooks(&hooks);
         } else {

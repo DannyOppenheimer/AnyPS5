@@ -105,7 +105,11 @@ public:
     [[nodiscard]] std::optional<Item> Pop(std::chrono::milliseconds wait);
     [[nodiscard]] std::optional<Item> TryPop(Touches::Upcoming* upcoming = nullptr);
     [[nodiscard]] Item* Next(Touches::Upcoming* upcoming = nullptr);
-    [[nodiscard]] std::size_t Following(const Item& first, std::span<const Item*> out, bool crosses = true) const;
+    static constexpr std::size_t MostInRow = 1024;
+
+    [[nodiscard]] std::size_t Following(const Item& first, std::span<const Item*> out, bool crosses = true, std::span<std::uint32_t> places = {}) const;
+    [[nodiscard]] const Item& At(std::size_t place) const { return *taken[cursor + place]; }
+    [[nodiscard]] static bool StaysInRow(const Item& item);
     [[nodiscard]] bool IndirectWithin(std::size_t count) const;
     void Skip(std::size_t count);
     void LookAhead(Touches::Upcoming& upcoming, std::size_t skip) const;

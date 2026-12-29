@@ -1,7 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RECORDLOOP_RUNNER_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RECORDLOOP_RUNNER_HPP
 
-#include "prx/libSceAgcDriver/Unified/src/RecordLoop/Sections.hpp"
+#include "prx/libSceAgcDriver/Unified/src/RecordLoop/LandingList.hpp"
 
 namespace AgcDriver::Unified::Loop {
 
@@ -90,6 +90,8 @@ private:
         }
     };
     void convertArgumentsAhead(VulkanDevice& device, const Item& item);
+    class Row;
+    void passInRow(VulkanDevice& device, const Item& item);
     bool drawChained(VulkanDevice& device, const Item& item);
     void draw(VulkanDevice& device, const Item& item);
     void sealPassWrites(VulkanDevice& device);
@@ -135,6 +137,8 @@ private:
     TickClock::time_point lastReap{};
     TickClock::time_point lastUrgentSubmit{};
     std::uint32_t opsSinceKeep = 0;
+    bool inRow = false;
+    bool owesSubmit = false;
     std::uint64_t lastSubmission = 0;
     const char* stageName = "idle";
     std::uint64_t tracedSubmission = ~std::uint64_t{0};
@@ -150,106 +154,13 @@ private:
     TickClock::time_point lastWaitSubmit{};
     TickClock::time_point lastIdleReport{};
     TickClock::time_point reported = TickClock::now();
-    enum class LandingKind : std::uint8_t { Label, Timestamp, Interrupt, Gone };
-    struct LabelLandingEntry {
-        std::uint64_t address = 0;
-        std::array<std::byte, 8> bytes{};
-        std::uint8_t length = 0;
-        LandingKind kind = LandingKind::Label;
-        TickClock::time_point stored{};
-        std::uint32_t opcode = 0;
-        std::uint32_t query = 0;
-        VkQueryPool pool = VK_NULL_HANDLE;
-        std::uint64_t serial = 0;
-        Graphics::GpuClock::Mapping clock{};
+    enum class Joining : std::uint8_t { Samples, Label, Urgent };
+    LandingList* landingList(const Graphics::Context& context, Joining joining, std::size_t payload = 0u);
 
-        [[nodiscard]] std::span<const std::byte> Bytes() const { return {bytes.data(), length}; }
-        [[nodiscard]] ReadbackAhead::Fence Fence() const {
-            if (kind == LandingKind::Interrupt) return {ReadbackAhead::FenceKind::Interrupt, query, address, 0};
-            return labelFence(address, Bytes(), opcode);
-        }
-        void FinishStamp(std::optional<std::uint64_t> value) const {
-            Labels::Table().FinishTimestamp(address, length, serial, value);
-            dropPendingLabel(address, length);
-        }
-    };
-    struct LabelLandingBatch {
-        std::mutex mutex;
-        std::vector<LabelLandingEntry> entries;
-        std::vector<std::pair<std::uint32_t, std::size_t>> raised;
-        VkDevice device = VK_NULL_HANDLE;
-        PFN_vkGetQueryPoolResults results = nullptr;
-        LabelLandingBatch() = default;
-        LabelLandingBatch(const LabelLandingBatch&) = delete;
-        LabelLandingBatch& operator=(const LabelLandingBatch&) = delete;
-        ~LabelLandingBatch() {
-            for (const auto& entry : entries) {
-                if (entry.kind == LandingKind::Timestamp) entry.FinishStamp(std::nullopt);
-            }
-        }
-
-        void ReadStamps() {
-            std::lock_guard lock(mutex);
-            if (results == nullptr) return;
-            std::vector<std::uint64_t> ticks;
-            for (std::size_t at = 0; at < entries.size();) {
-                if (entries[at].kind != LandingKind::Timestamp) {
-                    ++at;
-                    continue;
-                }
-                const auto pool = entries[at].pool;
-                const auto first = entries[at].query;
-                auto last = first;
-                auto end = at + 1u;
-                for (; end < entries.size(); ++end) {
-                    if (entries[end].kind != LandingKind::Timestamp) continue;
-                    if (entries[end].pool != pool || entries[end].query != last + 1u) break;
-                    ++last;
-                }
-                ticks.resize(last - first + 1u);
-                Graphics::Check(results(device, pool, first, last - first + 1u, ticks.size() * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT), "vkGetQueryPoolResults timestamps");
-                for (; at < end; ++at) {
-                    auto& entry = entries[at];
-                    if (entry.kind != LandingKind::Timestamp) continue;
-                    const auto value = Graphics::GpuClock::ToGuest(entry.clock, ticks[entry.query - first]);
-                    std::memcpy(entry.bytes.data(), &value, entry.length);
-                }
-            }
-        }
-
-        void Land(TickClock::time_point done) {
-            for (auto& entry : entries) {
-                const auto kind = entry.kind;
-                if (kind == LandingKind::Gone) continue;
-                if (kind == LandingKind::Interrupt) {
-                    const auto delivered = TickClock::now();
-                    totals().interruptToDoneNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(done - entry.stored).count()), std::memory_order_relaxed);
-                    totals().interruptDoneToDeliveredNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(delivered - done).count()), std::memory_order_relaxed);
-                    totals().interruptsTimed.fetch_add(1, std::memory_order_relaxed);
-                    deliverInterrupt(static_cast<std::uint32_t>(entry.address), entry.query);
-                } else {
-                    GuestMemory::Write(entry.address, entry.Bytes(), 1);
-                    if (kind == LandingKind::Timestamp) {
-                        std::uint64_t value = 0;
-                        std::memcpy(&value, entry.bytes.data(), entry.length);
-                        entry.FinishStamp(value);
-                    } else {
-                        dropPendingLabel(entry.address, entry.length);
-                    }
-                    noteLabelLanded(entry.address);
-                }
-                const auto fence = entry.Fence();
-                entry.kind = LandingKind::Gone;
-                ReadbackAhead::Released(fence);
-            }
-        }
-    };
-    LabelLandingBatch* landingBatch(const Graphics::Context& context, bool urgent);
-
-    std::shared_ptr<LabelLandingBatch> openLabelBatch;
+    std::shared_ptr<LandingList> openList;
     std::uint32_t storeOpcode = 0;
-    std::uint64_t openLabelRecorder = 0;
-    std::pair<std::uint64_t, std::size_t> openLabelTail{};
+    std::uint64_t openListRecorder = 0;
+    std::pair<std::uint64_t, std::size_t> openListTail{};
     bool parkable = false;
     bool lockMissed = false;
     bool parkNext = false;

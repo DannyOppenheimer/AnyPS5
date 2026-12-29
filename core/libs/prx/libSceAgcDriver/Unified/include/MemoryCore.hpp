@@ -370,6 +370,7 @@ public:
     [[nodiscard]] SharedFaultCounts SharedFaults() const;
     void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
     void NoteStoredBeside(std::uint64_t address, std::uint64_t size);
+    void NoteStoredBeside(std::span<const std::pair<std::uint64_t, std::uint64_t>> stored);
     [[nodiscard]] bool HoldsStoredBeside(std::uint64_t address, std::uint64_t size);
     void LandDiff(std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, bool pipelined = false);
     void FlushGpuWrites(std::uint64_t address, std::uint64_t size);

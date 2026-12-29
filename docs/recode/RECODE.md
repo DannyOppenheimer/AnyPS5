@@ -1552,6 +1552,28 @@ Optimisations have broken these before, so:
   (c) The total before the run is kept in the third and fourth word of the counter buffer, for dumps with no segment before them. Nothing else may use those words.
   `APS5_RECODE_SAMPLE_FOLD=0` brings the old way back. Tests: `agc_unified_sample_fold`, `agc_driver_unified_sample_folds`, `agc_sample_dumps`.
 
+- **I114. What a batch gives back to the game lands from one ordered list.** A lone occlusion dump used to write zeros between its counter words, so the counters of the other half of a query lost their ready bit; Stray does
+  not look at them. Before, each label, each wide store and each dump of a batch was a completion of its own, about 4,180 a frame in Stray, and each store went through the whole driver path: 7 ms a frame on the write-back
+  thread, with the game waiting for the last of them.
+  Rule: (a) `LandingList` keeps labels, wide stores, dumps, clock stamps and interrupts of a queue in stream order and lands them front to back after the batch. A list goes on only while no other completion was added behind it
+  (`Recorder::OpenCompletionTail`), so everything else that lands with a batch keeps its place. The list is asked for after the dump was recorded, never before: recording a dump may open a new batch.
+  (b) A list opened by a dump sets no deadline. The first label that joins it must call `NoteJoinedLabel`, an interrupt also `NoteUrgent`, or the batch is sent too late. Dumps count as landings under way from the moment they are recorded.
+  (c) Stores that lie on touching pages go to memory together (`GuestMemory::WriteTogether`). What is noted for them are the exact bytes, never the gap between two stores: a noted gap would pass off a write of the game as our own.
+  An interrupt ends such a window; one that cannot be written is written piece by piece, so a bad address loses only itself.
+  (d) A dump writes the 8 bytes of each block of the counter and nothing between them (`LandingBytes`).
+  (e) A landing slot is used again only after it landed (`SampleSlots::landed`); with more dumps under way the buffer doubles.
+  Tests: `agc_unified_landing_bytes`, `agc_unified_label_sequence`, `agc_driver_unified_query_rows`, `agc_driver_finisher_label_order`.
+
+- **I115. A row of draws goes on over small stores.** No picture fault behind it. An occlusion query of Stray is a cleared slot, a dump, a box, a dump, a flag and a marker. Each was a step of its own on the record thread and cut the
+  lane's batch of draws, so 1,050 boxes a frame were built, checked and recorded one by one: 13.4 ms on the way the game waits for.
+  Rule: (a) markers, dumps and label stores that carry no flip stay in the lane's batch of draws (`StaysAmongDraws`). Everything else still ends it.
+  (b) On the record thread a row passes them only if they belong to the same submission, stand under no condition and raise no interrupt (`RecordQueue::StaysInRow`). They are recorded in their place, between the draws.
+  (c) Before a store is recorded its bytes are held against everything the row has checked (`storePasses`, the rules of `StorePassesChains`). A store into memory the draws read, into an image or into a written buffer ends all open
+  setups, as it did when it stood alone. A block that is left to the encoder thread never reaches over a store.
+  (d) A row that ends at a draw has already recorded the stores in front of it: `Row::Leave` skips them, or they would be recorded twice. Sending the batch waits until the row has ended.
+  (e) 512 counted stretches to a pool, 4,096 stretches and 8,192 dumps to a run: a full pool or run ends the pass in the middle of a row.
+  Tests: `agc_driver_unified_query_rows` (also with `APS5_RECODE_DRAW_CHAIN=compare`), `agc_unified_record_queue`, `agc_driver_unified_draw_dumps`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
@@ -2066,6 +2088,7 @@ that part. `work/clean/doccheck.py` in the maintainer's work folder checks that 
 | Record thread | `RecordLoop/SharedThread.cpp` | the one loop over all queues, its order and its sleep |
 | Runner of a queue | `RecordLoop/Runner.hpp`, `RecordLoop/Steps.cpp`, `RecordLoop/Items.cpp` | one step, parking, submitting in time; conditions and flips |
 | Its work | `RecordLoop/Draws.cpp`, `RecordLoop/Stores.cpp`, `RecordLoop/Waits.cpp` | draws and dispatches; stores, copies, time stamps, interrupts; waits of the game |
+| Rows and landings | `RecordLoop/Row.hpp`, `RecordLoop/LandingList.hpp`, `RecordLoop/LandingList.cpp`, `LandingBytes.hpp` | a row of draws with the small stores between them (I115); what a batch gives back to the game, in order (I114) |
 | Shared state | `RecordLoop/Shared.hpp`, `RecordLoop/Labels.hpp`, `RecordLoop/Sections.hpp`, `RecordLoop/Exports.cpp` | limits, counters, labels under way, work for other threads, free functions |
 | Draw recorder, the class | `DrawRecorder/Recorder.hpp` | all members and fields; small functions |
 | Its headers | `DrawRecorder/Marks.hpp`, `DrawRecorder/Tables.hpp`, `DrawRecorder/Totals.hpp`, `DrawRecorder/Diagnostics.hpp`, `DrawRecorder/Sampling.hpp`, `DrawRecorder/Inputs.hpp`, `DrawRecorder/Pipelines.hpp` | hang marks and fault tokens, kept tables, counters, dumps, sampled image memos, draw inputs, pipeline jobs |

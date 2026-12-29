@@ -33,34 +33,18 @@ inline void Runner::storeBytes(const Graphics::Context& context, std::uint64_t a
         totals().labelsAtOnce.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    if (bytes.size() <= 8u) {
-        std::array<std::byte, 8> inlineBytes{};
-        const auto len = static_cast<std::uint8_t>(bytes.size());
-        if (len != 0u) std::memcpy(inlineBytes.data(), bytes.data(), len);
-        if (auto* const held = landingBatch(context, false); held != nullptr) {
-            std::lock_guard lock(held->mutex);
-            held->entries.push_back({address, inlineBytes, len, LandingKind::Label, {}, storeOpcode});
-            return;
-        }
-        Record::AfterLandings([address, inlineBytes, len, opcode = storeOpcode] {
-            const auto fence = labelFence(address, std::span<const std::byte>(inlineBytes.data(), len), opcode);
-            GuestMemory::Write(address, std::span<const std::byte>(inlineBytes.data(), len), 1);
-            dropPendingLabel(address, len);
-            noteLabelLanded(address);
-            ReadbackAhead::Released(fence);
-        });
+    const bool wide = bytes.size() > sizeof(std::uint64_t);
+    const auto add = [&](LandingList& list) {
+        if (wide) list.AddBytes(address, bytes, storeOpcode);
+        else list.AddLabel(address, bytes, storeOpcode);
+    };
+    if (auto* const list = landingList(context, Joining::Label, wide ? bytes.size() : 0u); list != nullptr) {
+        add(*list);
         return;
     }
-    openLabelBatch.reset();
-    auto held = std::make_shared<std::vector<std::byte>>(bytes.begin(), bytes.end());
-    auto land = [address, held = std::move(held), opcode = storeOpcode] {
-        const auto fence = labelFence(address, *held, opcode);
-        GuestMemory::Write(address, *held, 1);
-        dropPendingLabel(address, held->size());
-        ReadbackAhead::Released(fence);
-    };
-    if (context.recorder->AfterRecordedWork([land] { Record::AfterLandings(land); })) return;
-    Record::AfterLandings(std::move(land));
+    const auto alone = LandingList::Make();
+    add(*alone);
+    Record::AfterLandings([alone] { alone->Land(TickClock::now()); });
     totals().labelsAtOnce.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -77,6 +61,10 @@ inline std::optional<Pm4::MemoryCopy> Runner::memoryCopyOf(std::span<const std::
 }
 
 inline void Runner::submitSoon(Graphics::Recorder& recorder) {
+    if (inRow) {
+        owesSubmit = true;
+        return;
+    }
     const auto now = TickClock::now();
     const auto recentSubmit = loadSharedSubmit();
     if (recentSubmit.time_since_epoch().count() != 0 && now - recentSubmit < WaitSubmitInterval) {
@@ -212,56 +200,31 @@ inline void Runner::timestamp(VulkanDevice& device, const Pm4::TimestampWrite& w
     auto& recorder = *context.recorder;
     const auto stage = write.stage == Pm4::TimestampStage::ComputeShaders ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT :
                        write.stage == Pm4::TimestampStage::PixelShaders ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    LabelLandingEntry entry;
-    entry.address = write.address;
-    entry.length = static_cast<std::uint8_t>(write.bytes);
-    entry.kind = LandingKind::Timestamp;
-    entry.opcode = storeOpcode;
-    entry.clock = device.GuestClock(write.systemCounter);
+    LandingList::Stamp stamp;
+    stamp.clock = device.GuestClock(write.systemCounter);
     const auto place = recorder.Stamp(stage, false);
-    entry.pool = place.pool;
-    entry.query = place.index;
-    auto* const held = landingBatch(context, false);
-    if (held == nullptr) throw std::logic_error("a GPU timestamp was recorded into no batch");
-    entry.serial = Labels::Table().ReserveTimestamp(entry.address, entry.length);
-    notePendingLabel(entry.address, entry.length);
-    {
-        std::lock_guard lock(held->mutex);
-        if (held->results == nullptr) {
-            held->device = context.device;
-            held->results = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
-        }
-        held->entries.push_back(entry);
-    }
+    stamp.pool = place.pool;
+    stamp.query = place.index;
+    auto* const list = landingList(context, Joining::Label);
+    if (list == nullptr) throw std::logic_error("a GPU timestamp was recorded into no batch");
+    stamp.serial = Labels::Table().ReserveTimestamp(write.address, write.bytes);
+    notePendingLabel(write.address, write.bytes);
+    list->AddStamp(context, write.address, write.bytes, storeOpcode, stamp);
     totals().labels.fetch_add(1, std::memory_order_relaxed);
     totals().timestamps.fetch_add(1, std::memory_order_relaxed);
     submitSoon(recorder);
 }
 
 inline void Runner::raise(const Graphics::Context& context, std::uint32_t interrupt) {
-    LabelLandingEntry entry;
-    entry.address = queue;
-    entry.kind = LandingKind::Interrupt;
-    entry.stored = TickClock::now();
-    entry.query = interrupt;
-    auto* const held = landingBatch(context, true);
-    if (held == nullptr) {
+    auto* const list = landingList(context, Joining::Urgent);
+    if (list == nullptr) {
         Record::AfterLandings([target = queue, interrupt] {
             deliverInterrupt(target, interrupt);
             ReadbackAhead::Released({ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0});
         });
         return;
     }
-    std::lock_guard lock(held->mutex);
-    const auto same = std::ranges::find(held->raised, interrupt, &std::pair<std::uint32_t, std::size_t>::first);
-    if (same == held->raised.end()) {
-        held->raised.emplace_back(interrupt, held->entries.size());
-    } else {
-        held->entries[same->second].kind = LandingKind::Gone;
-        same->second = held->entries.size();
-        totals().interruptsJoined.fetch_add(1, std::memory_order_relaxed);
-    }
-    held->entries.push_back(entry);
+    if (list->AddInterrupt(queue, interrupt)) totals().interruptsJoined.fetch_add(1, std::memory_order_relaxed);
 }
 
 inline void Runner::store(VulkanDevice& device, const Item& item) {
@@ -310,7 +273,16 @@ inline void Runner::store(VulkanDevice& device, const Item& item) {
     if (opcode == 0x46u) {
         if (!Pm4::SampleDump(item.words)) return;
         totals().sampleDumps.fetch_add(1, std::memory_order_relaxed);
-        if (Record::DumpSamplesToMirror(context, *context.recorder, Pm4::SampleDumpAddress(item.words), Pm4::SampleDumpBytes, item.sampleDumpBlocks)) return;
+        const auto address = Pm4::SampleDumpAddress(item.words);
+        if (const auto landing = Record::RecordSampleDump(context, *context.recorder, address, Pm4::SampleDumpBytes, item.sampleDumpBlocks)) {
+            auto* list = landingList(context, Joining::Samples);
+            if (!list->TakesSamples(*landing)) {
+                openList.reset();
+                list = landingList(context, Joining::Samples);
+            }
+            list->AddSamples(address, *landing, item.sampleDumpBlocks);
+            return;
+        }
         totals().refused.fetch_add(1, std::memory_order_relaxed);
         Record::RefuseUnrecorded("loop sample dump", 0, "the occlusion counter dump was not recorded");
         return;

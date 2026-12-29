@@ -3941,18 +3941,25 @@ private:
 #if ANYPS5_UNIFIED
 static std::atomic<StoreHook> storeHook{nullptr};
 
+using StoredRanges = std::span<const std::pair<std::uint64_t, std::uint64_t>>;
+
 struct NoteStore {
-    NoteStore(std::uint64_t address, std::size_t bytes) : address(address), bytes(bytes) { note(); }
+    NoteStore(std::uint64_t address, std::size_t bytes) : own(address, address + bytes), ranges(&own, 1) { note(); }
+    explicit NoteStore(StoredRanges ranges) : ranges(ranges) { note(); }
     ~NoteStore() { note(); }
     NoteStore(const NoteStore&) = delete;
     NoteStore& operator=(const NoteStore&) = delete;
 
 private:
     void note() const {
-        if (const auto hook = storeHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(address, bytes);
+        const auto hook = storeHook.load(std::memory_order_acquire);
+        if (hook == nullptr) return;
+        for (const auto& [first, stop] : ranges) {
+            if (stop > first) hook(first, stop - first);
+        }
     }
-    std::uint64_t address;
-    std::size_t bytes;
+    std::pair<std::uint64_t, std::uint64_t> own{};
+    StoredRanges ranges;
 };
 
 void SetStoreHook(StoreHook hook) {
@@ -3973,9 +3980,8 @@ void SetViewWriteHooks(const ViewWriteHooks* hooks) {
 
 struct NoteViewWrite {
     const ViewWriteHooks* hooks;
-    std::uint64_t address;
-    std::uint64_t bytes;
-    NoteViewWrite(std::uint64_t address, std::uint64_t bytes) : hooks(viewWriteHooks.load(std::memory_order_acquire)), address(address), bytes(bytes) {
+    StoredRanges ranges;
+    explicit NoteViewWrite(StoredRanges ranges) : hooks(viewWriteHooks.load(std::memory_order_acquire)), ranges(ranges) {
         noteStored();
         if (hooks != nullptr && hooks->begin != nullptr) hooks->begin();
     }
@@ -3984,7 +3990,7 @@ struct NoteViewWrite {
         noteStored();
     }
     void noteStored() const {
-        if (hooks != nullptr && hooks->stored != nullptr) hooks->stored(address, bytes);
+        if (hooks != nullptr && hooks->stored != nullptr) hooks->stored(ranges);
     }
     NoteViewWrite(const NoteViewWrite&) = delete;
     NoteViewWrite& operator=(const NoteViewWrite&) = delete;
@@ -4022,7 +4028,7 @@ private:
 using OwnStoreRange = std::pair<std::uint64_t, std::uint64_t>;
 using OwnStoreRanges = std::span<const OwnStoreRange>;
 
-std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true) {
+std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true, [[maybe_unused]] OwnStoreRanges exact = {}) {
     if (bytes == 0) return 0;
 #if ANYPS5_UNIFIED
     if (const auto guard = storeGuard.Get(); guard != nullptr) guard(address, bytes);
@@ -4032,8 +4038,10 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
     const auto pinned = pinStoreRanges(address, bytes);
     const OpenStore openStore{address, bytes, StoreSite::OwnStore, true};
 #if ANYPS5_UNIFIED
-    const NoteStore noteStore(address, bytes);
-    const NoteViewWrite noteViewWrite(address, bytes);
+    const OwnStoreRange whole{address, address + bytes};
+    const auto noted = exact.empty() ? OwnStoreRanges{&whole, 1} : exact;
+    const NoteStore noteStore(noted);
+    const NoteViewWrite noteViewWrite(noted);
 #endif
     const auto stampStored = [complete](WriteTracker& tracker, OwnStoreRanges stored) -> std::uint64_t {
         if (std::none_of(stored.begin(), stored.end(), [](const auto& range) { return range.second > range.first; })) return 0;
@@ -6202,6 +6210,44 @@ void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t
     });
 }
 
+#if ANYPS5_UNIFIED
+void WriteTogether(std::span<const StorePiece> pieces) {
+    std::vector<OwnStoreRange> runs;
+    runs.reserve(pieces.size());
+    for (const auto& piece : pieces) {
+        if (piece.bytes.empty()) continue;
+        const OwnStoreRange range{piece.address, piece.address + piece.bytes.size()};
+        if (!runs.empty() && range.first >= runs.back().first && range.first <= runs.back().second) runs.back().second = std::max(runs.back().second, range.second);
+        else runs.push_back(range);
+    }
+    if (runs.empty()) return;
+    if (!std::ranges::is_sorted(runs)) std::ranges::sort(runs);
+    std::size_t last = 0;
+    for (std::size_t at = 1; at < runs.size(); ++at) {
+        if (runs[at].first <= runs[last].second) runs[last].second = std::max(runs[last].second, runs[at].second);
+        else runs[++last] = runs[at];
+    }
+    runs.resize(last + 1u);
+    const ReadSiteScope site(ReadSite::Store);
+    std::size_t total = 0;
+    for (const auto& [first, stop] : runs) {
+        FlushGpuWrites(first, static_cast<std::size_t>(stop - first));
+        total += static_cast<std::size_t>(stop - first);
+    }
+    const TimedAccess timed(CounterWrite, total);
+    const auto first = runs.front().first;
+    storeOwn(first, static_cast<std::size_t>(runs.back().second - first), true, [&](std::span<std::byte> image) {
+        for (const auto& [begin, end] : runs) CheckRange(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin), 1, true);
+        for (const auto& piece : pieces) {
+            if (piece.bytes.empty()) continue;
+            copyOwnBytes(piece.address, piece.bytes);
+            if (!image.empty()) std::memcpy(image.data() + (piece.address - first), piece.bytes.data(), piece.bytes.size());
+        }
+        return OwnStoreRanges{runs};
+    }, true, runs);
+}
+
+#endif
 }
 
 #if ANYPS5_UNIFIED
