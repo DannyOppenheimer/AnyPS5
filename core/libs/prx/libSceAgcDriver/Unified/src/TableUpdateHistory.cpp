@@ -182,7 +182,7 @@ bool History::Note(const Scatter& scatter, const Point& at, std::span<const std:
     std::atomic_thread_fence(std::memory_order_release);
     if (table->newest.Present() && (at.submission < table->newest.submission || (at.submission == table->newest.submission && (at.queue != table->newest.queue || at.offset < table->newest.offset)))) table->ordered.store(false, std::memory_order_relaxed);
     else table->newest = at;
-    if (at.queue < 64u) writers.fetch_or(std::uint64_t{1} << at.queue, std::memory_order_release);
+    if (at.queue < QueueNumbers) writers[at.queue / 64u].fetch_or(std::uint64_t{1} << (at.queue % 64u), std::memory_order_release);
     const auto* entries = reinterpret_cast<const std::byte*>(words.data());
     for (std::size_t index = 0; index < slots.size(); ++index) {
         if (slots[index] >= scatter.tableSlots) continue;
@@ -268,7 +268,7 @@ bool History::Overlaps(std::uint64_t address, std::uint64_t bytes) const {
 }
 
 bool History::WrittenByOther(std::uint32_t queue) const {
-    return queue < 64u && ((writers.load(std::memory_order_acquire) >> queue) & 1u) != 0u;
+    return queue < QueueNumbers && ((writers[queue / 64u].load(std::memory_order_acquire) >> (queue % 64u)) & 1u) != 0u;
 }
 
 Cover History::Read(std::uint64_t address, std::uint64_t bytes, const Point& at, std::span<std::byte> out) const {

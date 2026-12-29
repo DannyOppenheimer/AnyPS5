@@ -155,7 +155,7 @@ void NoteDecoded(std::uint32_t queue, std::uint64_t submission) {
 bool AwaitEarlier(const Point& at) {
     std::optional<std::chrono::steady_clock::time_point> began;
     bool reached = true;
-    for (std::uint32_t queue = 0; queue < 64u; ++queue) {
+    for (std::uint32_t queue = 0; queue < QueueNumbers; ++queue) {
         if (queue == at.queue || !history().WrittenByOther(queue)) continue;
         const auto write = order().EarlierWrite(queue, at.submission);
         if (!write.Pending()) continue;

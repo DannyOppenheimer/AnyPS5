@@ -206,7 +206,7 @@ private:
     std::unique_ptr<Heap::Memo> memo;
     std::unique_ptr<Heap::Refill> refill;
     std::atomic<bool> hasRefill{false};
-    static constexpr std::size_t FastQueueCounts = 64u;
+    static constexpr std::size_t FastQueueCounts = QueueNumbers;
     std::array<std::atomic<std::size_t>, FastQueueCounts> pendingQueueCounts{};
     std::array<std::atomic<std::size_t>, FastQueueCounts> inFlightQueueCounts{};
     void pushPendingLocked(std::uint32_t queue, std::shared_ptr<BuiltDrawJob> job);

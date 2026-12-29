@@ -5,6 +5,8 @@
 
 namespace AgcDriver::Unified {
 
+inline constexpr std::uint32_t QueueNumbers = 128;
+
 enum class OpKind : std::uint8_t {
     Draw,
     DrawIndirect,

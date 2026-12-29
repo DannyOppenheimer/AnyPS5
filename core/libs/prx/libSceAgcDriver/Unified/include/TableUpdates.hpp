@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_TABLEUPDATES_HPP
 
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Operation.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -120,7 +121,7 @@ private:
     std::array<std::atomic<Table*>, MaxTables> tables{};
     std::atomic<std::uint64_t> lowest{~std::uint64_t{0}};
     std::atomic<std::uint64_t> highest{0};
-    std::atomic<std::uint64_t> writers{0};
+    std::array<std::atomic<std::uint64_t>, QueueNumbers / 64u> writers{};
 };
 
 class AppliedPoints {

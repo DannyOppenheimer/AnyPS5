@@ -177,7 +177,7 @@ CatchUp& catchUp() {
     return state;
 }
 
-constexpr std::uint32_t LaneQueues = 64;
+constexpr std::uint32_t LaneQueues = QueueNumbers;
 
 bool orderingWait(const Operation& operation) {
     if (operation.kind != OpKind::Wait || operation.address == 0u || operation.function == 0u) return false;
