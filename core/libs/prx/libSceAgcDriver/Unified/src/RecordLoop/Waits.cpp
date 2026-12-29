@@ -47,7 +47,7 @@ inline void Runner::wait(VulkanDevice& device, const Item& item) {
             std::lock_guard lock(RecordMutex());
             auto* recorder = device.graphicsContextRef().recorder;
             if (recorder != nullptr) {
-                submitRecorder(*recorder);
+                submitRecorder(*recorder, SubmitCause::Parked);
                 static_cast<void>(recorder->Reap());
             }
         }

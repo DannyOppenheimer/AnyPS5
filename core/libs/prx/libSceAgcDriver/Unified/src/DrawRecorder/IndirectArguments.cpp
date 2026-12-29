@@ -18,15 +18,114 @@ inline bool DrawRecorder::prepatchPagesSafe(std::uint64_t address, std::uint64_t
     return true;
 }
 
+inline std::array<std::uint32_t, 10> DrawRecorder::meshRuleWords(const Graphics::MeshArgumentRules& rules) {
+    return {rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, rules.maxGroups, rules.maxInstances, rules.maxTotal, rules.firstIgnored, rules.maxLayers, rules.layerStride};
+}
+
+inline bool DrawRecorder::indicesReadable(const Graphics::Recorder& recorder, std::uint64_t address, std::size_t bytes) {
+    const auto& pages = MemoryCore::Get().Pages();
+    return !Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) && recorder.PendingLeaseSerial(address, bytes) == 0u && !gpuPending(address, bytes) && pages.GpuOwnedIn(address, bytes).empty() && !pages.GpuWrittenIn(address, bytes) &&
+        GuestMemory::Accessible(reinterpret_cast<const std::byte*>(address), bytes, false);
+}
+
+inline std::uint64_t DrawRecorder::restartKeyOf(std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize) {
+    return (address * 0x9e3779b97f4a7c15ull) ^ (((std::uint64_t{indexCount} << 3u) | indexSize) * 0xbf58476d1ce4e5b9ull);
+}
+
+inline void DrawRecorder::keepRestarts(Graphics::Recorder& recorder, RestartTable& table) {
+    if (const auto serial = recorder.OpenBatchSerial(); serial == 0u || std::exchange(table.keptSerial, serial) != serial) recorder.Keep(table.buffer);
+}
+
+inline DrawRecorder::RestartTable* DrawRecorder::currentRestarts(Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize) {
+    const auto found = restartTables.find(restartKeyOf(address, indexCount, indexSize));
+    if (found == restartTables.end()) return nullptr;
+    auto& held = found->second;
+    if (!held.settled || held.address != address || held.indexCount != indexCount || held.indexSize != indexSize) return nullptr;
+    const auto bytes = std::uint64_t{indexCount} * indexSize;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
+    if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Reader);
+    if (!MemoryCore::Get().Pages().NoDirtyIn(span, 32768u)) static_cast<void>(RouteMemory::ConsumeIn(span));
+    if (gpuPending(address, bytes) || queuedStoresTouch(recorder, range) || Events::Shared().ChangedSince(address, bytes, held.stamp)) return nullptr;
+    keepRestarts(recorder, held);
+    ++totals.meshRestartsKept;
+    return &held;
+}
+
+inline DrawRecorder::RestartTable* DrawRecorder::restartsToConvert(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize) {
+    const auto bytes = ShaderRecompiler::MeshArgumentBytes + sizeof(std::uint32_t) * (static_cast<std::size_t>(indexCount) + 1u);
+    if (bytes > RestartTableBytesKept / 4u) return nullptr;
+    const auto key = restartKeyOf(address, indexCount, indexSize);
+    if (restartTables.contains(key) ? false : restartTableBytes + bytes > RestartTableBytesKept) {
+        restartTables.clear();
+        restartTableBytes = 0;
+    }
+    auto& held = restartTables[key];
+    if (held.buffer == nullptr || held.address != address || held.indexCount != indexCount || held.indexSize != indexSize) {
+        if (held.buffer != nullptr) restartTableBytes -= held.buffer->Size();
+        held = {std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, ResidencyService::ShaderReadMemory(context, bytes)), address, indexCount, indexSize};
+        restartTableBytes += bytes;
+        const Graphics::MeshArguments resolved{0u, 0u, 0u, indexCount, 0u};
+        std::memcpy(held.buffer->Bytes().data(), &resolved, sizeof(resolved));
+    }
+    held.settled = false;
+    keepRestarts(recorder, held);
+    return &held;
+}
+
+inline std::optional<VkDeviceAddress> DrawRecorder::placeRestarts(Graphics::Recorder& recorder, const Pm4::DrawParameters& parameters, std::uint64_t serial) {
+    const auto bytes = static_cast<std::size_t>(parameters.indexCount) * parameters.indexSize;
+    if (bytes == 0u || ringAddress == 0u) return std::nullopt;
+    if (!indicesReadable(recorder, parameters.indexAddress, bytes)) {
+        const auto* const kept = currentRestarts(recorder, parameters.indexAddress, parameters.indexCount, parameters.indexSize);
+        return kept != nullptr ? std::optional<VkDeviceAddress>(kept->buffer->DeviceAddress()) : std::nullopt;
+    }
+    const auto starts = Graphics::MeshRestartTable(std::span<const std::byte>(reinterpret_cast<const std::byte*>(parameters.indexAddress), bytes), parameters.indexSize);
+    if (starts.empty()) return VkDeviceAddress{0};
+    const auto total = ShaderRecompiler::MeshArgumentBytes + sizeof(std::uint32_t) * (starts.size() + 1u);
+    if (total > (RingBytes >> 3u)) return std::nullopt;
+    const auto placed = space->Allocate(total, serial, recorder.CompletedThrough());
+    if (!placed.has_value()) return std::nullopt;
+    auto* const out = ring->Bytes().data() + *placed;
+    const Graphics::MeshArguments resolved{0u, 0u, 0u, parameters.indexCount, 0u};
+    const auto length = static_cast<std::uint32_t>(starts.size());
+    std::memcpy(out, &resolved, sizeof(resolved));
+    std::memcpy(out + ShaderRecompiler::MeshArgumentBytes, &length, sizeof(length));
+    std::memcpy(out + ShaderRecompiler::MeshArgumentBytes + sizeof(length), starts.data(), starts.size() * sizeof(std::uint32_t));
+    ++totals.meshRestartsRead;
+    return ringAddress + *placed;
+}
+
+inline bool DrawRecorder::sameMeshWords(std::span<const std::byte> mine, std::span<const std::byte> theirs) const {
+    if (std::memcmp(mine.data(), theirs.data(), ShaderRecompiler::MeshDrawPushBytes) == 0) return true;
+    std::array<std::uint32_t, ShaderRecompiler::MeshDrawPushBytes / 4> a{};
+    std::array<std::uint32_t, ShaderRecompiler::MeshDrawPushBytes / 4> b{};
+    std::memcpy(a.data(), mine.data(), sizeof(a));
+    std::memcpy(b.data(), theirs.data(), sizeof(b));
+    if (!std::equal(a.begin(), a.begin() + 4, b.begin()) || (a[3] & ShaderRecompiler::MeshIndexRestartTable) == 0u) return false;
+    const auto bytes = ShaderRecompiler::MeshArgumentBytes + sizeof(std::uint32_t) * (static_cast<std::size_t>(a[0]) + 1u);
+    const auto placeOf = [&](const auto& words) { return (std::uint64_t{words[5]} << 32u | words[4]) - ringAddress; };
+    const auto held = ring->Bytes();
+    if (placeOf(a) > held.size() || placeOf(b) > held.size() || held.size() - placeOf(a) < bytes || held.size() - placeOf(b) < bytes) return false;
+    return std::memcmp(held.data() + placeOf(a), held.data() + placeOf(b), bytes) == 0;
+}
+
+inline bool DrawRecorder::meshArgumentsReadable(const Graphics::Recorder& recorder, const Pm4::DrawParameters::IndirectDraw& args, std::size_t bytes) {
+    return !Graphics::Recorder::SnapshotWriteOverlaps(args.arguments, bytes) && recorder.PendingLeaseSerial(args.arguments, bytes) == 0u && !gpuPending(args.arguments, bytes) && MemoryCore::Get().Pages().GpuOwnedIn(args.arguments, bytes).empty() && GuestMemory::Accessible(reinterpret_cast<const std::byte*>(args.arguments), bytes, false);
+}
+
 inline bool DrawRecorder::NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
-    if (context.recorder == nullptr || !parameters.indirect || draw.state == nullptr || draw.state->stages.mesh.has_value()) return false;
+    if (context.recorder == nullptr || !parameters.indirect || draw.state == nullptr) return false;
+    const bool isMesh = draw.state->stages.mesh.has_value();
     const auto& args = *parameters.indirect;
     const auto rangeBytes = args.RangeBytes();
-    if (args.countIndirect || rangeBytes == 0u || !PatchableArguments(args)) return false;
+    if (args.countIndirect || rangeBytes == 0u || (!isMesh && !PatchableArguments(args))) return false;
+    if (isMesh && (args.count != 1u || DrawChain::MeshRestarts(*draw.state, parameters))) return false;
     using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
     const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
-    if (!rewritten) return false;
+    if (!isMesh && !rewritten) return false;
     if (!prepatchPagesSafe(args.arguments, rangeBytes)) return false;
+    if (isMesh && meshArgumentsReadable(*context.recorder, args, static_cast<std::size_t>(rangeBytes))) return false;
     if (context.recorder->QueuedStoreOverlaps(args.arguments, static_cast<std::size_t>(rangeBytes)) || context.recorder->QueuedKeyStoreOverlaps(args.arguments, static_cast<std::size_t>(rangeBytes))) return false;
     if (auto* table = Resolve::Surfaces(); table != nullptr && !table->StaleOverlapping(args.arguments, rangeBytes).empty()) return false;
     std::lock_guard lock(mutex);
@@ -62,14 +161,16 @@ inline void DrawRecorder::PrepatchIndirectArguments(const Context& context, std:
     using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
     auto& gpuBatch = gpuBatchScratch;
     gpuBatch.clear();
+    meshBatchScratch.clear();
     auto* surfaceTable = Resolve::Surfaces();
     for (const auto& item : items) {
-        if (item.draw == nullptr || item.parameters == nullptr || !item.parameters->indirect.has_value() || item.draw->state == nullptr || item.draw->state->stages.mesh.has_value()) continue;
+        if (item.draw == nullptr || item.parameters == nullptr || !item.parameters->indirect.has_value() || item.draw->state == nullptr) continue;
+        const bool isMesh = item.draw->state->stages.mesh.has_value();
         const auto& args = *item.parameters->indirect;
         const auto bytes = static_cast<std::size_t>(args.RangeBytes());
-        if (bytes == 0u || args.countIndirect || !PatchableArguments(args)) continue;
+        if (bytes == 0u || args.countIndirect || (isMesh ? args.count != 1u || DrawChain::MeshRestarts(*item.draw->state, *item.parameters) : !PatchableArguments(args))) continue;
         const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
-        if (!rewritten) continue;
+        if (!isMesh && !rewritten) continue;
         if (!prepatchPagesSafe(args.arguments, bytes)) continue;
         if (recorder->QueuedStoreOverlaps(args.arguments, bytes) || recorder->QueuedKeyStoreOverlaps(args.arguments, bytes)) continue;
         if (surfaceTable != nullptr && !surfaceTable->StaleOverlapping(args.arguments, bytes).empty()) continue;
@@ -82,6 +183,16 @@ inline void DrawRecorder::PrepatchIndirectArguments(const Context& context, std:
         if (!mirrorPart("args")) continue;
         const auto argumentInput = mirrorInput(args.arguments, bytes);
         if (!argumentInput) continue;
+        if (isMesh) {
+            const auto held = ResidencyService::Get().MirrorSpan(args.arguments, bytes);
+            if (!held.has_value() || held->handle == 0u || held->address == 0u) continue;
+            const auto converted = space->Allocate(sizeof(Graphics::MeshArguments), serial, completed);
+            if (!converted.has_value()) break;
+            meshBatchScratch.push_back({held->address, ringAddress + *converted, meshRuleWords(Graphics::MeshArgumentRulesFor(context, *item.draw->state->stages.mesh, *item.parameters)), key});
+            recorder->NotePendingRead(args.arguments, bytes, Graphics::Recorder::ReadKind::Indirect);
+            prepatchedArguments.insert_or_assign(key, PrepatchedArgument{*converted, bytes, serial});
+            continue;
+        }
         const bool needsGpuPatch = rewritten && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
         const auto mirrored = needsGpuPatch ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
         const VkDeviceAddress sourceDevice = mirrored.has_value() && mirrored->handle == reinterpret_cast<std::uintptr_t>(argumentInput->buffer) && mirrored->offset == argumentInput->offset ? mirrored->address : 0u;
@@ -99,6 +210,14 @@ inline void DrawRecorder::PrepatchIndirectArguments(const Context& context, std:
         prepatchedArguments.insert_or_assign(key, PrepatchedArgument{*placed, bytes, serial});
         totals.patchedArguments++;
         anyPatched = true;
+    }
+    if (!meshBatchScratch.empty()) {
+        Graphics::RecordMemoryBarrier(context, commands, GuestShaderStages(context) | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        for (const auto& entry : meshBatchScratch) {
+            if (recorder->RecordMeshArguments(commands, entry.source, entry.arguments, entry.rules, false)) ++totals.convertedMeshArguments;
+            else prepatchedArguments.erase(entry.key);
+        }
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
     }
     if (!gpuBatch.empty()) {
         std::optional<std::uint64_t> batchPlaced;

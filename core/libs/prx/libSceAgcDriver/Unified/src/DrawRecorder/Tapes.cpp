@@ -314,7 +314,7 @@ inline void DrawRecorder::decidePlanned(const Resolve::ResolvedDraw& work, bool 
     planned.work = &work;
     planned.queue = work.operation.queue;
     const auto opKey = facts.Present() ? facts.key : reinterpret_cast<std::uintptr_t>(work.lanePlan.get());
-    const auto place = RecordPlans::SharedRuns().Note(planned.queue, facts.run, facts.ordinal, facts.position, opKey);
+    const auto place = RecordPlans::SharedRuns().Note(planned.queue, facts.run, facts.position, opKey);
     planned.key = {reinterpret_cast<std::uintptr_t>(work.lanePlan.get()), work.operation.queue, place.prefix, facts.position};
     const auto frame = RecordPlans::Frame();
     auto& store = RecordPlans::Shared();

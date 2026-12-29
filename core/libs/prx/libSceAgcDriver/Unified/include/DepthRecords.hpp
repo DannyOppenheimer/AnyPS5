@@ -89,6 +89,8 @@ public:
     void FlushPendingClear(VkCommandBuffer commands);
     [[nodiscard]] VkImageLayout CurrentLayout() const { return currentLayout; }
     void SetLayout(VkImageLayout layout) { currentLayout = layout; }
+    [[nodiscard]] bool OneLayout() const { return oneLayout; }
+    [[nodiscard]] VkImageLayout Settled(VkImageLayout layout) const { return oneLayout ? VK_IMAGE_LAYOUT_GENERAL : layout; }
     void EnsureLayout(VkCommandBuffer commands, VkImageLayout target);
     [[nodiscard]] VkImageView SampledView(bool stencil);
     [[nodiscard]] VkImageView SampledArrayView();
@@ -189,6 +191,7 @@ private:
     VkImageView arrayView = VK_NULL_HANDLE;
     VkImageAspectFlags aspects = 0;
     VkImageLayout currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool oneLayout = false;
     bool initialized = false;
     bool reusedImage = false;
     bool pendingClear = false;

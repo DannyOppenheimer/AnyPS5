@@ -101,7 +101,7 @@ void runSharedThread() {
                 std::lock_guard lock(RecordMutex());
                 if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr) {
                     if (recorder->Submissions() < requested && !recorder->Idle()) {
-                        submitRecorder(*recorder);
+                        submitRecorder(*recorder, SubmitCause::Asked);
                         noteSharedSubmit(TickClock::now());
                     }
                     auto expected = requested;
@@ -256,7 +256,7 @@ void runSharedThread() {
                 std::lock_guard lock(RecordMutex());
                 if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && !recorder->Idle()) {
                     if (!recorder->RenderPassOpen() || !anyRunnable || urgentPending || now - lastSubmitAt >= PassLabelDeadline) {
-                        submitRecorder(*recorder);
+                        submitRecorder(*recorder, SubmitCause::Parked);
                         noteSharedSubmit(now);
                         static_cast<void>(recorder->Reap());
                     }

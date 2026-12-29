@@ -23,9 +23,77 @@ inline void Runner::prebuildDrawsAhead(VulkanDevice& device) {
     ahead.clear();
 }
 
+inline void Runner::convertArgumentsAhead(VulkanDevice& device, const Item& item) {
+    if (item.offsetRefusal || item.resolved->state == nullptr || (!item.parameters->indirect.has_value() && Record::DrawChainOpen())) return;
+    std::lock_guard lock(RecordMutex());
+    const auto& drawContext = device.graphicsContextRef();
+    const bool passOpen = drawContext.recorder != nullptr && drawContext.recorder->RenderPassOpen();
+    const bool selfNeedsPrepatch = Record::NeedsIndirectPrepatch(drawContext, *item.resolved, *item.parameters);
+    if (!selfNeedsPrepatch && (passOpen || !QueueFor(queue).IndirectWithin(65u))) return;
+    const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
+        return Record::DrawHasNonTargetWrite(resolved);
+    };
+    const auto samePassTargets = [](const Graphics::State& a, const Graphics::State& b) {
+        if (a.colors.size() != b.colors.size() || a.depth.has_value() != b.depth.has_value()) return false;
+        for (std::size_t index = 0; index < a.colors.size(); ++index) {
+            if (a.colors[index].address != b.colors[index].address || a.colors[index].format != b.colors[index].format) return false;
+        }
+        if (a.depth.has_value() && a.depth->address != b.depth->address) return false;
+        return true;
+    };
+    if (hasNonTargetWrite(*item.resolved)) return;
+    static FastTls<std::vector<Record::IndirectPrepatchItem>> batchTls;
+    auto& batch = batchTls.Get();
+    batch.clear();
+    if (selfNeedsPrepatch) batch.push_back({item.resolved.get(), &*item.parameters});
+    static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> writtenTargetsTls;
+    auto& writtenTargets = writtenTargetsTls.Get();
+    writtenTargets.clear();
+    const auto collectTargets = [&](const Resolve::ResolvedDraw& resolved) {
+        for (std::size_t index = resolved.targetBegin; index < resolved.targetEnd && index < resolved.uses.size(); ++index) {
+            if (resolved.uses[index].size != 0u) writtenTargets.emplace_back(resolved.uses[index].address, resolved.uses[index].address + resolved.uses[index].size);
+        }
+    };
+    const auto overlapsTargets = [&](std::uint64_t address, std::uint64_t bytes) {
+        if (address == 0u || bytes == 0u) return false;
+        const auto end = address + bytes;
+        for (const auto& [tBegin, tEnd] : writtenTargets) {
+            if (address < tEnd && tBegin < end) return true;
+        }
+        return false;
+    };
+    collectTargets(*item.resolved);
+    const std::size_t scanLimit = selfNeedsPrepatch ? 256u : 64u;
+    std::size_t scanned = 0u;
+    QueueFor(queue).ForEachLeading([&](const Item& next) -> bool {
+        if (batch.size() >= 256u || ++scanned > scanLimit) return false;
+        if (next.operation.kind != OpKind::Draw && next.operation.kind != OpKind::DrawIndirect) return false;
+        if (next.ReplacesDraw() || !next.guards.empty() || next.resolved == nullptr || next.resolved->state == nullptr || !next.parameters.has_value()) return false;
+        if (next.operation.submission != item.operation.submission) return false;
+        if ((passOpen || !selfNeedsPrepatch) && !samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
+        if (hasNonTargetWrite(*next.resolved)) return false;
+        if (next.parameters->indirect.has_value()) {
+            if (next.offsetRefusal || (!drawContext.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*next.parameters))) return false;
+            const auto& ind = *next.parameters->indirect;
+            const auto indBytes = std::max<std::uint64_t>(static_cast<std::uint64_t>(ind.count) * ind.stride, ind.recordBytes);
+            if (overlapsTargets(ind.arguments, indBytes)) return false;
+            if (ind.countIndirect && overlapsTargets(ind.countAddress, 4u)) return false;
+            if (Record::NeedsIndirectPrepatch(drawContext, *next.resolved, *next.parameters)) {
+                batch.push_back({next.resolved.get(), &*next.parameters});
+            }
+        }
+        collectTargets(*next.resolved);
+        return true;
+    });
+    if (batch.empty()) return;
+    EncoderBatchGuard encoderBatch(!parkable);
+    stage("converting arguments");
+    Record::PrepatchIndirectArguments(drawContext, batch);
+}
+
 inline bool Runner::drawChained(VulkanDevice& device, const Item& item) {
     const auto& context = device.graphicsContextRef();
-    if (!Record::DrawChainOpen() || context.recorder == nullptr || item.offsetRefusal || (!context.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*item.parameters))) return false;
+    if ((!Record::DrawChainOpen() && !Record::StartsPasses()) || context.recorder == nullptr || item.offsetRefusal || (!context.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*item.parameters))) return false;
     auto& waiting = QueueFor(queue);
     std::array<const Item*, Record::MostRunDraws> items{&item};
     const auto count = 1u + (item.pack != nullptr && item.guards.empty() ? waiting.Following(item, std::span(items).subspan(1u), true) : std::size_t{0});
@@ -88,6 +156,7 @@ inline void Runner::draw(VulkanDevice& device, const Item& item) {
         totals().refused.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    convertArgumentsAhead(device, item);
     if (drawChained(device, item)) return;
     std::string reason;
     stage("draw precheck");
@@ -116,68 +185,6 @@ inline void Runner::draw(VulkanDevice& device, const Item& item) {
     {
         EncoderBatchGuard encoderBatch(!parkable);
         stage("recording a draw");
-        const auto& drawContext = device.graphicsContextRef();
-        const bool passOpen = drawContext.recorder != nullptr && drawContext.recorder->RenderPassOpen();
-        const bool selfNeedsPrepatch = Record::NeedsIndirectPrepatch(drawContext, *item.resolved, *item.parameters);
-        if ((selfNeedsPrepatch || (!passOpen && QueueFor(queue).IndirectWithin(65u))) && item.resolved->state != nullptr) {
-            const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
-                return Record::DrawHasNonTargetWrite(resolved);
-            };
-            const auto samePassTargets = [](const Graphics::State& a, const Graphics::State& b) {
-                if (a.colors.size() != b.colors.size() || a.depth.has_value() != b.depth.has_value()) return false;
-                for (std::size_t index = 0; index < a.colors.size(); ++index) {
-                    if (a.colors[index].address != b.colors[index].address || a.colors[index].format != b.colors[index].format) return false;
-                }
-                if (a.depth.has_value() && a.depth->address != b.depth->address) return false;
-                return true;
-            };
-            if (!hasNonTargetWrite(*item.resolved)) {
-                static FastTls<std::vector<Record::IndirectPrepatchItem>> batchTls;
-                auto& batch = batchTls.Get();
-                batch.clear();
-                if (selfNeedsPrepatch) batch.push_back({item.resolved.get(), &*item.parameters});
-                static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> writtenTargetsTls;
-                auto& writtenTargets = writtenTargetsTls.Get();
-                writtenTargets.clear();
-                const auto collectTargets = [&](const Resolve::ResolvedDraw& resolved) {
-                    for (std::size_t index = resolved.targetBegin; index < resolved.targetEnd && index < resolved.uses.size(); ++index) {
-                        if (resolved.uses[index].size != 0u) writtenTargets.emplace_back(resolved.uses[index].address, resolved.uses[index].address + resolved.uses[index].size);
-                    }
-                };
-                const auto overlapsTargets = [&](std::uint64_t address, std::uint64_t bytes) {
-                    if (address == 0u || bytes == 0u) return false;
-                    const auto end = address + bytes;
-                    for (const auto& [tBegin, tEnd] : writtenTargets) {
-                        if (address < tEnd && tBegin < end) return true;
-                    }
-                    return false;
-                };
-                collectTargets(*item.resolved);
-                const std::size_t scanLimit = selfNeedsPrepatch ? 256u : 64u;
-                std::size_t scanned = 0u;
-                QueueFor(queue).ForEachLeading([&](const Item& next) -> bool {
-                    if (batch.size() >= 256u || ++scanned > scanLimit) return false;
-                    if (next.operation.kind != OpKind::Draw && next.operation.kind != OpKind::DrawIndirect) return false;
-                    if (next.ReplacesDraw() || !next.guards.empty() || next.resolved == nullptr || next.resolved->state == nullptr || !next.parameters.has_value()) return false;
-                    if (next.operation.submission != item.operation.submission) return false;
-                    if ((passOpen || !selfNeedsPrepatch) && !samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
-                    if (hasNonTargetWrite(*next.resolved)) return false;
-                    if (next.parameters->indirect.has_value()) {
-                        if (next.offsetRefusal || (!drawContext.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*next.parameters))) return false;
-                        const auto& ind = *next.parameters->indirect;
-                        const auto indBytes = std::max<std::uint64_t>(static_cast<std::uint64_t>(ind.count) * ind.stride, ind.recordBytes);
-                        if (overlapsTargets(ind.arguments, indBytes)) return false;
-                        if (ind.countIndirect && overlapsTargets(ind.countAddress, 4u)) return false;
-                        if (Record::NeedsIndirectPrepatch(drawContext, *next.resolved, *next.parameters)) {
-                            batch.push_back({next.resolved.get(), &*next.parameters});
-                        }
-                    }
-                    collectTargets(*next.resolved);
-                    return true;
-                });
-                if (!batch.empty() && (batch.size() >= 2u || !passOpen)) Record::PrepatchIndirectArguments(drawContext, batch);
-            }
-        }
         if (Record::RecordResolved(device.graphicsContextRef(), item.resolved, *item.parameters, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
         drawnSinceSeal = true;
     }

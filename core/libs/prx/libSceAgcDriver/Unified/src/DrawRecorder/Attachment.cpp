@@ -177,6 +177,8 @@ inline void DrawRecorder::Detach(const Context& context) {
     lastNotedDepthRecord = nullptr;
     lastNotedDepthAspects = 0;
     crossPassTargets = {};
+    restartTables.clear();
+    restartTableBytes = 0;
     crossPassTargetNext = 0;
     wordsRingCache = {};
     dropBase();

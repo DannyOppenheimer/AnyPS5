@@ -130,6 +130,35 @@ void testMeshRestartTableKernel(const Context& context, Recorder& recorder) {
     }
 }
 
+void testMeshArgumentGroup(const Context& context, Recorder& recorder) {
+    if (!context.bufferDeviceAddress || context.meshLimits.maxMeshWorkGroupCount[0] == 0u) return;
+    constexpr std::uint32_t Count = 24u;
+    constexpr std::size_t RecordBytes = 20u;
+    const ShaderRecompiler::MeshConfiguration mesh{4u, 64u, 66u, 66u, 64u, 64u, 0u, 0u};
+    const auto rules = MeshArgumentRulesFor(context, mesh, 4096u);
+    const std::array<std::uint32_t, 10> words{rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, rules.maxGroups, rules.maxInstances, rules.maxTotal, rules.firstIgnored, rules.maxLayers, rules.layerStride};
+    Buffer records(context, Count * RecordBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer converted(context, Count * sizeof(MeshArguments), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    std::memset(converted.Bytes().data(), 0xcc, converted.Bytes().size());
+    std::array<AgcDriver::Pm4::DrawArguments, Count> expected{};
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        const std::array<std::uint32_t, 5> record{index % 5u == 4u ? 0u : 3u * (index * 37u + 1u), index % 4u, index * 9u, 0u, 0u};
+        std::memcpy(records.Bytes().data() + index * RecordBytes, record.data(), sizeof(record));
+        expected[index] = {record[0], record[1], record[2], 0u, 0u};
+    }
+    recorder.OpenBatch();
+    const auto commands = recorder.Commands();
+    for (std::uint32_t index = 0; index < Count; ++index) Require(recorder.RecordMeshArguments(commands, records.DeviceAddress() + index * RecordBytes, converted.DeviceAddress() + index * sizeof(MeshArguments), words, false), "RecordMeshArguments failed in a group");
+    recorder.Sync();
+    converted.Invalidate();
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        MeshArguments actual{};
+        std::memcpy(&actual, converted.Bytes().data() + index * sizeof(MeshArguments), sizeof(actual));
+        const auto wanted = ResolveMeshArguments(expected[index], rules);
+        Require(std::memcmp(&actual, &wanted, sizeof(wanted)) == 0, "grouped mesh arguments differ from the processor's at record " + std::to_string(index));
+    }
+}
+
 void testDispatchArgumentsMaxTotal(const Context& context, Recorder& recorder) {
     if (!context.bufferDeviceAddress) return;
     Buffer source(context, 32u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
@@ -375,6 +404,7 @@ int main() {
                 if (auto* recorder = Recorder::Active(); recorder != nullptr) {
                     testMeshRestartTableKernel(context, *recorder);
                     testDispatchArgumentsMaxTotal(context, *recorder);
+                    testMeshArgumentGroup(context, *recorder);
                     testRecodeWorkgroupMemoryAndMeshStripPrecheck(*device, context, *recorder);
                 }
             }

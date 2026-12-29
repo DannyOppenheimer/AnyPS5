@@ -193,6 +193,7 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
     blockStorage = !multisampled && compressed && blockStorageView(format) != VK_FORMAT_UNDEFINED && !volume && !line;
     const bool optimalNonStorage = !allowStorage && !compressed;
     storageUsage = multisampled ? false : (compressed ? blockStorage : !optimalNonStorage);
+    optimalLayout = !storageUsage && !context.oneImageLayout;
     VkImageFormatListCreateInfo formatList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
     if (multisampled) {
         info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;

@@ -19,10 +19,18 @@ inline void DrawRecorder::subtractRange(std::vector<std::pair<std::uint64_t, std
 }
 
 inline void DrawRecorder::noteDepthInAttachmentLayout(const std::shared_ptr<Images::DepthRecord>& record) {
-    if (record == nullptr) return;
+    if (record == nullptr || record->OneLayout()) return;
     if (std::ranges::find(depthsInAttachmentLayout, record) == depthsInAttachmentLayout.end()) {
         depthsInAttachmentLayout.push_back(record);
     }
+}
+
+inline bool DrawRecorder::readsPassTargets(std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, std::uint32_t step) const {
+    if (!RecordPlans::PassFeedback(true, reads, passTargets)) return false;
+    if (passDepth.record == nullptr || passDepth.written != step) return true;
+    return std::ranges::any_of(passTargets, [&](const auto& target) {
+        return !readsDepth(*passDepth.record, target) && std::ranges::any_of(reads, [&](const auto& read) { return read.first < target.second && target.first < read.second; });
+    });
 }
 
 inline void DrawRecorder::transitionDepthsForSamplingCommands(VkCommandBuffer commands, Graphics::Recorder* recorder, const Images::DepthRecord* keepWritable) {

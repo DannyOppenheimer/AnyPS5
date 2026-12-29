@@ -68,6 +68,10 @@ enum class Miss : std::uint8_t {
 
 [[nodiscard]] std::string_view MissName(Miss miss);
 
+using MissCounts = std::array<std::uint64_t, static_cast<std::size_t>(Miss::Count)>;
+
+[[nodiscard]] std::string MissCostLine(const MissCounts& counts, const MissCounts& countsBefore, const MissCounts& costs, const MissCounts& costsBefore);
+
 enum class Refusal : std::uint8_t {
     None,
     Pass,
@@ -100,6 +104,7 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool PlainStages(const Graphics::State& state);
 [[nodiscard]] std::uint32_t MeshInputSize(const ShaderRecompiler::MeshConfiguration& mesh);
 [[nodiscard]] std::uint32_t MeshInputStep(const ShaderRecompiler::MeshConfiguration& mesh);
+[[nodiscard]] bool MeshRestarts(const Graphics::State& state, const Pm4::DrawParameters& parameters);
 [[nodiscard]] bool MeshFits(const Graphics::State& state, const Pm4::DrawParameters& parameters);
 void CollectReadPages(Resolve::ResolvedDraw& draw);
 [[nodiscard]] Miss SameKeyedShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& next);
@@ -247,6 +252,7 @@ struct Counts {
     std::uint64_t nanoseconds = 0;
     std::uint64_t missedNanoseconds = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(Miss::Count)> misses{};
+    std::array<std::uint64_t, static_cast<std::size_t>(Miss::Count)> missCosts{};
     std::array<std::uint64_t, static_cast<std::size_t>(Refusal::Count)> refusals{};
 };
 

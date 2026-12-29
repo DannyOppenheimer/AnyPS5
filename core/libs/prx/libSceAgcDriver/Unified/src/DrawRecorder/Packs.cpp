@@ -93,8 +93,11 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
         }
     }
     use.NoteAsked(index, last);
+    hand.chainReader = last == index ? hand.packReader : nullptr;
     const auto miss = verifyChain(hand, context, recorder);
+    hand.chainReader = nullptr;
     const bool whole = miss == Miss::None;
+    if (last != index && (miss == Miss::Ghosts || miss == Miss::Records)) use.alone = true;
     if (whole) {
         hand.chainOwed.insert(hand.chainOwed.end(), hand.chainPairs.begin(), hand.chainPairs.end());
     } else {

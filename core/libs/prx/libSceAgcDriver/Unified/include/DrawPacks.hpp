@@ -47,7 +47,16 @@ struct StagePlace {
     std::array<std::uint32_t, 2> known{NoPlace, NoPlace};
 };
 
+enum class Unfit : std::uint8_t {
+    None,
+    Program,
+    Push,
+    Words,
+    Bindings,
+};
+
 struct Layout {
+    Unfit unfit = Unfit::None;
     std::uint32_t pushBytes = 0;
     std::uint32_t wordsBegin = 0;
     std::uint32_t wordBytes = 0;
@@ -228,9 +237,14 @@ enum class Refusal : std::uint8_t {
     Incomplete,
     Indirect,
     Writes,
+    EmptyWrites,
+    UnnotedWrites,
     Inputs,
     Known,
     Words,
+    PushWords,
+    ManyWords,
+    OtherBindings,
     Size,
     Count,
 };

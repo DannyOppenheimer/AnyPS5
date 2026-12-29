@@ -1083,7 +1083,7 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
     }
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     const VkImageLayout copyLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    const VkImageLayout postLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    const VkImageLayout postLayout = record->Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     const bool priorUse = record->Initialized() || record->TakeReusedImage();
     if (record->Initialized()) {
         record->EnsureLayout(commands, copyLayout);
@@ -1140,7 +1140,7 @@ bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::sha
         copy.imageExtent = {std::max(key.width, 1u), std::max(key.height, 1u), 1u};
         context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, record->Image(), srcLayout, staging->Handle(), 1, &copy);
     }
-    record->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    record->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : record->Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL));
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     try {
         for (const auto& plane : planes) {

@@ -40,8 +40,9 @@ inline bool DrawRecorder::prepareCompute(const std::shared_ptr<const Resolve::Re
 inline DrawRecorder::ComputeSetup* DrawRecorder::computeSetup(const std::shared_ptr<const Resolve::ResolvedDraw>& offer) {
     const auto& program = offer->stages.front().program;
     if (program.result == nullptr || program.variant == nullptr) return nullptr;
-    const auto key = reinterpret_cast<std::uintptr_t>(program.variant.get()) ^ (reinterpret_cast<std::uintptr_t>(program.result.get()) >> 3u);
-    auto& place = computeSetups[static_cast<std::size_t>((static_cast<std::uint64_t>(key) * 0x9e3779b97f4a7c15ull) >> 55u)];
+    auto key = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(program.variant.get()) ^ (reinterpret_cast<std::uintptr_t>(program.result.get()) >> 3u)) + offer->stages.front().slots.size();
+    for (const auto part : offer->layout.keys[0]) key = (key ^ part) * 0xbf58476d1ce4e5b9ull;
+    auto& place = computeSetups[static_cast<std::size_t>((key * 0x9e3779b97f4a7c15ull) >> 53u)];
     if (place != nullptr) {
         const auto& held = *place->chain.opener;
         if (held.stages.front().program.variant == program.variant && held.stages.front().program.result == program.result && held.layout.keys[0] == offer->layout.keys[0] && held.stages.front().slots.size() == offer->stages.front().slots.size()) return place->usable ? place.get() : nullptr;
@@ -172,6 +173,7 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
         setup->setSerial = serial;
         setup->keptSerial = 0u;
     }
+    hand.packReader = &dispatch;
     const auto* const packed = packedDraw(hand, context, recorder, source);
     if (packed == nullptr) return Miss::Known;
     if (const auto miss = verifyDirect(hand, recorder); miss != Miss::None) return miss;
@@ -259,6 +261,38 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     if (writtenRecords.empty()) noteComputeWrites(dispatch);
     else noteComputeStores(context, recorder, dispatch);
     return Miss::None;
+}
+
+inline bool DrawRecorder::readyDispatch(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer) {
+    const auto& dispatch = *offer;
+    auto* const table = Resolve::Surfaces();
+    auto* const setup = computeSetup(offer);
+    if (context.recorder == nullptr || table == nullptr || setup == nullptr || (setup->vain >= DispatchReadyTries && (++setup->waits % DispatchReadyPause) != 0u)) return false;
+    const auto& stage = dispatch.stages.front();
+    recordingProgram = stage.program.codeAddress;
+    drawTargets.clear();
+    writtenRecords.clear();
+    stageStorageImages.clear();
+    if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Reader);
+    guardStream(dispatch);
+    const bool collectedWriters = writeBackForReaders(context, dispatch, true, false);
+    handOverForWriters(context, dispatch, collectedWriters);
+    if (!stage.deferredImages.empty()) {
+        const StageOverrideScope overrides(*this, 1u);
+        auto& written = writtenTexturesScratch;
+        written.clear();
+        std::string reason;
+        const bool bound = bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason);
+        written.clear();
+        writtenRecords.clear();
+        stageStorageImages.clear();
+        if (!bound) return false;
+    }
+    if (table->HasWork() || table->HasEvicted()) drainSurfaces(context, *context.recorder);
+    if (RouteMemory::UploadsPendingNow()) recordUploads(*context.recorder);
+    compute.chainScope = {};
+    ++computeCounts.readied;
+    return true;
 }
 
 inline void DrawRecorder::keepCompute(Graphics::Recorder& recorder, ComputeSetup& setup, const Resolve::ResolvedDraw& dispatch, std::uint64_t serial) {
@@ -373,7 +407,7 @@ inline std::string DrawRecorder::computeLine() {
     const auto of = [&](std::uint64_t ComputeCounts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
     const auto recorded = of(&ComputeCounts::recorded);
     char text[400];
-    std::snprintf(text, sizeof(text), "[recode-short-dispatch] %llu dispatches on the short path (%.2f us each), %llu beside the one before, %llu at the start of a row, %llu storing images, %llu barrier steps, %llu programs prepared; compared %llu, DIFFERED %llu; tries that failed took %.1f ms", recorded, recorded == 0u ? 0.0 : static_cast<double>(of(&ComputeCounts::nanoseconds)) / 1e3 / static_cast<double>(recorded), of(&ComputeCounts::joined), of(&ComputeCounts::started), of(&ComputeCounts::stored), of(&ComputeCounts::scopes), of(&ComputeCounts::opened), of(&ComputeCounts::compared), of(&ComputeCounts::differed), static_cast<double>(of(&ComputeCounts::missedNanoseconds)) / 1e6);
+    std::snprintf(text, sizeof(text), "[recode-short-dispatch] %llu dispatches on the short path (%.2f us each), %llu beside the one before, %llu at the start of a row, %llu storing images, %llu barrier steps, %llu programs prepared, %llu made ready first (%llu in vain); compared %llu, DIFFERED %llu; tries that failed took %.1f ms", recorded, recorded == 0u ? 0.0 : static_cast<double>(of(&ComputeCounts::nanoseconds)) / 1e3 / static_cast<double>(recorded), of(&ComputeCounts::joined), of(&ComputeCounts::started), of(&ComputeCounts::stored), of(&ComputeCounts::scopes), of(&ComputeCounts::opened), of(&ComputeCounts::readied), of(&ComputeCounts::readiedInVain), of(&ComputeCounts::compared), of(&ComputeCounts::differed), static_cast<double>(of(&ComputeCounts::missedNanoseconds)) / 1e6);
     std::string line = text;
     bool any = false;
     for (std::size_t index = 1; index < now.misses.size(); ++index) {
@@ -385,6 +419,7 @@ inline std::string DrawRecorder::computeLine() {
         line += std::to_string(count);
         any = true;
     }
+    line += DrawChain::MissCostLine(now.misses, before.misses, now.missCosts, before.missCosts);
     computeCountsBefore = computeCounts;
     return line;
 }

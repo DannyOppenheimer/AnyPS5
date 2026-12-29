@@ -3,7 +3,7 @@
 namespace AgcDriver::Unified::Images {
 
 bool MetadataClears::CanApplyOptimal(std::uint64_t address, const VulkanSurface& surface) const {
-    if (surface.Volume() || surface.Compressed() || !surface.Attachable() || !surface.OptimalLayout()) return false;
+    if (surface.Volume() || surface.Compressed() || !surface.Attachable() || surface.SupportsStorage()) return false;
     const VkFormat attachFormat = linearAttachFormat(surface.Format());
     if (!surface.AllowsFormat(attachFormat)) return false;
     const auto elementBytes = Graphics::BytesPerElement(surface.Resource().format);
@@ -64,6 +64,7 @@ bool MetadataClears::Apply(Graphics::Recorder& recorder, std::uint64_t address, 
         reason = std::string("metadata clear: ") + error.what();
         applied = false;
     }
+    if (useOptimal && !surface.OptimalLayout() && surface.CurrentLayout() == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) surface.EnsureLayout(recorder.Commands(), VK_IMAGE_LAYOUT_GENERAL);
     if (!reason.empty()) {
         std::lock_guard lock(mutex);
         counts.refused++;

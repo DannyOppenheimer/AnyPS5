@@ -77,11 +77,11 @@ inline void DrawRecorder::applyMetadataClear(const Context& context, const std::
     }
 }
 
-inline bool DrawRecorder::writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work, bool collectWriters) {
+inline bool DrawRecorder::writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work, bool collectWriters, bool notesMetadata) {
     auto* table = Resolve::Surfaces();
     const bool active = table != nullptr && context.recorder != nullptr;
     if (!active) {
-        noteMetadataWrites(work);
+        if (notesMetadata) noteMetadataWrites(work);
         return false;
     }
     auto& readerRanges = readerRangesScratch;
@@ -100,7 +100,7 @@ inline bool DrawRecorder::writeBackForReaders(const Context& context, const Reso
             readerRanges.emplace_back(use.address, use.size);
         }
     }
-    if (!writerRanges.empty()) noteMetadataWritesRanges(writerRanges);
+    if (notesMetadata && !writerRanges.empty()) noteMetadataWritesRanges(writerRanges);
     if (!readerRanges.empty()) {
         const auto depthRecords = Images::Depths().OverlappingIn(readerRanges);
         if (!depthRecords.empty()) writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);

@@ -95,13 +95,27 @@ PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
         if (seen.sliceCount == 0 || incoming.sliceCount == 0) return true;
         return seen.mip == incoming.mip && seen.firstSlice < incoming.firstSlice + incoming.sliceCount && incoming.firstSlice < seen.firstSlice + seen.sliceCount;
     };
+#if ANYPS5_UNIFIED
+    const auto seenImage = [&](VkImage image, bool written, std::uint32_t at = 0u) {
+        const auto it = images.find(image);
+        if (it == images.end()) return false;
+        const auto& use = it->second;
+        if (at != 0u && use.step == at) return use.earlier && conflicts(use.earlierWritten, written);
+        return conflicts(use.written || use.earlierWritten, written);
+    };
+#else
     const auto seenImage = [&](VkImage image, bool written) {
         const auto it = images.find(image);
         return it != images.end() && conflicts(it->second, written);
     };
+#endif
     for (const auto& [image, written] : access.images) {
         if (image == VK_NULL_HANDLE) continue;
+#if ANYPS5_UNIFIED
+        if (seenImage(image, written, access.step)) return PassHazard::Image;
+#else
         if (seenImage(image, written)) return PassHazard::Image;
+#endif
         const auto it = attachments.find(image);
         if (it != attachments.end() && std::any_of(it->second.begin(), it->second.end(), [&](const Attachment& seen) { return conflicts(seen.written, written); })) return PassHazard::Image;
     }
@@ -126,8 +140,21 @@ void PassHazards::Add(const PassAccess& access) {
     (step == 0u ? settled : current).Add(access);
     for (const auto& [image, written] : access.images) {
         if (image == VK_NULL_HANDLE) continue;
+#if ANYPS5_UNIFIED
+        const auto [it, fresh] = images.try_emplace(image, ImageUse{access.step, written});
+        auto& use = it->second;
+        if (fresh) continue;
+        if (access.step == 0u || use.step != access.step) {
+            use.earlier = true;
+            use.earlierWritten = use.earlierWritten || use.written;
+            use.written = false;
+            use.step = access.step;
+        }
+        use.written = use.written || written;
+#else
         auto& seen = images.try_emplace(image, false).first->second;
         seen = seen || written;
+#endif
     }
     for (const auto& incoming : access.attachments) {
         if (incoming.image == VK_NULL_HANDLE) continue;

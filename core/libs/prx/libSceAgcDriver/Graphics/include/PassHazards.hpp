@@ -79,6 +79,7 @@ public:
     bool HoldsWrites() const { return settled.HoldsWrites() || current.HoldsWrites(); }
     void Clear();
     bool Empty() const;
+    std::uint32_t Step() const { return step; }
 
 private:
     struct Attachment {
@@ -89,6 +90,14 @@ private:
         std::uint32_t firstSlice = 0;
         std::uint32_t sliceCount = 0;
     };
+#if ANYPS5_UNIFIED
+    struct ImageUse {
+        std::uint32_t step = 0;
+        bool written = false;
+        bool earlier = false;
+        bool earlierWritten = false;
+    };
+#endif
     struct Memory {
         GuestRangeSet reads;
         GuestRangeSet writes;
@@ -105,7 +114,11 @@ private:
     void settle();
     Memory settled;
     Memory current;
+#if ANYPS5_UNIFIED
+    std::unordered_map<VkImage, ImageUse> images;
+#else
     std::unordered_map<VkImage, bool> images;
+#endif
     std::unordered_map<VkImage, std::vector<Attachment>> attachments;
     std::uint64_t pass = 0;
     std::uint32_t step = 0;

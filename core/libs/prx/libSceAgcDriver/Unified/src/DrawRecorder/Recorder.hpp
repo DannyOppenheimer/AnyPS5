@@ -49,6 +49,27 @@ public:
     bool DrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw, bool prioritize = false);
     bool drawPipeline(const Context& context, const Resolve::ResolvedDraw& draw, bool deferred, bool prioritize = false);
     static bool prepatchPagesSafe(std::uint64_t address, std::uint64_t bytes);
+    [[nodiscard]] static std::array<std::uint32_t, 10> meshRuleWords(const Graphics::MeshArgumentRules& rules);
+    [[nodiscard]] bool indicesReadable(const Graphics::Recorder& recorder, std::uint64_t address, std::size_t bytes);
+    struct RestartTable {
+        std::shared_ptr<Graphics::Buffer> buffer;
+        std::uint64_t address = 0;
+        std::uint32_t indexCount = 0;
+        std::uint32_t indexSize = 0;
+        std::uint64_t stamp = 0;
+        std::uint64_t keptSerial = 0;
+        bool settled = false;
+    };
+    static constexpr std::size_t RestartTableBytesKept = std::size_t{64} << 20u;
+    std::unordered_map<std::uint64_t, RestartTable> restartTables;
+    std::size_t restartTableBytes = 0;
+    [[nodiscard]] static std::uint64_t restartKeyOf(std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize);
+    [[nodiscard]] RestartTable* currentRestarts(Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize);
+    [[nodiscard]] RestartTable* restartsToConvert(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize);
+    void keepRestarts(Graphics::Recorder& recorder, RestartTable& table);
+    [[nodiscard]] std::optional<VkDeviceAddress> placeRestarts(Graphics::Recorder& recorder, const Pm4::DrawParameters& parameters, std::uint64_t serial);
+    [[nodiscard]] bool sameMeshWords(std::span<const std::byte> mine, std::span<const std::byte> theirs) const;
+    [[nodiscard]] static bool meshArgumentsReadable(const Graphics::Recorder& recorder, const Pm4::DrawParameters::IndirectDraw& args, std::size_t bytes);
 
     template<typename TVisit>
     static void forEachStageKnownBuffer(const Resolve::ResolvedStage& stage, TVisit&& visit);
@@ -69,6 +90,10 @@ public:
     bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source);
     [[nodiscard]] std::uint64_t ShortDispatchesRecorded();
     [[nodiscard]] std::uint64_t FollowedDraws();
+    [[nodiscard]] std::uint64_t PassesBegun();
+    [[nodiscard]] std::uint64_t PassesStarted();
+    [[nodiscard]] std::uint64_t PassesTakenUp();
+    [[nodiscard]] static bool startsPasses();
     std::size_t RecordChainedRun(const Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches);
     bool Record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason, const std::shared_ptr<const Resolve::ResolvedDraw>* offer = nullptr);
     void NoteLoopItem(std::uint32_t queue, std::uint64_t run, bool operation);
@@ -437,6 +462,16 @@ private:
 
     [[nodiscard]] bool tablesCrowded();
     static bool tableBaseUnreferenced(const TableImages& entry) noexcept;
+    struct TableMoment {
+        std::uint64_t shared = 0;
+        std::uint64_t images = 0;
+        std::uint64_t depths = 0;
+        std::uint64_t retirements = 0;
+        std::uint64_t creations = 0;
+        std::uint64_t feedbackDepth = 0;
+        std::uint64_t feedbackStencil = 0;
+    };
+    [[nodiscard]] bool tableUnchanged(const TableImages& entry, const Tables::Mirror& base, const TableMoment& now) const;
     bool bindTableImages(const Context& context, const Resolve::ResolvedStage& stage, std::shared_ptr<const Tables::Mirror>& outTableMap, std::string& reason, std::uint64_t feedbackDepthAddress = 0, std::uint64_t feedbackStencilAddress = 0);
     std::shared_ptr<const std::vector<std::uint32_t>> tableTail(const Tables::Mirror& base, TableImages& entry, std::span<const std::size_t> rebound);
     [[nodiscard]] static bool takenBefore(const Heap::Span& memory, std::uint64_t noted, std::uint64_t pulled);
@@ -503,7 +538,7 @@ private:
     void noteMetadataWrites(const Resolve::ResolvedDraw& work);
     bool noteMetadataPlace(const std::shared_ptr<Images::Surface>& record, std::span<const std::uint32_t, 8> words);
     void applyMetadataClear(const Context& context, const std::shared_ptr<Images::Surface>& record, std::uint64_t program, Images::MetadataAccess access = Images::MetadataAccess::Raw);
-    bool writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work, bool collectWriters = false);
+    bool writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work, bool collectWriters = false, bool notesMetadata = true);
     void handOverForWriters(const Context& context, const Resolve::ResolvedDraw& work, bool writersReady = false);
     bool record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason);
     void restampOwnRecords(const std::vector<std::shared_ptr<Images::Surface>>& records, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
@@ -512,6 +547,8 @@ private:
     static constexpr std::uint32_t ChainVertexBuffers = 32;
     static constexpr std::uint32_t ChainNoAsk = 0xffffffffu;
     static constexpr std::size_t ChainWantedScan = 16;
+    static constexpr std::uint32_t DispatchReadyTries = 3;
+    static constexpr std::uint32_t DispatchReadyPause = 16;
 
     struct ChainDraw {
         std::array<std::array<std::uint32_t, 8>, 2> offsets{};
@@ -536,9 +573,11 @@ private:
         bool later = false;
         bool noted = false;
         bool fenced = false;
+        bool samplesDepth = false;
         bool anyReads = false;
         bool unnamedReads = false;
         bool unnamedImages = false;
+        bool picksImages = false;
         bool split = false;
         bool meshWindow = false;
         std::shared_ptr<const Resolve::ResolvedDraw> opener;
@@ -695,9 +734,11 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> chainImages;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> directTargets;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> directWrites;
+        bool directSamplesDepth = false;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> chainInputCopies;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> chainExact;
         const Resolve::ResolvedDraw* chainReader = nullptr;
+        const Resolve::ResolvedDraw* packReader = nullptr;
         std::vector<std::uint32_t> packCopies;
         std::vector<std::vector<std::uint32_t>> directSlots;
         DrawChain::CopiedRanges chainCopies;
@@ -712,6 +753,8 @@ private:
         VkPipeline named = VK_NULL_HANDLE;
         std::uint64_t setSerial = 0;
         std::uint64_t keptSerial = 0;
+        std::uint32_t vain = 0;
+        std::uint32_t waits = 0;
         bool usable = false;
     };
 
@@ -722,11 +765,14 @@ private:
         std::uint64_t stored = 0;
         std::uint64_t opened = 0;
         std::uint64_t scopes = 0;
+        std::uint64_t readied = 0;
+        std::uint64_t readiedInVain = 0;
         std::uint64_t compared = 0;
         std::uint64_t differed = 0;
         std::uint64_t nanoseconds = 0;
         std::uint64_t missedNanoseconds = 0;
-        std::array<std::uint64_t, static_cast<std::size_t>(DrawChain::Miss::Count)> misses{};
+        DrawChain::MissCounts misses{};
+        DrawChain::MissCounts missCosts{};
     };
 
     struct ComputeExpected {
@@ -740,7 +786,7 @@ private:
     };
 
     Hand compute;
-    std::array<std::unique_ptr<ComputeSetup>, 512> computeSetups;
+    std::array<std::unique_ptr<ComputeSetup>, 2048> computeSetups;
     ComputeCounts computeCounts;
     ComputeCounts computeCountsBefore;
     ComputeExpected computeExpected;
@@ -754,6 +800,34 @@ private:
     [[nodiscard]] static std::uint32_t passStepOf(const Resolve::ResolvedDraw& draw) {
         return draw.operation.queue == 0u ? draw.operation.barrierEpoch : 0u;
     }
+
+    static constexpr std::uint32_t OrderedStep = ~std::uint32_t{0};
+
+    struct PassDepth {
+        std::shared_ptr<Images::DepthRecord> record;
+        std::uint32_t read = 0;
+        std::uint32_t written = 0;
+    };
+
+    [[nodiscard]] bool depthClash(std::uint32_t step, bool reads, bool writes) const {
+        const auto isEarlier = [&](std::uint32_t first) { return first != 0u && first != step; };
+        return (reads && isEarlier(passDepth.written)) || (writes && isEarlier(passDepth.read));
+    }
+
+    void noteDepthUse(std::uint32_t step, bool reads, bool writes) {
+        const auto first = step == 0u ? OrderedStep : step;
+        if (reads && passDepth.read == 0u) passDepth.read = first;
+        if (writes && passDepth.written == 0u) passDepth.written = first;
+    }
+
+    [[nodiscard]] bool shareDepth(std::uint32_t step, bool reads, bool writes) {
+        if (passDepth.record == nullptr) return true;
+        if (depthClash(step, reads, writes)) return false;
+        noteDepthUse(step, reads, writes);
+        return true;
+    }
+
+    [[nodiscard]] bool readsPassTargets(std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, std::uint32_t step) const;
 
     void pauseChains() const { drawChainOpen().store(passBase.open, std::memory_order_release); }
 
@@ -799,8 +873,28 @@ private:
         bool anyWrites = false;
         bool knownWrites = false;
         bool sparesSetups = false;
+        bool samplesDepth = false;
     };
     void rememberBase(Graphics::Recorder& recorder, const ChainStart& start);
+    enum class PassWish : std::uint8_t { None, Closed, Targets, Ordered, Foreign };
+    [[nodiscard]] static bool readySolves(DrawChain::Miss miss) {
+        using DrawChain::Miss;
+        return miss == Miss::ImageNotReady || miss == Miss::Records || miss == Miss::Ghosts || miss == Miss::Uploads || miss == Miss::Work || miss == Miss::Known || miss == Miss::UnnamedReads;
+    }
+    [[nodiscard]] bool readyDispatch(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer);
+    [[nodiscard]] static bool passSolves(DrawChain::Miss miss) { return miss == DrawChain::Miss::NotOpen || miss == DrawChain::Miss::Broken || miss == DrawChain::Miss::Pass || miss == DrawChain::Miss::Targets || miss == DrawChain::Miss::State || miss == DrawChain::Miss::Feedback || miss == DrawChain::Miss::Submission || miss == DrawChain::Miss::Surfaces || miss == DrawChain::Miss::Depths || miss == DrawChain::Miss::Clears || miss == DrawChain::Miss::Residency || readySolves(miss); }
+    [[nodiscard]] PassStartMiss passFits(const Resolve::ResolvedDraw& draw);
+    [[nodiscard]] bool refusesStart(PassStartMiss why);
+    [[nodiscard]] PassWish passWish(const Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw) const;
+    [[nodiscard]] bool targetsTouched(const Graphics::Recorder& recorder, const Graphics::State& state, const std::shared_ptr<Images::DepthRecord>& depthRecord);
+    [[nodiscard]] bool startPass(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, DrawChain::Miss miss);
+    [[nodiscard]] bool suitsOpenPass(const Context& context, const Graphics::Recorder& recorder, const Graphics::State& state);
+    [[nodiscard]] bool opensBase(Graphics::Recorder& recorder, const std::shared_ptr<const Resolve::ResolvedDraw>& offer);
+    [[nodiscard]] bool bindsImagesAhead(const Context& context, const Resolve::ResolvedDraw& draw);
+    [[nodiscard]] bool bindsTablesAhead(const Context& context, const Resolve::ResolvedDraw& draw);
+    void flushGhostsUnderInputs(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
+    static void orderPass(const Context& context, VkCommandBuffer commands);
+    [[nodiscard]] bool settleTargets(VkCommandBuffer commands, const Graphics::Pipeline& pipeline, const Graphics::State& state, std::span<const std::shared_ptr<Images::Surface>> targetRecords, const std::shared_ptr<Images::DepthRecord>& depthRecord, const std::array<VkImageLayout, 8>& colorLayouts, VkImageLayout depthLayout, Graphics::Pipeline::BeginOps& beginOps);
     void openChain(const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, Graphics::Recorder& recorder, const ChainStart& start);
     bool prepareChain(Hand& hand, const Context& context);
     DrawChain::Miss chainCurrent(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, DrawChain::Miss& shape);
@@ -822,10 +916,11 @@ private:
     }
 
     [[nodiscard]] static VkImageLayout depthLayoutFor(const Images::DepthRecord& record, bool sampled, bool writable);
-    [[nodiscard]] bool directDepthFits(const Resolve::ResolvedDraw& draw) const;
+    [[nodiscard]] bool directDepthFits(Hand& hand, const Resolve::ResolvedDraw& draw);
+    [[nodiscard]] DrawChain::Miss readyGpuImages(const Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw);
     [[nodiscard]] DrawChain::Miss directUses(Hand& hand, const Resolve::ResolvedDraw& draw);
     [[nodiscard]] DrawChain::Miss directPlace(const Hand& hand, const Resolve::ResolvedDraw& draw, const Chain*& base) const;
-    [[nodiscard]] static std::pair<std::uint64_t, std::uint64_t> depthFeedbackOf(const Resolve::ResolvedDraw& draw);
+    [[nodiscard]] static std::pair<std::uint64_t, std::uint64_t> depthFeedbackOf(const Context& context, const Resolve::ResolvedDraw& draw);
     [[nodiscard]] bool depthWaitsForSampling(const Images::DepthRecord* keep) const;
     [[nodiscard]] bool colorWaitsForSampling(std::span<const std::shared_ptr<Images::Surface>> targets) const;
     [[nodiscard]] DrawChain::Miss directTables(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw);
@@ -865,7 +960,9 @@ private:
     DrawChain::Miss askChainKnown(Hand& hand, const Resolve::ResolvedDraw& draw);
     DrawChain::Miss consumeChain(Hand& hand, Graphics::Recorder& recorder);
     [[nodiscard]] static bool readsUnsaved(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans);
+    void collectExactReads(Hand& hand) const;
     [[nodiscard]] bool readsBesideUnsaved(Hand& hand);
+    [[nodiscard]] bool readsBesideGhosts(Hand& hand) const;
     DrawChain::Miss verifyChain(Hand& hand, const Context& context, Graphics::Recorder& recorder);
     void putChainKnown(const Hand& hand, const Resolve::ResolvedDraw& draw, std::uint32_t stage, std::span<std::byte> bytes) const;
     std::uint64_t copyChainKnown(Hand& hand, const Context& context, const ChainKnown& known, std::uint64_t completed);
@@ -972,6 +1069,7 @@ private:
     std::string chainDifference(const Resolve::ResolvedDraw& draw, const ChainNormal& normal);
     std::string forcedText(const RecordPlans::PassInputs& inputs, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) const;
     void compareChain(const Resolve::ResolvedDraw& draw, const ChainNormal& normal, Graphics::PassBreak broke);
+    void noteChainStep(Graphics::Recorder* recorder, const char* step);
     bool recordWithSlots(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, const Pm4::DrawParameters& parameters, std::string& reason);
     void rememberPass(Graphics::Recorder& recorder, bool onPass, std::optional<std::uint64_t> seeded, RecordPlans::PassCheck result, std::uint64_t keyShape, std::uint64_t key, std::uintptr_t pipelineHandle, std::uint64_t framebufferExtent, const std::shared_ptr<Graphics::Framebuffer>& framebuffer);
     std::shared_ptr<Images::Surface> targetRecord(const Context& context, const Graphics::ColorTarget& color, VkImageView& view);
@@ -1034,6 +1132,10 @@ private:
     bool refusesTargetMemo(std::size_t why);
     bool recordTargetsFromMemo(Graphics::Recorder& recorder, const Graphics::State& state, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord);
     void rememberRecordTargets(const Graphics::Recorder& recorder, const Graphics::State& state, std::span<const VkImageView> views, const std::vector<std::shared_ptr<Images::Surface>>& targetRecords, const std::shared_ptr<Images::DepthRecord>& depthRecord);
+    [[nodiscard]] std::span<CrossPassTargetMemo> targetsUnder(std::uint64_t fingerprint);
+    void dropRetiredTargets();
+    void promoteTargets(const Context& context, const Resolve::ResolvedDraw& draw);
+    [[nodiscard]] bool findTargets(const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord, std::string& reason);
     bool crossPassTargetsFromCache(const Context& context, Graphics::Recorder& recorder, const Graphics::State& state, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord);
 
     SrwMutex mutex;
@@ -1388,7 +1490,17 @@ private:
     };
     std::unordered_map<PrepatchedArgumentKey, PrepatchedArgument, PrepatchedArgumentHash> prepatchedArguments;
     std::uint64_t prepatchedSerial = 0;
+    struct MeshConversion {
+        VkDeviceAddress source = 0;
+        VkDeviceAddress arguments = 0;
+        std::array<std::uint32_t, 10> rules{};
+        PrepatchedArgumentKey key;
+    };
+    std::vector<MeshConversion> meshBatchScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passTargets;
+    PassDepth passDepth;
+    std::uint64_t openPassKey = 0;
+    std::uint64_t openPassGeneration = 0;
     RecordTargetMemo recordTargetMemo;
     std::uint64_t lastNotedPassRecorder = 0;
     std::uint64_t lastNotedPassGen = 0;
@@ -1406,7 +1518,8 @@ private:
     std::uint64_t lastNotedDepthGen = 0;
     const Images::DepthRecord* lastNotedDepthRecord = nullptr;
     VkImageAspectFlags lastNotedDepthAspects = 0;
-    std::array<CrossPassTargetMemo, 32> crossPassTargets{};
+    static constexpr std::size_t TargetWays = 4;
+    std::array<CrossPassTargetMemo, 64 * TargetWays> crossPassTargets{};
     std::size_t crossPassTargetNext = 0;
     struct WordsRingCacheEntry {
         std::uint64_t serial = 0;
@@ -1431,6 +1544,9 @@ private:
     bool chainQuiet = false;
     std::uint64_t chainNotes = 0;
     std::uint64_t chainTried = 0;
+    DrawChain::Miss chainMissed = DrawChain::Miss::None;
+    std::uint64_t computeTried = 0;
+    DrawChain::Miss computeMissed = DrawChain::Miss::None;
     const Resolve::ResolvedDraw* runStopped = nullptr;
     const Resolve::ResolvedDraw* runMissed = nullptr;
     DrawChain::Miss runMiss = DrawChain::Miss::None;
@@ -1518,6 +1634,7 @@ private:
     std::vector<Graphics::Recorder::DrawArgumentBatchItem> gpuBatchScratch;
     std::vector<std::byte> argumentCopyScratch;
     std::string chainForcedBy;
+    const char* chainEndedIn = nullptr;
     bool chainKeepsGeneral = false;
     std::vector<std::uint32_t> retirePosScratch;
     std::vector<std::uint64_t> dirtyGroupsScratch;

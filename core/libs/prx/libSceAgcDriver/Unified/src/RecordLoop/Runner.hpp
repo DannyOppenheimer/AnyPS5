@@ -88,6 +88,7 @@ private:
             if (active) CommandEncoder::EndBatch();
         }
     };
+    void convertArgumentsAhead(VulkanDevice& device, const Item& item);
     bool drawChained(VulkanDevice& device, const Item& item);
     void draw(VulkanDevice& device, const Item& item);
     void sealPassWrites(VulkanDevice& device);

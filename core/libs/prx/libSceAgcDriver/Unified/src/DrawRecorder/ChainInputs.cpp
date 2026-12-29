@@ -105,7 +105,18 @@ inline DrawChain::Miss DrawRecorder::placeArguments(Hand& hand, const Context& c
     using DrawChain::Miss;
     auto& next = hand.chain->Next();
     if (next.argumentCopy == 0u) return Miss::None;
-    if (!argumentsReadable(*context.recorder, *parameters.indirect, next.argumentCopy)) return Miss::Indirect;
+    if (!argumentsReadable(*context.recorder, *parameters.indirect, next.argumentCopy)) {
+        using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
+        const auto& args = *parameters.indirect;
+        if (args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant || !mirrorPart("args")) return Miss::Indirect;
+        const auto input = mirrorInput(args.arguments, next.argumentCopy);
+        if (!input) return Miss::Indirect;
+        context.recorder->NotePendingRead(args.arguments, next.argumentCopy, Graphics::Recorder::ReadKind::Indirect);
+        next.arguments = input->buffer;
+        next.argumentOffset = input->offset;
+        next.argumentCopy = 0;
+        return Miss::None;
+    }
     const auto copied = snapshotArguments(*parameters.indirect, next.argumentCopy, hand.chain->serial, completed);
     if (!copied.has_value()) return Miss::RingFull;
     next.argumentOffset = *copied;
@@ -307,14 +318,25 @@ inline bool DrawRecorder::readsUnsaved(std::span<const std::pair<std::uint64_t, 
     });
 }
 
-inline bool DrawRecorder::readsBesideUnsaved(Hand& hand) {
-    if (hand.chainReader == nullptr) return false;
+inline void DrawRecorder::collectExactReads(Hand& hand) const {
     hand.chainExact.clear();
     for (std::size_t index = 0; index < std::min(hand.chainReader->imageBegin, hand.chainReader->uses.size()); ++index) {
         const auto& use = hand.chainReader->uses[index];
         if (use.size != 0u && !use.write && (index < hand.chainReader->targetBegin || index >= hand.chainReader->targetEnd)) hand.chainExact.emplace_back(use.address, use.size);
     }
+}
+
+inline bool DrawRecorder::readsBesideUnsaved(Hand& hand) {
+    if (hand.chainReader == nullptr) return false;
+    collectExactReads(hand);
     return !readsUnsaved(hand.chainExact);
+}
+
+inline bool DrawRecorder::readsBesideGhosts(Hand& hand) const {
+    if (hand.chainReader == nullptr) return false;
+    collectExactReads(hand);
+    hand.chainExact.insert(hand.chainExact.end(), hand.chainReader->decodeReads.begin(), hand.chainReader->decodeReads.end());
+    return !pendingGhostsOverlap(hand.chainExact);
 }
 
 inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& context, Graphics::Recorder& recorder) {
@@ -328,7 +350,8 @@ inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& cont
         hand.chainPairs.emplace_back(wanted.first, wanted.first + wanted.bytes);
     }
     if (!hand.computes && RecordPlans::PassFeedback(true, hand.chainPairs, passTargets)) return Miss::Feedback;
-    if (pendingGhostsOverlap(spans)) return Miss::Ghosts;
+    const bool isGhostly = pendingGhostsOverlap(spans);
+    if (isGhostly && !readsBesideGhosts(hand)) return Miss::Ghosts;
     bool isBeside = false;
     refreshTapeDepth();
     const bool isUnsaved = !RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, spans, {}) && readsUnsaved(spans);
@@ -348,7 +371,7 @@ inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& cont
     if (queuedStoresTouch(recorder, hand.chainPairs)) return Miss::Stores;
     for (const auto& wanted : hand.chainWanted) {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{wanted.first, wanted.bytes}}};
-        if (!isBeside || !readsUnsaved(span)) hand.chainRanges.Add(wanted.first, wanted.bytes, wanted.level, wanted.at);
+        if ((!isBeside || !readsUnsaved(span)) && (!isGhostly || !pendingGhostsOverlap(span))) hand.chainRanges.Add(wanted.first, wanted.bytes, wanted.level, wanted.at);
         if (wanted.input) recorder.NotePendingRead(wanted.first, static_cast<std::size_t>(wanted.bytes), Graphics::Recorder::ReadKind::DrawInput);
     }
     ++chainCounts.checkedDraws;
@@ -449,7 +472,10 @@ inline bool DrawRecorder::placeChainMesh(Hand& hand, const Context& context, con
     if (!mesh.has_value()) return true;
     next.mesh = meshGridOf(context, *mesh, parameters);
     if (!next.mesh.has_value() || !meshWordsFit(draw.stages)) return false;
-    placeMeshWords(parameters, next.mesh->layerStride, false, 0u, next.block);
+    std::optional<VkDeviceAddress> restarts = VkDeviceAddress{0};
+    if (DrawChain::MeshRestarts(*draw.state, parameters)) restarts = placeRestarts(*context.recorder, parameters, hand.chain->serial);
+    if (!restarts.has_value()) return false;
+    placeMeshWords(parameters, next.mesh->layerStride, *restarts != 0u, *restarts, next.block);
     totals.meshDraws++;
     return true;
 }

@@ -1,0 +1,20 @@
+if(TARGET agc_driver_unified_depth_layers_tests)
+    set_property(TEST agc_driver_unified_depth_layers APPEND PROPERTY ENVIRONMENT "APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1")
+    set_tests_properties(agc_driver_unified_depth_layers PROPERTIES TIMEOUT 60)
+    foreach(agcLayerTest compared usual)
+        add_test(NAME agc_driver_unified_depth_layers_${agcLayerTest} COMMAND agc_driver_unified_depth_layers_tests)
+        set(agcLayerEnvironment "ANYPS5_NO_SHADER_CACHE=1;APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1")
+        if(agcLayerTest STREQUAL "compared")
+            list(APPEND agcLayerEnvironment "APS5_RECODE_DRAW_CHAIN=compare:1")
+        else()
+            list(APPEND agcLayerEnvironment "APS5_RECODE_PASS_STARTS=0")
+        endif()
+        set_tests_properties(agc_driver_unified_depth_layers_${agcLayerTest} PROPERTIES
+            TIMEOUT 60 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            ENVIRONMENT "${agcLayerEnvironment}")
+        if(WIN32)
+            set_tests_properties(agc_driver_unified_depth_layers_${agcLayerTest} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()

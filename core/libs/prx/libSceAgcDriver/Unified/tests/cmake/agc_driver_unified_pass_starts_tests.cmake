@@ -1,0 +1,20 @@
+if(TARGET agc_driver_unified_pass_starts_tests)
+    set_property(TEST agc_driver_unified_pass_starts APPEND PROPERTY ENVIRONMENT "APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1")
+    set_tests_properties(agc_driver_unified_pass_starts PROPERTIES TIMEOUT 60)
+    foreach(agcPassTest compared usual)
+        add_test(NAME agc_driver_unified_pass_starts_${agcPassTest} COMMAND agc_driver_unified_pass_starts_tests)
+        set(agcPassEnvironment "ANYPS5_NO_SHADER_CACHE=1;APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1")
+        if(agcPassTest STREQUAL "compared")
+            list(APPEND agcPassEnvironment "APS5_RECODE_DRAW_CHAIN=compare:3")
+        else()
+            list(APPEND agcPassEnvironment "APS5_RECODE_PASS_STARTS=0")
+        endif()
+        set_tests_properties(agc_driver_unified_pass_starts_${agcPassTest} PROPERTIES
+            TIMEOUT 60 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            ENVIRONMENT "${agcPassEnvironment}")
+        if(WIN32)
+            set_tests_properties(agc_driver_unified_pass_starts_${agcPassTest} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()

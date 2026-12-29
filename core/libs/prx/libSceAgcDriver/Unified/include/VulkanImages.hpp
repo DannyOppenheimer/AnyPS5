@@ -38,7 +38,7 @@ public:
         const bool wantStorage = requireStorage;
         return storageUsage == wantStorage;
     }
-    [[nodiscard]] bool OptimalLayout() const noexcept { return !storageUsage; }
+    [[nodiscard]] bool OptimalLayout() const noexcept { return optimalLayout; }
     [[nodiscard]] bool AllowsFormat(VkFormat viewFormat) const noexcept {
         if (allowedFormatCount == 0u) return true;
         for (std::uint32_t index = 0; index < allowedFormatCount; ++index) {
@@ -116,6 +116,7 @@ private:
     bool compressed = false;
     bool blockStorage = false;
     bool storageUsage = true;
+    bool optimalLayout = false;
     bool identity = false;
     std::array<VkFormat, 2> allowedFormats{};
     std::uint32_t allowedFormatCount = 0;

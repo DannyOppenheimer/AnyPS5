@@ -214,7 +214,35 @@ inline std::string DrawRecorder::Line() {
     for (std::size_t index = 1; index < Graphics::PassBreakCount; ++index) {
         if (totals.passBreaks[index] != 0u) line += std::string(" ") + Graphics::PassBreakNames[index] + " " + std::to_string(totals.passBreaks[index]);
     }
+    if (!totals.forcedWhy.empty()) {
+        constexpr std::array<const char*, 8> Whys{"incomplete", "reads its target", "stores images", "patched arguments", "a clear waits", "color layout", "depth to sample", "color to sample"};
+        constexpr std::array<const char*, 8> Depths{"", "depth layout: sampled", "depth layout: sampled and written", "depth layout: sampled and only stencil written", "depth layout: sampled beside a clear", "depth layout: written", "depth layout: only stencil written", "depth layout: other"};
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> whys;
+        for (const auto& [why, count] : totals.forcedWhy) whys.emplace_back(count, why);
+        std::ranges::sort(whys, std::greater<>());
+        line += "; passes begun because";
+        for (const auto& [count, why] : whys | std::views::take(16)) {
+            line += " [";
+            for (std::size_t bit = 0; bit < Whys.size(); ++bit) {
+                if ((why >> bit & 1u) != 0u) line += std::string(Whys[bit]) + ", ";
+            }
+            line += std::string(Depths[why >> 8u & 7u]) + ((why & 4096u) != 0u ? "depth read and written across a wait" : "") + ((why & 2048u) != 0u ? ", no wait since the last draw] " : "] ") + std::to_string(count);
+        }
+    }
     line += "; forced by incomplete " + std::to_string(totals.forcedIncomplete) + ", image stores " + std::to_string(totals.forcedStores) + ", indirect in place " + std::to_string(totals.forcedIndirect) + ", indirect count " + std::to_string(totals.forcedCount) + ")";
+    line += "; passes begun on their own " + std::to_string(totals.passesStarted);
+    constexpr std::array<const char*, static_cast<std::size_t>(PassStartMiss::Count)> StartNames{"", "pipeline", "kind of draw", "buffer writes", "stores through addresses", "not wanted", "memory", "clears", "images", "targets", "depth updates", "queued stores", "same pass", "continued", "targets not kept"};
+    const char* startSeparator = " (not because of ";
+    for (std::size_t index = 0; index < StartNames.size(); ++index) {
+        if (totals.passStartMisses[index] == 0u) continue;
+        line += startSeparator + std::string(StartNames[index]) + " " + std::to_string(totals.passStartMisses[index]);
+        startSeparator = ", ";
+    }
+    if (*startSeparator == ',') line += ")";
+    line += "; strips with restarts read by the processor " + std::to_string(totals.meshRestartsRead) + ", converted by the card " + std::to_string(totals.meshRestartsConverted) + ", unchanged since " + std::to_string(totals.meshRestartsKept);
+    line += "; image tables asked for again with nothing noted since " + std::to_string(totals.tableImageRepeats);
+    line += "; open passes taken up again " + std::to_string(totals.passBasesOpened) + ", draws that missed all the same " + std::to_string(totals.passStartsInVain);
+    line += "; mesh arguments converted ahead " + std::to_string(totals.convertedMeshArguments);
     line += "; storage images written by draws " + std::to_string(totals.drawStorageWrites);
     line += "; small known writes stored straight through their import " + std::to_string(totals.directWrites) + " (" + std::to_string(smallWrites.size()) + " addresses seen)";
     line += "; target memo " + std::to_string(totals.targetMemoHits) + " hits, " + std::to_string(totals.targetMemoMisses) + " misses (not remembered " + std::to_string(totals.targetMemoRefusals[0]) + ", another pass " + std::to_string(totals.targetMemoRefusals[1]) + ", diagnostics " + std::to_string(totals.targetMemoRefusals[2]) + ", metadata clears pending " + std::to_string(totals.targetMemoRefusals[3]) + ", a surface retired " + std::to_string(totals.targetMemoRefusals[4]) + ", other colours " + std::to_string(totals.targetMemoRefusals[5]) + ", other depth " + std::to_string(totals.targetMemoRefusals[6]) + ", record retired " + std::to_string(totals.targetMemoRefusals[7]) + "); " + std::to_string(totals.deferredReads) + " draws with reads bound at record";

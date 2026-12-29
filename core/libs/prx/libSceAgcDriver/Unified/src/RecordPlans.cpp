@@ -257,45 +257,32 @@ Runs::Queue& Runs::queueFor(std::uint32_t queue) {
     return *lastQueue;
 }
 
-bool Runs::advance(Queue& state, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key) {
+bool Runs::advance(Queue& state, std::uint64_t run, std::uint32_t position, std::uint64_t key) {
     const bool starts = !state.open || run != state.run;
     if (starts) {
-        const bool newFrame = state.run != ~std::uint64_t{0} && run != state.run && ordinal <= state.ordinal;
         if (state.open) close(state);
-        if (newFrame) {
-            std::swap(state.previousPrefixes, state.currentPrefixes);
-            state.currentPrefixes.Clear();
-        }
         state.open = true;
         state.run = run;
-        state.ordinal = ordinal;
         state.prefix = 0x72756e70726566ull;
-        state.broken = false;
         state.work = 0;
         state.replayed = 0;
         state.first = Miss::None;
     }
     state.prefix = mix(mix(state.prefix, position), key);
-    if (state.currentPrefixes.Size() < PrefixCap) state.currentPrefixes.Insert(state.prefix);
     return starts;
 }
 
-void Runs::Follow(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key) {
+void Runs::Follow(std::uint32_t queue, std::uint64_t run, std::uint32_t position, std::uint64_t key) {
     auto& state = queueFor(queue);
-    static_cast<void>(advance(state, run, ordinal, position, key));
+    static_cast<void>(advance(state, run, position, key));
     ++state.work;
     ++state.replayed;
 }
 
-Runs::Place Runs::Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key) {
+Runs::Place Runs::Note(std::uint32_t queue, std::uint64_t run, std::uint32_t position, std::uint64_t key) {
     auto& state = queueFor(queue);
     Place place;
-    place.starts = advance(state, run, ordinal, position, key);
-    if (!state.previousPrefixes.Contains(state.prefix)) {
-        state.broken = true;
-        RecordPlans::Note(Count::PrefixMisses);
-    }
-    place.matches = !state.broken;
+    place.starts = advance(state, run, position, key);
     place.prefix = state.prefix;
     return place;
 }
@@ -313,7 +300,6 @@ void Runs::close(Queue& queue) {
     if (!queue.open) return;
     queue.open = false;
     if (queue.work == 0u) return;
-    if (!queue.broken) RecordPlans::Note(Count::RunsMatchedContent);
     RecordPlans::Note(Count::RunOperations, queue.work);
     RecordPlans::Note(queue.work <= 1u ? Count::RunLength1 : queue.work <= 4u ? Count::RunLength4 : queue.work <= 16u ? Count::RunLength16 : queue.work <= 64u ? Count::RunLength64 : Count::RunLengthMore);
     if (queue.replayed == queue.work) {
@@ -528,7 +514,7 @@ IndirectCheck CheckIndirect(const IndirectRules& learned, const IndirectRules& n
 PassDecision DecidePass(const PassInputs& inputs) {
     PassDecision decision;
     decision.forced = !inputs.merges || !inputs.complete || inputs.feedback || inputs.storesImages || inputs.meshPatch || inputs.argumentPatch || inputs.indirectProbe;
-    decision.fenced = inputs.depth;
+    decision.fenced = inputs.fenced;
     decision.snapshot = inputs.snapshot;
     decision.indirect = inputs.indirectClass;
     return decision;
@@ -966,8 +952,6 @@ std::string CensusLine() {
         any = true;
     }
     if (any) line += ")";
-    std::snprintf(text, sizeof(text), ", content match %llu, prefix misses %llu", get(Count::RunsMatchedContent), get(Count::PrefixMisses));
-    line += text;
     std::snprintf(text, sizeof(text), "; operations %.1f a frame, replayed %llu (%.1f %%)", perFrame(operations), static_cast<unsigned long long>(replayed), operations == 0u ? 0.0 : 100.0 * static_cast<double>(replayed) / static_cast<double>(operations));
     line += text;
     line += "; fallbacks";

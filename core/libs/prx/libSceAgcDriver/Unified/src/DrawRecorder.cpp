@@ -24,6 +24,7 @@
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/ChainRuns.cpp"
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/ShortDispatches.cpp"
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/ChainChecks.cpp"
+#include "prx/libSceAgcDriver/Unified/src/DrawRecorder/PassStarts.cpp"
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/DrawBody.cpp"
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/Surfaces.cpp"
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/Storage.cpp"

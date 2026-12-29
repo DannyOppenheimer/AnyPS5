@@ -38,7 +38,7 @@ inline std::string DrawRecorder::chainDifference(const Resolve::ResolvedDraw& dr
     const auto& next = main.chain->Next();
     if (normal.pipeline != main.chain->pipeline.get()) return "pipeline";
     const bool general = !normal.continued && chainKeepsGeneral;
-    if (!normal.continued && !main.chain->later && !general) return "the normal path ended the pass" + chainForcedBy;
+    if (!normal.continued && !main.chain->later && !general) return "the normal path ended the pass" + (chainEndedIn != nullptr ? " in " + std::string(chainEndedIn) : std::string{}) + chainForcedBy;
     if (normal.passKey != main.chain->passKey && !general) return "pass key";
     if (normal.pushStages != main.chain->pushStages) return "push stages";
     const auto input = [&](VkBuffer buffer, VkDeviceSize offset, const DrawInput& mine) {
@@ -79,7 +79,7 @@ inline std::string DrawRecorder::chainDifference(const Resolve::ResolvedDraw& dr
     constexpr std::size_t LevelsBegin = ShaderRecompiler::TessellationLevelPushOffsetBytes;
     if (draw.state->stages.tessellation.has_value() && std::memcmp(next.block.data() + LevelsBegin, normal.block.data() + LevelsBegin, ShaderRecompiler::TessellationLevelPushBytes) != 0) return "tessellation levels";
     constexpr std::size_t MeshWordsBegin = ShaderRecompiler::MeshDrawPushOffsetBytes;
-    if (draw.state->stages.mesh.has_value() && std::memcmp(next.block.data() + MeshWordsBegin, normal.block.data() + MeshWordsBegin, ShaderRecompiler::MeshDrawPushBytes) != 0) return "mesh draw words";
+    if (draw.state->stages.mesh.has_value() && !sameMeshWords(std::span<const std::byte>(next.block).subspan(MeshWordsBegin), normal.block.subspan(MeshWordsBegin))) return "mesh draw words";
     for (std::uint32_t stage = 0; stage < draw.stages.size(); ++stage) {
         const auto& program = draw.stages[stage].program;
         const auto size = program.words.pushConstants.size();
@@ -110,6 +110,11 @@ inline std::string DrawRecorder::forcedText(const RecordPlans::PassInputs& input
     const auto held = std::ranges::count_if(main.chain->opener->uses, [&](const auto& use) { return use.size != 0u && !use.write && RecordPlans::PassFeedback(true, std::array{std::pair{use.address, use.address + use.size}}, passTargets); });
     text += " " + std::to_string(held) + " of them in the opener, " + std::to_string(passTargets.size()) + " targets, " + (parameters.indirect.has_value() ? "indirect" : "direct");
     return text;
+}
+
+inline void DrawRecorder::noteChainStep(Graphics::Recorder* recorder, const char* step) {
+    if (!main.chain->expecting || chainEndedIn != nullptr || recorder == nullptr || (recorder->RenderPassOpen() && recorder->RenderPassGeneration() == main.chain->generation)) return;
+    chainEndedIn = step;
 }
 
 inline void DrawRecorder::compareChain(const Resolve::ResolvedDraw& draw, const ChainNormal& normal, Graphics::PassBreak broke) {

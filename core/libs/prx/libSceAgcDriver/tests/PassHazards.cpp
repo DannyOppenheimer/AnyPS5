@@ -135,6 +135,43 @@ void testSteps() {
     Expect(!hazards.HasWriteOnly() && hazards.Check(at(filler, 11), true) == PassHazard::WriteAfterWrite, "sealing covers the open step");
 }
 
+#if ANYPS5_UNIFIED
+void testImageSteps() {
+    const auto at = [](const Use& use, std::uint32_t step) {
+        auto access = use.View();
+        access.step = step;
+        return access;
+    };
+    Use storer;
+    storer.images = {{image(1), true}};
+    Use reader;
+    reader.images = {{image(1), false}};
+    Use target;
+    target.attachments = {{image(1), true, 0, 0, 1}};
+    PassHazards hazards;
+    hazards.BeginPass();
+    hazards.Add(at(storer, 5));
+    Expect(hazards.Check(at(storer, 5), true) == PassHazard::None && hazards.Check(at(reader, 5), true) == PassHazard::None, "image stores and reads of one step are not ordered");
+    Expect(hazards.Check(at(storer, 6), true) == PassHazard::Image && hazards.Check(at(reader, 6), true) == PassHazard::Image, "the next step waits for an image store");
+    Expect(hazards.Check(at(reader, 0), true) == PassHazard::Image, "a read without a step waits for an image store");
+    Expect(hazards.Check(at(target, 5), true) == PassHazard::Image, "rendering into a stored image ends the pass within a step");
+    hazards.Clear();
+    hazards.Add(at(reader, 5));
+    hazards.Add(at(reader, 6));
+    Expect(hazards.Check(at(reader, 7), true) == PassHazard::None, "reads of an image never wait for each other");
+    Expect(hazards.Check(at(storer, 6), true) == PassHazard::Image, "a store waits for a read of an earlier step though its own step read the image too");
+    hazards.Clear();
+    hazards.Add(at(storer, 5));
+    Use other;
+    other.images = {{image(2), true}};
+    hazards.Add(at(other, 6));
+    Expect(hazards.Check(at(reader, 6), true) == PassHazard::Image, "an earlier store stays held once a later step began");
+    hazards.Clear();
+    hazards.Add(at(storer, 0));
+    Expect(hazards.Check(at(storer, 0), true) == PassHazard::Image && hazards.Check(at(storer, 5), true) == PassHazard::Image, "stores without a step are ordered against everything");
+}
+#endif
+
 void testUnknown() {
     PassHazards hazards;
     hazards.BeginPass();
@@ -421,6 +458,9 @@ int main() {
     testRanges();
     testUnknown();
     testSteps();
+#if ANYPS5_UNIFIED
+    testImageSteps();
+#endif
     testImages();
     testAttachments();
     testAttachmentSlices();

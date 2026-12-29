@@ -45,12 +45,28 @@ std::uint64_t FollowedDraws() {
     return shared().FollowedDraws();
 }
 
+std::uint64_t PassesBegun() {
+    return shared().PassesBegun();
+}
+
+std::uint64_t PassesTakenUp() {
+    return shared().PassesTakenUp();
+}
+
+std::uint64_t PassesStarted() {
+    return shared().PassesStarted();
+}
+
 std::uint64_t ShortDispatchesRecorded() {
     return shared().ShortDispatchesRecorded();
 }
 
 std::size_t RecordChainedRun(const Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches) {
     return shared().RecordChainedRun(context, run, prefetches);
+}
+
+bool StartsPasses() {
+    return DrawRecorder::startsPasses();
 }
 
 bool DrawChainOpen() {

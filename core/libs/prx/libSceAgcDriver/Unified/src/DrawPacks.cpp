@@ -177,7 +177,11 @@ const Memory& GuestMemoryView() {
 
 bool LayOut(const Resolve::ResolvedDraw& draw, std::uint64_t alignment, Layout& out) {
     out = {};
-    if (draw.stages.empty() || draw.stages.size() > MaxStages || alignment == 0u) return false;
+    const auto refuse = [&out](Unfit why) {
+        out.unfit = why;
+        return false;
+    };
+    if (draw.stages.empty() || draw.stages.size() > MaxStages || alignment == 0u) return refuse(Unfit::Program);
     const auto placeKnown = [&](std::size_t stage, std::size_t begin, std::size_t end) {
         const auto& bindings = draw.stages[stage].program.variant->info.bindings;
         const std::size_t count = bindings.knownBufferCount;
@@ -192,11 +196,11 @@ bool LayOut(const Resolve::ResolvedDraw& draw, std::uint64_t alignment, Layout& 
     std::size_t pushEnd = 0;
     for (std::size_t stage = 0; stage < draw.stages.size(); ++stage) {
         const auto& program = draw.stages[stage].program;
-        if (program.result == nullptr) return false;
+        if (program.result == nullptr) return refuse(Unfit::Program);
         const auto size = program.words.pushConstants.size();
         if (size == 0u) continue;
         const std::size_t begin = program.pushOffset;
-        if (begin + size > PushBytes) return false;
+        if (begin + size > PushBytes) return refuse(Unfit::Push);
         pushEnd = std::max(pushEnd, begin + size);
         const auto slots = std::size_t{program.result->directSlotDword} * WordBytes;
         if (!DrawInputs::HasShaderData(*program.result) && slots < size) {
@@ -205,7 +209,7 @@ bool LayOut(const Resolve::ResolvedDraw& draw, std::uint64_t alignment, Layout& 
         }
         if (program.variant != nullptr && program.variant->info.bindings.UsesPushData()) {
             const auto end = placeKnown(stage, begin, PushBytes);
-            if (end > PushBytes) return false;
+            if (end > PushBytes) return refuse(Unfit::Push);
             pushEnd = std::max(pushEnd, end);
         }
     }
@@ -214,9 +218,9 @@ bool LayOut(const Resolve::ResolvedDraw& draw, std::uint64_t alignment, Layout& 
     std::array<std::uint8_t, 2> counts{};
     std::size_t used = 0;
     for (const auto& binding : draw.layout.bindings) {
-        if (binding.count != 1u || binding.set > 1u || binding.stage >= draw.stages.size()) return false;
+        if (binding.count != 1u || binding.set > 1u || binding.stage >= draw.stages.size()) return refuse(Unfit::Bindings);
         if (!placesWords(binding.source)) continue;
-        if (binding.source != Bindings::Source::Words || counts[binding.set] == SetBlocks) return false;
+        if (binding.source != Bindings::Source::Words || counts[binding.set] == SetBlocks) return refuse(Unfit::Bindings);
         const auto& stage = draw.stages[binding.stage];
         const auto& program = stage.program;
         const bool data = DrawInputs::ShaderDataBinding(stage, binding.index);
@@ -226,14 +230,14 @@ bool LayOut(const Resolve::ResolvedDraw& draw, std::uint64_t alignment, Layout& 
         const auto bytes = std::max<std::size_t>({DrawInputs::WordsOf(program.words, program, binding.index).size_bytes(), slotEnd, dataBytes, 16u});
         used = static_cast<std::size_t>(alignUp(used, alignment));
         const auto at = out.wordsBegin + used;
-        if (at + bytes > DrawDataBytes) return false;
+        if (at + bytes > DrawDataBytes) return refuse(Unfit::Words);
         out.blocks[out.blockCount++] = {static_cast<std::uint32_t>(at), static_cast<std::uint8_t>(binding.set), counts[binding.set]++};
         if (data) {
             if (slots < bytes) {
                 out.stages[binding.stage].slots = static_cast<std::uint32_t>(at + slots);
                 out.stages[binding.stage].slotBytes = static_cast<std::uint32_t>(bytes - slots);
             }
-            if (program.variant != nullptr && placeKnown(binding.stage, at, at + bytes) > at + bytes) return false;
+            if (program.variant != nullptr && placeKnown(binding.stage, at, at + bytes) > at + bytes) return refuse(Unfit::Words);
         }
         used += bytes;
     }
@@ -359,10 +363,15 @@ std::string_view RefusalName(Refusal refusal) {
         case Refusal::Off: return "no arena";
         case Refusal::Incomplete: return "incomplete";
         case Refusal::Indirect: return "indirect";
-        case Refusal::Writes: return "writes";
+        case Refusal::Writes: return "many writes";
+        case Refusal::EmptyWrites: return "writes to nowhere known";
+        case Refusal::UnnotedWrites: return "writes outside the notes";
         case Refusal::Inputs: return "vertex or index input";
         case Refusal::Known: return "known buffer";
         case Refusal::Words: return "words";
+        case Refusal::PushWords: return "push words";
+        case Refusal::ManyWords: return "many words";
+        case Refusal::OtherBindings: return "other bindings";
         case Refusal::Size: return "size";
         case Refusal::Count: break;
     }
@@ -410,7 +419,12 @@ Refusal Writer::knownOf(const Resolve::ResolvedDraw& draw, std::size_t& count) {
         for (std::size_t index = 0; index < many; ++index) {
             const auto& span = stage.knownBuffers[index];
             if (span.written) {
-                if (span.address == 0u || span.bytes == 0u || !notes(span) || ++writtenCount > MaxWrites) return Refusal::Writes;
+                if (span.address == 0u || span.bytes == 0u) {
+                    if (!span.empty) return Refusal::EmptyWrites;
+                    continue;
+                }
+                if (!notes(span)) return Refusal::UnnotedWrites;
+                if (++writtenCount > MaxWrites) return Refusal::Writes;
             } else if (span.address == 0u || span.bytes == 0u) {
                 if (!span.empty) return Refusal::Known;
             } else if (span.bytes > DrawInputs::KnownBufferLimitBytes || KnownReads::EndsInsideFixedReads(span.bytes, KnownReads::FixedBytes(info.info.knownBuffers, index))) {
@@ -670,6 +684,14 @@ void Writer::addKnown(const Resolve::ResolvedDraw& draw, Draw& entry, std::byte*
             const auto& span = held.knownBuffers[index];
             const bool empty = span.address == 0u || span.bytes == 0u;
             const auto bytes = empty ? 0u : static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu));
+            if (span.written && empty) {
+                const std::array<std::uint32_t, KnownWords> none{};
+                for (const auto first : layout.stages[stage].known) {
+                    if (first == NoPlace) break;
+                    std::memcpy(words + first + index * ShaderRecompiler::KnownBufferDwords * WordBytes, none.data(), sizeof(none));
+                }
+                continue;
+            }
             if (span.written) {
                 auto& target = pack->written[written++];
                 target = {span.address, span.bytes, notedPart(span.address, span.bytes)};
@@ -719,7 +741,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
         (state == draw.state || (state != nullptr && !computes && DrawChain::SamePass(*state, *draw.state) == DrawChain::Miss::None));
     if (!joins) begin(draw, allocations);
     if (facts.generation == 0u) return refuse(Refusal::Off);
-    if (!LayOut(draw, facts.alignment, layout)) return refuse(Refusal::Words);
+    if (!LayOut(draw, facts.alignment, layout)) return refuse(layout.unfit == Unfit::Push ? Refusal::PushWords : layout.unfit == Unfit::Words ? Refusal::ManyWords : layout.unfit == Unfit::Bindings ? Refusal::OtherBindings : Refusal::Words);
     if (!fits(draw, many)) {
         begin(draw, allocations);
         if (facts.generation == 0u) return refuse(Refusal::Off);

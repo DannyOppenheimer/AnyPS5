@@ -225,6 +225,9 @@ public:
     DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
 #if ANYPS5_UNIFIED
+    bool RenderPassFenced() const { return open != nullptr && open->renderPass.fenced; }
+    std::uint32_t PassStep() const { return open != nullptr && open->renderPass.open ? open->passHazards.Step() : 0u; }
+    [[nodiscard]] bool ContinuesDrawPass(std::uint64_t key, bool fenced, const PassAccess& access) const;
     VkCommandBuffer ContinueDrawPass(std::uint64_t key, bool fenced, const PassAccess& access);
 #endif
     void AfterRenderPass(std::function<void(Recorder&)> work);
@@ -580,7 +583,11 @@ public:
     bool CountsSamplesInSegments() const { return segmentMode(); }
 #endif
     bool CountsDraw(bool enabled) const { return countingSamples && (enabled || !segmentMode()); }
+#if ANYPS5_UNIFIED
+    bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules, bool ordered = true);
+#else
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules);
+#endif
     bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0);
     struct BoundWords {
         VkBuffer buffer = VK_NULL_HANDLE;

@@ -174,6 +174,7 @@ void ResetCheckpointSnapshots() noexcept;
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #endif
 
 #ifndef _WIN32
@@ -1100,6 +1101,7 @@ struct VulkanDevice::State {
     bool maintenance8 = false;
 #if ANYPS5_UNIFIED
     bool blockTexelViewMultipleLayers = false;
+    bool oneImageLayout = false;
 #endif
     bool pushDescriptors = false;
     bool depthUploadImage = false;
@@ -2666,6 +2668,17 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     maintenance6Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR};
     maintenance6Features.maintenance6 = VK_TRUE;
+    VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR oneLayoutFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR};
+    if (Unified::RouteOn() && hasExtension(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &oneLayoutFeatures};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+        const char* const chosen = std::getenv("APS5_RECODE_ONE_LAYOUT");
+        state->oneImageLayout = oneLayoutFeatures.unifiedImageLayouts == VK_TRUE && (chosen == nullptr || std::string_view(chosen) != "0");
+        if (state->oneImageLayout) deviceExtensions.push_back(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
+        std::fprintf(stderr, "[recode-layouts] one layout for every image: supported %u, used %u\n", static_cast<unsigned>(oneLayoutFeatures.unifiedImageLayouts), state->oneImageLayout ? 1u : 0u);
+    }
+    oneLayoutFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR};
+    oneLayoutFeatures.unifiedImageLayouts = VK_TRUE;
 #endif
     state->pushDescriptors = hasExtension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     if (state->pushDescriptors) deviceExtensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -3124,6 +3137,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (state->blockTexelViewMultipleLayers) {
         maintenance6Features.pNext = const_cast<void*>(deviceInfo.pNext);
         deviceInfo.pNext = &maintenance6Features;
+    }
+    if (state->oneImageLayout) {
+        oneLayoutFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
+        deviceInfo.pNext = &oneLayoutFeatures;
     }
 #endif
     if (state->nonSeamlessCubeMap) {
@@ -6897,6 +6914,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.maintenance8 = state->maintenance8;
 #if ANYPS5_UNIFIED
     context.blockTexelViewMultipleLayers = state->blockTexelViewMultipleLayers;
+    context.oneImageLayout = state->oneImageLayout;
 #endif
     context.pushDescriptors = state->pushDescriptors;
     context.depthUploadImage = state->depthUploadImage;

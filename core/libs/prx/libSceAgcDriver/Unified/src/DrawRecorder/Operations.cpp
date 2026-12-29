@@ -225,6 +225,12 @@ inline bool DrawRecorder::RecordChained(const Context& context, const std::share
     const auto notes = Events::ThreadNotes();
     try {
         miss = recordChained(main, context, offer, parameters, source, emitted);
+        bool started = false;
+        for (std::uint32_t round = 0; round < 2u && !emitted && (round == 0u ? passSolves(miss) : miss == DrawChain::Miss::Uploads) && startPass(context, offer, parameters, miss); ++round) {
+            started = true;
+            miss = recordChained(main, context, offer, parameters, source, emitted);
+        }
+        if (started && !emitted && miss != DrawChain::Miss::None) ++totals.passStartsInVain;
     } catch (const std::exception& error) {
         reason = std::string("chained draw failed: ") + error.what();
     }
@@ -233,6 +239,7 @@ inline bool DrawRecorder::RecordChained(const Context& context, const std::share
     if (!emitted) {
         if (Events::ThreadNotes() != notes && miss != DrawChain::Miss::None) takeNotes(notes);
         chainTried = spent;
+        chainMissed = miss;
         chainCounts.missedNanoseconds += spent;
         if (miss != DrawChain::Miss::None) ++chainCounts.misses[static_cast<std::size_t>(miss)];
         return false;
@@ -255,6 +262,21 @@ inline bool DrawRecorder::RecordChained(const Context& context, const std::share
 inline std::uint64_t DrawRecorder::ShortDispatchesRecorded() {
     std::lock_guard lock(mutex);
     return computeCounts.recorded;
+}
+
+inline std::uint64_t DrawRecorder::PassesBegun() {
+    std::lock_guard lock(mutex);
+    return totals.passesBegun;
+}
+
+inline std::uint64_t DrawRecorder::PassesTakenUp() {
+    std::lock_guard lock(mutex);
+    return totals.passBasesOpened;
+}
+
+inline std::uint64_t DrawRecorder::PassesStarted() {
+    std::lock_guard lock(mutex);
+    return totals.passesStarted;
 }
 
 inline std::uint64_t DrawRecorder::FollowedDraws() {
@@ -306,6 +328,9 @@ inline bool DrawRecorder::Record(const Context& context, const Resolve::Resolved
     if (!recorded) dropBase();
     const auto recordSpent = elapsed(started) + std::exchange(chainTried, 0u);
     totals.nanoseconds += recordSpent;
+    const auto missed = std::exchange(chainMissed, DrawChain::Miss::None);
+    if (missed == DrawChain::Miss::None) ++chainCounts.misses.front();
+    chainCounts.missCosts[static_cast<std::size_t>(missed)] += recordSpent;
     StageCosts::Note(StageCosts::Stage::Record, recordSpent);
     endPlanned(draw, recorded, recordSpent);
     if (recorded) {
@@ -337,6 +362,7 @@ inline void DrawRecorder::NoteRecordFrame() {
     std::lock_guard lock(mutex);
     flushRunNotes(RecordPlans::Flush::Frame);
     tapeRun.open = false;
+    dropRetiredTargets();
     RecordPlans::SharedRuns().Close();
     RecordPlans::NoteFlip();
     const auto planFrame = RecordPlans::Frame();
@@ -369,6 +395,18 @@ inline bool DrawRecorder::RecordShortDispatch(const Context& context, const std:
     dispatchesAhead = ahead ? &ahead : nullptr;
     try {
         miss = recordShortDispatch(context, offer, groups, source, emitted);
+        if (!emitted && readySolves(miss) && readyDispatch(context, offer)) {
+            miss = recordShortDispatch(context, offer, groups, source, emitted);
+            if (!emitted && (miss == Miss::Known || miss == Miss::Uploads) && RouteMemory::UploadsPendingNow()) {
+                recordUploads(*context.recorder);
+                compute.chainScope = {};
+                miss = recordShortDispatch(context, offer, groups, source, emitted);
+            }
+            auto* const setup = computeSetup(offer);
+            const bool vain = !emitted && miss != Miss::None;
+            if (vain) ++computeCounts.readiedInVain;
+            if (setup != nullptr) setup->vain = vain ? setup->vain + 1u : 0u;
+        }
         if (emitted) {
             landWrites();
             scheduleLandings(context);
@@ -382,6 +420,8 @@ inline bool DrawRecorder::RecordShortDispatch(const Context& context, const std:
     if (!emitted) {
         computeCounts.missedNanoseconds += spent;
         ++computeCounts.misses[static_cast<std::size_t>(miss)];
+        computeTried = spent;
+        computeMissed = miss;
         if (miss == Miss::Failed) compute.chainScope = {};
         return false;
     }
@@ -428,8 +468,12 @@ inline bool DrawRecorder::RecordDispatch(const Context& context, const Resolve::
     } catch (const std::exception& error) {
         reason = std::string("record failed: ") + error.what();
     }
-    totals.dispatchNanoseconds += elapsed(started);
-    endPlanned(dispatch, recorded, elapsed(started));
+    const auto spent = elapsed(started);
+    totals.dispatchNanoseconds += spent;
+    const auto missed = std::exchange(computeMissed, DrawChain::Miss::None);
+    if (missed == DrawChain::Miss::None) ++computeCounts.misses.front();
+    computeCounts.missCosts[static_cast<std::size_t>(missed)] += spent + std::exchange(computeTried, 0u);
+    endPlanned(dispatch, recorded, spent);
     if (recorded) {
         totals.dispatches++;
         const bool indirect = dispatch.operation.dispatch.indirect;

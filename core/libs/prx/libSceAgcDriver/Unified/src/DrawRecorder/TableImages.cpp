@@ -159,6 +159,12 @@ inline bool DrawRecorder::tableBaseUnreferenced(const TableImages& entry) noexce
     return entry.base.use_count() <= selfRefs;
 }
 
+inline bool DrawRecorder::tableUnchanged(const TableImages& entry, const Tables::Mirror& base, const TableMoment& now) const {
+    const bool sameFeedback = entry.depthPositions.empty() || (entry.feedbackDepth == now.feedbackDepth && entry.feedbackStencil == now.feedbackStencil);
+    return entry.bound != nullptr && entry.basePtr == &base && entry.baseId == base.id && base.id != 0u && entry.sharedStamp == now.shared && entry.imagesStamp == now.images && entry.depths == now.depths && entry.retirements == now.retirements &&
+        now.retirements == retiredCursor && sameFeedback && !entry.retiredScanAll && entry.retiredPositions.empty() && (overwrittenWaiting.empty() || now.creations == createdCursor);
+}
+
 inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve::ResolvedStage& stage, std::shared_ptr<const Tables::Mirror>& outTableMap, std::string& reason, std::uint64_t feedbackDepthAddress, std::uint64_t feedbackStencilAddress) {
     const auto base = stage.tableMap;
     if (base == nullptr || base->deferred.empty()) return true;
@@ -166,6 +172,24 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
     auto tMark = splitTimers ? TickClock::now() : TickClock::time_point{};
     const auto sharedStamp = Events::Shared().SettledSerial();
     const auto imagesStamp = Events::Images().SettledSerial();
+    if (const auto* const surfaceTable = Resolve::Surfaces(); surfaceTable != nullptr && !splitTimers) {
+        const TableMoment moment{sharedStamp, imagesStamp, Images::Depths().Generation(), surfaceTable->Retirements(), surfaceTable->Creations(), feedbackDepthAddress, feedbackStencilAddress};
+        auto* known = base->id == lastTableLineage ? lastTableEntry : nullptr;
+        if (known == nullptr) {
+            const auto held = tableImages.find(base->id);
+            if (held != tableImages.end()) known = &held->second;
+        }
+        if (known != nullptr && tableUnchanged(*known, *base, moment)) {
+            known->lastUse = ++tableImagesClock;
+            known->usedAt = tableNow;
+            totals.tableImageHits++;
+            totals.tableImageRepeats++;
+            outTableMap = known->bound;
+            const auto batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
+            noteTableStorage(context, *known, batchSerial != 0u && std::exchange(known->lastBatchSerial, batchSerial) == batchSerial);
+            return true;
+        }
+    }
     const auto sharedNoted = tableChanges.Pull();
     const auto imagesNoted = tableImageChanges.Pull();
     const auto comparedStamp = tableChangesFollowed() == TableCheck::Compare ? Events::Shared().SettledSerial() : sharedStamp;

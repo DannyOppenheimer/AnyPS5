@@ -82,13 +82,17 @@ inline void DrawRecorder::rememberRecordTargets(const Graphics::Recorder& record
             }
         }
         CrossPassTargetMemo* slot = nullptr;
-        for (auto& entry : crossPassTargets) {
+        const auto held = targetsUnder(fp);
+        for (auto& entry : held) {
             if (entry.valid && entry.fingerprint == fp && entry.colors.size() == state.colors.size() && entry.depth.has_value() == state.depth.has_value() && std::equal(state.colors.begin(), state.colors.end(), entry.colors.begin()) && (!state.depth || *state.depth == *entry.depth)) {
                 slot = &entry;
                 break;
             }
         }
-        if (slot == nullptr) slot = &crossPassTargets[crossPassTargetNext++ & (crossPassTargets.size() - 1u)];
+        if (slot == nullptr) {
+            const auto free = std::ranges::find_if(held, [](const auto& entry) { return !entry.valid; });
+            slot = free != held.end() ? &*free : &held[crossPassTargetNext++ % held.size()];
+        }
         slot->valid = true;
         slot->hasMetadata = hasMeta;
         slot->fingerprint = fp;
@@ -104,12 +108,154 @@ inline void DrawRecorder::rememberRecordTargets(const Graphics::Recorder& record
     }
 }
 
+inline std::span<CrossPassTargetMemo> DrawRecorder::targetsUnder(std::uint64_t fingerprint) {
+    return std::span(crossPassTargets).subspan(static_cast<std::size_t>((fingerprint * 0x9e3779b97f4a7c15ull) >> 58u) * TargetWays, TargetWays);
+}
+
+inline void DrawRecorder::dropRetiredTargets() {
+    for (auto& entry : crossPassTargets) {
+        if (!entry.valid) continue;
+        const bool gone = (entry.depthRecord != nullptr && entry.depthRecord->Retired()) || std::ranges::any_of(entry.targetRecords, [](const auto& record) { return record == nullptr || record->retired || !record->seeded; });
+        if (gone) entry = {};
+    }
+}
+
+inline void DrawRecorder::promoteTargets(const Context& context, const Resolve::ResolvedDraw& draw) {
+    auto* const surfaceTable = Resolve::Surfaces();
+    if (draw.state == nullptr || draw.state->colors.empty() || surfaceTable == nullptr) return;
+    const bool anyMetaPending = metadataClears != nullptr && metadataClears->AnyPending();
+    const auto metaGen = metadataClears != nullptr ? metadataClears->PendingGeneration() : std::uint64_t{0};
+    bool anyColorRead = false;
+    for (const auto& color : draw.state->colors) {
+        if (color.address == 0u || color.bytes == 0u) continue;
+        const auto colorEnd = color.address + color.bytes;
+        for (std::size_t idx = 0; idx < draw.uses.size(); ++idx) {
+            if (idx >= draw.targetBegin && idx < draw.targetEnd) continue;
+            const auto& use = draw.uses[idx];
+            if (!use.write && use.size != 0u && use.address < colorEnd && color.address < use.address + use.size) {
+                anyColorRead = true;
+                break;
+            }
+        }
+        if (anyColorRead) break;
+    }
+    const auto creations = surfaceTable->Creations();
+    bool skipPromoteCheck = !anyMetaPending && !anyColorRead;
+    if (!skipPromoteCheck && !anyColorRead && anyMetaPending && draw.state->colors.size() <= colorPromoteKeys.size() && creations == colorPromoteCreations && metaGen == colorPromoteMetaGen && draw.state->colors.size() == colorPromoteCount) {
+        skipPromoteCheck = true;
+        for (std::size_t ci = 0; ci < draw.state->colors.size(); ++ci) {
+            const auto& c = draw.state->colors[ci];
+            if (colorPromoteKeys[ci].address != c.address || colorPromoteKeys[ci].bytes != c.bytes || colorPromoteKeys[ci].format != c.format) {
+                skipPromoteCheck = false;
+                break;
+            }
+        }
+    }
+    if (!skipPromoteCheck) {
+        for (const auto& color : draw.state->colors) {
+            if (color.address == 0u || color.bytes == 0u) continue;
+            const auto colorEnd = color.address + color.bytes;
+            bool colorRead = false;
+            for (std::size_t idx = 0; idx < draw.uses.size(); ++idx) {
+                if (idx >= draw.targetBegin && idx < draw.targetEnd) continue;
+                const auto& use = draw.uses[idx];
+                if (!use.write && use.size != 0u && use.address < colorEnd && color.address < use.address + use.size) {
+                    colorRead = true;
+                    break;
+                }
+            }
+            if (!colorRead && !anyMetaPending) continue;
+            surfaceTable->OverlappingInto(color.address, color.bytes, colorOverlapScratch);
+            for (const auto& overlap : colorOverlapScratch) {
+                if (overlap == nullptr || overlap->retired || overlap->device == nullptr) continue;
+                auto* vulkan = dynamic_cast<Images::VulkanSurface*>(overlap->device.get());
+                if (vulkan == nullptr || (vulkan->SupportsStorage() && vulkan->AllowsAllFormats())) continue;
+                const bool needsFormatPromote = !vulkan->AllowsFormat(color.format);
+                const bool needsMetaPromote = anyMetaPending && metadataClears->Pending(overlap->key.address, overlap->key.bytes) && !metadataClears->CanApplyOptimal(overlap->key.address, *vulkan);
+                if (colorRead || needsFormatPromote || needsMetaPromote) {
+                    promoteSurfaceToStorage(context, overlap, colorRead ? 1u : needsFormatPromote ? 2u : 0u);
+                }
+            }
+        }
+        if (!anyColorRead && draw.state->colors.size() <= colorPromoteKeys.size()) {
+            colorPromoteCreations = creations;
+            colorPromoteMetaGen = metaGen;
+            colorPromoteCount = static_cast<std::uint8_t>(draw.state->colors.size());
+            for (std::size_t ci = 0; ci < draw.state->colors.size(); ++ci) {
+                const auto& c = draw.state->colors[ci];
+                colorPromoteKeys[ci] = {c.address, c.bytes, c.format};
+            }
+        }
+    }
+}
+
+inline bool DrawRecorder::findTargets(const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord, std::string& reason) {
+    const auto& state = *draw.state;
+    const bool splitTimers = splitTimersEnabled();
+    const auto phase = splitTimers ? TickClock::now() : TickClock::time_point{};
+    views.clear();
+    owners.clear();
+    targetRecords.clear();
+    depthRecord.reset();
+    if (!state.colors.empty()) {
+        std::vector<VkImageView> recordViews;
+        for (const auto& color : state.colors) {
+            if (metadataClears == nullptr) metadataClears = std::make_unique<Images::MetadataClears>(context);
+            metadataClears->NoteTarget(color);
+            VkImageView view = VK_NULL_HANDLE;
+            auto record = targetRecord(context, color, view);
+            if (StoryEnabled_nid_no_patch()) storyWrite(StoryWriter::Draw, draw, record != nullptr ? record->key.address : color.address, record != nullptr ? record->key.bytes : color.bytes, &color == state.colors.data());
+            if (record == nullptr) break;
+            recordViews.push_back(view);
+            targetRecords.push_back(std::move(record));
+        }
+        if (targetRecords.size() == state.colors.size()) {
+            views = std::move(recordViews);
+            for (const auto& record : targetRecords) owners.push_back(record->device);
+            totals.recordTargetDraws++;
+        } else {
+            targetRecords.clear();
+        }
+    }
+    for (const auto& color : state.colors) {
+        if (!targetRecords.empty()) break;
+        if (Graphics::AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED) {
+            reason = "proxied color format";
+            return false;
+        }
+        noteRefusedImage(lastTargetRefusal.empty() ? std::string("colour target: not offered to records") : "colour target: " + lastTargetRefusal);
+        reason = "colour target without a record: " + (lastTargetRefusal.empty() ? std::string("not offered to records") : lastTargetRefusal);
+        return false;
+    }
+    if (splitTimers) totals.targetColorNanoseconds += elapsed(phase);
+    const auto depthStarted = splitTimers ? TickClock::now() : TickClock::time_point{};
+    if (state.depth) {
+        std::string why;
+        depthRecord = Images::Depths().Find(context, *state.depth, why);
+        if (depthRecord == nullptr && seen.insert("depth: " + why).second) std::fprintf(stderr, "[recode-depth] first refusal: %s (0x%llx %ux%u format %d samples %u slices %u-%u)", why.c_str(), static_cast<unsigned long long>(state.depth->address), state.depth->extent.width, state.depth->extent.height, static_cast<int>(state.depth->format), state.depth->samples, state.depth->firstSlice, state.depth->lastSlice), std::fputc(10, stderr);
+        if (depthRecord != nullptr) prepareDepth(context, recorder, depthRecord, *state.depth, recordingProgram);
+        if (depthRecord != nullptr) maybeDumpDepth(context, recorder, depthRecord, Downgrades::ProgramHash(recordingProgram));
+        if (frameCapture().ops != 0u) captureDrawDepth = depthRecord;
+    }
+    if (depthRecord != nullptr) {
+        depthRecord->MarkDrawn();
+        views.push_back(depthRecord->View());
+        recorder.Keep(depthRecord);
+        totals.depthRecordDraws++;
+    } else if (state.depth) {
+        reason = "depth target without a record";
+        return false;
+    }
+    if (splitTimers) totals.targetDepthNanoseconds += elapsed(depthStarted);
+    return true;
+}
+
 inline bool DrawRecorder::crossPassTargetsFromCache(const Context& context, Graphics::Recorder& recorder, const Graphics::State& state, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord) {
     if (frameCapture().ops != 0u || dumpsRecords()) return false;
     auto* table = Resolve::Surfaces();
     if (table == nullptr) return false;
     const auto fp = crossPassTargetFingerprint(state);
-    for (auto& entry : crossPassTargets) {
+    for (auto& entry : targetsUnder(fp)) {
         if (!entry.valid) continue;
         if (entry.depthRecord != nullptr && entry.depthRecord->Retired()) {
             entry = {};

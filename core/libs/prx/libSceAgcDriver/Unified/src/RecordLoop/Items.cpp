@@ -139,7 +139,7 @@ inline void Runner::settle(VulkanDevice& device, const char* why) {
             std::lock_guard lock(RecordMutex());
             recorder = device.graphicsContextRef().recorder;
             if (recorder != nullptr && !recorder->Idle()) {
-                submitRecorder(*recorder);
+                submitRecorder(*recorder, SubmitCause::Settled);
                 static_cast<void>(recorder->Reap());
                 idle = recorder->Idle();
                 submitted = recorder->Submissions();

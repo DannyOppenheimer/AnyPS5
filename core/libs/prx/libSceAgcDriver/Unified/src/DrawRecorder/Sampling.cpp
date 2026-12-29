@@ -237,7 +237,7 @@ inline bool DrawRecorder::trySampledMemoHit(const Context& context, const Resolv
             if (depthRecord->PendingClear() && context.recorder != nullptr) {
                 const auto clearCmd = context.recorder->Commands();
                 depthRecord->FlushPendingClear(clearCmd);
-                depthRecord->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                depthRecord->EnsureLayout(clearCmd, depthRecord->Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL));
             }
             if (depthRecord->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
                 noteDepthInAttachmentLayout(depthRecord);
@@ -245,7 +245,7 @@ inline bool DrawRecorder::trySampledMemoHit(const Context& context, const Resolv
             const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
             std::uint32_t slot = memoEntry->slot;
             bool boundSlotOk = false;
-            const VkImageLayout depthSampleLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            const VkImageLayout depthSampleLayout = depthRecord->Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
             if (slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
                 boundSlotOk = true;
             } else if (Resolve::BindViewSlot(deferred.request, memoEntry->view, depthSampleLayout, depthRecord, slot)) {
@@ -445,10 +445,10 @@ inline bool DrawRecorder::ownedSampledSlot(const Context& context, const Resolve
             if (depth->PendingClear() && context.recorder != nullptr) {
                 const auto clearCmd = context.recorder->Commands();
                 depth->FlushPendingClear(clearCmd);
-                if (!depthFeedback) depth->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                if (!depthFeedback) depth->EnsureLayout(clearCmd, depth->Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL));
             }
             const auto depthView = !stencilPlane && arrayKind ? depth->SampledArrayView() : depth->SampledView(stencilPlane);
-            const VkImageLayout depthSampleLayout = (!depthFeedback) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+            const VkImageLayout depthSampleLayout = !depthFeedback ? depth->Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) : VK_IMAGE_LAYOUT_GENERAL;
             if (depthSampleLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL && depth->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
                 noteDepthInAttachmentLayout(depth);
             }

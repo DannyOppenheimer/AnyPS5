@@ -24,7 +24,6 @@ inline constexpr std::size_t SeenKeys = 65536;
 inline constexpr std::uint32_t NewKeysAFrame = 128;
 inline constexpr std::size_t EvictBatch = 16;
 inline constexpr std::size_t EndFrameBatch = 1024;
-inline constexpr std::size_t PrefixCap = 65536;
 inline constexpr std::uint64_t BatchAlignment = 256;
 inline constexpr std::size_t RunNoteOperations = 64;
 
@@ -68,8 +67,6 @@ enum class Count : std::uint8_t {
     PassesChecked,
     PassDraws,
     PassInputsChanged,
-    RunsMatchedContent,
-    PrefixMisses,
     Count,
 };
 
@@ -193,7 +190,7 @@ struct PassInputs {
     bool indirect = false;
     bool snapshot = false;
     bool indirectCount = false;
-    bool depth = false;
+    bool fenced = false;
     Indirect indirectClass = Indirect::None;
 
     bool operator==(const PassInputs&) const = default;
@@ -400,77 +397,20 @@ private:
 class Runs {
 public:
     struct Place {
-        bool matches = false;
         bool starts = false;
         std::uint64_t prefix = 0;
     };
 
-    Place Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key);
-    void Follow(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key);
+    Place Note(std::uint32_t queue, std::uint64_t run, std::uint32_t position, std::uint64_t key);
+    void Follow(std::uint32_t queue, std::uint64_t run, std::uint32_t position, std::uint64_t key);
     void Outcome(std::uint32_t queue, Miss miss);
     void Close();
 
 private:
-    struct PrefixSet {
-        std::vector<std::uint64_t> slots;
-        std::size_t count = 0;
-
-        void Clear() {
-            if (count != 0u) {
-                std::fill(slots.begin(), slots.end(), std::uint64_t{0});
-                count = 0;
-            }
-        }
-        [[nodiscard]] std::size_t Size() const { return count; }
-        [[nodiscard]] bool Contains(std::uint64_t key) const {
-            if (count == 0u || slots.empty()) return false;
-            const auto k = key == 0u ? 1u : key;
-            const auto mask = slots.size() - 1u;
-            auto idx = static_cast<std::size_t>(k) & mask;
-            while (true) {
-                const auto cur = slots[idx];
-                if (cur == k) return true;
-                if (cur == 0u) return false;
-                idx = (idx + 1u) & mask;
-            }
-        }
-        void Insert(std::uint64_t key) {
-            const auto k = key == 0u ? 1u : key;
-            if (slots.empty() || (count + 1u) * 2u > slots.size()) {
-                const auto nextCap = slots.empty() ? std::size_t{4096} : slots.size() * 2u;
-                std::vector<std::uint64_t> next(nextCap, 0u);
-                const auto mask = nextCap - 1u;
-                for (const auto existing : slots) {
-                    if (existing == 0u) continue;
-                    auto idx = static_cast<std::size_t>(existing) & mask;
-                    while (next[idx] != 0u) idx = (idx + 1u) & mask;
-                    next[idx] = existing;
-                }
-                slots.swap(next);
-            }
-            const auto mask = slots.size() - 1u;
-            auto idx = static_cast<std::size_t>(k) & mask;
-            while (true) {
-                const auto cur = slots[idx];
-                if (cur == k) return;
-                if (cur == 0u) {
-                    slots[idx] = k;
-                    ++count;
-                    return;
-                }
-                idx = (idx + 1u) & mask;
-            }
-        }
-    };
-
     struct Queue {
-        PrefixSet previousPrefixes;
-        PrefixSet currentPrefixes;
         std::uint64_t run = ~std::uint64_t{0};
         std::uint64_t prefix = 0;
-        std::uint32_t ordinal = 0;
         bool open = false;
-        bool broken = false;
         std::uint32_t work = 0;
         std::uint32_t replayed = 0;
         Miss first = Miss::None;
@@ -478,7 +418,7 @@ private:
 
     void close(Queue& queue);
     [[nodiscard]] Queue& queueFor(std::uint32_t queue);
-    [[nodiscard]] bool advance(Queue& state, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key);
+    [[nodiscard]] bool advance(Queue& state, std::uint64_t run, std::uint32_t position, std::uint64_t key);
 
     std::unordered_map<std::uint32_t, Queue> queues;
     Queue* lastQueue = nullptr;

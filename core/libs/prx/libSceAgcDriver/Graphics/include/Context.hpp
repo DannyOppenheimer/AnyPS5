@@ -495,6 +495,7 @@ struct Context {
     bool pipelineCreationFeedback = false;
     bool maintenance8 = false;
     bool blockTexelViewMultipleLayers = false;
+    bool oneImageLayout = false;
 #else
     bool maintenance8 = false;
 #endif

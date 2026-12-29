@@ -21,6 +21,7 @@ TickClock::time_point loadSharedWork() {
 
 constexpr auto RecorderReapInterval = std::chrono::microseconds(1000);
 constexpr std::uint64_t RecorderBatchCap = 2048;
+constexpr std::uint64_t RecorderPassCap = 3072;
 
 TickClock::duration waitReport() {
     if (longFrameNanoseconds() != 0u) return std::chrono::milliseconds(1000);
@@ -381,7 +382,7 @@ inline void Runner::honourSubmitRequest() {
     auto* recorder = device->graphicsContextRef().recorder;
     if (recorder == nullptr) return;
     if (recorder->Submissions() < requested && !recorder->Idle()) {
-        submitRecorder(*recorder);
+        submitRecorder(*recorder, SubmitCause::Asked);
         noteSharedSubmit(TickClock::now());
     }
     auto expected = requested;
@@ -413,19 +414,23 @@ inline void Runner::keepRecorderMoving() {
     const auto liveUrgent = Graphics::Recorder::PendingUrgentSince();
     const auto livePending = Graphics::Recorder::PendingLabelSince();
     bool submitForLabel = false;
+    const bool passOpen = recorder->RenderPassOpen();
+    auto cause = SubmitCause::Full;
     if (liveUrgent.has_value() || livePending.has_value()) {
         const auto steadyNow = std::chrono::steady_clock::now();
-        if (urgentAllowed && liveUrgent.has_value() && steadyNow - *liveUrgent >= UrgentLabelDeadline) {
+        if (urgentAllowed && liveUrgent.has_value() && steadyNow - *liveUrgent >= (passOpen ? UrgentPassDeadline : UrgentLabelDeadline)) {
             submitForLabel = true;
             lastUrgentSubmit = now;
+            cause = SubmitCause::Interrupt;
         }
         else if (livePending.has_value()) {
-            const auto effectiveDeadline = recorder->RenderPassOpen() ? std::max(RecorderLabelDeadline, PassLabelDeadline) : RecorderLabelDeadline;
+            const auto effectiveDeadline = passOpen ? std::max(RecorderLabelDeadline, PassLabelDeadline) : RecorderLabelDeadline;
             submitForLabel = steadyNow - *livePending >= effectiveDeadline;
+            if (submitForLabel) cause = SubmitCause::Label;
         }
     }
-    if (submitForLabel || (capped && Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap)) {
-        submitRecorder(*recorder);
+    if (submitForLabel || (capped && Graphics::Recorder::RecordedWorkSinceSubmit() >= (passOpen ? RecorderPassCap : RecorderBatchCap))) {
+        submitRecorder(*recorder, cause);
         lastSubmit = now;
         noteSharedSubmit(now);
         totals().keptSubmits.fetch_add(1, std::memory_order_relaxed);
@@ -461,7 +466,7 @@ inline void Runner::settleIdle() {
     const auto now = TickClock::now();
     const bool deferIdleSubmit = !Graphics::Recorder::PendingUrgentSince().has_value() && recentWork.time_since_epoch().count() != 0 && now - recentWork < IdleSubmitDelay;
     if (!deferIdleSubmit) {
-        submitRecorder(*recorder);
+        submitRecorder(*recorder, SubmitCause::Idle);
         noteSharedSubmit(now);
     }
     if (recorder->Reap()) totals().idleReaps.fetch_add(1, std::memory_order_relaxed);

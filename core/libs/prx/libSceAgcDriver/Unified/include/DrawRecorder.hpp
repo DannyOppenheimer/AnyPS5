@@ -89,9 +89,13 @@ struct RunDraw {
 inline constexpr std::size_t MostRunDraws = 64;
 [[nodiscard]] bool PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission);
 [[nodiscard]] std::uint64_t FollowedDraws();
+[[nodiscard]] std::uint64_t PassesBegun();
+[[nodiscard]] std::uint64_t PassesStarted();
+[[nodiscard]] std::uint64_t PassesTakenUp();
 [[nodiscard]] std::uint64_t ShortDispatchesRecorded();
 [[nodiscard]] std::size_t RecordChainedRun(const Graphics::Context& context, std::span<const RunDraw> run, const std::function<void(std::size_t)>& prefetches);
 [[nodiscard]] bool DrawChainOpen();
+[[nodiscard]] bool StartsPasses();
 void BreakDrawChain();
 bool RecordColorMetadataPass(const Graphics::Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason);
 bool RecordDepthExpandPass(const Graphics::Context& context, const Graphics::DepthExpandPass& pass, std::string& reason);

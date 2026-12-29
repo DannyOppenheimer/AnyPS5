@@ -7,6 +7,25 @@ namespace AgcDriver::Unified::Record {
 
 namespace {
 
+enum class PassStartMiss : std::uint8_t {
+    None,
+    Pipeline,
+    Shape,
+    BufferWrites,
+    AddressStores,
+    Unwanted,
+    Memory,
+    Clears,
+    Images,
+    Targets,
+    DepthUpdates,
+    QueuedStores,
+    SamePass,
+    Continued,
+    NotKept,
+    Count,
+};
+
 struct Totals {
     std::uint64_t recorded = 0;
     std::uint64_t refused = 0;
@@ -32,6 +51,7 @@ struct Totals {
     std::uint64_t tableLineagesOpened = 0;
     std::uint64_t mapRetired = 0;
     std::uint64_t tableImageHits = 0;
+    std::uint64_t tableImageRepeats = 0;
     std::uint64_t tableImageRefreshesAsked = 0;
     std::uint64_t tableChangesWhole = 0;
     std::uint64_t tableChangesCompared = 0;
@@ -60,6 +80,15 @@ struct Totals {
     std::array<std::uint64_t, Graphics::PassBreakCount> passBreaks{};
     std::uint64_t forcedIncomplete = 0;
     std::uint64_t forcedStores = 0;
+    std::uint64_t passesStarted = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(PassStartMiss::Count)> passStartMisses{};
+    std::uint64_t meshRestartsRead = 0;
+    std::uint64_t meshRestartsConverted = 0;
+    std::uint64_t meshRestartsKept = 0;
+    std::uint64_t passBasesOpened = 0;
+    std::uint64_t passStartsInVain = 0;
+    std::uint64_t convertedMeshArguments = 0;
+    std::map<std::uint32_t, std::uint64_t> forcedWhy;
     std::uint64_t forcedIndirect = 0;
     std::uint64_t forcedCount = 0;
     std::uint64_t deferredReads = 0;

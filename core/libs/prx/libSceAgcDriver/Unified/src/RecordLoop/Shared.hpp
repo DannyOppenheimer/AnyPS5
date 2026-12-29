@@ -70,6 +70,10 @@ constexpr auto WaitReport = std::chrono::seconds(5);
 constexpr auto WaitSubmitInterval = std::chrono::microseconds(8000);
 
 constexpr auto UrgentLabelDeadline = std::chrono::microseconds(250);
+constexpr auto UrgentPassDeadline = std::chrono::microseconds(2000);
+
+enum class SubmitCause : std::uint32_t { Interrupt, Label, Full, Asked, Parked, Idle, Settled, Store, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(SubmitCause::Count)> SubmitCauseNames{"interrupt", "label", "full", "asked for", "every queue waits", "idle", "settled", "store"};
 
 constexpr auto RecorderLabelDeadline = std::chrono::microseconds(3000);
 constexpr auto PassLabelDeadline = std::chrono::microseconds(8000);
@@ -129,6 +133,7 @@ struct Totals {
     std::atomic<std::uint64_t> copiesBesideImages{0};
     std::atomic<std::uint64_t> submitsDeferred{0};
     std::atomic<std::uint64_t> keptSubmits{0};
+    std::array<std::array<std::atomic<std::uint64_t>, 2>, static_cast<std::size_t>(SubmitCause::Count)> submitCauses{};
     std::atomic<std::uint64_t> keptReaps{0};
     std::atomic<std::uint64_t> flipsReleasedByWorker{0};
     std::atomic<std::uint64_t> guarded{0};

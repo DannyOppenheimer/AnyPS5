@@ -196,11 +196,16 @@ inline void DrawRecorder::agePendingGhosts(const Context& context, Graphics::Rec
 
 inline void DrawRecorder::flushPendingGhostsIn(const Context& context, Graphics::Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint32_t cause) {
     if (pendingGhosts.empty()) return;
+    const auto isNear = [&](const PendingGhost& ghost) { return std::ranges::any_of(ranges, [&](const auto& range) { return range.first < ghost.begin + ghost.bytes && ghost.begin < range.first + range.second; }); };
     if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
     Images::SurfaceDetiler::WriteBackScope wbScope(surfaceDetiler.get(), &recorder);
     if (!recorder.RenderPassOpen()) agePendingGhosts(context, recorder);
     for (std::size_t index = 0; index < pendingGhosts.size();) {
         bool hit = false;
+        if (!isNear(pendingGhosts[index])) {
+            ++index;
+            continue;
+        }
         for (const auto& [liveBegin, liveEnd] : pendingGhosts[index].live) {
             for (const auto& [address, size] : ranges) {
                 if (size != 0u && address < liveEnd && liveBegin < address + size) {

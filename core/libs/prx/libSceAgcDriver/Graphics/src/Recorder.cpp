@@ -2861,15 +2861,19 @@ void Recorder::LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool
 }
 
 #if ANYPS5_UNIFIED
+bool Recorder::ContinuesDrawPass(std::uint64_t key, bool fenced, const PassAccess& access) const {
+    if (open == nullptr || open->deferredDispatchQueue != 0 || open->deferredGraphicsBarrier) return false;
+    const auto& pass = open->renderPass;
+    if (!pass.open || pass.key != key || pass.secondaryContents || pass.fenced != fenced) return false;
+    if (countingSamples && segmentMode() && !segmentSlotReady(*open)) return false;
+    if (access.anyWrites || (access.step == 0u && !access.writes.empty()) || !access.writeOnly.empty() || !access.images.empty() || !access.attachments.empty()) return false;
+    return !open->passHazards.HoldsWrites() || (access.step != 0u && open->passHazards.Check(access, true) == PassHazard::None);
+}
+
 VkCommandBuffer Recorder::ContinueDrawPass(std::uint64_t key, bool fenced, const PassAccess& access) {
-    if (open == nullptr || open->deferredDispatchQueue != 0 || open->deferredGraphicsBarrier) return VK_NULL_HANDLE;
-    auto& pass = open->renderPass;
-    if (!pass.open || pass.key != key || pass.secondaryContents || pass.fenced != fenced) return VK_NULL_HANDLE;
-    if (countingSamples && segmentMode() && !segmentSlotReady(*open)) return VK_NULL_HANDLE;
-    if (access.anyWrites || (access.step == 0u && !access.writes.empty()) || !access.writeOnly.empty() || !access.images.empty() || !access.attachments.empty()) return VK_NULL_HANDLE;
-    if (open->passHazards.HoldsWrites() && (access.step == 0u || open->passHazards.Check(access, true) != PassHazard::None)) return VK_NULL_HANDLE;
+    if (!ContinuesDrawPass(key, fenced, access)) return VK_NULL_HANDLE;
     open->passHazards.Add(access);
-    ++pass.continued;
+    ++open->renderPass.continued;
     return open->commands;
 }
 
@@ -4737,7 +4741,11 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
     return true;
 }
 
+#if ANYPS5_UNIFIED
+bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules, bool ordered) {
+#else
 bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules) {
+#endif
     constexpr std::uint32_t PushBytes = 56;
     if (meshArgumentState == 0) {
         meshArgumentState = -1;
@@ -4767,6 +4775,9 @@ bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress rec
         }
     }
     if (meshArgumentState < 0) return false;
+#if ANYPS5_UNIFIED
+    if (ordered)
+#endif
     recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     context.BindComputePipeline(commands, meshArgumentPipeline);
     struct {
@@ -4777,6 +4788,9 @@ bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress rec
     static_assert(sizeof(parameters) == PushBytes);
     function(cmdPushConstants, "vkCmdPushConstants")(commands, meshArgumentLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PushBytes, &parameters);
     function(cmdDispatch, "vkCmdDispatch")(commands, 1, 1, 1);
+#if ANYPS5_UNIFIED
+    if (!ordered) return true;
+#endif
     recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
     CountBarriers(CommandClass::Draw, 2);
     return true;

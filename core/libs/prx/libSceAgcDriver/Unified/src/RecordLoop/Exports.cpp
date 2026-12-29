@@ -249,7 +249,13 @@ std::string Line() {
     const auto timed = totals().interruptsTimed.load();
     char interruptText[200];
     std::snprintf(interruptText, sizeof(interruptText), "; interrupts timed %llu, packet to batch done %.2f ms, batch done to delivered %.2f ms on average", static_cast<unsigned long long>(timed), timed == 0u ? 0.0 : static_cast<double>(totals().interruptToDoneNanoseconds.load()) / 1e6 / static_cast<double>(timed), timed == 0u ? 0.0 : static_cast<double>(totals().interruptDoneToDeliveredNanoseconds.load()) / 1e6 / static_cast<double>(timed));
-    return std::string(text) + interruptText + landingText + "; label submits deferred " +std::to_string(totals().submitsDeferred.load()) + "; recorder kept moving by the loop: " + std::to_string(totals().keptSubmits.load()) + " submits, " + std::to_string(totals().keptReaps.load()) + " reaps; " + Record::GdsTransferLine() + "; " + Gds::Line() + "; flips handed over but not reached " + std::to_string(handed) + ", reached but not handed over " + std::to_string(reached);
+    std::string causes = "; batches submitted because";
+    for (std::size_t index = 0; index < SubmitCauseNames.size(); ++index) {
+        const auto between = totals().submitCauses[index][0].load(std::memory_order_relaxed);
+        const auto inside = totals().submitCauses[index][1].load(std::memory_order_relaxed);
+        if (between + inside != 0u) causes += std::string(" ") + SubmitCauseNames[index] + " " + std::to_string(between + inside) + " (" + std::to_string(inside) + " in a pass),";
+    }
+    return std::string(text) + interruptText + landingText + causes + " label submits deferred " +std::to_string(totals().submitsDeferred.load()) + "; recorder kept moving by the loop: " + std::to_string(totals().keptSubmits.load()) + " submits, " + std::to_string(totals().keptReaps.load()) + " reaps; " + Record::GdsTransferLine() + "; " + Gds::Line() + "; flips handed over but not reached " + std::to_string(handed) + ", reached but not handed over " + std::to_string(reached);
 }
 
 }

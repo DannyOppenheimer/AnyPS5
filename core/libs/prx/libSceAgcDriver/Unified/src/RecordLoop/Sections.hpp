@@ -108,8 +108,9 @@ void requireResidency(std::uint64_t submission = 0) {
     if (result != VK_SUCCESS) throw SparseFailure{submission, result};
 }
 
-void submitRecorder(Graphics::Recorder& recorder) {
+void submitRecorder(Graphics::Recorder& recorder, SubmitCause cause) {
     requireResidency();
+    totals().submitCauses[static_cast<std::size_t>(cause)][recorder.RenderPassOpen() ? 1u : 0u].fetch_add(1, std::memory_order_relaxed);
     recorder.Submit();
 }
 

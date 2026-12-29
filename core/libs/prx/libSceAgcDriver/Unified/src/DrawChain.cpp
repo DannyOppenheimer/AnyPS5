@@ -306,11 +306,15 @@ std::uint32_t MeshInputStep(const ShaderRecompiler::MeshConfiguration& mesh) {
     return mesh.inputPrimitive == 5u || mesh.inputPrimitive == 6u ? 1u : MeshInputSize(mesh);
 }
 
+bool MeshRestarts(const Graphics::State& state, const Pm4::DrawParameters& parameters) {
+    const auto& mesh = state.stages.mesh;
+    return mesh.has_value() && parameters.indexed && state.primitiveRestart && (mesh->inputPrimitive == 5u || mesh->inputPrimitive == 6u);
+}
+
 bool MeshFits(const Graphics::State& state, const Pm4::DrawParameters& parameters) {
     const auto& mesh = state.stages.mesh;
     if (!mesh.has_value()) return true;
-    const bool restarts = parameters.indexed && state.primitiveRestart && (mesh->inputPrimitive == 5u || mesh->inputPrimitive == 6u);
-    return !parameters.indirect.has_value() && !restarts && parameters.instanceCount != 0u && parameters.indexCount >= MeshInputSize(*mesh);
+    return !parameters.indirect.has_value() && parameters.instanceCount != 0u && parameters.indexCount >= MeshInputSize(*mesh);
 }
 
 namespace {
@@ -552,6 +556,20 @@ void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level,
     span = {first, last, base, level};
 }
 
+std::string MissCostLine(const MissCounts& counts, const MissCounts& countsBefore, const MissCounts& costs, const MissCounts& costsBefore) {
+    std::string line;
+    for (std::size_t index = 0; index < costs.size(); ++index) {
+        const auto cost = costs[index] - costsBefore[index];
+        if (cost < 1000000u) continue;
+        char text[96];
+        const auto name = index == 0u ? std::string_view("never tried") : MissName(static_cast<Miss>(index));
+        std::snprintf(text, sizeof(text), "%s%.*s %llu at %.1f us", line.empty() ? "; the usual way after " : ", ", static_cast<int>(name.size()), name.data(), static_cast<unsigned long long>(counts[index] - countsBefore[index]),
+            static_cast<double>(cost) / 1e3 / static_cast<double>(std::max<std::uint64_t>(counts[index] - countsBefore[index], 1u)));
+        line += text;
+    }
+    return line;
+}
+
 std::string Line(const Counts& now, const Counts& before) {
     const auto of = [&](std::uint64_t Counts::*member) { return static_cast<unsigned long long>(now.*member - before.*member); };
     char text[900];
@@ -573,6 +591,7 @@ std::string Line(const Counts& now, const Counts& before) {
     };
     list("; normal path because ", now.misses, before.misses, [](std::size_t index) { return MissName(static_cast<Miss>(index)); });
     list("; not opened because ", now.refusals, before.refusals, [](std::size_t index) { return RefusalName(static_cast<Refusal>(index)); });
+    line += MissCostLine(now.misses, before.misses, now.missCosts, before.missCosts);
     if (now.compared != before.compared || now.differed != before.differed) {
         std::snprintf(text, sizeof(text), "; compared %llu, known buffers the normal path copied %llu, passes ended for memory written later %llu, for the depth layout %llu, equal sets under another handle %llu, differed %llu", of(&Counts::compared), of(&Counts::compareCopies), of(&Counts::compareLater), of(&Counts::compareGeneral), of(&Counts::compareSets), of(&Counts::differed));
         line += text;

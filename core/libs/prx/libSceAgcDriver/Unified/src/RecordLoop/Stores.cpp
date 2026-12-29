@@ -84,7 +84,7 @@ inline void Runner::submitSoon(Graphics::Recorder& recorder) {
     }
     lastSubmit = now;
     noteSharedSubmit(now);
-    submitRecorder(recorder);
+    submitRecorder(recorder, SubmitCause::Store);
 }
 
 inline void Runner::writeCopy(std::uint64_t destination, std::span<const std::byte> bytes) {

@@ -53,8 +53,9 @@ inline bool DrawRecorder::apartFromImages(Graphics::GuestRangeList writes) {
     for (const auto& write : writes) {
         if (write.first >= write.second || std::ranges::find(apartWrites, write) != apartWrites.end()) continue;
         const auto bytes = write.second - write.first;
-        if (!table->Overlapping(write.first, bytes).empty() || Images::Depths().Overlaps(write.first, bytes, true)) return false;
-        apartWrites[apartNext++ % apartWrites.size()] = write;
+        const auto over = table->Overlapping(write.first, bytes);
+        if (std::ranges::any_of(over, [&](const auto& record) { return std::ranges::find(writtenRecords, record) == writtenRecords.end(); }) || Images::Depths().Overlaps(write.first, bytes, true)) return false;
+        if (over.empty()) apartWrites[apartNext++ % apartWrites.size()] = write;
     }
     return true;
 }
@@ -193,7 +194,7 @@ inline DrawChain::Refusal DrawRecorder::chainRefusal(const Resolve::ResolvedDraw
     const auto* ahead = draw.aheadPipeline.Get();
     if (ahead == nullptr || ahead->pipeline.lock().get() != static_cast<const void*>(pipeline.get())) return DrawChain::Refusal::Pipeline;
     if (!recordTargetMemo.valid || recordTargetMemo.recorder != recorder.Id() || recordTargetMemo.generation != recorder.RenderPassGeneration() || (depthRecord != nullptr && (depthRecord->PendingClear() || depthRecord->HasPendingUpdates()))) return DrawChain::Refusal::Memos;
-    if (RecordPlans::PassFeedback(true, passReadsScratch, passTargets)) return DrawChain::Refusal::Feedback;
+    if (readsPassTargets(passReadsScratch, passStepOf(draw))) return DrawChain::Refusal::Feedback;
     for (const auto& stage : stages) {
         const auto access = shaderUnattributedBdaAccess(stage);
         if (access.stores) return DrawChain::Refusal::UnnamedStores;
@@ -205,7 +206,7 @@ inline void DrawRecorder::rememberBase(Graphics::Recorder& recorder, const Chain
     const auto& memo = recordTargetMemo;
     if (!chainAllowed() || !recorder.RenderPassOpen() || start.forced || start.anyWrites || !passWritesScratch.empty() || !stageStorageImages.empty() || !residentsScratch.empty()) return;
     if (!memo.valid || memo.recorder != recorder.Id() || memo.generation != recorder.RenderPassGeneration() || (start.depthRecord != nullptr && (start.depthRecord->PendingClear() || start.depthRecord->HasPendingUpdates()))) return;
-    if (RecordPlans::PassFeedback(true, passReadsScratch, passTargets)) return;
+    if (readsPassTargets(passReadsScratch, passStepOf(**chainOffer))) return;
     passBase.opener = *chainOffer;
     passBase.recorder = recorder.Id();
     passBase.generation = recorder.RenderPassGeneration();
@@ -248,6 +249,7 @@ inline void DrawRecorder::openChain(const Resolve::ResolvedDraw& draw, std::span
     main.chain->prepared = false;
     main.chain->bound = false;
     main.chain->fenced = start.fenced;
+    main.chain->samplesDepth = start.samplesDepth;
     main.chain->anyReads = start.anyReads;
     noteUnnamedReads(*main.chain, stages);
     main.chain->split = start.split;
@@ -393,7 +395,7 @@ inline bool DrawRecorder::directDepth(Graphics::Recorder& recorder, SampledMemo&
     const auto depth = memo.depth.lock();
     const auto generation = Images::Depths().Generation();
     if (depth == nullptr || memo.depths != generation || depth->PendingClear()) return false;
-    if (depth->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) return false;
+    if (depth->CurrentLayout() != depth->Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)) return false;
     if (const auto serial = recorder.OpenBatchSerial(); memo.keptSerial != serial) {
         recorder.Keep(depth);
         memo.keptSerial = serial;
@@ -510,20 +512,29 @@ inline DrawChain::Miss DrawRecorder::directImages(Hand& hand, Graphics::Recorder
 }
 
 inline VkImageLayout DrawRecorder::depthLayoutFor(const Images::DepthRecord& record, bool sampled, bool writable) {
+    if (record.OneLayout()) return VK_IMAGE_LAYOUT_GENERAL;
     if (sampled) return writable ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     if (writable) return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     return record.CurrentLayout() == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 }
 
-inline bool DrawRecorder::directDepthFits(const Resolve::ResolvedDraw& draw) const {
+inline bool DrawRecorder::directDepthFits(Hand& hand, const Resolve::ResolvedDraw& draw) {
     const auto& record = recordTargetMemo.depthRecord;
-    if (record == nullptr || record->CurrentLayout() == VK_IMAGE_LAYOUT_GENERAL) return true;
+    if (record == nullptr || (!record->OneLayout() && record->CurrentLayout() == VK_IMAGE_LAYOUT_GENERAL)) return true;
     bool sampled = false;
     for (std::size_t index = 0; index < draw.uses.size() && !sampled; ++index) {
         const auto& use = draw.uses[index];
         if (use.size != 0u && !use.write && (index < draw.targetBegin || index >= draw.targetEnd)) sampled = readsDepth(*record, {use.address, use.address + use.size});
     }
     const auto& state = *draw.state;
+    if (!sampled && depthWritesOf(state) == 0u && gpuImagesProgram(draw) != nullptr) {
+        const auto* const gpuTable = GpuImages::Installed();
+        sampled = std::ranges::any_of(planeRangesOf(*record), [&](const auto& plane) { return plane.first != 0u && plane.second != 0u && gpuTable->OverlapsLive(plane.first, plane.first + plane.second); });
+    }
+    if (record->OneLayout()) {
+        hand.directSamplesDepth = sampled;
+        return shareDepth(passStepOf(draw), sampled, depthWritesOf(state) != 0u);
+    }
     return record->CurrentLayout() == depthLayoutFor(*record, sampled, state.depthWrite || (state.stencilTest && writesStencil(state)) || record->PendingClear());
 }
 
@@ -532,6 +543,7 @@ inline DrawChain::Miss DrawRecorder::directUses(Hand& hand, const Resolve::Resol
     hand.chainImages.clear();
     hand.directTargets.clear();
     hand.directWrites.clear();
+    hand.directSamplesDepth = false;
     for (std::size_t index = 0; index < draw.uses.size(); ++index) {
         const auto& use = draw.uses[index];
         if (use.size == 0u) continue;
@@ -555,8 +567,8 @@ inline DrawChain::Miss DrawRecorder::directUses(Hand& hand, const Resolve::Resol
             (!depthWritten && !stencilWritten && state.depth->htileAddress != 0u && range.first == state.depth->htileAddress));
         if (!readOnlyDepth && std::ranges::find(passTargets, range) == passTargets.end()) return Miss::Targets;
     }
-    if (RecordPlans::PassFeedback(true, hand.chainImages, passTargets)) return Miss::Feedback;
-    return state.depth.has_value() && !directDepthFits(draw) ? Miss::Feedback : Miss::None;
+    if (readsPassTargets(hand.chainImages, passStepOf(draw))) return Miss::Feedback;
+    return state.depth.has_value() && !directDepthFits(hand, draw) ? Miss::Feedback : Miss::None;
 }
 
 inline DrawChain::Miss DrawRecorder::directPlace(const Hand& hand, const Resolve::ResolvedDraw& draw, const Chain*& base) const {
@@ -573,8 +585,8 @@ inline DrawChain::Miss DrawRecorder::directPlace(const Hand& hand, const Resolve
     return miss;
 }
 
-inline std::pair<std::uint64_t, std::uint64_t> DrawRecorder::depthFeedbackOf(const Resolve::ResolvedDraw& draw) {
-    if (draw.state == nullptr || !draw.state->depth.has_value()) return {};
+inline std::pair<std::uint64_t, std::uint64_t> DrawRecorder::depthFeedbackOf(const Context& context, const Resolve::ResolvedDraw& draw) {
+    if (context.oneImageLayout || draw.state == nullptr || !draw.state->depth.has_value()) return {};
     const auto& state = *draw.state;
     bool writable = state.depthWrite || (state.stencilTest && writesStencil(state));
     if (!writable) {
@@ -600,12 +612,25 @@ inline bool DrawRecorder::colorWaitsForSampling(std::span<const std::shared_ptr<
     });
 }
 
+inline DrawChain::Miss DrawRecorder::readyGpuImages(const Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw) {
+    using DrawChain::Miss;
+    if (!context.oneImageLayout) return Miss::Images;
+    std::string reason;
+    if (!prepareGpuImages(context, draw, reason)) return Miss::Images;
+    auto& recorder = *context.recorder;
+    const auto* const table = Resolve::Surfaces();
+    if (!recorder.RenderPassOpen() || recorder.RenderPassGeneration() != hand.chain->generation || recorder.OpenBatchSerial() != hand.chain->serial) return Miss::Pass;
+    if (table == nullptr || table->Creations() != hand.chain->creations || table->Retirements() != hand.chain->retirements) return Miss::Surfaces;
+    if (Images::Depths().Generation() != hand.chain->depthGeneration) return Miss::Depths;
+    return table->HasWork() || table->HasEvicted() ? Miss::Work : Miss::None;
+}
+
 inline DrawChain::Miss DrawRecorder::directTables(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw) {
     using DrawChain::Miss;
     if (std::ranges::none_of(draw.stages, tableImagesDeferred)) return Miss::None;
     auto& recorder = *context.recorder;
     if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Reader);
-    const auto [feedbackDepth, feedbackStencil] = depthFeedbackOf(draw);
+    const auto [feedbackDepth, feedbackStencil] = depthFeedbackOf(context, draw);
     recordingProgram = draw.stages.back().program.codeAddress;
     std::string reason;
     for (std::size_t index = 0; index < draw.stages.size(); ++index) {
@@ -654,7 +679,10 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     if (const auto miss = directPlace(hand, draw, base); miss != Miss::None) return miss;
     if (made->device != handleBits(context.device) || made->heap != handleBits(hand.chain->heap->Layout())) return Miss::Pipeline;
     if (Downgrades::Watching() || nanCensus().draws != 0u || frameCapture().ops != 0u) return shape;
-    if (gpuImagesProgram(draw) != nullptr) return Miss::Images;
+    const bool picksImages = gpuImagesProgram(draw) != nullptr;
+    if (picksImages) {
+        if (const auto miss = readyGpuImages(hand, context, draw); miss != Miss::None) return miss;
+    }
     bool readsUnnamed = false;
     bool readsImagesUnnamed = false;
     for (const auto& stage : draw.stages) {
@@ -705,10 +733,12 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     held.expecting = false;
     held.later = false;
     held.noted = false;
-    held.fenced = draw.state->depth.has_value();
-    held.anyReads = pageTable != VK_NULL_HANDLE;
+    held.fenced = base->fenced;
+    held.samplesDepth = hand.directSamplesDepth;
+    held.anyReads = pageTable != VK_NULL_HANDLE || picksImages;
+    held.picksImages = picksImages;
     held.unnamedReads = readsUnnamed;
-    held.unnamedImages = readsImagesUnnamed;
+    held.unnamedImages = readsImagesUnnamed || picksImages;
     held.split = draw.layout.split;
     held.opener = offer;
     held.pipeline = pipeline;
@@ -812,7 +842,7 @@ inline DrawChain::Miss DrawRecorder::verifyUnnamed(Hand& hand, Graphics::Recorde
     using DrawChain::Miss;
     if (!hand.chain->unnamedReads && !hand.chain->unnamedImages) return Miss::None;
     if (!pendingGhosts.empty() && (hand.chain->unnamedReads || pendingGhostsOverlapGpuImages(GpuImages::Installed()))) return Miss::Ghosts;
-    if (hand.chain->pageTable != VK_NULL_HANDLE) {
+    if (hand.chain->pageTable != VK_NULL_HANDLE || hand.chain->picksImages) {
         if (recorder.HasQueuedKeyStores() || recorder.HasQueuedStores()) return Miss::UnnamedReads;
         if (!RouteMemory::PublishesSettled() && !RouteMemory::PublishesCovered()) return Miss::UnnamedReads;
         if (RouteMemory::UploadsPendingNow()) return Miss::UnnamedReads;

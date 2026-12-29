@@ -90,13 +90,31 @@ void testGenerationFallback() {
     Expect(relearned != nullptr && Check(*relearned, heapChanged) == Miss::None, "a fallen-back operation replays after relearning");
 }
 
+class SeenPrefixes {
+public:
+    void NextFrame() {
+        previous.swap(current);
+        current.clear();
+    }
+    [[nodiscard]] bool Seen(const Runs::Place& place) {
+        current.insert(place.prefix);
+        return previous.contains(place.prefix);
+    }
+
+private:
+    std::set<std::uint64_t> previous;
+    std::set<std::uint64_t> current;
+};
+
 void testPassOrTargetChange() {
     Runs runs;
+    SeenPrefixes prefixes;
     const auto frame = [&](std::uint64_t firstRun, const std::vector<std::vector<std::uint64_t>>& keys, std::vector<std::vector<bool>>& matches) {
         matches.clear();
+        prefixes.NextFrame();
         for (std::uint32_t ordinal = 0; ordinal < keys.size(); ++ordinal) {
             matches.emplace_back();
-            for (std::uint32_t position = 0; position < keys[ordinal].size(); ++position) matches.back().push_back(runs.Note(0u, firstRun + ordinal, ordinal, position, keys[ordinal][position]).matches);
+            for (std::uint32_t position = 0; position < keys[ordinal].size(); ++position) matches.back().push_back(prefixes.Seen(runs.Note(0u, firstRun + ordinal, position, keys[ordinal][position])));
         }
     };
     std::vector<std::vector<bool>> matches;
@@ -413,7 +431,7 @@ PassInputs cleanInputs() {
     PassInputs inputs;
     inputs.merges = true;
     inputs.complete = true;
-    inputs.depth = true;
+    inputs.fenced = true;
     return inputs;
 }
 
@@ -1047,6 +1065,7 @@ struct CountingSink final : CommandSink {
 
 void testContentShiftReplays() {
     Runs runs;
+    SeenPrefixes prefixes;
     Store store;
     const auto l0 = std::make_shared<const Lane>(Lane{1});
     const auto l1 = std::make_shared<const Lane>(Lane{2});
@@ -1056,30 +1075,31 @@ void testContentShiftReplays() {
     const std::array<std::pair<std::shared_ptr<const Lane>, std::uint64_t>, 2> runA{{{l0, 0x101u}, {l1, 0x102u}}};
     const std::array<std::pair<std::shared_ptr<const Lane>, std::uint64_t>, 1> runB{{{l2, 0x201u}}};
     for (std::uint32_t pos = 0; pos < runA.size(); ++pos) {
-        const auto place = runs.Note(0u, 10u, 0u, pos, runA[pos].second);
-        Expect(!place.matches, "shift: frame 1 run A does not match yet");
+        const auto place = runs.Note(0u, 10u, pos, runA[pos].second);
+        Expect(!prefixes.Seen(place), "shift: frame 1 run A does not match yet");
         auto plan = makePlan(runA[pos].first, pos, generations);
         plan.key.prefix = place.prefix;
         store.Learn(std::move(plan), 1u);
     }
     for (std::uint32_t pos = 0; pos < runB.size(); ++pos) {
-        const auto place = runs.Note(0u, 11u, 1u, pos, runB[pos].second);
-        Expect(!place.matches, "shift: frame 1 run B does not match yet");
+        const auto place = runs.Note(0u, 11u, pos, runB[pos].second);
+        Expect(!prefixes.Seen(place), "shift: frame 1 run B does not match yet");
         auto plan = makePlan(runB[pos].first, pos, generations);
         plan.key.prefix = place.prefix;
         store.Learn(std::move(plan), 1u);
     }
-    const auto extraPlace = runs.Note(0u, 20u, 0u, 0u, 0x999u);
-    Expect(!extraPlace.matches, "shift: inserted run at ordinal 0 misses");
+    prefixes.NextFrame();
+    const auto extraPlace = runs.Note(0u, 20u, 0u, 0x999u);
+    Expect(!prefixes.Seen(extraPlace), "shift: inserted run at ordinal 0 misses");
     for (std::uint32_t pos = 0; pos < runA.size(); ++pos) {
-        const auto place = runs.Note(0u, 21u, 1u, pos, runA[pos].second);
-        Expect(place.matches, "shift: run A shifted to ordinal 1 still matches");
+        const auto place = runs.Note(0u, 21u, pos, runA[pos].second);
+        Expect(prefixes.Seen(place), "shift: run A shifted to ordinal 1 still matches");
         const Key key{reinterpret_cast<std::uintptr_t>(runA[pos].first.get()), 0u, place.prefix, pos};
         Expect(store.Find(key, 2u) != nullptr, "shift: run A shifted to ordinal 1 hits its plan");
     }
     for (std::uint32_t pos = 0; pos < runB.size(); ++pos) {
-        const auto place = runs.Note(0u, 22u, 2u, pos, runB[pos].second);
-        Expect(place.matches, "shift: run B shifted to ordinal 2 still matches");
+        const auto place = runs.Note(0u, 22u, pos, runB[pos].second);
+        Expect(prefixes.Seen(place), "shift: run B shifted to ordinal 2 still matches");
         const Key key{reinterpret_cast<std::uintptr_t>(runB[pos].first.get()), 0u, place.prefix, pos};
         Expect(store.Find(key, 2u) != nullptr, "shift: run B shifted to ordinal 2 hits its plan");
     }
@@ -1087,6 +1107,7 @@ void testContentShiftReplays() {
 
 void testContentChangeAtK() {
     Runs runs;
+    SeenPrefixes prefixes;
     Store store;
     const auto l0 = std::make_shared<const Lane>(Lane{10});
     const auto l1 = std::make_shared<const Lane>(Lane{11});
@@ -1095,16 +1116,18 @@ void testContentChangeAtK() {
     const std::array<std::shared_ptr<const Lane>, 3> lanes{l0, l1, l2};
     const std::array<std::uint64_t, 3> keys1{0x11u, 0x22u, 0x33u};
     for (std::uint32_t pos = 0; pos < 3u; ++pos) {
-        const auto place = runs.Note(0u, 1u, 0u, pos, keys1[pos]);
+        const auto place = runs.Note(0u, 1u, pos, keys1[pos]);
+        static_cast<void>(prefixes.Seen(place));
         auto plan = makePlan(lanes[pos], pos, generations);
         plan.key.prefix = place.prefix;
         store.Learn(std::move(plan), 1u);
     }
+    prefixes.NextFrame();
     const std::array<std::uint64_t, 3> keys2{0x11u, 0x99u, 0x33u};
-    const auto p0 = runs.Note(0u, 2u, 0u, 0u, keys2[0]);
-    const auto p1 = runs.Note(0u, 2u, 0u, 1u, keys2[1]);
-    const auto p2 = runs.Note(0u, 2u, 0u, 2u, keys2[2]);
-    Expect(p0.matches && !p1.matches && !p2.matches, "change at k: positions before k match and from k onward miss");
+    const auto p0 = runs.Note(0u, 2u, 0u, keys2[0]);
+    const auto p1 = runs.Note(0u, 2u, 1u, keys2[1]);
+    const auto p2 = runs.Note(0u, 2u, 2u, keys2[2]);
+    Expect(prefixes.Seen(p0) && !prefixes.Seen(p1) && !prefixes.Seen(p2), "change at k: positions before k match and from k onward miss");
     Expect(store.Find({reinterpret_cast<std::uintptr_t>(l0.get()), 0u, p0.prefix, 0u}, 2u) != nullptr, "change at k: position 0 hits its plan");
     Expect(store.Find({reinterpret_cast<std::uintptr_t>(l1.get()), 0u, p1.prefix, 1u}, 2u) == nullptr, "change at k: position 1 misses its plan");
     Expect(store.Find({reinterpret_cast<std::uintptr_t>(l2.get()), 0u, p2.prefix, 2u}, 2u) == nullptr, "change at k: position 2 misses its plan");
@@ -1112,13 +1135,15 @@ void testContentChangeAtK() {
 
 void testFollowedOperationsCount() {
     Runs runs;
+    SeenPrefixes prefixes;
     constexpr std::uint32_t Operations = 12;
     const auto frame = [&](std::uint64_t run, std::uint32_t changed) {
         std::vector<bool> matches;
+        prefixes.NextFrame();
         for (std::uint32_t position = 0; position < Operations; ++position) {
             const std::uint64_t key = position == changed ? 999u : 100u + position;
-            if (position % 4u == 3u) matches.push_back(runs.Note(0u, run, 0u, position, key).matches);
-            else runs.Follow(0u, run, 0u, position, key);
+            if (position % 4u == 3u) matches.push_back(prefixes.Seen(runs.Note(0u, run, position, key)));
+            else runs.Follow(0u, run, position, key);
         }
         return matches;
     };
@@ -1133,14 +1158,14 @@ void testContentAlternatingRuns() {
     Store store;
     const auto lane = std::make_shared<const Lane>(Lane{20});
     const Generations generations{1u, 1u};
-    const auto odd = runs.Note(0u, 1u, 0u, 0u, 0x71u);
+    const auto odd = runs.Note(0u, 1u, 0u, 0x71u);
     auto plan = makePlan(lane, 0u, generations);
     plan.key.prefix = odd.prefix;
     const bool dispatch = plan.dispatch;
     store.Learn(std::move(plan), 1u);
-    static_cast<void>(runs.Note(0u, 2u, 0u, 0u, 0x72u));
-    const auto again = runs.Note(0u, 3u, 0u, 0u, 0x71u);
-    Expect(!again.matches && again.prefix == odd.prefix, "alternate: a run of two frames before is not in the frame before");
+    static_cast<void>(runs.Note(0u, 2u, 0u, 0x72u));
+    const auto again = runs.Note(0u, 3u, 0u, 0x71u);
+    Expect(again.prefix == odd.prefix, "alternate: a run of two frames before has the same key");
     const auto* held = store.Find({reinterpret_cast<std::uintptr_t>(lane.get()), 0u, again.prefix, 0u}, 3u);
     Expect(held != nullptr, "alternate: the plan of two frames before is held");
     Expect(Admit(held, dispatch, generations) == Miss::None, "alternate: a plan keyed by content replays without the frame before");
@@ -1187,16 +1212,16 @@ void testContentSharedPlans() {
     Store store;
     const auto lane = std::make_shared<const Lane>(Lane{20});
     const Generations generations{1u, 1u};
-    const auto p0 = runs.Note(0u, 1u, 0u, 0u, 0xaaaau);
-    const auto p1 = runs.Note(0u, 1u, 0u, 1u, 0xbbbbu);
+    const auto p0 = runs.Note(0u, 1u, 0u, 0xaaaau);
+    const auto p1 = runs.Note(0u, 1u, 1u, 0xbbbbu);
     auto plan0 = makePlan(lane, 0u, generations);
     plan0.key.prefix = p0.prefix;
     store.Learn(std::move(plan0), 1u);
     auto plan1 = makePlan(lane, 1u, generations);
     plan1.key.prefix = p1.prefix;
     store.Learn(std::move(plan1), 1u);
-    const auto q0 = runs.Note(0u, 2u, 1u, 0u, 0xaaaau);
-    const auto q1 = runs.Note(0u, 2u, 1u, 1u, 0xbbbbu);
+    const auto q0 = runs.Note(0u, 2u, 0u, 0xaaaau);
+    const auto q1 = runs.Note(0u, 2u, 1u, 0xbbbbu);
     Expect(q0.prefix == p0.prefix && q1.prefix == p1.prefix, "shared plans: identical runs produce identical prefix hashes");
     Expect(store.Find({reinterpret_cast<std::uintptr_t>(lane.get()), 0u, q0.prefix, 0u}, 1u) != nullptr, "shared plans: second run in same frame shares plan 0");
     Expect(store.Find({reinterpret_cast<std::uintptr_t>(lane.get()), 0u, q1.prefix, 1u}, 1u) != nullptr, "shared plans: second run in same frame shares plan 1");

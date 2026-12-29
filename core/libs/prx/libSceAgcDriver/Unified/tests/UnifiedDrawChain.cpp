@@ -312,7 +312,7 @@ void testMeshDrawsOfTheShortPath() {
     parameters.indexCount = 3u;
     parameters.instanceCount = 1u;
     state.primitiveRestart = true;
-    Expect(DrawChain::MeshInputSize(mesh) == 3u && DrawChain::MeshInputStep(mesh) == 3u && DrawChain::MeshFits(state, parameters), "a triangle list fits, restart or not");
+    Expect(DrawChain::MeshInputSize(mesh) == 3u && DrawChain::MeshInputStep(mesh) == 3u && DrawChain::MeshFits(state, parameters) && !DrawChain::MeshRestarts(state, parameters), "a triangle list fits and needs no table of its restarts");
     parameters.indexCount = 2u;
     Expect(!DrawChain::MeshFits(state, parameters), "a draw without a whole primitive does not");
     parameters.indexCount = 4u;
@@ -320,9 +320,9 @@ void testMeshDrawsOfTheShortPath() {
     Expect(!DrawChain::MeshFits(state, parameters), "nor one without an instance");
     parameters.instanceCount = 2u;
     mesh.inputPrimitive = 6u;
-    Expect(DrawChain::MeshInputStep(mesh) == 1u && !DrawChain::MeshFits(state, parameters), "a strip that restarts needs its table");
+    Expect(DrawChain::MeshInputStep(mesh) == 1u && DrawChain::MeshFits(state, parameters) && DrawChain::MeshRestarts(state, parameters), "a strip that restarts fits and needs its table");
     parameters.indexed = false;
-    Expect(DrawChain::MeshFits(state, parameters), "a strip without indices needs none");
+    Expect(DrawChain::MeshFits(state, parameters) && !DrawChain::MeshRestarts(state, parameters), "a strip without indices needs none");
     parameters.indirect.emplace();
     Expect(!DrawChain::MeshFits(state, parameters), "indirect mesh arguments are resolved on the normal path");
 }
