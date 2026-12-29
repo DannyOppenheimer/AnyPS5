@@ -892,6 +892,16 @@ std::string WriterLine() {
     return line;
 }
 
+bool TouchedBy(const Pack& pack, std::uint32_t draws, std::span<const std::pair<std::uint64_t, std::uint64_t>> changes) {
+    if (draws == 0u) return true;
+    const auto touched = [&](std::uint64_t address, std::uint64_t bytes) {
+        return bytes != 0u && std::ranges::any_of(changes, [&](const auto& change) { return change.first < address + bytes && address < change.second; });
+    };
+    const auto& last = pack.draws[draws - 1u];
+    const auto any = [&](const auto& ranges, std::size_t count) { return std::any_of(ranges.begin(), ranges.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& range) { return touched(range.address, range.bytes); }); };
+    return any(pack.spans, last.spansEnd) || any(pack.reads, last.readsEnd) || any(pack.pages, last.pagesEnd) || any(pack.constants, last.constantsEnd) || any(pack.writes, last.writesEnd) || any(pack.written, last.writtenEnd);
+}
+
 bool ChecksBlocks() {
     static const bool checks = [] {
         const char* const value = std::getenv("APS5_RECODE_BLOCK_CHECKS");
@@ -910,7 +920,7 @@ std::string Line(const Counts& now, const Counts& before) {
     char text[640];
     std::snprintf(text, sizeof(text), "[recode-draw-pack] %llu draws from packs with %llu checks, %llu of them split, %llu packs checked draw by draw, %llu packs older than a release by the CPU, %llu changed pages of constants, %llu draws from before a change of the memory map, %llu of another layout, %llu left to the usual checks; constants placed by the recorder %llu, used again %llu; left to the encoder thread %llu draws in %llu blocks", of(&Counts::packed), of(&Counts::checks), of(&Counts::split), of(&Counts::alone), of(&Counts::stale), of(&Counts::changed), of(&Counts::remapped), of(&Counts::unusable), of(&Counts::left), of(&Counts::placed), of(&Counts::repeated), of(&Counts::blockDraws), of(&Counts::blocks));
     std::string line = text;
-    line += "; " + std::to_string(of(&Counts::whole)) + " blocks checked whole with " + std::to_string(of(&Counts::wholeRanges)) + " ranges, left to the check by range because of";
+    line += "; " + std::to_string(of(&Counts::keptMapped)) + " blocks kept over a change of the memory map elsewhere; " + std::to_string(of(&Counts::whole)) + " blocks checked whole with " + std::to_string(of(&Counts::wholeRanges)) + " ranges, left to the check by range because of";
     for (std::size_t index = 0; index < now.stops.size(); ++index) {
         if (const auto count = now.stops[index] - before.stops[index]; count != 0u) line += " " + std::string(BlockStopName(static_cast<BlockStop>(index))) + " " + std::to_string(count);
     }

@@ -696,6 +696,8 @@ private:
     struct PackUse {
         std::uint64_t id = 0;
         std::uint64_t epoch = 0;
+        std::uint64_t mapped = 0;
+        std::uint32_t mappedDraws = 0;
         std::uint32_t asked = 0;
         std::uint32_t pages = 0;
         std::uint32_t chunks = 0;
@@ -715,6 +717,12 @@ private:
         static_assert(DrawPacks::Pack::Draws < 32u);
         [[nodiscard]] bool Asked(std::uint32_t draw) const { return (asked >> draw & 1u) != 0u; }
         void NoteAsked(std::uint32_t first, std::uint32_t last) { asked |= (std::uint32_t{2} << last) - (std::uint32_t{1} << first); }
+    };
+
+    struct MapChanges {
+        std::uint64_t from = 0;
+        std::uint64_t to = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     };
 
     struct Hand {
@@ -1021,6 +1029,8 @@ private:
     void askPackConstant(Hand& hand, const DrawPacks::Constant& constant, PackPlace& place);
     void verifyPackPart(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::size_t begin, std::size_t end);
     void askPack(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source);
+    MapChanges mapChanges;
+    [[nodiscard]] bool packStillMapped(const DrawPacks::Pack& pack, PackUse& use, std::uint32_t index, std::uint64_t allocations);
     [[nodiscard]] std::optional<DrawPacks::BlockStop> gatherBlock(Hand& hand, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last);
     [[nodiscard]] std::optional<DrawPacks::BlockStop> holdBlock(Hand& hand, const Graphics::Recorder& recorder);
     [[nodiscard]] bool askBlock(Hand& hand, const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last);

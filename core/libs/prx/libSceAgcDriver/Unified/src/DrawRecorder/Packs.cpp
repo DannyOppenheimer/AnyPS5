@@ -362,6 +362,30 @@ inline bool DrawRecorder::packFails(Hand& hand, const DrawPacks::Pack& pack, std
     return false;
 }
 
+inline bool DrawRecorder::packStillMapped(const DrawPacks::Pack& pack, PackUse& use, std::uint32_t index, std::uint64_t allocations) {
+    if (use.id == pack.id && use.mapped == allocations && index < use.mappedDraws) return true;
+    if (mapChanges.from != pack.allocations || mapChanges.to != allocations) {
+        mapChanges.spans.clear();
+        std::uint64_t observed = 0;
+        const bool known = GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(pack.allocations, mapChanges.spans, observed) && observed == allocations;
+        mapChanges.from = known ? pack.allocations : 0u;
+        mapChanges.to = known ? allocations : 0u;
+        if (!known) return false;
+    }
+    const auto draws = pack.ready.load(std::memory_order_acquire);
+    if (DrawPacks::TouchedBy(pack, draws, mapChanges.spans)) return false;
+    const auto isAliased = [](const DrawPacks::InputSpan& span) {
+        const auto first = span.address & ~(DrawPacks::Page - 1u);
+        const auto end = (span.address + span.bytes + DrawPacks::Page - 1u) & ~(DrawPacks::Page - 1u);
+        return DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(end - first));
+    };
+    if (std::any_of(pack.spans.begin(), pack.spans.begin() + pack.draws[draws - 1u].spansEnd, isAliased)) return false;
+    use.mapped = allocations;
+    use.mappedDraws = draws;
+    ++packCounts.keptMapped;
+    return true;
+}
+
 inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source) {
     if (source.pack == nullptr) return nullptr;
     const auto& pack = *source.pack;
@@ -370,15 +394,15 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         ++packCounts.unusable;
         return nullptr;
     }
-    if (pack.allocations != hand.chainScope.allocations) {
-        ++packCounts.remapped;
-        return nullptr;
-    }
     if (hand.packUse->id != pack.id) {
         const auto held = std::ranges::find(hand.packUses, pack.id, &PackUse::id);
         hand.packUse = held != hand.packUses.end() ? &*held : &hand.packUses[hand.packUseNext++ % hand.packUses.size()];
     }
     auto& use = *hand.packUse;
+    if (pack.allocations != hand.chainScope.allocations && !packStillMapped(pack, use, source.index, hand.chainScope.allocations)) {
+        ++packCounts.remapped;
+        return nullptr;
+    }
     if (use.id != pack.id || use.epoch != hand.chainRangesEpoch) {
         use.alone = use.alone && use.id == pack.id;
         use.id = pack.id;

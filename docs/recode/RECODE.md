@@ -1583,6 +1583,12 @@ Optimisations have broken these before, so:
   (d) Whether an input lies in memory mapped twice is found out by the builder (`InputSpan::aliased`). It holds as long as the block does: every change of the mappings raises the allocation number a block is bound to.
   `APS5_RECODE_BLOCK_CHECKS=0` brings the old way back. Tests: `agc_driver_unified_draw_storm*`, `agc_driver_unified_block_checks*`, `agc_driver_unified_draw_runs*`.
 
+- **I117. A block of draws outlives a change of the memory map that does not touch it.** Stray maps memory while it loads and streams. Every such change raised the allocation number, and every block built before it was thrown away: 73,659 draws in 10 s
+  took the slow way and ended the rows of 45,175 of them.
+  Rule: a block with an older allocation number is kept when the list of changes since then is known, none of them touches a range of the block (inputs, reads, copied pages, constants, writes, up to its last finished draw), and none
+  of its inputs lies in memory that is mapped twice by now: a second mapping changes that answer without touching the block's own addresses, so it is asked again. An unknown list means the old way. A refusal is not remembered, because more draws may be ready later.
+  Counter: "blocks kept over a change of the memory map elsewhere". Test: `agc_unified_draw_packs` (`testMapChanges`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

@@ -245,6 +245,8 @@ struct Pack {
     alignas(64) std::array<std::byte, DataBytes> data;
 };
 
+[[nodiscard]] bool TouchedBy(const Pack& pack, std::uint32_t draws, std::span<const std::pair<std::uint64_t, std::uint64_t>> changes);
+
 struct Reference {
     std::shared_ptr<const Pack> pack;
     std::uint32_t index = 0;
@@ -406,6 +408,7 @@ struct Counts {
     std::uint64_t stale = 0;
     std::uint64_t changed = 0;
     std::uint64_t remapped = 0;
+    std::uint64_t keptMapped = 0;
     std::uint64_t unusable = 0;
     std::uint64_t left = 0;
     std::uint64_t placed = 0;

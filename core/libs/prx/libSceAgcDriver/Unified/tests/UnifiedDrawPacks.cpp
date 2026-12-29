@@ -426,6 +426,41 @@ void testLeftToRecorder() {
     Expect(entry.copiedBegin - entry.knownBegin == 2u && entry.knownEnd - entry.copiedBegin == 1u, "large constants and those on GPU pages are left to the recorder");
 }
 
+void testMapChanges() {
+    Arena arena;
+    const ArenaMemory memory(arena, 4);
+    const Programs programs;
+    PagesOf guest(8);
+    Writer writer(arena, TestMemory);
+    auto draw = makeDraw(programs);
+    draw.stages[0].knownBuffers[0] = knownAt(guest.At(0), DrawPacks::CopyLimitBytes + 16u);
+    draw.stages[0].knownBuffers[1] = knownAt(guest.At(4u * Page), 64);
+    setReads(draw, {{Targets + 0x10000000u, 100}});
+    const auto packed = writer.Add(draw, indexed());
+    Expect(static_cast<bool>(packed), "a draw is packed before the memory map changes");
+    if (!packed) return;
+    const auto& pack = *packed.pack;
+    const auto& entry = pack.draws[0];
+    const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> change{{{begin, end}}};
+        return DrawPacks::TouchedBy(pack, 1u, change);
+    };
+    Expect(!DrawPacks::TouchedBy(pack, 1u, {}) && DrawPacks::TouchedBy(pack, 0u, {}), "no change touches no block, and a block without draws is never kept");
+    Expect(!touches(0x10u, 0x20u), "a change elsewhere leaves a block alone");
+    bool found = true;
+    const auto each = [&](const auto& ranges, std::size_t count) {
+        for (std::size_t at = 0; at < count; ++at) {
+            const std::uint64_t first = ranges[at].address, end = ranges[at].address + ranges[at].bytes;
+            if (first != end) found = found && touches(first, first + 1u) && touches(end - 1u, end) && touches(first - 1u, end + 1u);
+        }
+    };
+    each(pack.spans, entry.spansEnd);
+    each(pack.reads, entry.readsEnd);
+    each(pack.pages, entry.pagesEnd);
+    each(pack.constants, entry.constantsEnd);
+    Expect(found && entry.spansEnd != 0u && entry.readsEnd != 0u && entry.constantsEnd >= 2u, "a change in any memory of a block touches it, at its first and at its last byte");
+}
+
 void testNewPacks() {
     Arena arena;
     const ArenaMemory memory(arena, 8);
@@ -1068,6 +1103,7 @@ int main() {
     testBlocks();
     testWordsAndInputs();
     testLeftToRecorder();
+    testMapChanges();
     testNewPacks();
     testFullPack();
     testArena();
