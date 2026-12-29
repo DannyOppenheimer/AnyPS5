@@ -836,13 +836,14 @@ Optimisations have broken these before, so:
   one, every submission too. Within a step the console does not order draws against each other's buffer writes either.
   (b) A draw with a primitive-ordered pixel shader (`DB_SHADER_CONTROL` bit 16) is a step of its own: there the console
   does order.
-  (c) Only buffer ranges have steps. Targets, sampled images and storage images still end the pass as before, and so do
-  our own copies, uploads, clears and dispatches.
+  (c) Buffer ranges and images a draw stores have steps (`PassHazards::ImageUse`), and with one image layout the depth image of the
+  pass has them too (I98). Colour targets and other sampled images still end the pass as before, and so do our own copies, uploads,
+  clears and dispatches.
   (d) Accesses of a finished step stay held until the pass ends, so a read two steps later still waits. Step 0 means
   "order against everything"; other queues and the switch use it.
   (e) A draw counts as writing anywhere only if a store of its shader cannot be traced to a known buffer
   (`shaderUnattributedBdaAccess`) or its resources are incomplete.
-  Tests: `agc_pass_hazards_tests` (`testSteps`), `agc_unified_decoder_tests` (`testDrawsOfOneStep`).
+  Tests: `agc_pass_hazards_tests` (`testSteps`, `testImageSteps`), `agc_unified_decoder_tests` (`testDrawsOfOneStep`).
 
 - **I48. Draws are replayed on the builder threads, and only the commit order makes them real.** No picture fault stands
   behind this one; it holds the conditions of `holdDraw`, `sendHeldDraws` and `replayHeld`.
@@ -1062,18 +1063,20 @@ Optimisations have broken these before, so:
   looks against `TakeForGpu`).
 
 - **I61. A title never gets a longer lead over the recorder than one frame.** The driver holds the title's thread at every submission with a
-  flip until the flip before it was reached and its work is done on the GPU. Two games depend on it (27 Dec, tried with a longer lead):
+  flip until the flip before it was reached. Two games depend on it (27 Dec, tried with a longer lead):
   Astro Bot keeps three sets of per-frame memory and resets a label for the frame after next. With two flips of lead it did so before the
   recorder had passed the wait for the old value, and queue 0 stood still for good. Age of Mythology keeps two sets; with one flip of lead
   it lost the device in the first such frame.
   Rule: (a) The submission is queued before the title is held (`QueuesFlipsFirst`), never the other way round: otherwise the lanes have
   nothing to do while the title waits, and lane, recorder and title run one after another.
-  (b) The hold ends when the last flip's work is finished (`holdFlipBehindWork`), or when queue 0 waits for memory only the title writes.
-  Do not shorten it. A flip from the CPU (`cpuFlip`) still waits before it is accepted.
+  (b) The hold ends when the last flip is **recorded** and the one before it is finished on the GPU (`awaitedSerial`), or when queue 0 waits for memory only the title writes. Until 29 Dec it lasted until the last
+  flip was finished on the GPU too, 5 ms a frame in Astro Bot. Do not shorten it further. `APS5_RECODE_RELEASE_RECORDED_FLIPS=0` brings the old end back. A flip from the CPU (`cpuFlip`) still waits before it is accepted.
+  (d) A submission with a packet behind its flip (`trailsItsFlip`) is waited for in full, its own writes included: a title that stores a label there reads it as soon as it goes on. Before, such a packet
+  was not waited for at all.
   (c) Whoever wants more frames in flight first has to make every read of the title's memory and every wait independent of what the title
   writes later.
-  Where: `holdFlipBehindWorker`, `holdFlipBehindWork` in `Submission.cpp`. Test:
-  `agc_driver_flips_queued_first`. Tool: `APS5_RECODE_LOOP_TRACE`, `scripts/looptrace.py`; `[recode-frame-gaps]` says how long the title
+  Where: `holdFlipBehindWorker`, `holdFlipBehindWork`, `finishTrailingFlip` in `Submission.cpp`. Tests:
+  `agc_driver_flips_queued_first`, `agc_driver_unified_flip_lead`. Tool: `APS5_RECODE_LOOP_TRACE`, `scripts/looptrace.py`; `[recode-frame-gaps]` says how long the title
   is held.
 
 - **I62. A block of draws is recorded in one go, but every draw of it is still asked about.** No picture fault behind it. Draws of one pack that
@@ -1437,6 +1440,68 @@ Optimisations have broken these before, so:
   Rule: the bits of invalid numbers are kept only with `ExactF32Arithmetic()` (his core), for 16-bit numbers as for 32-bit ones. A point sample asks once, for the size; `PointSampleSnapNear` gives the console's
   texel with 32-bit arithmetic, `PointRoundCoordBaseLevel` says when the level is known to be the first. Test: `agc_driver_unified_point_sample_texels` (his strict test on our path). The cost of the
   saved shaders is part of `scripts/aftermerge.sh`.
+
+- **I98. One image layout where the card says it costs nothing, and what the layout changes did besides.** No picture fault stands behind this one. Astro Bot's flight began 189 passes a frame; 50 of
+  them only because draws read and wrote the depth image of their pass in turn, with no wait of the game in between. Every new pass also drops the open draw setups (I25).
+  (a) `Context::oneImageLayout` is on when the card has `VK_KHR_unified_image_layouts` with `unifiedImageLayouts` and our core is on (`APS5_RECODE_ONE_LAYOUT=0` turns it off). Colour and depth images then
+  stay in `VK_IMAGE_LAYOUT_GENERAL` (`VulkanSurface::OptimalLayout`, `DepthRecord::Settled`); only copies of depth images still change to a transfer layout and back. Every other card keeps a layout for each use.
+  (b) A change of layout was also the barrier between drawing an image and reading it. So a pass with a target in the general layout is fenced (`PassInputs::fenced`): it ends with the full barrier and is never
+  joined with the next one. That holds on every card: before, a pass without depth whose first draw did not read the target of the pass before it left the barrier out and forgot that target.
+  (c) `PassDepth` holds the step (I47) in which the pass first read and first wrote its depth image. A draw that reads what an earlier step wrote, or writes what an earlier step read, begins a new pass. Within one
+  step nothing is ordered: a pixel gets the old or the new depth, on the console too.
+  (d) The short path asks the same question: `directDepthFits` when a setup is opened, `shareDepth` for every draw, and a row of draws ends at a new step once the pass has read its depth.
+  Tests: `agc_driver_unified_depth_steps` (write then read, read then write, both in one step; 256 draws take 256, 256 and 2 passes) and the same with a layout for each use (`_layouts`).
+- **I99. Arguments of indirect mesh draws are converted a group at a time, before the pass begins.** A mesh draw whose arguments the card wrote needs a small compute job that turns them into group counts. Each
+  of them ended the pass (14 a frame in Astro Bot). `PrepatchIndirectArguments` now does it for all such draws among the next ones of the pass, with one barrier before and one after the group. Conditions as for
+  ordinary indirect draws: same submission and targets, nothing but draws in between, none of them writes anything but its targets, the arguments are clean in the mirror. A strip that restarts stays on the
+  old way, its table lies behind the arguments. Test: `agc_driver_recode_indirect_arguments` (`testMeshArgumentGroup`).
+- **I100. A pass begins on its own, and its first draw takes the short path.** No picture fault stands behind this one. The first draw of a pass took the full path, 45 us against 6 for a draw that opens a setup,
+  though beginning the pass itself costs less than 1 us.
+  (a) `startPass` (`DrawRecorder/PassStarts.cpp`) is tried once when the short path found no pass that fits (`passSolves`), and only where the full path would begin a new pass too (`passWish`): none is open,
+  the targets differ, or the draw reads across a wait what the pass wrote (I47, I98). If the key of the open pass turns out to be the same, the pass goes on. A pass that can go on is never ended for this.
+  (b) Whatever needs commands outside a pass comes before it, as on the full path: saved image content under the draw's inputs, readers of images as buffers, image tables, images still to be converted, the
+  targets (only those `crossPassTargetsFromCache` knows), waiting uploads.
+  (c) The full path keeps a draw whose images are not ready, that writes anything but its targets, whose target has a clear of its compression data waiting, or whose target or compression data a queued store
+  touches; and every draw on a card without the one image layout (I98), because a change of layout would belong here too.
+  (d) Both paths prepare the targets and order the pass with the same functions (`settleTargets`, `orderPass`). If the short path then refuses the draw after all, the full path goes on in the open pass.
+  Tests: `agc_driver_unified_pass_starts` (256 draws that take turns between two images and read each other: 254 of 256 passes begin on their own), the same compared with the full path (`_compared`: as many
+  passes, so the full path accepts every one) and without it (`_usual`).
+
+- **I101. A batch that is due waits for the end of the open pass, but never without a limit.** No picture fault behind it: a batch submitted inside a pass cuts the pass in two, and the setups kept open
+  in it are lost (I25). An interrupt the title waits for goes out after 0.25 ms between passes and after 2 ms inside one, a label after 3 and 8 ms, a full batch at 2,048 pieces of work and at 3,072 inside a pass.
+  The limits stay: threads of the title sleep until these arrive. `[recode-loop]` counts why batches went out and how many of them cut a pass.
+- **I102. A compute job or draw whose inputs are not ready gets them ready and then asks again from the start.** No picture fault behind it. The short path (I25, I70) used to hand such work to the full path: images still to be
+  bound or converted, write-backs under its reads, uploads, targets never seen, arguments to convert.
+  Rule: (a) What it takes to get ready is done outside a pass and by the functions the full path uses. After that every question is asked again; nothing decided before counts any more.
+  (b) There is a fixed number of rounds. Work that is still not ready goes the full way.
+  (c) A pending write-back only counts when the work reads its bytes. The page alone is not enough to leave the short path, and never enough to call the bytes current.
+  (d) A pass that was closed only by a label or a wait between two steps may be taken up again when its key (views, size, layers, samples) is the draw's own; targets and depth are asked as for a new pass (I98).
+  (e) The retry leaves the record of the pass first: a setup that points into it would outlive it.
+  Tests: `agc_driver_unified_pass_starts` (targets never seen, a pass taken up again behind a label store, two targets in turn with labels between the draws, an image read through a description never seen).
+- **I103. Rows of draws that only differ in their data are written by the encoder thread.** No picture fault behind it. In Astro Bot 3,000 of 5,200 draws a frame differ from the draw before them only in constants, push words and
+  offsets. The recorder now asks about such a row once and hands it over (`DrawRecorder/EncodedBlocks.cpp`); `EncodedDraws::Expander` fills in the data and gives the Vulkan calls.
+  Rule: (a) A builder says that a draw follows (`DrawPacks::NoteCall`), and only when pipeline, sets, dynamic states and the shape of its data equal those of the draw before. A new kind of state a draw can set has to join
+  that comparison.
+  (b) The memory of the whole row is checked before the row is sent, by the same questions as for a draw of its own (I62). A page that changed ends the row before its draw.
+  (c) The encoder thread reads the pack, which nobody changes any more and which the message holds, and the tables sent to it. It never looks at the recorder's state.
+  (d) Room in the ring for constants is reserved by the recorder in one piece for the row; the row ends when there is none.
+  (e) Order comes from the encoder's queue alone (I95): between `BeginWork` and `EndWork` the recorder sends nothing else.
+  `APS5_RECODE_ENCODED_DRAWS=compare` lets the recorder write the draws and compares what the encoder thread would have written: 6.2 million draws of Astro Bot and 007 without a difference.
+  Tests: `agc_unified_draw_packs` (`testCalls`, `testBlocks`), `agc_unified_command_encoder`, `agc_driver_unified_draw_runs` as it is, `_encoded_compare` and `_encoded_0`.
+- **I104. A remembered draw is found by the words that decide, not by trying.** No picture fault behind it. A key held 32 plans, tried one after the other. Astro Bot draws hundreds of meshes with one state, each with its own vertex
+  format and textures: the plans pushed each other out, 330 draws a frame were built from scratch and 9,000 plans a frame were tried in vain. Mesh draws had no plan at all. Built from scratch a draw costs a builder about 45 us and
+  the committing thread 15; that was 9 of its 20 ms a frame.
+  Rule: (a) `Plans::Choose` hashes what `Replay` compares from registers and vertex formats: the masked user words of the read lists, the vertex format of each stage, the compared registers, the low bits of target
+  addresses. `Select` computes the same from the draw. A new check of this kind in `Replay` has to join both, otherwise plans that differ in it pile up under one hash and push each other out again (32 a hash, 1,024 a key).
+  (b) The hash only chooses. `Replay` still checks everything, so a wrong choice costs time and never a wrong picture.
+  (c) The index buffer of a mesh draw is four of its user words (`MeshIndexWords`), and a tessellated draw with instances compiles for the patches of an instance (`InstancePatches`): both paths use the same
+  function. The second half of a merged shader starts with eight words of its own, the pointer first (`StageSource::mergedPointer`).
+  (d) A stage answered from the memo of captures brought no read list, so its draw was refused a plan again and again. After two hits the full path is taken once to learn the list, at most every 60 frames.
+  Checked by building draws both ways: 71,263 mesh draws of one 10 s stretch of Astro Bot equal.
+  Tests: `agc_unified_replay` (`testChoice`, `testMergedUserWords`, `testInstancePatches`, `testEviction`).
+- **I105. Changed memory of a waiting submission may be collected by a helper, but the ticket decides.** `rc consume` (`ConsumeAhead`) collects it while the lane still decodes the submission before (`Front::Behind`).
+  Rule: the lane still covers the ticket of every submission before its first operation (`ConsumeTickets::Cover`), whether the helper came first or not, and a pass that was already running when the ticket was drawn does not count.
+  `APS5_RECODE_CONSUME_AHEAD=0` leaves it to the lane. Test: `agc_unified_consume_publishes`.
 
 **Checking a change against these rules**
 
@@ -1879,13 +1944,13 @@ host queues.
   Astro Bot 1.0 to 2.1 ms a frame slower, 007 0.3 to 1.9 ms. Rows are only 16 to 25 draws long, because every draw on the normal path ends one,
   4.4 ms a frame went into waiting and helping, and with 11 cores busy no thread is free to help); a memory stage in front; `rc ahead` beside the recorder on one core;
   a shorter lead for `rc ahead`; copying constants once a frame (only 4 % of them repeat);
-  collecting changed memory on a helper thread before the lane needs it (27 Dec, switched inside one run: Astro Bot -0.48 ms, error
-  0.19; 007 +0.33, error 0.14; the others nothing; again on 28 Dec in Stray, also while the lane is idle and with other busy windows: nothing.
-  What helped was not collecting memory nobody reads, I68);
+  waiting for more than one frame of collected memory with the lane itself idle (28 Dec, Stray: nothing; what helped was not collecting memory nobody reads, I68);
   whole-block replay; a short path for repeated dispatches; draw shapes; more plan coverage alone; skipping its own
   memory check; extending `rc ahead`; a longer decode queue; recording runs of equal draws as one job (built and switched
   inside one run in Astro Bot, 3,080 draws a frame took it: frame -0.10 ms, error 0.14; a draw that repeats the setup before it is
   already cheap, the expensive ones change it).
+- Threads (29 Dec, switched inside one run in Astro Bot and 007): lane, committing thread, encoder and recorder at the highest priority (nothing clear, together with other changes the recorder got slower);
+  our threads below normal priority (Astro Bot +1.06 ms, error 0.34); compute jobs built before waiting draws; no hold of newer work for a submission that has waited for a label.
 - Lookups: Vulkan names, image records by address, a cheaper hash for image tables, "unchanged" checks for image tables,
   sharing resolved image tables or template builds, large pages, 32-bit address halves.
 - Shader builds: `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT` for a first quick version (the NVIDIA driver takes as long as without it).
@@ -1914,10 +1979,10 @@ that part. `work/clean/doccheck.py` in the maintainer's work folder checks that 
 | Piece | File | What it does |
 |---|---|---|
 | Main switch | `RouteDefaults.cpp` | `RouteOn`: our core, or with `APS5_RECODE_ROUTE=0` boykopovar's |
-| Intake | `Intake.cpp`, `ConsumeTickets.hpp` | takes a submission, asks for the memory the game changed before it, gives it to its lane |
+| Intake | `Intake.cpp`, `ConsumeTickets.hpp` | takes a submission, asks for the memory the game changed before it (or lets `rc consume` collect it, I105), gives it to its lane |
 | Lanes | `Front.cpp`, `SpscRing.hpp`, `SnapshotRing.hpp` | one thread per guest queue and the ring in front of it |
 | Decoder | `Decoder.cpp`, `Operation.hpp`, `PacketTable.hpp` | packets become operations; steps between the game's waits (`barrierEpoch`) |
-| Queue order | `Order.cpp`, `OperationGuard.hpp` | waits between queues, conditions of operations |
+| Conditions | `OperationGuard.hpp` | under which condition an operation runs |
 | Structural keys | `StructKey.cpp` | the key of an operation without its data words |
 | Table updates of the game | `TableUpdates.cpp`, `TableUpdateHistory.cpp` | which entries of a texture table a submission writes |
 
@@ -1930,7 +1995,7 @@ that part. `work/clean/doccheck.py` in the maintainer's work folder checks that 
 | Device | `Resolve/Attachment.cpp` | attaching a device, items for the record loop |
 | Draws and dispatches | `Resolve/Consume.cpp`, `Resolve/Dispatches.cpp` | entry for every operation; held draws, early compute, jobs sent to builders |
 | Stages | `Resolve/Stages.cpp`, `Resolve/Buffers.cpp`, `Resolve/Images.cpp` | programs, buffers and images of an operation |
-| Replay on the lane | `Resolve/Replays.cpp`, `LanePlans.cpp` | an operation known from the frame before keeps its plan |
+| Remembered draws and jobs | `Resolve/Replays.cpp`, `LanePlans.cpp` | an operation known from the frame before keeps its plan; choosing it (I104), checking it, learning it |
 | Commit in order | `Resolve/Commits.cpp`, `Resolve/Builds.cpp` | finished jobs go on in the order of the game |
 | Slots by record | `Resolve/Records.cpp`, `Resolve/Report.cpp`, `Resolve/Exports.cpp` | late binding of descriptors, counters, free functions |
 | Programs | `Programs/Build.cpp`, `Programs/Materialize.cpp` | decoding shader programs, capture and variant of one stage |
@@ -1956,7 +2021,7 @@ that part. `work/clean/doccheck.py` in the maintainer's work folder checks that 
 | Its headers | `DrawRecorder/Marks.hpp`, `DrawRecorder/Tables.hpp`, `DrawRecorder/Totals.hpp`, `DrawRecorder/Diagnostics.hpp`, `DrawRecorder/Sampling.hpp`, `DrawRecorder/Inputs.hpp`, `DrawRecorder/Pipelines.hpp` | hang marks and fault tokens, kept tables, counters, dumps, sampled image memos, draw inputs, pipeline jobs |
 | Entry | `DrawRecorder/Operations.cpp`, `DrawRecorder/Exports.cpp`, `DrawRecorder/Attachment.cpp` | one operation at a time, free functions, attaching and leaving a device |
 | Full path of a draw | `DrawRecorder/Draws.cpp`, `DrawRecorder/DrawBody.cpp` | `record`, `recordWithSlots`, notes of drawn targets |
-| Short path of draws | `DrawRecorder/ChainSetups.cpp`, `DrawRecorder/ChainInputs.cpp`, `DrawRecorder/ChainRuns.cpp`, `DrawRecorder/ChainChecks.cpp`, `DrawRecorder/Packs.cpp`, `DrawChain.cpp`, `DrawPacks.cpp` | setups kept open in a pass (I25), draws in a row (I62), packs from the builders (I53), self-check |
+| Short path of draws | `DrawRecorder/ChainSetups.cpp`, `DrawRecorder/ChainInputs.cpp`, `DrawRecorder/ChainRuns.cpp`, `DrawRecorder/ChainChecks.cpp`, `DrawRecorder/PassStarts.cpp`, `DrawRecorder/Packs.cpp`, `DrawChain.cpp`, `DrawPacks.cpp` | setups kept open in a pass (I25), draws in a row (I62), packs from the builders (I53), self-check |
 | Plans of the recorder | `DrawRecorder/Tapes.cpp`, `RecordPlans.cpp` | decisions kept from frame to frame |
 | Compute jobs | `DrawRecorder/Dispatches.cpp`, `DrawRecorder/ShortDispatches.cpp` | full and short path |
 | Indirect arguments | `DrawRecorder/IndirectArguments.cpp`, `IndirectArguments.cpp`, `ArgumentChecks.hpp` | copying, checking and patching arguments from memory |
@@ -1970,6 +2035,7 @@ that part. `work/clean/doccheck.py` in the maintainer's work folder checks that 
 | Back to memory | `DrawRecorder/Landings.cpp`, `DrawRecorder/HostCopies.cpp`, `DrawRecorder/MirrorStores.cpp`, `DrawRecorder/GdsTransfers.cpp`, `GdsMemory.cpp` | what a batch wrote goes into guest memory, stores and copies in the mirror, the GDS |
 | Pictures shown | `DrawRecorder/FlipRecords.cpp`, `DriverFlips.cpp` | the image behind a flip |
 | Reports | `DrawRecorder/Reports.cpp`, `DrawRecorder/Captures.cpp` | the `[recode-record]` line, traces, dumps, census of image contents |
+| Rows written by the encoder thread | `DrawRecorder/EncodedBlocks.cpp`, `EncodedDraws.cpp` | what the recorder sends for a row of draws, and what the encoder thread makes of it (I103) |
 | Vulkan calls on their own thread | `CommandEncoder.cpp` | the encoder's ring; a command without an entry stops the recorder (I95) |
 | Completions | `Releases.cpp`, `LabelTable.cpp`, `LabelImports.cpp`, `PendingRanges.cpp` | what happens when a batch is done, labels |
 
