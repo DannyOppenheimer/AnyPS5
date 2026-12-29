@@ -95,8 +95,10 @@ std::uint64_t ResidencyService::BoundBytes() const {
 
 std::uint64_t ResidencyService::IdleBytes(std::uint64_t since) const {
     if (!Attached()) return 0;
-    std::shared_lock lock(mutex);
-    return ledger != nullptr ? ledger->IdleBytes(since) : 0u;
+    std::lock_guard lock(mutex);
+    if (ledger == nullptr) return 0;
+    ledger->TouchAll(served, frame.load(std::memory_order_relaxed));
+    return ledger->IdleBytes(since);
 }
 
 std::uint64_t ResidencyService::ReleaseUnderImages(std::vector<GuestSpan> quiet, std::vector<GuestSpan> excluded) {
@@ -139,7 +141,7 @@ std::uint64_t ResidencyService::ReleaseUnderImages(std::vector<GuestSpan> quiet,
         refreshPendingLocked();
         return 0;
     }
-    if (std::erase_if(served, [&](const auto& entry) { return forImages(entry.first, entry.second) && within(hulls, entry.first, entry.second); }) != 0u) ++servedVersion;
+    std::erase_if(served, [&](const auto& entry) { return forImages(entry.first, entry.second) && within(hulls, entry.first, entry.second); });
     std::erase_if(imageServed, [&](const auto& entry) { return !served.contains(entry.first); });
     std::uint64_t bytes = 0;
     for (const auto& span : released) bytes += span.size;
@@ -192,7 +194,7 @@ std::string ResidencyService::Line() const {
     }
     if (scatterJobs != 0 || scatterOverlaps != 0) {
         char text[192];
-        std::snprintf(text, sizeof(text), "[recode-upload-scatter] %llu jobs spread %llu blocks, %llu lists named memory twice\n", static_cast<unsigned long long>(scatterJobs), static_cast<unsigned long long>(scatterBlocks), static_cast<unsigned long long>(scatterOverlaps));
+        std::snprintf(text, sizeof(text), "[recode-upload-scatter] %llu jobs spread %llu blocks, %llu pages went with a mask of their changed words, %llu lists named memory twice\n", static_cast<unsigned long long>(scatterJobs), static_cast<unsigned long long>(scatterBlocks), static_cast<unsigned long long>(scatterMasks), static_cast<unsigned long long>(scatterOverlaps));
         spaces += text;
     }
     {

@@ -1644,6 +1644,18 @@ Optimisations have broken these before, so:
   Rule: a wait passes if the newest store of its label answers it and was made after the work with the wait had been submitted (`LabelTable::NoteSubmitted`, `StoredSinceSubmitted`), whatever the memory holds now. A store from before the submission does not count: it belongs to the use before. A label that the graphics work itself sets back holds that newer store and does not
   pass. Ten starts of Astro Bot: four needed the rule for one to three waits, none hung. Tests: `testStoresAfterASubmission` (`UnifiedLabelTable.cpp`), the last case of `agc_driver_unified_signal_handover`.
 
+- **I125. Many changed words of a page go to the card as one page with a mask.** No picture fault behind it. In Stray's heavy place 350 pages a frame are written by both sides, and they fall into 14,500 changed pieces; 170 of the pages hold 97 % of them. Every piece had its own copy, its own entry in the list, in the filter of pending
+  memory, in the depth notes and in the table of blocks, and all that ran while the draws waited for the collection.
+  Rule: (a) Four or more changed runs of whole words on a page that is resident as a whole become one `MaskedUpload`: the bytes from the first to the last change and one bit for each changed word. The shader writes only the marked words. Runs are never joined over the words between them: those may be newer on the card (I40, I42).
+  (b) A page that is masked already takes every later change of whole words. The whole stretch is read again then, so every marked word holds the newest bytes.
+  (c) No word may be named twice in a list (I66 (b)). `ResidentUploads::Settle` merges the pieces that touch a masked page into it when the list is taken: an older piece fills only words without a mark, a newer one overwrites, one across several pages is divided. A piece of uneven bytes takes apart that one page, never the others: the first
+  version took all apart, 15 of 170 pages were left and nothing was gained.
+  (d) Pieces and masked pages share one staging range, one table and one dispatch. A second dispatch with its own copy and barrier cost the card 0.15 ms a frame.
+  (e) The filter of pending memory and the depth notes look at the changes of a page together (`SamePageRuns`); the depth notes look at the single changes only if the stretch touches a plane.
+  (f) The marks of the last use (`Residency::TouchAll`) serve only the report of unused memory and are made there, no longer by the record thread every frame (0.29 ms in Stray).
+  Stray, switched inside one run, (a) to (e): 0.48 ms a frame less (error 0.10), GPU 0.09 ms more (error 0.03). Counter: `[recode-upload-scatter]`, pages with a mask. Tests: `testManyChangesOfAPageGoAsOne` (`UnifiedResidency.cpp`, 400 random rounds, every byte), the masked cases of `agc_driver_unified_upload_scatter`,
+  `testCpuWritesFindTheirPlanes` (`RecodeImageRoundTrip.cpp`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

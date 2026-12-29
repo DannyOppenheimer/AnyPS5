@@ -84,12 +84,49 @@ void ResidencyService::SetBatchedBinds(bool enabled) {
     preparesOffRecordMutex.store(context.has_value() && (batchedBinds || (context->sparseQueue != VK_NULL_HANDLE && context->sparseQueueMutex != nullptr)), std::memory_order_release);
 }
 
-bool ResidencyService::scattersLocked(std::vector<FlatUpload>& taken) {
-    if (taken.size() < UploadScatter::FewestBlocks) return false;
+bool ResidencyService::scattersLocked(std::vector<FlatUpload>& taken, std::vector<MaskedUpload>& masks) {
+    if (masks.empty() && taken.size() < UploadScatter::FewestBlocks) return false;
     if (!std::exchange(scatterMade, true)) scatter = UploadScatter::Make(*context);
-    if (scatter == nullptr) return false;
+    if (scatter == nullptr) {
+        ResidentUploads::Flatten(taken, masks);
+        return false;
+    }
+    ResidentUploads::Settle(taken, masks);
     if (UploadScatter::KeepNewest(taken)) ++scatterOverlaps;
     return true;
+}
+
+ResidencyService::StagingRoom ResidencyService::stagingRoom(std::size_t bytes) {
+    if (bytes > StagingSuballocMaxBytes) return {staging(bytes), 0u, false};
+    const std::size_t aligned = (activeStagingOffset + 255u) & ~std::size_t{255u};
+    const bool renews = activeStaging == nullptr || aligned + bytes > activeStaging->Bytes().size();
+    if (renews) activeStaging = staging(StagingChunkBytes);
+    const auto offset = renews ? 0u : aligned;
+    activeStagingOffset = offset + bytes;
+    return {activeStaging, offset, true};
+}
+
+std::uint32_t ResidencyService::recordMasks(VkCommandBuffer commands, std::span<const MaskedUpload> masks, std::vector<std::shared_ptr<void>>& kept) {
+    std::uint32_t recorded = 0;
+    for (std::size_t at = 0; at < masks.size();) {
+        std::size_t end = at;
+        std::uint32_t blocks = 0;
+        for (; end < masks.size(); ++end) {
+            const auto more = UploadScatter::BlocksOf(masks[end]);
+            if (end != at && UploadScatter::TableOffset((blocks + more) * UploadScatter::MaskedBytes) + (blocks + more) * sizeof(UploadScatter::Block) > StagingSuballocMaxBytes) break;
+            blocks += more;
+        }
+        const auto gathered = blocks * UploadScatter::MaskedBytes;
+        const auto table = UploadScatter::TableOffset(gathered);
+        auto room = stagingRoom(table + blocks * sizeof(UploadScatter::Block));
+        const auto bytes = room.buffer->Bytes().subspan(room.offset);
+        static_cast<void>(UploadScatter::Describe(reinterpret_cast<UploadScatter::Block*>(bytes.data() + table), bytes.data(), 0u, masks.subspan(at, end - at)));
+        at = end;
+        scatter->Record(commands, room.buffer->Handle(), room.offset, gathered, blocks);
+        recorded += blocks;
+        if (!room.shared || kept.empty() || kept.back() != room.buffer) kept.push_back(std::move(room.buffer));
+    }
+    return recorded;
 }
 
 std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept, bool required) {
@@ -103,27 +140,26 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         return std::nullopt;
     }
     bindBlocked.store(false, std::memory_order_release);
-    const auto now = frame.load(std::memory_order_relaxed);
-    if (touchedFrame != now) {
-        ledger->TouchAll(served, now, servedVersion);
-        touchedFrame = now;
-    }
-    uploads->TakeFlat(takenUploadsScratch, takenBytesScratch);
+    uploads->TakeFlat(takenUploadsScratch, takenBytesScratch, takenMasksScratch, takenMaskBytesScratch);
     struct InvalidateFailedRecord {
         const std::vector<FlatUpload>& items;
+        const std::vector<MaskedUpload>& masks;
         int exceptions = std::uncaught_exceptions();
         ~InvalidateFailedRecord() {
             if (std::uncaught_exceptions() <= exceptions) return;
             for (const auto& item : items) MemoryCore::Get().ForgetBusy(item.guest, item.dataSize);
+            for (const auto& entry : masks) MemoryCore::Get().ForgetBusy(entry.guest, PageBytes);
         }
-    } invalidateFailedRecord{takenUploadsScratch};
+    } invalidateFailedRecord{takenUploadsScratch, takenMasksScratch};
     const auto& taken = takenUploadsScratch;
+    const auto& masks = takenMasksScratch;
     refreshPendingLocked();
-    if (taken.empty()) return 0;
-    const bool scatters = scattersLocked(takenUploadsScratch);
+    if (taken.empty() && masks.empty()) return 0;
+    const bool scatters = scattersLocked(takenUploadsScratch, takenMasksScratch);
     std::vector<GuestSpan> spans;
-    spans.reserve(taken.size());
+    spans.reserve(taken.size() + masks.size());
     for (const auto& upload : taken) spans.push_back({upload.guest, upload.dataSize});
+    for (const auto& entry : masks) spans.push_back({entry.guest, PageBytes});
     auto invalidate = [ranges = std::move(spans)] {
         for (const auto& range : ranges) MemoryCore::Get().ForgetBusy(range.address, range.size);
     };
@@ -131,11 +167,13 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
     else invalidate();
     std::size_t uploadBytes = 0;
     for (const auto& upload : taken) uploadBytes += upload.dataSize;
+    uploadBytes += masks.size() * PageBytes;
     if (Downgrades::Watching()) {
         for (const auto& upload : taken) {
             Downgrades::WatchTouch("an upload recorded into the mirror", upload.guest, upload.dataSize);
             Downgrades::WatchWords("that upload", upload.guest, std::span<const std::byte>(upload.data, upload.dataSize));
         }
+        for (const auto& entry : masks) Downgrades::WatchTouch("changed words of a page recorded into the mirror", entry.guest, PageBytes);
     }
     auto* const recorder = context->recorder != nullptr && context->recorder->RecordingInto(commands) ? context->recorder : nullptr;
     const auto timing = recorder != nullptr ? recorder->BeginGpuTiming(UploadTimingKey) : Graphics::Recorder::NoTiming;
@@ -143,6 +181,10 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
     if (cmdCopyBufferFn == nullptr) cmdCopyBufferFn = context->Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
     bool scattered = false;
     if (scatters) scatter->Begin();
+    std::uint32_t maskBlocks = 0;
+    for (const auto& entry : masks) maskBlocks += UploadScatter::BlocksOf(entry);
+    const auto maskBytes = maskBlocks * UploadScatter::MaskedBytes;
+    std::span<const MaskedUpload> open = masks;
     for (std::size_t chunkStart = 0; chunkStart < taken.size();) {
         std::size_t chunkEnd = chunkStart;
         std::size_t chunkBytes = 0;
@@ -160,30 +202,24 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
             gathered += taken[idx].dataSize;
             blocks += UploadScatter::BlocksOf(taken[idx]);
         }
-        if (!UploadScatter::Holds(gathered, blocks)) {
+        const bool joined = !open.empty() && UploadScatter::Holds(gathered + maskBytes, blocks + maskBlocks);
+        if (!joined && !UploadScatter::Holds(gathered, blocks)) {
             gathered = 0;
             blocks = 0;
+        }
+        const auto pieceBytes = gathered;
+        if (joined) {
+            gathered += maskBytes;
+            blocks += maskBlocks;
+            chunkBytes += maskBytes;
         }
         const auto table = UploadScatter::TableOffset(gathered);
         const auto alone = table + blocks * sizeof(UploadScatter::Block);
         chunkBytes += alone - gathered;
-        std::shared_ptr<Graphics::Buffer> staging;
-        std::size_t baseOffset = 0;
-        const bool suballoc = chunkBytes <= StagingSuballocMaxBytes;
-        if (suballoc) {
-            const std::size_t alignedOffset = (activeStagingOffset + 255u) & ~std::size_t{255u};
-            if (activeStaging == nullptr || alignedOffset + chunkBytes > activeStaging->Bytes().size()) {
-                activeStaging = this->staging(StagingChunkBytes);
-                activeStagingOffset = 0;
-                baseOffset = 0;
-            } else {
-                baseOffset = alignedOffset;
-            }
-            activeStagingOffset = baseOffset + chunkBytes;
-            staging = activeStaging;
-        } else {
-            staging = this->staging(chunkBytes);
-        }
+        auto room = stagingRoom(chunkBytes);
+        auto& staging = room.buffer;
+        const auto baseOffset = room.offset;
+        const bool suballoc = room.shared;
         const auto bytes = staging->Bytes().subspan(baseOffset);
         auto* block = reinterpret_cast<UploadScatter::Block*>(bytes.data() + table);
         std::size_t packed = 0;
@@ -211,6 +247,10 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
             at += upload.dataSize;
         }
         copyAlone();
+        if (joined) {
+            block = UploadScatter::Describe(block, bytes.data(), pieceBytes, open);
+            open = {};
+        }
         if (blocks != 0u) {
             scatter->Record(commands, staging->Handle(), baseOffset, gathered, blocks);
             scattered = true;
@@ -219,6 +259,11 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         if (!suballoc || kept.empty() || kept.back() != staging) kept.push_back(std::move(staging));
         chunkStart = chunkEnd;
     }
+    if (!open.empty()) {
+        scatterBlocks += recordMasks(commands, open, kept);
+        scattered = true;
+    }
+    scatterMasks += masks.size();
     if (scattered) {
         kept.push_back(scatter);
         ++scatterJobs;
@@ -228,9 +273,9 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         recorder->EndGpuTiming(timing, uploadBytes);
         recorder->MarkCovered(ResidentAccess);
     }
-    recordedUploads += taken.size();
+    recordedUploads += taken.size() + masks.size();
     recordedBytes += uploadBytes;
-    return taken.size();
+    return taken.size() + masks.size();
 }
 
 }

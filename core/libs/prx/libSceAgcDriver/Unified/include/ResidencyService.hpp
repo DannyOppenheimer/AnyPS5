@@ -133,8 +133,6 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> queued;
     std::map<std::uint64_t, std::uint64_t> served;
     std::map<std::uint64_t, std::uint64_t> imageServed;
-    std::uint64_t servedVersion = 1;
-    std::uint64_t touchedFrame = 0;
     std::uint64_t imageReleases = 0;
     std::uint64_t idleReleases = 0;
     std::uint64_t idleReleasedBytes = 0;
@@ -196,14 +194,24 @@ private:
     PFN_vkFreeCommandBuffers settleFreeCmdFn = nullptr;
     PFN_vkCmdCopyBuffer cmdCopyBufferFn = nullptr;
     std::vector<VkBufferCopy> copyRegionsScratch;
-    [[nodiscard]] bool scattersLocked(std::vector<FlatUpload>& taken);
+    [[nodiscard]] bool scattersLocked(std::vector<FlatUpload>& taken, std::vector<MaskedUpload>& masks);
+    struct StagingRoom {
+        std::shared_ptr<Graphics::Buffer> buffer;
+        std::size_t offset = 0;
+        bool shared = false;
+    };
+    [[nodiscard]] StagingRoom stagingRoom(std::size_t bytes);
+    std::uint32_t recordMasks(VkCommandBuffer commands, std::span<const MaskedUpload> masks, std::vector<std::shared_ptr<void>>& kept);
     std::shared_ptr<UploadScatter> scatter;
     bool scatterMade = false;
     std::uint64_t scatterJobs = 0;
     std::uint64_t scatterBlocks = 0;
+    std::uint64_t scatterMasks = 0;
     std::uint64_t scatterOverlaps = 0;
     std::vector<FlatUpload> takenUploadsScratch;
     UploadByteSlab takenBytesScratch;
+    std::vector<MaskedUpload> takenMasksScratch;
+    UploadByteSlab takenMaskBytesScratch;
     void clearMappedCache() const;
     mutable std::array<std::atomic<std::uint64_t>, 65536> mappedChunkCache{};
     mutable std::atomic<std::uint64_t> mappedCacheUnbinds{0};

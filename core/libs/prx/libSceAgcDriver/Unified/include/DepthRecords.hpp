@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 
 #include <algorithm>
 #include <array>
@@ -305,7 +306,7 @@ public:
     std::size_t NoteHtileWrites(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteGpuHtileWrites(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteGpuHtileWritesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
-    std::size_t NoteCpuWrites(std::uint64_t address, std::uint64_t bytes);
+    std::size_t NoteCpuWrites(std::span<const DirtyRange> ranges);
     [[nodiscard]] bool HtileFilled(std::uint64_t htileAddress, std::uint64_t bytes) const;
     [[nodiscard]] bool ClearsToZero() const { return !clearsNonZero.load(std::memory_order_relaxed); }
     void NoteClearDepth(float depth) { if (depth != 0.0f) clearsNonZero.store(true, std::memory_order_relaxed); }
@@ -540,6 +541,8 @@ private:
 
     void indexGatherPlans() const;
     void indexExtents() const;
+    [[nodiscard]] bool touchesPlane(std::uint64_t begin, std::uint64_t end) const;
+    std::size_t noteCpuWritesLocked(std::uint64_t address, std::uint64_t bytes);
     void overlapping(std::uint64_t address, std::uint64_t bytes, std::vector<std::size_t>& orders) const;
     void recordEarlyGpuHtileWrite(std::uint64_t address, std::uint64_t bytes);
 

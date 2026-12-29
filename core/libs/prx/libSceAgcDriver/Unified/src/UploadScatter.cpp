@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <string_view>
 #include <utility>
@@ -34,6 +35,14 @@ std::uint32_t UploadScatter::BlocksOf(const FlatUpload& upload) {
     return static_cast<std::uint32_t>((upload.dataSize + BlockBytes - 1u) / BlockBytes);
 }
 
+std::uint32_t UploadScatter::BlocksOf(const MaskedUpload& upload) {
+    std::uint32_t blocks = 0;
+    for (std::size_t at = 0; at < upload.mask.size(); at += MaskBytes / sizeof(std::uint32_t)) {
+        blocks += std::any_of(upload.mask.begin() + static_cast<std::ptrdiff_t>(at), upload.mask.begin() + static_cast<std::ptrdiff_t>(at + MaskBytes / sizeof(std::uint32_t)), [](std::uint32_t bits) { return bits != 0u; }) ? 1u : 0u;
+    }
+    return blocks;
+}
+
 std::size_t UploadScatter::TableOffset(std::size_t gathered) {
     return (gathered + TableAlignment - 1u) & ~(TableAlignment - 1u);
 }
@@ -46,6 +55,21 @@ UploadScatter::Block* UploadScatter::Describe(Block* next, std::size_t source, c
     for (std::size_t at = 0; at < upload.dataSize; at += BlockBytes) {
         const auto bytes = std::min(BlockBytes, upload.dataSize - at);
         *next++ = {static_cast<std::uint32_t>((source + at) / sizeof(std::uint32_t)), static_cast<std::uint32_t>(bytes / sizeof(std::uint32_t)), upload.device + at};
+    }
+    return next;
+}
+
+UploadScatter::Block* UploadScatter::Describe(Block* next, std::byte* gathered, std::size_t source, std::span<const MaskedUpload> uploads) {
+    constexpr auto MaskWords = MaskBytes / sizeof(std::uint32_t);
+    for (const auto& upload : uploads) {
+        for (std::size_t part = 0; part < PageBytes / BlockBytes; ++part) {
+            const auto mask = std::span(upload.mask).subspan(part * MaskWords, MaskWords);
+            if (std::ranges::none_of(mask, [](std::uint32_t bits) { return bits != 0u; })) continue;
+            std::memcpy(gathered + source, upload.data + part * BlockBytes, BlockBytes);
+            std::memcpy(gathered + source + BlockBytes, mask.data(), MaskBytes);
+            *next++ = {static_cast<std::uint32_t>(source / sizeof(std::uint32_t)), static_cast<std::uint32_t>(BlockWords) | Masked, upload.device + part * BlockBytes};
+            source += MaskedBytes;
+        }
     }
     return next;
 }

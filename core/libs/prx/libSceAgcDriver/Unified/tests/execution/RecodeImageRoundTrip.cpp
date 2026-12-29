@@ -271,6 +271,37 @@ void testStencilWritesKeepDepth(const Context& context) {
     require(records.RetireOverlapping(target.address, 64u) == 1u && record->Retired(), "a write of the depth plane retires the record");
 }
 
+void testCpuWritesFindTheirPlanes(const Context& context) {
+    namespace Images = AgcDriver::Unified::Images;
+    using AgcDriver::Unified::DirtyRange;
+    const auto require = [](bool condition, const char* what) {
+        if (!condition) throw std::runtime_error(std::string("CPU writes of depth planes: ") + what);
+    };
+    constexpr VkImageAspectFlags depth = VK_IMAGE_ASPECT_DEPTH_BIT;
+    constexpr VkImageAspectFlags stencil = VK_IMAGE_ASPECT_STENCIL_BIT;
+    DepthTarget target{};
+    target.address = 0x4200000000ull;
+    target.stencilAddress = 0x4200100000ull;
+    target.extent = {100u, 7u};
+    target.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    Images::DepthRecords records;
+    std::string reason;
+    const auto record = records.Find(context, target, reason);
+    require(record != nullptr, "a record is made");
+    record->SetTiling(0u, 0u);
+    record->SetInitialized();
+    const auto end = target.address + record->PlaneBytes();
+    require(end % 4096u != 0u, "the depth plane ends inside a page");
+    const auto page = end & ~std::uint64_t{4095u};
+    const std::vector<DirtyRange> beside{{page - 0x4000u, 16u}, {end, 4u}, {end + 64u, 4u}, {end + 128u, 4u}, {target.stencilAddress - 8u, 8u}};
+    require(records.NoteCpuWrites(beside) == 0u && record->TakePlaneWrites() == 0u, "changes beside the planes are none of theirs");
+    const std::vector<DirtyRange> inside{{end - 4u, 4u}, {end + 64u, 4u}, {end + 128u, 4u}};
+    require(records.NoteCpuWrites(inside) == 1u && record->TakePlaneWrites() == depth, "one of many changes of a page reaches the depth plane");
+    const std::vector<DirtyRange> across{{target.address - 4096u, 2u * 4096u}, {target.stencilAddress + 8u, 4u}, {target.stencilAddress + 16u, 4u}};
+    require(records.NoteCpuWrites(across) == 3u && record->TakePlaneWrites() == (depth | stencil), "a change over several pages and small ones reach both planes");
+    require(records.NoteCpuWrites({}) == 0u, "no change notes nothing");
+}
+
 std::vector<std::uint16_t> layerValues(const Context& context, VkImage image, std::uint32_t size, std::uint32_t layers) {
     Buffer readback(context, static_cast<std::size_t>(size) * size * layers * sizeof(std::uint16_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     CommandBatch batch(context);
@@ -510,6 +541,12 @@ int main() {
             }
             try {
                 testStencilWritesKeepDepth(context);
+            } catch (const std::exception& error) {
+                std::cerr << "FAIL " << error.what() << '\n';
+                ++failed;
+            }
+            try {
+                testCpuWritesFindTheirPlanes(context);
             } catch (const std::exception& error) {
                 std::cerr << "FAIL " << error.what() << '\n';
                 ++failed;

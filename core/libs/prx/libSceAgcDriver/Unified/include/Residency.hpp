@@ -127,8 +127,7 @@ public:
     [[nodiscard]] std::optional<DeviceSpan> Base(std::uint64_t address) const;
     [[nodiscard]] std::uint64_t MirrorAddress(std::uint64_t address) const;
     void Touch(std::uint64_t address, std::uint64_t frame);
-    void MarkServed(std::uint64_t address, std::uint64_t frame);
-    void TouchAll(const std::map<std::uint64_t, std::uint64_t>& starts, std::uint64_t frame, std::uint64_t startsVersion = 0);
+    void TouchAll(const std::map<std::uint64_t, std::uint64_t>& starts, std::uint64_t frame);
     std::size_t RemoveUnboundInside(std::uint64_t address, std::uint64_t size);
     std::vector<GuestSpan> Evict(std::uint64_t frame);
     [[nodiscard]] std::uint64_t IdleBytes(std::uint64_t frame) const;
@@ -163,7 +162,6 @@ private:
         std::uint64_t lastUse = 0;
         std::uint64_t heldChunks = 0;
         std::vector<bool> held;
-        bool servedCached = false;
     };
     using Ranges = std::map<std::uint64_t, Range>;
     struct Held {
@@ -200,10 +198,6 @@ private:
     std::uint64_t refusedCount = 0;
     std::uint64_t removals = 0;
     std::uint64_t sharedChunks = 0;
-    std::vector<Range*> cachedTouchedRanges;
-    std::uint64_t rangesVersion = 1;
-    std::uint64_t cachedRangesVersion = 0;
-    std::uint64_t cachedStartsVersion = 0;
     std::uint64_t gapRanges = 0;
 };
 

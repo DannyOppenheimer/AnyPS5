@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PendingFilter.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -33,6 +34,25 @@ struct FlatUpload {
     const std::byte* data = nullptr;
     std::size_t dataSize = 0;
     std::uint64_t device = 0;
+    std::uint64_t order = 0;
+};
+
+struct MaskedUpload {
+    static constexpr std::size_t Words = PageBytes / sizeof(std::uint32_t);
+
+    std::uint64_t handle = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t guest = 0;
+    std::byte* data = nullptr;
+    std::uint64_t device = 0;
+    std::uint64_t order = 0;
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::array<std::uint32_t, Words / 32u> mask{};
+
+    void Mark(std::uint64_t address, std::uint64_t bytes);
+    void Unmark(std::uint64_t address, std::uint64_t bytes);
+    [[nodiscard]] bool Any() const;
 };
 
 class UploadByteSlab {
@@ -93,6 +113,9 @@ public:
     bool PrepareFilled(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     std::vector<PendingUpload> Take();
     void TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes);
+    void TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes, std::vector<MaskedUpload>& outMasks, UploadByteSlab& outMaskBytes);
+    static void Flatten(std::vector<FlatUpload>& uploads, std::vector<MaskedUpload>& masks);
+    static void Settle(std::vector<FlatUpload>& uploads, std::vector<MaskedUpload>& masks);
     [[nodiscard]] bool Pending() const;
     [[nodiscard]] bool PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
     [[nodiscard]] bool PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra = {}, std::uint64_t* probes = nullptr) const;
@@ -104,6 +127,7 @@ public:
 private:
     void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false);
     [[nodiscard]] bool snapshotRuns(std::span<const DirtyRange> runs);
+    [[nodiscard]] bool maskRuns(std::span<const DirtyRange> runs);
     void announce(std::span<const DirtyRange> ranges);
     void clearFilterLocked();
     void retryDue();
@@ -125,10 +149,17 @@ private:
     std::map<std::uint64_t, std::uint64_t> deferred;
     bool copy(std::byte* destination, std::uint64_t address, std::size_t bytes) const;
     mutable SrwMutex mutex;
+    static constexpr std::size_t FewestMasked = 4;
     std::vector<FlatUpload> pending;
     UploadByteSlab pendingBytes;
+    std::uint64_t queued = 0;
+    std::vector<MaskedUpload> masks;
+    std::vector<std::uint64_t> maskPages;
+    UploadByteSlab maskBytes;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> maskHulls;
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingIntervals;
     mutable std::size_t pendingIndexed = 0;
+    mutable std::size_t hullsIndexed = 0;
     mutable bool pendingIntervalsDirty = false;
     UploadCounts counts;
 };

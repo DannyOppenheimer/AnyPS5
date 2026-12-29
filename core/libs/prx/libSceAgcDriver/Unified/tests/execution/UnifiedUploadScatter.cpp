@@ -149,6 +149,67 @@ void testEveryByteLands(const Context& context, UploadScatter& scatter, const Bu
     std::printf("%zu pieces of up to %zu bytes in %u lists: every byte right\n", count, largest, lists);
 }
 
+void testMaskedWordsLand(const Context& context, UploadScatter& scatter, const Buffer& target, Buffer& result, std::size_t pages, std::uint32_t oneIn, std::uint32_t seed) {
+    using AgcDriver::Unified::MaskedUpload;
+    constexpr std::size_t Page = MaskedUpload::Words * sizeof(std::uint32_t);
+    std::mt19937 random(seed);
+    std::vector<std::byte> expected(TargetBytes, std::byte{0x5a});
+    std::vector<std::byte> bytes(pages * Page);
+    for (auto& byte : bytes) byte = static_cast<std::byte>(random());
+    std::vector<MaskedUpload> masks(pages);
+    std::size_t words = 0;
+    std::uint32_t blocks = 0;
+    for (std::size_t index = 0; index < pages; ++index) {
+        auto& entry = masks[index];
+        const auto at = index * 3u * Page;
+        Require(at + 2u * Page <= TargetBytes, "upload scatter: too many masked pages for the test");
+        entry.data = bytes.data() + index * Page;
+        entry.device = target.DeviceAddress() + at;
+        for (std::size_t word = 0; word < MaskedUpload::Words; ++word) {
+            if (random() % oneIn != 0u) continue;
+            entry.Mark(entry.guest + word * sizeof(std::uint32_t), sizeof(std::uint32_t));
+            std::memcpy(expected.data() + at + word * sizeof(std::uint32_t), entry.data + word * sizeof(std::uint32_t), sizeof(std::uint32_t));
+            ++words;
+        }
+        blocks += UploadScatter::BlocksOf(entry);
+    }
+    std::vector<FlatUpload> pieces;
+    std::size_t gathered = 0;
+    for (std::size_t index = 0; index < pages; ++index) {
+        for (std::size_t word = random() % 16u; word + 8u < MaskedUpload::Words; word += 16u + random() % 64u) {
+            const auto at = (index * 3u + 1u) * Page + word * sizeof(std::uint32_t);
+            const auto size = (1u + random() % 8u) * sizeof(std::uint32_t);
+            pieces.push_back({0u, 0u, 0u, bytes.data() + index * Page + word * sizeof(std::uint32_t), size, target.DeviceAddress() + at});
+            std::memcpy(expected.data() + at, pieces.back().data, size);
+            gathered += size;
+            blocks += UploadScatter::BlocksOf(pieces.back());
+        }
+    }
+    const auto pieceBytes = gathered;
+    gathered += (blocks - pieces.size()) * UploadScatter::MaskedBytes;
+    const auto table = UploadScatter::TableOffset(gathered);
+    Buffer staged(context, table + blocks * sizeof(UploadScatter::Block), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    auto* const first = reinterpret_cast<UploadScatter::Block*>(staged.Bytes().data() + table);
+    auto* block = first;
+    std::size_t packed = 0;
+    for (const auto& piece : pieces) {
+        std::memcpy(staged.Bytes().data() + packed, piece.data, piece.dataSize);
+        block = UploadScatter::Describe(block, packed, piece);
+        packed += piece.dataSize;
+    }
+    block = UploadScatter::Describe(block, staged.Bytes().data(), pieceBytes, masks);
+    Require(static_cast<std::uint32_t>(block - first) == blocks, "upload scatter: masked blocks are counted wrong");
+    CommandBatch batch(context);
+    context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(batch.Handle(), target.Handle(), 0, TargetBytes, 0x5a5a5a5au);
+    RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    scatter.Begin();
+    scatter.Record(batch.Handle(), staged.Handle(), 0, gathered, blocks);
+    readBack(context, batch.Handle(), target, result);
+    batch.SubmitAndWait();
+    Require(std::memcmp(result.Bytes().data(), expected.data(), TargetBytes) == 0, "upload scatter: a masked page wrote other words than its own");
+    std::printf("%zu masked pages with %zu words: every byte right\n", pages, words);
+}
+
 void compareTimes(const Context& context, UploadScatter& scatter, const Buffer& target, std::size_t most, std::size_t largest, std::size_t gap) {
     std::mt19937 random(7u);
     const auto pieces = makePieces(target.DeviceAddress(), most, largest, gap, random);
@@ -193,6 +254,9 @@ int main() {
             testEveryByteLands(context, *scatter, target, result, 9000u, 2048u, 4096u, 1u, 2u);
             testEveryByteLands(context, *scatter, target, result, 100000u, 16u, 64u, 1u, 3u);
             testEveryByteLands(context, *scatter, target, result, 1500u, UploadScatter::LargestPiece, 8192u, 5u, 4u);
+            testMaskedWordsLand(context, *scatter, target, result, 1u, 2u, 5u);
+            testMaskedWordsLand(context, *scatter, target, result, 900u, 3u, 6u);
+            testMaskedWordsLand(context, *scatter, target, result, 900u, 400u, 7u);
             compareTimes(context, *scatter, target, 24u, 4096u, 8192u);
             compareTimes(context, *scatter, target, 100u, 8192u, 8192u);
             compareTimes(context, *scatter, target, 1000u, 2048u, 4096u);

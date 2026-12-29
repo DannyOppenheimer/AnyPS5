@@ -94,7 +94,6 @@ void ResidencyService::Detach() {
     mirrorTable.reset();
     served.clear();
     imageServed.clear();
-    ++servedVersion;
     cmdCopyBufferFn = nullptr;
     activeStaging.reset();
     activeStagingOffset = 0;
@@ -164,6 +163,8 @@ void ResidencyService::Detach() {
     copyRegionsScratch.clear();
     takenUploadsScratch.clear();
     takenBytesScratch.Clear(0);
+    takenMasksScratch.clear();
+    takenMaskBytesScratch.Clear(0);
     context.reset();
     windowDevice.store(0, std::memory_order_release);
     detaches.fetch_add(1, std::memory_order_relaxed);

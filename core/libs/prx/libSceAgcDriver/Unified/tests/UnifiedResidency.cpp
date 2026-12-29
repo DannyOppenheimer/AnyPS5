@@ -847,6 +847,118 @@ void testScatterDescribesEveryByte() {
     Expect(!UploadScatter::Fits({1u, 2u, 0u, uploads.front().data, 4u, Device + 2u}) && !UploadScatter::Fits({1u, 0u, 0u, uploads.front().data, 6u, Device}) && !UploadScatter::Fits({1u, 0u, 0u, uploads.front().data, UploadScatter::LargestPiece + 4u, Device}) && !UploadScatter::Fits({1u, 0u, 0u, uploads.front().data, 4u, 0u}), "uneven, large and unplaced pieces are copied");
 }
 
+void testManyChangesOfAPageGoAsOne() {
+    constexpr auto Word = sizeof(std::uint32_t);
+    GuestBlock guest;
+    const auto base = guest.base;
+    std::mt19937 random(5u);
+    const auto fill = [&](std::uint64_t at, std::size_t bytes) {
+        for (std::size_t index = 0; index < bytes; ++index) *guest.At(at + index) = static_cast<std::byte>(random());
+    };
+    fill(0u, 8u * PageBytes);
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    residency.Add(base, 2 * ChunkBytes);
+    Expect(uploads.PrepareFilled(base, ChunkBytes, 1), "the chunk of the masked pages is resident");
+    std::vector<std::byte> mirror(8u * PageBytes);
+    std::memcpy(mirror.data(), guest.At(0), mirror.size());
+    const auto change = [&](std::vector<DirtyRange> runs) {
+        for (const auto& run : runs) fill(run.address - base, static_cast<std::size_t>(run.size));
+        uploads.NoteDirty(runs);
+    };
+    const auto runsOf = [&](std::uint64_t page, std::uint64_t first, std::uint64_t step, std::uint64_t bytes, std::uint32_t count) {
+        std::vector<DirtyRange> runs;
+        for (std::uint32_t index = 0; index < count; ++index) runs.push_back({base + page * PageBytes + first + index * step, bytes});
+        return runs;
+    };
+    const auto land = [&](std::vector<FlatUpload>& pieces) {
+        for (const auto& piece : pieces) std::memcpy(mirror.data() + (piece.guest - base), piece.data, piece.dataSize);
+    };
+    const auto same = [&] { return std::memcmp(mirror.data(), guest.At(0), mirror.size()) == 0; };
+    std::vector<FlatUpload> flat;
+    UploadByteSlab bytes;
+    std::vector<MaskedUpload> masks;
+    UploadByteSlab maskBytes;
+    auto both = runsOf(1u, 16u, 48u, 8u, 80u);
+    const auto third = runsOf(3u, 0u, 1024u, 4u, 4u);
+    both.insert(both.end(), third.begin(), third.end());
+    change(both);
+    Expect(uploads.Pending(), "masked pages are pending");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> inside{{{base + PageBytes + 100u, base + PageBytes + 104u}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> beside{{{base + 2u * PageBytes, base + 3u * PageBytes}}};
+    Expect(uploads.PendingOverlapsRanges(inside) && !uploads.PendingOverlapsRanges(beside), "a masked page holds the memory from its first to its last change");
+    uploads.TakeFlat(flat, bytes, masks, maskBytes);
+    Expect(flat.empty() && masks.size() == 2u && !uploads.Pending() && !uploads.PendingOverlapsRanges(inside), "many changed words of a page become one masked page");
+    std::size_t words = 0;
+    bool right = true;
+    for (const auto& entry : masks) {
+        for (std::size_t word = 0; word < MaskedUpload::Words; ++word) {
+            const auto address = entry.guest + word * Word;
+            const bool changed = std::ranges::any_of(both, [&](const DirtyRange& run) { return run.address <= address && address < run.address + run.size; });
+            const bool marked = (entry.mask[word / 32u] >> (word % 32u) & 1u) != 0u;
+            right = right && marked == changed && (!marked || std::memcmp(entry.data + word * Word, guest.At(address - base), Word) == 0);
+            words += marked ? 1u : 0u;
+        }
+    }
+    Expect(right && words == 80u * 2u + 4u, "its mask names exactly the changed words, with their new values");
+    Expect(UploadScatter::BlocksOf(masks[0]) == 4u && UploadScatter::BlocksOf(masks[1]) == 4u, "every kilobyte with a changed word is one block");
+    ResidentUploads::Flatten(flat, masks);
+    land(flat);
+    Expect(masks.empty() && same(), "a masked page can be taken apart again");
+    const auto landMasks = [&] {
+        for (const auto& entry : masks) {
+            for (std::size_t word = 0; word < MaskedUpload::Words; ++word) {
+                if ((entry.mask[word / 32u] >> (word % 32u) & 1u) != 0u) std::memcpy(mirror.data() + (entry.guest - base) + word * Word, entry.data + word * Word, Word);
+            }
+        }
+    };
+    const auto meets = [&] {
+        return std::ranges::any_of(flat, [&](const FlatUpload& piece) {
+            return std::ranges::any_of(masks, [&](const MaskedUpload& entry) { return piece.device < entry.device + PageBytes && entry.device < piece.device + piece.dataSize; });
+        });
+    };
+    change(runsOf(1u, 0u, 48u, 8u, 80u));
+    change(runsOf(1u, 24u, 48u, 8u, 2u));
+    uploads.TakeFlat(flat, bytes, masks, maskBytes);
+    Expect(flat.empty() && masks.size() == 1u, "a masked page takes every later change of the same page");
+    landMasks();
+    Expect(same(), "and holds the newest bytes");
+    std::uint32_t met = 0;
+    for (std::uint32_t round = 0; round < 400u; ++round) {
+        for (std::uint32_t step = 0; step < 1u + random() % 5u; ++step) {
+            const auto page = random() % 3u;
+            const auto count = 1u + random() % 12u;
+            change(runsOf(page, Word * (random() % 40u), Word * (8u + random() % 60u), Word * (1u + random() % 8u), count));
+            if (random() % 4u == 0u) change({{base + Word * (random() % 2900u), Word * (1u + random() % 300u)}});
+            if (round % 8u == 5u) change({{base + random() % 11000u, 1u + random() % 40u}});
+        }
+        if (round % 2u == 0u) {
+            uploads.TakeFlat(flat, bytes);
+        } else {
+            uploads.TakeFlat(flat, bytes, masks, maskBytes);
+            const auto taken = masks.size();
+            const bool words = std::ranges::all_of(flat, [&](const FlatUpload& piece) { return (piece.device | piece.dataSize) % Word == 0u; });
+            met += meets() ? 1u : 0u;
+            ResidentUploads::Settle(flat, masks);
+            Expect(!meets(), "no piece is left on a masked page");
+            Expect(!words || masks.size() == taken, "pieces of whole words take no masked page apart");
+            if (round % 4u == 1u) landMasks();
+        }
+        land(flat);
+        if (round % 4u == 3u) landMasks();
+        if (same()) continue;
+        Expect(false, "pieces and masked pages in one list leave the newest bytes");
+        break;
+    }
+    Expect(met > 50u, "pieces on masked pages were met");
+    change(runsOf(1u, 1u, 48u, 8u, 40u));
+    uploads.TakeFlat(flat, bytes, masks, maskBytes);
+    Expect(masks.empty() && flat.size() == 40u, "changes that are no whole words stay pieces");
+    land(flat);
+    Expect(same(), "and reach the card all the same");
+}
+
 void testNewestPieceWins() {
     std::mt19937 random(12u);
     constexpr std::uint64_t Device = 0x7000000000u;
@@ -1166,6 +1278,7 @@ int main() {
     testGuardedDirtyUploadSkipsNewerGpuWrite();
     testRunsOfOnePageUploadLikeSingleRanges();
     testScatterDescribesEveryByte();
+    testManyChangesOfAPageGoAsOne();
     testNewestPieceWins();
     testSupersededUpload(false);
     testSupersededUpload(true);

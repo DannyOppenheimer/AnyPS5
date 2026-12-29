@@ -26,12 +26,18 @@ public:
     static constexpr std::size_t LargestPiece = std::size_t{16} << 10u;
     static constexpr std::size_t ScratchBytes = std::size_t{16} << 20u;
     static constexpr std::uint32_t FewestBlocks = 8u;
+    static constexpr std::uint32_t Masked = std::uint32_t{1} << 31u;
+    static constexpr std::size_t BlockWords = BlockBytes / sizeof(std::uint32_t);
+    static constexpr std::size_t MaskBytes = BlockWords / 8u;
+    static constexpr std::size_t MaskedBytes = BlockBytes + MaskBytes;
 
     [[nodiscard]] static bool Fits(const FlatUpload& upload);
     [[nodiscard]] static std::uint32_t BlocksOf(const FlatUpload& upload);
+    [[nodiscard]] static std::uint32_t BlocksOf(const MaskedUpload& upload);
     [[nodiscard]] static std::size_t TableOffset(std::size_t gathered);
     [[nodiscard]] static bool Holds(std::size_t gathered, std::uint32_t blocks);
     [[nodiscard]] static Block* Describe(Block* next, std::size_t source, const FlatUpload& upload);
+    [[nodiscard]] static Block* Describe(Block* next, std::byte* gathered, std::size_t source, std::span<const MaskedUpload> uploads);
     static bool KeepNewest(std::vector<FlatUpload>& uploads);
     [[nodiscard]] static std::shared_ptr<UploadScatter> Make(const Graphics::Context& context);
 

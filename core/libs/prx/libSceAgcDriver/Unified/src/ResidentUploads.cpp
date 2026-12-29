@@ -11,6 +11,7 @@
 #include <array>
 #include <cstring>
 #include <iterator>
+#include <ranges>
 #include <thread>
 #include <utility>
 
@@ -92,6 +93,25 @@ std::size_t UploadByteSlab::Held() const {
     return held;
 }
 
+void MaskedUpload::Mark(std::uint64_t address, std::uint64_t bytes) {
+    for (auto word = (address - guest) / sizeof(std::uint32_t), end = (address + bytes - guest) / sizeof(std::uint32_t); word < end;) {
+        const auto bit = static_cast<std::uint32_t>(word % 32u);
+        const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(32u - bit, end - word));
+        mask[word / 32u] |= (count == 32u ? ~std::uint32_t{0} : (std::uint32_t{1} << count) - 1u) << bit;
+        word += count;
+    }
+}
+
+void MaskedUpload::Unmark(std::uint64_t address, std::uint64_t bytes) {
+    const auto first = std::max(address, guest);
+    const auto last = std::min(address + bytes, guest + PageBytes);
+    for (auto word = (first - std::min(first, guest)) / sizeof(std::uint32_t); first < last && guest + word * sizeof(std::uint32_t) < last; ++word) mask[word / 32u] &= ~(std::uint32_t{1} << (word % 32u));
+}
+
+bool MaskedUpload::Any() const {
+    return std::ranges::any_of(mask, [](std::uint32_t bits) { return bits != 0u; });
+}
+
 void ResidentUploads::SetView(View next) {
     std::lock_guard lock(mutex);
     view = next;
@@ -103,15 +123,20 @@ void ResidentUploads::TrackPending(PendingFilter& next) {
     filter->Clear();
     for (const auto& [first, last] : due) filter->Add(first, last);
     for (const auto& item : pending) filter->Add(item.guest, item.guest + item.dataSize);
+    for (const auto& [first, last] : maskHulls) filter->Add(first, last);
 }
 
 void ResidentUploads::announce(std::span<const DirtyRange> ranges) {
     if (filter == nullptr) return;
-    for (const auto& range : ranges) filter->Add(range.address, range.address + range.size);
+    for (std::size_t at = 0; at < ranges.size();) {
+        const auto runs = ranges.subspan(at, SamePageRuns(ranges.subspan(at)));
+        filter->Add(runs.front().address, runs.back().address + runs.back().size);
+        at += runs.size();
+    }
 }
 
 void ResidentUploads::clearFilterLocked() {
-    if (filter != nullptr && pending.empty() && due.empty()) filter->Clear();
+    if (filter != nullptr && pending.empty() && due.empty() && masks.empty()) filter->Clear();
 }
 
 void ResidentUploads::SetAccessible(Accessible next) {
@@ -163,7 +188,7 @@ void removeDeferred(std::vector<FlatUpload>& pending, const Intervals& deferred)
         const auto keep = [&](std::uint64_t end) {
             if (cursor >= end) return;
             const auto offset = cursor - item.guest;
-            kept.push_back({item.handle, item.offset + offset, cursor, item.data + offset, end - cursor, item.device + offset});
+            kept.push_back({item.handle, item.offset + offset, cursor, item.data + offset, end - cursor, item.device + offset, item.order});
         };
         for (; it != deferred.end() && it->first < stop; ++it) {
             keep(it->first);
@@ -238,7 +263,7 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
             if (first == end) return;
             const auto bytes = static_cast<std::size_t>(end - first);
             const auto offset = first - cursor;
-            pending.push_back({piece.device.handle, piece.device.offset + offset, first, dst + (first - base), bytes, piece.device.address + offset});
+            pending.push_back({piece.device.handle, piece.device.offset + offset, first, dst + (first - base), bytes, piece.device.address + offset, ++queued});
             if (busy && full && !whole) busy->ForgetBusy(first, bytes);
             else if (busy) busy->StageBusy(first, {dst + (first - base), bytes});
             if (full) {
@@ -313,8 +338,49 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
         removeDeferred(pending, deferred);
         invalidateIntervalsLocked();
     }
+    if (failed && !retry) {
+        for (auto& entry : masks) {
+            for (const auto& [first, last] : deferred) entry.Unmark(first, last - first);
+        }
+    }
     if (pending.empty()) pendingBytes.Clear();
     else pendingBytes.TruncateAfter(pending.back().data + pending.back().dataSize);
+}
+
+bool ResidentUploads::maskRuns(std::span<const DirtyRange> runs) {
+    constexpr auto Word = sizeof(std::uint32_t);
+    const auto begin = runs.front().address;
+    const auto end = runs.back().address + runs.back().size;
+    const auto page = begin & ~(PageBytes - 1u);
+    const auto place = static_cast<std::size_t>(std::ranges::find(maskPages, page) - maskPages.begin());
+    const bool known = place != masks.size();
+    if ((!known && runs.size() < FewestMasked) || std::ranges::any_of(runs, [](const DirtyRange& run) { return (run.address | run.size) % Word != 0u; })) return false;
+    const auto pieces = residency.ResidentPieces(page, PageBytes);
+    if (pieces.size() != 1u || pieces[0].guest != page || pieces[0].device.bytes != PageBytes || pieces[0].device.address == 0u) return false;
+    const auto from = known ? std::min(masks[place].begin, begin) : begin;
+    const auto to = known ? std::max(masks[place].end, end) : end;
+    const auto bytes = static_cast<std::size_t>(to - from);
+    if (committed && !(accessible && accessible(reinterpret_cast<const void*>(from), bytes, false))) return false;
+    alignas(64) std::array<std::byte, PageBytes> held;
+    if (!copy(held.data(), from, bytes)) return false;
+    if (!known) {
+        const auto& device = pieces[0].device;
+        masks.push_back({device.handle, device.offset, page, maskBytes.Allocate(PageBytes), device.address, 0u, 0u, 0u, {}});
+        maskPages.push_back(page);
+    }
+    auto& entry = masks[place];
+    entry.order = ++queued;
+    entry.begin = from;
+    entry.end = to;
+    std::memcpy(entry.data + (from - page), held.data(), bytes);
+    for (const auto& run : runs) {
+        entry.Mark(run.address, run.size);
+        counts.dirtyBytes += run.size;
+    }
+    counts.dirtyUploads += runs.size();
+    maskHulls.emplace_back(begin, end);
+    if (busy) busy->StageBusy(begin, {held.data() + (begin - from), static_cast<std::size_t>(runs.front().size)});
+    return true;
 }
 
 bool ResidentUploads::snapshotRuns(std::span<const DirtyRange> runs) {
@@ -322,6 +388,7 @@ bool ResidentUploads::snapshotRuns(std::span<const DirtyRange> runs) {
     const auto end = runs.back().address + runs.back().size;
     const auto bytes = static_cast<std::size_t>(end - begin);
     if (overlapsAny(due, begin, end) || overlapsAny(deferred, begin, end)) return false;
+    if (maskRuns(runs)) return true;
     const auto pieces = residency.ResidentPieces(begin, bytes);
     if (pieces.empty()) {
         for (const auto& run : runs) counts.skippedBytes += run.size;
@@ -336,7 +403,7 @@ bool ResidentUploads::snapshotRuns(std::span<const DirtyRange> runs) {
         const auto size = static_cast<std::size_t>(run.size);
         auto* held = pendingBytes.Allocate(size);
         std::memcpy(held, page.data() + offset, size);
-        pending.push_back({pieces[0].device.handle, pieces[0].device.offset + offset, run.address, held, size, pieces[0].device.address + offset});
+        pending.push_back({pieces[0].device.handle, pieces[0].device.offset + offset, run.address, held, size, pieces[0].device.address + offset, ++queued});
         counts.dirtyBytes += size;
     }
     counts.dirtyUploads += runs.size();
@@ -430,9 +497,128 @@ bool ResidentUploads::PrepareFilled(std::uint64_t address, std::uint64_t size, s
     return residency.Translate(address, size).has_value();
 }
 
+void ResidentUploads::Flatten(std::vector<FlatUpload>& uploads, std::vector<MaskedUpload>& masks) {
+    constexpr auto Word = sizeof(std::uint32_t);
+    if (masks.empty()) return;
+    std::ranges::sort(masks, {}, &MaskedUpload::order);
+    std::vector<FlatUpload> all;
+    all.reserve(uploads.size() + masks.size() * 32u);
+    std::size_t at = 0;
+    for (const auto& entry : masks) {
+        for (; at < uploads.size() && uploads[at].order < entry.order; ++at) all.push_back(uploads[at]);
+        for (std::size_t word = 0; word < MaskedUpload::Words;) {
+            const auto marked = [&](std::size_t index) { return (entry.mask[index / 32u] >> (index % 32u) & 1u) != 0u; };
+            if (!marked(word)) {
+                ++word;
+                continue;
+            }
+            auto end = word + 1u;
+            while (end < MaskedUpload::Words && marked(end)) ++end;
+            const auto from = word * Word;
+            all.push_back({entry.handle, entry.offset + from, entry.guest + from, entry.data + from, (end - word) * Word, entry.device + from, entry.order});
+            word = end;
+        }
+    }
+    for (; at < uploads.size(); ++at) all.push_back(uploads[at]);
+    uploads.swap(all);
+    masks.clear();
+}
+
+void ResidentUploads::Settle(std::vector<FlatUpload>& uploads, std::vector<MaskedUpload>& masks) {
+    constexpr auto Word = sizeof(std::uint32_t);
+    if (uploads.empty() || masks.empty()) return;
+    struct Meeting {
+        std::uint32_t upload = 0;
+        std::uint32_t mask = 0;
+    };
+    struct Scratch {
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> pages;
+        std::vector<Meeting> meetings;
+        std::vector<char> apart;
+    };
+    static FastTls<Scratch> scratchTls;
+    auto& scratch = scratchTls.Get();
+    auto& pages = scratch.pages;
+    auto& meetings = scratch.meetings;
+    auto& apart = scratch.apart;
+    pages.clear();
+    meetings.clear();
+    apart.assign(masks.size(), 0);
+    for (std::uint32_t index = 0; index < masks.size(); ++index) pages.emplace_back(masks[index].device, index);
+    std::ranges::sort(pages);
+    bool anyApart = false;
+    for (std::uint32_t index = 0; index < uploads.size(); ++index) {
+        const auto& upload = uploads[index];
+        const auto end = upload.device + upload.dataSize;
+        const bool whole = (upload.device | upload.dataSize) % Word == 0u;
+        for (auto next = std::ranges::upper_bound(pages, upload.device, {}, [](const auto& page) { return page.first + PageBytes; }); next != pages.end() && next->first < end; ++next) {
+            if (whole) meetings.push_back({index, next->second});
+            else apart[next->second] = 1;
+            anyApart = anyApart || !whole;
+        }
+    }
+    if (anyApart) std::erase_if(meetings, [&](const Meeting& meeting) { return apart[meeting.mask] != 0; });
+    const auto shared = [&](const Meeting& meeting) {
+        const auto& upload = uploads[meeting.upload];
+        const auto& entry = masks[meeting.mask];
+        return std::pair{std::max(upload.device, entry.device) - entry.device, std::min(upload.device + upload.dataSize, entry.device + PageBytes) - entry.device};
+    };
+    for (const auto& meeting : meetings | std::views::reverse) {
+        const auto& upload = uploads[meeting.upload];
+        auto& entry = masks[meeting.mask];
+        if (upload.order > entry.order) continue;
+        const auto [first, last] = shared(meeting);
+        for (auto at = first; at < last; at += Word) {
+            auto& bits = entry.mask[at / Word / 32u];
+            const auto bit = std::uint32_t{1} << (at / Word % 32u);
+            if ((bits & bit) != 0u) continue;
+            std::memcpy(entry.data + at, upload.data + (entry.device + at - upload.device), Word);
+            bits |= bit;
+        }
+    }
+    for (const auto& meeting : meetings) {
+        const auto& upload = uploads[meeting.upload];
+        auto& entry = masks[meeting.mask];
+        if (upload.order < entry.order) continue;
+        const auto [first, last] = shared(meeting);
+        std::memcpy(entry.data + first, upload.data + (entry.device + first - upload.device), last - first);
+        entry.Mark(entry.guest + first, last - first);
+    }
+    if (!meetings.empty()) {
+        std::vector<FlatUpload> kept;
+        kept.reserve(uploads.size());
+        auto meeting = meetings.begin();
+        for (std::uint32_t index = 0; index < uploads.size(); ++index) {
+            const auto& upload = uploads[index];
+            const auto end = upload.device + upload.dataSize;
+            auto cursor = upload.device;
+            const auto keep = [&](std::uint64_t until) {
+                if (cursor >= until) return;
+                const auto offset = cursor - upload.device;
+                kept.push_back({upload.handle, upload.offset + offset, upload.guest + offset, upload.data + offset, static_cast<std::size_t>(until - cursor), cursor, upload.order});
+            };
+            for (; meeting != meetings.end() && meeting->upload == index; ++meeting) {
+                const auto page = masks[meeting->mask].device;
+                keep(page);
+                cursor = std::max(cursor, page + PageBytes);
+            }
+            keep(end);
+        }
+        uploads.swap(kept);
+    }
+    if (!anyApart) return;
+    std::vector<MaskedUpload> loose;
+    std::vector<MaskedUpload> settled;
+    for (std::size_t index = 0; index < masks.size(); ++index) (apart[index] != 0 ? loose : settled).push_back(masks[index]);
+    masks.swap(settled);
+    Flatten(uploads, loose);
+}
+
 std::vector<PendingUpload> ResidentUploads::Take() {
     std::lock_guard lock(mutex);
     retryDue();
+    Flatten(pending, masks);
+    maskPages.clear();
     std::vector<PendingUpload> taken;
     taken.reserve(pending.size());
     for (const auto& item : pending) {
@@ -442,18 +628,39 @@ std::vector<PendingUpload> ResidentUploads::Take() {
     }
     pending.clear();
     pendingBytes.Clear();
+    maskBytes.Clear();
+    maskHulls.clear();
     invalidateIntervalsLocked();
     clearFilterLocked();
     return taken;
 }
 
 void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes) {
+    std::vector<MaskedUpload> taken;
+    UploadByteSlab bytes;
+    TakeFlat(outUploads, outBytes, taken, bytes);
+    for (auto& entry : taken) {
+        auto* const kept = outBytes.Allocate(PageBytes);
+        std::memcpy(kept, entry.data, PageBytes);
+        entry.data = kept;
+    }
+    Flatten(outUploads, taken);
+}
+
+void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes, std::vector<MaskedUpload>& outMasks, UploadByteSlab& outMaskBytes) {
     outUploads.clear();
     outBytes.Clear();
+    outMasks.clear();
+    outMaskBytes.Clear();
     std::lock_guard lock(mutex);
     retryDue();
     outUploads.swap(pending);
     std::swap(outBytes, pendingBytes);
+    std::erase_if(masks, [](const MaskedUpload& entry) { return !entry.Any(); });
+    outMasks.swap(masks);
+    maskPages.clear();
+    std::swap(outMaskBytes, maskBytes);
+    maskHulls.clear();
     invalidateIntervalsLocked();
     clearFilterLocked();
 }
@@ -461,10 +668,11 @@ void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSl
 void ResidentUploads::invalidateIntervalsLocked() const {
     pendingIntervalsDirty = true;
     pendingIndexed = 0;
+    hullsIndexed = 0;
 }
 
 void ResidentUploads::ensureIntervalsLocked() const {
-    if (!pendingIntervalsDirty && pendingIndexed == pending.size()) return;
+    if (!pendingIntervalsDirty && pendingIndexed == pending.size() && hullsIndexed == maskHulls.size()) return;
     if (pendingIntervalsDirty) {
         pendingIntervals.clear();
         pendingIntervals.reserve(due.size() + pending.size());
@@ -482,6 +690,8 @@ void ResidentUploads::ensureIntervalsLocked() const {
         }
     }
     pendingIndexed = pending.size();
+    pendingIntervals.insert(pendingIntervals.end(), maskHulls.begin() + static_cast<std::ptrdiff_t>(hullsIndexed), maskHulls.end());
+    hullsIndexed = maskHulls.size();
     if (pendingIntervals.size() > 1u) {
         std::sort(pendingIntervals.begin(), pendingIntervals.end());
         std::size_t out = 0;
@@ -525,13 +735,13 @@ bool ResidentUploads::pendingOverlapsRangesLocked(std::span<const std::pair<std:
 
 bool ResidentUploads::Pending() const {
     std::shared_lock lock(mutex);
-    return !pending.empty() || !due.empty();
+    return !pending.empty() || !due.empty() || !masks.empty();
 }
 
 bool ResidentUploads::PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const {
     {
         std::shared_lock lock(mutex);
-        if (!pendingIntervalsDirty && pendingIndexed == pending.size()) return pendingOverlapsLocked(overlaps);
+        if (!pendingIntervalsDirty && pendingIndexed == pending.size() && hullsIndexed == maskHulls.size()) return pendingOverlapsLocked(overlaps);
     }
     std::lock_guard lock(mutex);
     ensureIntervalsLocked();
@@ -541,7 +751,7 @@ bool ResidentUploads::PendingOverlaps(const std::function<bool(std::uint64_t, st
 bool ResidentUploads::PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) const {
     {
         std::shared_lock lock(mutex);
-        if (!pendingIntervalsDirty && pendingIndexed == pending.size()) return pendingOverlapsRangesLocked(ranges, extra, probes);
+        if (!pendingIntervalsDirty && pendingIndexed == pending.size() && hullsIndexed == maskHulls.size()) return pendingOverlapsRangesLocked(ranges, extra, probes);
     }
     std::lock_guard lock(mutex);
     ensureIntervalsLocked();
@@ -556,12 +766,22 @@ void ResidentUploads::trim(const std::vector<GuestSpan>& released) {
         subtract(deferred, span.address, span.address + span.size);
     }
     invalidateIntervalsLocked();
+    std::erase_if(masks, [&](MaskedUpload& entry) {
+        const auto pieces = residency.ResidentPieces(entry.guest, PageBytes);
+        if (pieces.size() != 1u || pieces[0].guest != entry.guest || pieces[0].device.bytes != PageBytes) return true;
+        entry.handle = pieces[0].device.handle;
+        entry.offset = pieces[0].device.offset;
+        entry.device = pieces[0].device.address;
+        return false;
+    });
+    maskPages.clear();
+    for (const auto& entry : masks) maskPages.push_back(entry.guest);
     if (pending.empty()) return;
     std::vector<FlatUpload> kept;
     kept.reserve(pending.size());
     for (const auto& upload : pending) {
         for (const auto& piece : residency.ResidentPieces(upload.guest, upload.dataSize)) {
-            kept.push_back({piece.device.handle, piece.device.offset, piece.guest, upload.data + (piece.guest - upload.guest), piece.device.bytes, piece.device.address});
+            kept.push_back({piece.device.handle, piece.device.offset, piece.guest, upload.data + (piece.guest - upload.guest), piece.device.bytes, piece.device.address, upload.order});
         }
     }
     pending.swap(kept);

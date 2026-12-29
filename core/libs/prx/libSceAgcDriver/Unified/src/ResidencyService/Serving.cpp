@@ -91,7 +91,7 @@ std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::ui
         if (auto [at, added] = imageServed.try_emplace(address, end); !added) at->second = std::max(at->second, end);
     }
     const auto now = frame.load(std::memory_order_relaxed);
-    ledger->MarkServed(address, now);
+    ledger->Touch(address, now);
     for (const auto& [from, to] : committed) {
         const auto first = std::max(from, address);
         const auto last = std::min(to, end);
@@ -144,7 +144,7 @@ bool ResidencyService::ServeFaultPage(std::uint64_t page, std::uint64_t allocati
             return false;
         }
     }
-    if (served.try_emplace(page, end).second) ledger->MarkServed(page, now);
+    if (served.try_emplace(page, end).second) ledger->Touch(page, now);
     ++faultPagesServed;
     return true;
 }

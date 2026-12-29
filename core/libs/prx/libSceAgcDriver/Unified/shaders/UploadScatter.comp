@@ -20,10 +20,17 @@ layout(push_constant) uniform Push {
 } push;
 
 const uint WordsEach = 4u;
+const uint Masked = 0x80000000u;
 
 void main() {
     Block block = push.table.blocks[push.first + gl_WorkGroupID.x];
+    uint count = block.count & ~Masked;
     uint begin = gl_LocalInvocationID.x * WordsEach;
-    uint end = min(begin + WordsEach, block.count);
-    for (uint at = begin; at < end; ++at) block.target.words[at] = push.data.words[block.source + at];
+    uint end = min(begin + WordsEach, count);
+    if (begin >= end) return;
+    uint kept = 0xfu;
+    if ((block.count & Masked) != 0u) kept = push.data.words[block.source + count + (begin >> 5u)] >> (begin & 31u);
+    for (uint at = begin; at < end; ++at) {
+        if (((kept >> (at - begin)) & 1u) != 0u) block.target.words[at] = push.data.words[block.source + at];
+    }
 }

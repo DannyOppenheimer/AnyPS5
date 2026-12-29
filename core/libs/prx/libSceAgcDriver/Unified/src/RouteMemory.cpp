@@ -166,7 +166,7 @@ std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk) {
             Downgrades::WatchPoll();
         }
         const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
-        for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
+        Images::Depths().NoteCpuWrites(upload);
         if (Downgrades::Watching()) {
             for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by the consume", range.address, range.size);
         }
@@ -712,7 +712,7 @@ static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint6
         if (!ranges.empty()) {
             const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
             if (written != nullptr) *written = !upload.empty();
-            for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
+            Images::Depths().NoteCpuWrites(upload);
             if (Downgrades::Watching()) {
                 for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by a consume of a draw's reads", range.address, range.size);
             }

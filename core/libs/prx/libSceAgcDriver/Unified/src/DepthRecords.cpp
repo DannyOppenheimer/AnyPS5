@@ -829,10 +829,32 @@ bool DepthRecords::HtileFilled(std::uint64_t htileAddress, std::uint64_t bytes) 
     return bytes != 0u && fill.begin == htileAddress && fill.end >= htileAddress + bytes;
 }
 
-std::size_t DepthRecords::NoteCpuWrites(std::uint64_t address, std::uint64_t bytes) {
-    if (bytes == 0u) return 0u;
+std::size_t DepthRecords::NoteCpuWrites(std::span<const DirtyRange> ranges) {
+    if (ranges.empty()) return 0u;
     std::lock_guard lock(mutex);
     indexExtents();
+    std::size_t noted = 0;
+    for (std::size_t at = 0; at < ranges.size();) {
+        const auto runs = ranges.subspan(at, SamePageRuns(ranges.subspan(at)));
+        at += runs.size();
+        if (!touchesPlane(runs.front().address, runs.back().address + runs.back().size)) continue;
+        for (const auto& run : runs) noted += noteCpuWritesLocked(run.address, run.size);
+    }
+    return noted;
+}
+
+bool DepthRecords::touchesPlane(std::uint64_t begin, std::uint64_t end) const {
+    auto at = std::partition_point(extents.begin(), extents.end(), [end](const Extent& extent) { return extent.begin < end; });
+    while (at != extents.begin()) {
+        --at;
+        if (at->reach <= begin) return false;
+        if (at->end > begin) return true;
+    }
+    return false;
+}
+
+std::size_t DepthRecords::noteCpuWritesLocked(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return 0u;
     const auto end = address + bytes;
     std::vector<std::pair<std::size_t, VkImageAspectFlags>> hit;
     auto at = std::partition_point(extents.begin(), extents.end(), [end](const Extent& extent) { return extent.begin < end; });
