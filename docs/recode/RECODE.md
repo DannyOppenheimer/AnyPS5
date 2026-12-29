@@ -1413,6 +1413,8 @@ Optimisations have broken these before, so:
   without a lock, which his check for host imports could not see; large memory blocks that were not looked at again after three clean walks; copies onto pages his rule refuses.
   Rule: his core gets his text back. The first is on with `ANYPS5_UNIFIED` only and tied to his check there (`BeginPointerImport`), the second is gone, the third is behind the switch.
   Compare a failing test with his untouched code first (`scripts/mergesuite.sh upstream`).
+  A changed line in a file both cores use stands in `#if ANYPS5_UNIFIED`, with his line in the `#else`, also when it looks harmless for both (29 Dec: image steps in `PassHazards`, `RecordMeshArguments`,
+  the flip a title waits for). `work/clean/hislines.py` compares the original core's view of every shared file with his text; it says "0 files lose lines of his" before a push.
 - **I92. A block the lanes of a wave enter on their own gets no lane exchange, whoever plans it.** Found on 28 Dec after the merge: 21 of 594 saved shaders, the largest ones of 007 among them,
   fell back to two lanes per invocation (up to 1.7 times the size), because an exchange sat in a branch the lanes take differently. boykopovar's `fbf697f292` makes scalar branches uniform with
   an exchange when a barrier hangs on them, and took every wave-mask branch for a barrier, also the ones `LaneRegions` had freed. The barrier of a wait for stores (`835d6c6418`) was not known to `LaneRegions` either.
@@ -1476,7 +1478,12 @@ Optimisations have broken these before, so:
   (b) There is a fixed number of rounds. Work that is still not ready goes the full way.
   (c) A pending write-back only counts when the work reads its bytes. The page alone is not enough to leave the short path, and never enough to call the bytes current.
   (d) A pass that was closed only by a label or a wait between two steps may be taken up again when its key (views, size, layers, samples) is the draw's own; targets and depth are asked as for a new pass (I98).
+  Not when a clear of metadata is known that `promoteTargets` has not seen for these targets (`targetsSettled`).
   (e) The retry leaves the record of the pass first: a setup that points into it would outlive it.
+  (f) An image that only lies over a target keeps its form. The self-check of 007 on 29 December found about 1 of 10,000 draws of one program where the usual path ended the pass and the short path drew on. The
+  short path was right: while a clear waited anywhere, `promoteTargets` gave every image over the target the target's format, also older ones of another size whose memory the target had taken over, a new image,
+  a copy and a new pass for nothing. Now only the image that holds the target (`Images::HoldsImage`) changes its format there; one that a draw reads while it draws over it, or whose own clear waits, is changed
+  as before. Test: `agc_unified_images` (`testImagesOverATarget`).
   Tests: `agc_driver_unified_pass_starts` (targets never seen, a pass taken up again behind a label store, two targets in turn with labels between the draws, an image read through a description never seen).
 - **I103. Rows of draws that only differ in their data are written by the encoder thread.** No picture fault behind it. In Astro Bot 3,000 of 5,200 draws a frame differ from the draw before them only in constants, push words and
   offsets. The recorder now asks about such a row once and hands it over (`DrawRecorder/EncodedBlocks.cpp`); `EncodedDraws::Expander` fills in the data and gives the Vulkan calls.
@@ -1502,6 +1509,39 @@ Optimisations have broken these before, so:
 - **I105. Changed memory of a waiting submission may be collected by a helper, but the ticket decides.** `rc consume` (`ConsumeAhead`) collects it while the lane still decodes the submission before (`Front::Behind`).
   Rule: the lane still covers the ticket of every submission before its first operation (`ConsumeTickets::Cover`), whether the helper came first or not, and a pass that was already running when the ticket was drawn does not count.
   `APS5_RECODE_CONSUME_AHEAD=0` leaves it to the lane. Test: `agc_unified_consume_publishes`.
+- **I106. A builder never waits for the lock of the memory core.** No picture fault behind it. The builders look at the memory of the draws they made; eight of them stood in line for one lock, and the record
+  thread stood behind them, 1.3 of its 21 ms a frame in Astro Bot.
+  Rule: whoever only looks ahead tries the lock (`RouteMemory::TryConsumeIn`). If it is taken, the operation is not `prepared` and `rc ahead` looks at it. The record thread itself always waits: its look is the
+  one that counts.
+- **I107. The lane copies no shader registers.** No picture fault behind it. Every draw took a copy of 1 KB of registers along, 2.5 of the lane's 18 ms a frame, for the few that are worked out anew.
+  (a) A job holds the words that differ from draw to draw (its patch) and a shared copy of the registers with the same contents beside them, found by that content (`SharedBases`, `StructKeys::DrawShaderBase`).
+  `BuiltDrawJob::Shader()` puts both together for whoever needs whole registers. A patch that hit the limit of the key takes a full copy as before.
+  (b) A remembered draw reads the user words of a stage from the patch, at the place learned with it (`Plans::LearnUserWords`). Only if every word is there in one piece (`wordsKnown`); otherwise it asks for the
+  registers (`Plans::ReadsRegisters`).
+  Test: `agc_unified_replay` (`testWordsFromPatch`).
+- **I108. A pass without a target is a pass like any other.** No picture fault behind it. Astro Bot draws about 50 times a frame only to write buffers. Their pass was never remembered, so each took the usual
+  path, 23 us instead of 4.
+  Rule: `rememberRecordTargets` keeps an empty list too. A draw that writes buffers may begin a pass on its own when its writes are registered (I25), its step is known (I47) and no store waits for that memory; the
+  barrier in front then covers shader writes whatever the command before it covered. Test: `agc_driver_unified_pass_starts` (three rounds of writes to the same words, a wait of the game between them).
+- **I109. Operations travel as pointers.** No picture fault behind it. An operation is 640 bytes; it was copied into the job, out of the job and into a queue that asked for memory every time.
+  Rule: items come from `Loop::NewItem` and go back through `Loop::RetireItems`, which lets go of everything they hold. After `Push` the job has no item any more. The committing thread takes up to 16 finished
+  jobs at once and hands them over in one go; `inFlightQueueCounts` falls only after that, and whoever wants to go behind the builds asks for this count, not for the jobs still waiting. An operation that was
+  worked out anew never holds back the finished ones before it. Once a builder has marked a job done it belongs to the committing thread: what the builder still needs of it, it takes before (29 Dec: Astro Bot
+  stopped in `rc builder` 126 s into a run, reading the queue number of a job whose item was already gone). Test: `agc_unified_record_queue`.
+- **I110. What the record thread will ask about is fetched before it asks.** The draws of a pack are asked about together, from lists a builder on another core wrote; 5,300 draws a frame, 7 us a question.
+  `RecordQueue::LookAhead` names the pack that begins four operations ahead (its head) and two ahead (its lists), `Touches::Prefetch` fetches them. The label table keeps the last four stores of a word in one
+  cache line instead of a list of nodes; states with the same targets, extent and samples carry the same number (`DrawChain::PassShapeOf`), so a setup is placed in a pass without comparing them. A depth image
+  waits only for the memory of its tile data, not for every copy in flight.
+- **I111. A vertex buffer is not held against unsaved images, on no path.** No picture fault behind it. Astro Bot binds vertex buffers of 64 MiB; small images that are not saved lie inside, and about 100 packs a frame
+  fell back to a check for every single draw. The usual path saves images for what a shader reads as a buffer (`uses` before `imageBegin`), never for vertex buffers, so the short path has no reason to.
+  Rule: in a pack a vertex buffer has a span of its own (`InputSpan::vertex`), never joined with indices or read by another kind. One with unsaved images inside is remembered in `chainVertices`, not in the checked
+  ranges: a constant or an index at the same place is still asked about. Write-backs that wait (`pendingGhosts`) count for vertex buffers as before, and a write into one drops it. Test: `agc_unified_draw_packs`.
+- **I112. A small write of the game's own threads asks cheaply first.** No picture fault behind it. Whatever our library writes for the game (command packets, register lists on the caller's stack) first settles
+  what the card may still write there. Astro Bot makes 13,500 such writes a frame, 95 % of them to the caller's own stack, 0.33 us each, 15 of the 23 ms its four drawing threads use; every one tried to take the
+  record thread's lock.
+  Rule: an answer that is nearly always "nothing" is found without a lock and without a shared counter. `flushLinearTarget` asks `Images::LinearTargetsDrawn` first; a thread keeps the list of pending writes and
+  the gap around the last address until the list changes (`ThreadSnapshotOverlaps`, `publishGeneration`); variables of a thread on this path are `ThreadVariable`, the runtime's own cost a call and a lookup each.
+  The order stays: a write into a range the card still writes waits as before. Tests: `agc_unified_host_writes`, `guest_arena*`.
 
 **Checking a change against these rules**
 
@@ -1648,9 +1688,10 @@ all games; its plan is 6.2.
 - **007, one GPU hang (27 Dec 08:16, cutscene at 107 s), cause unknown:** a shader ran forever, no bad address, with the first
   build of I25 (l) and (m). Not seen again in about 30 runs since, 22 of them only to look for it. If it comes back: repeat with
   `APS5_GPU_CHECKPOINTS=1`, then with `APS5_RECODE_DRAW_CHAIN=0`.
-- **Test `agc_driver_buffer_descriptor_differential` (29 Dec): right in its first runs, then wrong in every one, also in boykopovar's untouched code.** One program per run stores the wrong fourth
-  word (`buffer_store_dwordx4` or `buffer_store_format_xyzw`), in all 64 cases of one pipeline. The program file is the same, a copy under another name is right again: so NVIDIA's driver (617.42)
-  puts a newly optimised, wrong version of a shader into its cache after a few runs. Not ours, but a candidate for picture faults that come and go (compare I36).
+- **Test `agc_driver_buffer_descriptor_differential` (29 Dec): NVIDIA's driver (617.42) replaces the compiled code of one buffer-write shader in the middle of a run by a wrong one.** Also in boykopovar's
+  untouched code. Passing and failing runs hand the driver the same 1,484 modules, every compute pipeline is created once, and the wrong cases are one unbroken stretch that ends with the next shader: one
+  word of `buffer_store_dwordx4` or `buffer_store_format_xyzw` keeps an older value. It comes when the machine is busy, 30 quiet runs passed. The test prints at most 64 differences, so their number says
+  nothing. Not ours, but a candidate for picture faults that come and go (compare I36). To do: find the pattern of the store and avoid it in the shared compiler.
 
 ### 6.1 Constant 60 fps in the 007 cutscene (current plan, 26 Dec)
 
@@ -2012,7 +2053,7 @@ that part. `work/clean/doccheck.py` in the maintainer's work folder checks that 
 
 | Piece | File | What it does |
 |---|---|---|
-| Queues to the recorder | `RecordQueue.cpp`, `RecordState.cpp` | operations waiting to be recorded, state per queue |
+| Queues to the recorder | `RecordQueue.cpp`, `RecordState.cpp` | operations waiting to be recorded (pointers to kept items, I109), state per queue |
 | Record thread | `RecordLoop/SharedThread.cpp` | the one loop over all queues, its order and its sleep |
 | Runner of a queue | `RecordLoop/Runner.hpp`, `RecordLoop/Steps.cpp`, `RecordLoop/Items.cpp` | one step, parking, submitting in time; conditions and flips |
 | Its work | `RecordLoop/Draws.cpp`, `RecordLoop/Stores.cpp`, `RecordLoop/Waits.cpp` | draws and dispatches; stores, copies, time stamps, interrupts; waits of the game |
