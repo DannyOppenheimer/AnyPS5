@@ -23,17 +23,17 @@ bool runReadLists(const ReadLists::StageKey& key, std::span<const std::uint32_t>
         ReadLists::NoteRun(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()));
     };
     ReadLists::Note(ReadLists::Count::Stages);
-    const auto found = ReadLists::Lookup(key);
-    auto miss = ReadLists::Count::NoList;
+    auto& found = hit.found;
+    ReadLists::Lookup(key, userData, found);
+    auto miss = found.refused ? ReadLists::Count::Ineligible : found.other ? ReadLists::Count::KeyChanged : ReadLists::Count::NoList;
     bool guardChanged = false;
     ReadLists::GuestPageCache cache;
     const auto reader = ReadLists::GuestReader(&cache);
-    for (std::size_t index = 0; index < found.count; ++index) {
-        const auto& list = found.lists[index];
+    for (const auto& [used, list] : found.lists) {
         auto cause = ReadLists::Count::Ineligible;
-        if (list->shape != nullptr && list->registeredImages && list->allocationsGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
+        if (list->registeredImages && list->allocationsGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
             cause = ReadLists::Count::Allocations;
-        } else if (list->shape != nullptr) {
+        } else {
             cache = {};
             const auto outcome = ReadLists::Run(*list, userData, reader, hit.state, true);
             if (outcome == ReadLists::Outcome::Hit) {

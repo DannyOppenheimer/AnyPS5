@@ -69,7 +69,9 @@ enum class Count : std::uint8_t {
     Count,
 };
 
-inline constexpr std::size_t Ways = 32;
+inline constexpr std::size_t PlansPerChoice = 32;
+inline constexpr std::size_t PlansPerKey = 1024;
+inline constexpr std::uint64_t SweepFrames = 16;
 inline constexpr std::uint64_t IdleFrames = 120;
 inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::uint64_t RefusalFrames = 60;
@@ -130,6 +132,9 @@ struct StageSource {
     bool compute = false;
     bool nullPixel = false;
     bool decodesVertex = false;
+    std::uint32_t mergedPointer = 0;
+    bool mergedPointerRequired = false;
+    bool readsIndices = false;
 };
 
 struct PlanStage {
@@ -162,8 +167,25 @@ struct TargetBase {
     std::uint64_t learned = 0;
 };
 
+struct ChosenWord {
+    std::uint8_t stage = 0;
+    std::uint8_t word = 0;
+    bool zero = false;
+    std::uint32_t mask = 0;
+    bool operator==(const ChosenWord&) const = default;
+};
+
+struct Choice {
+    std::vector<ChosenWord> words;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> patched;
+    std::uint32_t vertexStages = 0;
+    bool operator==(const Choice&) const = default;
+};
+
 struct Plan {
     std::uint64_t key = 0;
+    Choice choice;
+    std::uint64_t chosen = 0;
     bool dispatch = false;
     const char* refusal = nullptr;
     std::uint64_t until = 0;
@@ -179,18 +201,39 @@ struct Plan {
     std::shared_ptr<const Graphics::State> state;
     std::optional<ShaderRecompiler::ShaderComputeStageInfo> compute;
     std::array<std::uint32_t, 3> partialThreads{};
+    std::uint32_t instancePatches = 0;
     std::size_t bytes = 0;
     mutable std::atomic<std::uint64_t> used{0};
     mutable std::atomic<std::uint64_t> lastAccess{0};
 };
 
-struct Found {
-    std::array<std::shared_ptr<const Plan>, Ways> plans;
-    std::size_t count = 0;
-    bool poisoned = false;
+struct PlanGroup {
+    Choice choice;
+    std::vector<std::pair<std::uint64_t, std::shared_ptr<const Plan>>> plans;
 };
 
+struct KeyPlans {
+    std::vector<PlanGroup> groups;
+    std::shared_ptr<const Plan> refusal;
+    [[nodiscard]] std::size_t Count() const;
+};
+
+struct Found {
+    std::shared_ptr<const KeyPlans> held;
+    bool poisoned = false;
+    [[nodiscard]] const Plan* Refusal() const { return held != nullptr ? held->refusal.get() : nullptr; }
+    [[nodiscard]] std::size_t Count() const { return held != nullptr ? held->Count() : 0u; }
+};
+
+struct Candidate {
+    std::uint64_t access = 0;
+    const std::shared_ptr<const Plan>* plan = nullptr;
+};
+
+using Candidates = std::vector<Candidate>;
+
 [[nodiscard]] Found Lookup(std::uint64_t key, std::uint64_t frame);
+void Choose(Plan& plan);
 void Touch(const Plan& plan, std::uint64_t frame);
 void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame);
 void Poison(std::uint64_t key, std::uint64_t frame);
@@ -212,6 +255,7 @@ struct StageInputs {
     std::uint32_t resourceRegister = 0;
     std::uint32_t userDataBase = 0;
     std::uint32_t hiddenUserWords = 0;
+    std::uint32_t mergedPointer = 0;
     bool compute = false;
     bool nullPixel = false;
     bool countRefused = false;
@@ -225,7 +269,10 @@ struct StageInputs {
 
 class DrawInputs {
 public:
-    void Begin() { count = 0; }
+    void Begin(const DrawFacts* drawn = nullptr) {
+        count = 0;
+        facts = drawn;
+    }
     [[nodiscard]] std::uint32_t Of(const StageSource& source, const Registers& shader, const void* registry, ProgramLookup lookup);
     [[nodiscard]] StageInputs& At(std::uint32_t index) { return held[index]; }
     static void DecodeVertex(StageInputs& inputs);
@@ -233,6 +280,7 @@ public:
 private:
     std::vector<StageInputs> held;
     std::uint32_t count = 0;
+    const DrawFacts* facts = nullptr;
 };
 
 struct Live {
@@ -252,9 +300,11 @@ struct Live {
 };
 
 [[nodiscard]] bool IsTargetAddress(std::uint32_t contextOffset);
+[[nodiscard]] std::uint32_t InstancePatches(const Graphics::State& state, const DrawFacts& facts);
 void LearnPatch(Plan& plan, std::span<const PatchWord> patch);
 void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& pattern);
 [[nodiscard]] Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans = true);
+void Select(const Found& found, const Live& live, Candidates& out);
 [[nodiscard]] Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check, bool* targetsMoved = nullptr);
 [[nodiscard]] Miss MissOf(ReadLists::Outcome outcome);
 [[nodiscard]] bool CoversReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> held, std::span<const std::pair<std::uint64_t, std::uint64_t>> wanted);

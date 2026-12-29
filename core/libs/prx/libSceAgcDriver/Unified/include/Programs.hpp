@@ -86,6 +86,7 @@ void NoteLaneFlip();
 void TakeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads);
 void FormGpuKeys(StageProgram& stage, std::span<const std::uint32_t> userData);
 [[nodiscard]] std::uint64_t VertexFormatHash(const ShaderRecompiler::ShaderVertexStageInfo& vertex);
+[[nodiscard]] std::array<std::uint32_t, 4> MeshIndexWords(const DrawFacts& facts);
 void ApplyPartialThreads(ShaderRecompiler::ShaderComputeStageInfo& compute, const DispatchFacts& facts, const Registers& shader);
 
 }

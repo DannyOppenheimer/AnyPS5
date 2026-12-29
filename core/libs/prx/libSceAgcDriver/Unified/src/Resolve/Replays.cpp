@@ -18,18 +18,19 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
         const auto found = Plans::Lookup(operation.structure.key, frame);
         if (found.poisoned) {
             miss = Plans::Miss::Poisoned;
-        } else if (found.count != 0u && found.plans[0]->refusal != nullptr) {
+        } else if (found.Refusal() != nullptr) {
             miss = Plans::Miss::Unplanned;
         } else {
             attempt.learn = true;
-            if (found.count != 0u && memo != nullptr) {
+            if (found.held != nullptr && memo != nullptr) {
                 struct SharedInputs {
                     Plans::DrawInputs inputs;
                     ReadLists::WordMemo words;
+                    Plans::Candidates candidates;
                 };
                 static FastTls<SharedInputs> sharedInputs;
                 auto& shared = sharedInputs.Get();
-                shared.inputs.Begin();
+                shared.inputs.Begin(&operation.draw);
                 shared.words.Begin();
                 ReadLists::GuestPageCache cache;
                 cache.memo = &shared.words;
@@ -47,14 +48,16 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                 live.allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
                 live.storageWrittenVersion = storageWrittenVersion.load(std::memory_order_relaxed);
                 live.now = memo->Now();
-                for (std::size_t index = 0; index < found.count; ++index) {
+                Plans::Select(found, live, shared.candidates);
+                for (std::size_t index = 0; index < shared.candidates.size(); ++index) {
+                    const auto& plan = *shared.candidates[index].plan;
                     ResolvedDraw out;
                     auto failed = Plans::Check::Count;
                     bool moved = false;
-                    const auto result = Plans::Replay(*found.plans[index], live, out, failed, &moved);
+                    const auto result = Plans::Replay(*plan, live, out, failed, &moved);
                     if (result == Plans::Miss::None) {
                         if (moved) Plans::Note(Plans::Count::TargetsMoved);
-                        if (RecordPlans::Enabled()) out.lanePlan = found.plans[index];
+                        if (RecordPlans::Enabled()) out.lanePlan = plan;
                         if (!dispatch || DrawPacks::TakesDispatch(out)) DrawChain::CollectReadPages(out);
                         if (packs != nullptr) attempt.packed = DrawPacks::Add(out, *packs);
                         else if (dispatch) attempt.packed = DrawPacks::AddDispatch(out);
@@ -63,7 +66,7 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                             else Touches::Collect(out);
                         }
                         attempt.resolved = std::make_shared<const ResolvedDraw>(std::move(out));
-                        used = found.plans[index];
+                        used = plan;
                         miss = Plans::Miss::None;
                         break;
                     }
@@ -194,22 +197,27 @@ inline void Resolver::learnPlan(const BuiltDrawJob& job, const ResolvedDraw& dra
     } else {
         const auto& decode = job.Programs().decode;
         const auto& stages = decode.state.stages;
-        if (stages.mesh || stages.tessellation || stages.tessellationGeometry) return refuse("mesh or tessellation");
+        if (stages.tessellationGeometry) return refuse("tessellation with geometry");
         if (decode.programs.size() != draw.stages.size()) return refuse("program count");
         for (const auto& program : decode.programs) {
             if (program.snapshot == nullptr) return refuse("program without a snapshot");
-            if (program.merged) return refuse("merged program");
+            if (program.merged && !stages.tessellation && !stages.mesh) return refuse("merged program");
             if (program.tailContinuation != nullptr) return refuse("user data tail continuation");
             const auto stage = program.binary.stage;
-            if (stage != ShaderRecompiler::ShaderStage::Vertex && stage != ShaderRecompiler::ShaderStage::Fragment) return refuse("stage kind");
+            const bool tessellates = stages.tessellation && (stage == ShaderRecompiler::ShaderStage::Local || stage == ShaderRecompiler::ShaderStage::TessellationControl || stage == ShaderRecompiler::ShaderStage::TessellationEvaluation);
+            const bool meshes = stages.mesh && stage == ShaderRecompiler::ShaderStage::Mesh;
+            if (!tessellates && !meshes && stage != ShaderRecompiler::ShaderStage::Vertex && stage != ShaderRecompiler::ShaderStage::Fragment) return refuse("stage kind");
             Plans::StageSource source;
             source.snapshot = program.snapshot;
             source.address = program.binary.codeAddress;
-            source.type = stage == ShaderRecompiler::ShaderStage::Fragment ? 1u : 2u;
+            source.type = tessellates || meshes ? program.snapshot->type : stage == ShaderRecompiler::ShaderStage::Fragment ? 1u : 2u;
             source.resourceRegister = program.resourceRegister;
             source.userDataBase = program.userDataBase;
             source.hiddenUserWords = 8u - std::min(program.firstUserSgpr, 8u);
             source.nullPixel = program.nullPixel;
+            source.mergedPointer = program.merged ? program.mergedPointer : 0u;
+            source.mergedPointerRequired = program.merged && program.mergedPointerRequired;
+            source.readsIndices = meshes;
             source.decodesVertex = stage != ShaderRecompiler::ShaderStage::Fragment;
             if (job.submission == nullptr || job.submission->shaders == nullptr || lookupProgram(job.submission->shaders.get(), source.address, source.type) != program.snapshot) return refuse("program snapshot not stable");
             sources.push_back(std::move(source));
@@ -217,6 +225,7 @@ inline void Resolver::learnPlan(const BuiltDrawJob& job, const ResolvedDraw& dra
         if (draw.state == nullptr) return refuse("no state");
         plan->targetUses.assign(draw.uses.begin() + static_cast<std::ptrdiff_t>(draw.targetBegin), draw.uses.begin() + static_cast<std::ptrdiff_t>(draw.targetEnd));
         plan->state = draw.state;
+        plan->instancePatches = Plans::InstancePatches(*draw.state, job.operation.draw);
         Plans::OverlapPattern(draw, plan->overlaps);
     }
     for (std::size_t index = 0; index < draw.stages.size(); ++index) {
@@ -275,6 +284,7 @@ inline void Resolver::learnPlan(const BuiltDrawJob& job, const ResolvedDraw& dra
         plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, resolved.tableMap, allDirectImagesDeferred, std::move(deferredImageIndex), std::move(deferredUseIndex)});
     }
     plan->layout = draw.layout;
+    Plans::Choose(*plan);
     plan->bytes = Plans::EstimateBytes(*plan);
     Plans::Note(Plans::Count::Learned);
     if (Plans::IsIndirectDraw(job.operation)) Plans::Note(Plans::Count::IndirectLearned);

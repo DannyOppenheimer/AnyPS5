@@ -165,9 +165,7 @@ bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramS
             reason = "mesh program lacks the hidden user words";
             return false;
         }
-        const Pm4::DrawParameters parameters{facts.indexAddress, facts.indirect ? std::max(facts.indexCount, 1u) : facts.indexCount, facts.indexSize, facts.indirect ? 1u : facts.instanceCount, 0u, facts.indexed};
-        const auto descriptor = Graphics::MeshIndexBufferDescriptor(parameters);
-        std::copy(descriptor.begin(), descriptor.end(), words.begin() + ShaderRecompiler::MeshIndexBufferUserWord);
+        std::ranges::copy(MeshIndexWords(facts), words.begin() + ShaderRecompiler::MeshIndexBufferUserWord);
     }
     const auto& decode = out.decode;
     const auto& programs = decode.programs;
@@ -396,6 +394,10 @@ void FormGpuKeys(StageProgram& stage, std::span<const std::uint32_t> userData) {
     if (!GpuImages::Current().keys || GpuImages::Installed() == nullptr) return;
     if (stage.capture == nullptr || stage.capture->plan == nullptr || stage.variant == nullptr || !stage.capture->snapshot.tables.tables.empty() || !GpuImages::Served(stage.result.get(), stage.variant->info)) return;
     stage.gpuKeys = GpuImages::StageKeys(*stage.capture->plan, stage.variant->info, stage.capture->snapshot, userData, stage.codeAddress);
+}
+
+std::array<std::uint32_t, 4> MeshIndexWords(const DrawFacts& facts) {
+    return Graphics::MeshIndexBufferDescriptor({facts.indexAddress, facts.indirect ? std::max(facts.indexCount, 1u) : facts.indexCount, facts.indexSize, facts.indirect ? 1u : facts.instanceCount, 0u, facts.indexed});
 }
 
 std::uint64_t VertexFormatHash(const ShaderRecompiler::ShaderVertexStageInfo& vertex) {

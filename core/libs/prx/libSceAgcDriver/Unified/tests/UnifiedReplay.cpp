@@ -328,6 +328,21 @@ std::unique_ptr<Scene> MakeScene(bool resizable = false) {
     return scene;
 }
 
+std::vector<std::shared_ptr<const Plans::Plan>> HeldPlans(std::uint64_t key, std::uint64_t frame) {
+    std::vector<std::shared_ptr<const Plans::Plan>> plans;
+    const auto found = Plans::Lookup(key, frame);
+    if (found.held == nullptr) return plans;
+    if (found.Refusal() != nullptr) plans.push_back(found.held->refusal);
+    for (const auto& group : found.held->groups) {
+        for (const auto& [chosen, plan] : group.plans) plans.push_back(plan);
+    }
+    return plans;
+}
+
+void EndFrames(std::uint64_t last) {
+    for (std::uint64_t frame = last + 1u - Plans::SweepFrames; frame <= last; ++frame) Plans::EndFrame(frame);
+}
+
 void MoveTable(Scene& s) {
     s.moved = s.third;
     s.moved.words[4] = 0x20000000u;
@@ -367,8 +382,8 @@ void testLearnThenHit() {
     Expect(out.imageBegin == out.uses.size() && out.targetBegin == 0u && out.targetEnd == 0u && out.state == nullptr, "learn: a dispatch has no targets and no image uses");
     Plans::Clear();
     Plans::Store(s.plan, 10u);
-    const auto found = Plans::Lookup(Key, 10u);
-    Expect(found.count == 1u && found.plans[0] == s.plan && !found.poisoned, "learn: a stored plan is found by its key");
+    const auto found = HeldPlans(Key, 10u);
+    Expect(found.size() == 1u && found[0] == s.plan && !Plans::Lookup(Key, 10u).poisoned, "learn: a stored plan is found by its key");
     Plans::Clear();
 }
 
@@ -815,15 +830,15 @@ void testPoisonAndDifference() {
     Plans::Poison(Key, 100u);
     Expect(Plans::Counted(Plans::Count::Poisoned) == poisonedBefore + 1u, "poison: counted");
     auto found = Plans::Lookup(Key, 100u + Plans::PoisonFrames - 1u);
-    Expect(found.poisoned && found.count == 0u, "poison: the key takes the full path for 30 frames");
+    Expect(found.poisoned && found.Count() == 0u, "poison: the key takes the full path for 30 frames");
     Plans::Store(s.plan, 105u);
     found = Plans::Lookup(Key, 105u);
-    Expect(found.poisoned && found.count == 0u, "poison: no plan is learned while poisoned");
+    Expect(found.poisoned && found.Count() == 0u, "poison: no plan is learned while poisoned");
     found = Plans::Lookup(Key, 100u + Plans::PoisonFrames);
-    Expect(!found.poisoned && found.count == 0u, "poison: expires after 30 frames and the key learns again");
+    Expect(!found.poisoned && found.Count() == 0u, "poison: expires after 30 frames and the key learns again");
     Plans::Store(s.plan, 131u);
     found = Plans::Lookup(Key, 131u);
-    Expect(found.count == 1u, "poison: a plan is learned after expiry");
+    Expect(found.Count() == 1u, "poison: a plan is learned after expiry");
     Plans::Clear();
 }
 
@@ -843,39 +858,184 @@ void testEviction() {
     Plans::Store(PlanWithList(1u), 100u);
     Plans::Store(PlanWithList(2u), 100u);
     Expect(Plans::PlanCount() == 2u && Plans::PlanBytes() > 0u, "evict: two plans held");
-    const auto kept = Plans::Lookup(2u, 104u);
-    if (kept.count == 1u) kept.plans[0]->used.store(104u);
-    Plans::EndFrame(100u + Plans::IdleFrames);
+    const auto kept = HeldPlans(2u, 104u);
+    if (kept.size() == 1u) kept[0]->used.store(104u + Plans::SweepFrames);
+    EndFrames(100u + Plans::IdleFrames);
     Expect(Plans::PlanCount() == 2u, "evict: plans used in the last frames are kept");
-    Plans::EndFrame(100u + Plans::IdleFrames + 1u);
-    Expect(Plans::Lookup(1u, 109u).count == 0u && Plans::Lookup(2u, 109u).count == 1u, "evict: an idle plan is dropped, a used one kept");
+    EndFrames(100u + Plans::IdleFrames + Plans::SweepFrames);
+    Expect(HeldPlans(1u, 109u).empty() && HeldPlans(2u, 109u).size() == 1u, "evict: an idle plan is dropped, a used one kept");
     Expect(Plans::Counted(Plans::Count::Evicted) == evictedBefore + 1u, "evict: counted");
     Plans::Clear();
     Expect(Plans::PlanCount() == 0u && Plans::PlanBytes() == 0u, "evict: clear releases every plan and its bytes");
     std::vector<std::shared_ptr<Plans::Plan>> ways;
-    for (std::uint64_t frame = 1; frame <= Plans::Ways + 1u; ++frame) {
+    for (std::uint64_t frame = 1; frame <= Plans::PlansPerChoice + 1u; ++frame) {
         ways.push_back(PlanWithList(7u));
         Plans::Store(ways.back(), frame);
     }
-    auto found = Plans::Lookup(7u, 10u);
-    Expect(found.count == Plans::Ways, "evict: a key holds four ways");
-    Expect(std::ranges::none_of(found.plans, [&](const auto& plan) { return plan == ways.front(); }), "evict: the least recently used way is replaced");
+    auto found = HeldPlans(7u, 10u);
+    Expect(found.size() == Plans::PlansPerChoice, "evict: plans of one choice are bounded");
+    Expect(std::ranges::none_of(found, [&](const auto& plan) { return plan == ways.front(); }), "evict: the least recently used way is replaced");
     auto same = PlanWithList(7u);
     same->stages[0].program.readList = ways.back()->stages[0].program.readList;
     Plans::Store(same, 11u);
-    found = Plans::Lookup(7u, 11u);
-    Expect(found.count == Plans::Ways && std::ranges::any_of(found.plans, [&](const auto& plan) { return plan == same; }) && std::ranges::none_of(found.plans, [&](const auto& plan) { return plan == ways.back(); }), "evict: a plan with the same read lists replaces its way");
+    found = HeldPlans(7u, 11u);
+    Expect(found.size() == Plans::PlansPerChoice && std::ranges::any_of(found, [&](const auto& plan) { return plan == same; }) && std::ranges::none_of(found, [&](const auto& plan) { return plan == ways.back(); }), "evict: a plan with the same read lists replaces its way");
     Plans::Clear();
     auto marker = std::make_shared<Plans::Plan>();
     marker->key = 8u;
     marker->refusal = "test refusal";
     marker->until = 20u + Plans::RefusalFrames;
     Plans::Store(marker, 20u);
-    found = Plans::Lookup(8u, 21u);
-    Expect(found.count == 1u && found.plans[0]->refusal != nullptr, "evict: a refused key is marked unplanned");
-    found = Plans::Lookup(8u, 20u + Plans::RefusalFrames);
-    Expect(found.count == 0u, "evict: the refusal expires and the key may learn again");
+    Expect(Plans::Lookup(8u, 21u).Refusal() != nullptr && Plans::Lookup(8u, 21u).Count() == 0u, "evict: a refused key is marked unplanned");
+    Expect(Plans::Lookup(8u, 20u + Plans::RefusalFrames).held == nullptr, "evict: the refusal expires and the key may learn again");
     Plans::Clear();
+    Expect(Plans::PlanCount() == 0u && Plans::PlanBytes() == 0u, "evict: a marker leaves no bytes behind");
+}
+
+std::shared_ptr<Plans::Plan> PlanFor(const Scene& s, std::uint32_t samplerWord, std::uint32_t formatWord) {
+    auto userData = s.userData;
+    userData[2] = samplerWord;
+    auto third = std::make_unique<Page>(s.third);
+    third->words[7] = formatWord;
+    const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(s.first), Region(s.second), ShaderRecompiler::MemoryRegion{Address(&s.third), std::as_bytes(std::span(third->words))}};
+    const char* refusal = nullptr;
+    auto list = ReadLists::Compile(s.list->shape, userData, memory, nullptr, refusal);
+    if (list == nullptr) return nullptr;
+    list->capture = s.list->capture;
+    list->result = s.list->result;
+    list->templateShape = s.list->templateShape;
+    list->variant = s.list->variant;
+    list->words = s.list->words;
+    auto plan = std::make_shared<Plans::Plan>();
+    plan->key = s.plan->key;
+    plan->dispatch = s.plan->dispatch;
+    plan->patchCount = s.plan->patchCount;
+    plan->stages = s.plan->stages;
+    plan->compute = s.plan->compute;
+    Plans::LearnPatch(*plan, s.patch);
+    plan->stages[0].program.readList = std::move(list);
+    plan->bytes = Plans::EstimateBytes(*plan);
+    Plans::Choose(*plan);
+    return plan;
+}
+
+void testChoice() {
+    auto scene = MakeScene();
+    if (scene == nullptr) return;
+    auto& s = *scene;
+    Plans::Clear();
+    constexpr std::uint32_t Variants = 300;
+    std::vector<std::shared_ptr<Plans::Plan>> plans;
+    for (std::uint32_t variant = 0; variant < Variants; ++variant) {
+        plans.push_back(PlanFor(s, 0x9000u + variant, s.third.words[7]));
+        if (plans.back() == nullptr) return Expect(false, "choice: a plan with another sampler did not compile");
+        Plans::Store(plans.back(), 5u);
+    }
+    Expect(Plans::Lookup(Key, 5u).Count() == Variants, "choice: one key holds hundreds of plans");
+    Plans::Candidates candidates;
+    const auto choose = [&](std::uint32_t samplerWord) {
+        s.userData[2] = samplerWord;
+        s.Load();
+        s.cache.Restart();
+        const auto found = Plans::Lookup(Key, 5u);
+        Plans::Select(found, s.Live(), candidates);
+        std::vector<const Plans::Plan*> chosen;
+        for (const auto& candidate : candidates) chosen.push_back(candidate.plan->get());
+        return chosen;
+    };
+    for (const auto variant : {0u, 1u, 37u, 299u}) {
+        const auto chosen = choose(0x9000u + variant);
+        Expect(chosen.size() == 1u && chosen[0] == plans[variant].get(), "choice: only the plan of variant " + std::to_string(variant) + " is tried");
+        ResolvedDraw out;
+        auto check = Plans::Check::Count;
+        if (chosen.size() == 1u) ExpectMiss(Plans::Replay(*chosen[0], s.Live(), out, check), Plans::Miss::None, "choice: the chosen plan replays");
+    }
+    Expect(choose(0x1234u).empty(), "choice: words no plan was learned with choose none");
+    const auto other = PlanFor(s, 0x9000u, s.third.words[7] ^ 0x100u);
+    if (other == nullptr) return Expect(false, "choice: a plan with another format did not compile");
+    Plans::Store(other, 6u);
+    auto both = choose(0x9000u);
+    Expect(both.size() == 2u, "choice: plans that only differ in memory are both tried");
+    plans[0]->lastAccess.store(10u);
+    other->lastAccess.store(20u);
+    both = choose(0x9000u);
+    Expect(both.size() == 2u && both[0] == other.get(), "choice: the plan used last is tried first");
+    plans[0]->lastAccess.store(30u);
+    both = choose(0x9000u);
+    Expect(both.size() == 2u && both[0] == plans[0].get(), "choice: the order follows the use");
+    s.patch[0].value = 0x1001u;
+    Expect(choose(0x9000u).empty(), "choice: the low bits of a target address belong to the choice");
+    s.patch[0].value = 0x2000u;
+    Expect(choose(0x9000u).size() == 2u, "choice: a moved target chooses the same plans");
+    const auto count = Plans::PlanCount();
+    Plans::Store(PlanFor(s, 0x9000u + 5u, s.third.words[7]), 7u);
+    Expect(Plans::PlanCount() == count, "choice: a plan learned again replaces its twin");
+    for (std::uint32_t variant = 0; variant < Plans::PlansPerKey; ++variant) Plans::Store(PlanFor(s, 0x20000u + variant, s.third.words[7]), 8u);
+    Expect(Plans::Lookup(Key, 8u).Count() == Plans::PlansPerKey, "choice: the plans of a key are bounded");
+    Expect(choose(0x20000u + Plans::PlansPerKey - 1u).size() == 1u && choose(0x9000u + 37u).empty(), "choice: the plans used last stay");
+    Plans::Clear();
+    Expect(Plans::PlanCount() == 0u && Plans::PlanBytes() == 0u, "choice: clear releases every plan and its bytes");
+}
+
+void testMergedUserWords() {
+    AgcDriver::Registers shader;
+    shader.insert_or_assign(0x10bu, 3u << 1u);
+    for (std::uint32_t word = 0; word < 3u; ++word) shader.insert_or_assign(0x10cu + word, 0x70u + word);
+    Page guest{};
+    shader.insert_or_assign(0x102u, Low(&guest));
+    shader.insert_or_assign(0x103u, High(&guest));
+    Plans::StageSource local;
+    local.address = ProgramAddress;
+    local.type = 3u;
+    local.resourceRegister = 0x10bu;
+    local.userDataBase = 0x10cu;
+    auto hull = local;
+    hull.hiddenUserWords = 8u;
+    hull.mergedPointer = 0x102u;
+    Plans::DrawInputs inputs;
+    inputs.Begin();
+    const auto first = inputs.Of(local, shader, nullptr, &LookupProgram);
+    const auto second = inputs.Of(hull, shader, nullptr, &LookupProgram);
+    Expect(first != second && inputs.Of(hull, shader, nullptr, &LookupProgram) == second, "merged: the hull half has its own inputs");
+    Expect(inputs.At(first).userData == std::vector<std::uint32_t>{0x70u, 0x71u, 0x72u}, "merged: the first half has its user words");
+    Expect(inputs.At(second).userData == std::vector<std::uint32_t>{Low(&guest), High(&guest), 0u, 0u, 0u, 0u, 0u, 0u, 0x70u, 0x71u, 0x72u}, "merged: the second half starts with eight words, the pointer first");
+    shader.erase(0x102u);
+    shader.erase(0x103u);
+    inputs.Begin();
+    Expect(inputs.At(inputs.Of(hull, shader, nullptr, &LookupProgram)).userData[0] == 0u, "merged: a missing pointer reads zero");
+    hull.mergedPointerRequired = true;
+    inputs.Begin();
+    Expect(inputs.At(inputs.Of(hull, shader, nullptr, &LookupProgram)).countRefused, "merged: a missing pointer that is needed refuses the stage");
+    auto mesh = hull;
+    mesh.mergedPointerRequired = false;
+    mesh.readsIndices = true;
+    DrawFacts facts;
+    facts.indexed = true;
+    facts.indexAddress = 0x0000123456789ab0ull;
+    facts.indexCount = 7u;
+    facts.indexSize = 2u;
+    facts.instanceCount = 1u;
+    inputs.Begin(&facts);
+    const auto& words = inputs.At(inputs.Of(mesh, shader, nullptr, &LookupProgram)).userData;
+    Expect(words.size() == 11u && words[4] == 0x56789ab0u && words[5] == 0x1234u && words[6] == 16u && words[8] == 0x70u, "merged: a mesh stage finds the index buffer of its draw in its user words");
+    inputs.Begin();
+    Expect(inputs.At(inputs.Of(mesh, shader, nullptr, &LookupProgram)).countRefused, "merged: a mesh stage without a draw is refused");
+}
+
+void testInstancePatches() {
+    AgcDriver::Graphics::State state;
+    DrawFacts facts;
+    facts.indexCount = 12u;
+    facts.instanceCount = 3u;
+    Expect(Plans::InstancePatches(state, facts) == 0u, "patches: a draw without tessellation has none");
+    state.stages.tessellation = ShaderRecompiler::TessellationConfiguration{};
+    state.stages.tessellation->inputControlPoints = 3u;
+    Expect(Plans::InstancePatches(state, facts) == 4u, "patches: an instanced draw compiles with the patches of an instance");
+    facts.instanceCount = 1u;
+    Expect(Plans::InstancePatches(state, facts) == 0u, "patches: one instance needs none");
+    facts.instanceCount = 3u;
+    state.stages.tessellation->breakAtInstance = true;
+    Expect(Plans::InstancePatches(state, facts) == 0u, "patches: groups that break at an instance need none");
 }
 
 ShaderRecompiler::SpirvTarget BufferTarget() {
@@ -1586,7 +1746,9 @@ void benchmark() {
     if (scene == nullptr) return;
     auto& s = *scene;
     Plans::Clear();
+    Plans::Choose(*s.plan);
     Plans::Store(s.plan, 1u);
+    Plans::Candidates candidates;
     constexpr int Rounds = 100000;
     const auto measure = [&](const char* what) {
         const auto start = std::chrono::steady_clock::now();
@@ -1594,9 +1756,10 @@ void benchmark() {
         const auto live = s.Live();
         for (int round = 0; round < Rounds; ++round) {
             const auto found = Plans::Lookup(Key, 1u);
+            Plans::Select(found, live, candidates);
             ResolvedDraw out;
             auto check = Plans::Check::Count;
-            if (found.count != 0u && Plans::Replay(*found.plans[0], live, out, check) == Plans::Miss::None) {
+            if (!candidates.empty() && Plans::Replay(**candidates[0].plan, live, out, check) == Plans::Miss::None) {
                 auto resolved = std::make_shared<const ResolvedDraw>(std::move(out));
                 hits += resolved->stages.size() == 1u ? 1 : 0;
             }
@@ -1629,6 +1792,9 @@ int main() {
     testHeldBatch();
     testPoisonAndDifference();
     testEviction();
+    testChoice();
+    testMergedUserWords();
+    testInstancePatches();
     testEquivalenceWithBuilders();
     testComputeCalleeReplacement();
     testMovedTargets();

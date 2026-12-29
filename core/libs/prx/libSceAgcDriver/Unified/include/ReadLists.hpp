@@ -307,14 +307,16 @@ struct StageKey {
     [[nodiscard]] std::uint64_t Hash() const;
 };
 
-inline constexpr std::size_t Ways = 16;
+inline constexpr std::size_t Ways = 64;
 
 struct Found {
-    std::array<std::shared_ptr<const ReadList>, Ways> lists;
-    std::size_t count = 0;
+    std::vector<std::pair<std::uint64_t, std::shared_ptr<const ReadList>>> lists;
+    bool other = false;
+    bool refused = false;
 };
 
-[[nodiscard]] Found Lookup(const StageKey& key);
+void Lookup(const StageKey& key, std::span<const std::uint32_t> userData, Found& found);
+[[nodiscard]] std::span<const std::uint32_t> KeyMasks(const ReadList& list);
 void Touch(const ReadList& list);
 void Store(const StageKey& key, std::shared_ptr<const ReadList> list);
 

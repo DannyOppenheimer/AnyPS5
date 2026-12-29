@@ -1,11 +1,11 @@
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
-#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -33,7 +33,7 @@ constexpr std::size_t Checks = static_cast<std::size_t>(Check::Count);
 constexpr std::size_t Counts = static_cast<std::size_t>(Count::Count);
 
 struct Entry {
-    std::vector<std::shared_ptr<const Plan>> plans;
+    std::shared_ptr<const KeyPlans> held;
     std::uint64_t poisonedUntil = 0;
 };
 
@@ -46,7 +46,6 @@ struct Table {
     std::array<Shard, Shards> shards;
     std::atomic<std::size_t> plans{0};
     std::atomic<std::size_t> bytes{0};
-    std::atomic<std::uint64_t> accessClock{1};
 };
 
 Table& table() {
@@ -77,12 +76,49 @@ std::atomic<std::uint64_t>& frames() {
     return shared;
 }
 
-void release(std::shared_ptr<const Plan>& plan) {
+void hold(const Plan& plan) {
+    auto& all = table();
+    all.plans.fetch_add(1, std::memory_order_relaxed);
+    all.bytes.fetch_add(plan.bytes, std::memory_order_relaxed);
+}
+
+void release(const Plan* plan) {
     if (plan == nullptr) return;
     auto& all = table();
     all.plans.fetch_sub(1, std::memory_order_relaxed);
     all.bytes.fetch_sub(plan->bytes, std::memory_order_relaxed);
-    plan.reset();
+}
+
+void releaseAll(const Entry& entry) {
+    if (entry.held == nullptr) return;
+    release(entry.held->refusal.get());
+    for (const auto& group : entry.held->groups) {
+        for (const auto& [chosen, plan] : group.plans) release(plan.get());
+    }
+}
+
+template <typename Drops>
+std::size_t drop(Entry& entry, const Drops& drops) {
+    auto kept = std::make_shared<KeyPlans>();
+    std::size_t dropped = 0;
+    if (const auto& refusal = entry.held->refusal; refusal != nullptr) {
+        if (drops(*refusal)) release(refusal.get());
+        else kept->refusal = refusal;
+    }
+    for (const auto& group : entry.held->groups) {
+        PlanGroup left{group.choice, {}};
+        for (const auto& held : group.plans) {
+            if (drops(*held.second)) {
+                release(held.second.get());
+                ++dropped;
+            } else {
+                left.plans.push_back(held);
+            }
+        }
+        if (!left.plans.empty()) kept->groups.push_back(std::move(left));
+    }
+    entry.held = kept->Count() != 0u || kept->refusal != nullptr ? std::move(kept) : nullptr;
+    return dropped;
 }
 
 bool idle(const Plan& plan, std::uint64_t frame, std::uint64_t frames) {
@@ -90,35 +126,90 @@ bool idle(const Plan& plan, std::uint64_t frame, std::uint64_t frames) {
     return plan.used.load(std::memory_order_relaxed) + frames < frame;
 }
 
-std::size_t sweep(std::uint64_t frame, std::uint64_t frames) {
-    std::size_t evicted = 0;
-    for (auto& shard : table().shards) {
-        std::lock_guard lock(shard.mutex);
-        for (auto at = shard.entries.begin(); at != shard.entries.end();) {
-            auto& plans = at->second.plans;
-            for (std::size_t index = 0; index < plans.size();) {
-                if (plans[index] != nullptr && idle(*plans[index], frame, frames)) {
-                    if (plans[index]->refusal == nullptr) ++evicted;
-                    release(plans[index]);
-                    plans[index] = std::move(plans.back());
-                    plans.pop_back();
-                } else {
-                    ++index;
-                }
-            }
-            if (plans.empty() && at->second.poisonedUntil <= frame) at = shard.entries.erase(at);
-            else ++at;
+bool anyIdle(const KeyPlans& held, std::uint64_t frame, std::uint64_t frames) {
+    if (held.refusal != nullptr && idle(*held.refusal, frame, frames)) return true;
+    return std::ranges::any_of(held.groups, [&](const PlanGroup& group) {
+        return std::ranges::any_of(group.plans, [&](const auto& plan) { return idle(*plan.second, frame, frames); });
+    });
+}
+
+void sweep(Shard& shard, std::uint64_t frame, std::uint64_t frames) {
+    std::vector<std::uint64_t> keys;
+    {
+        std::shared_lock lock(shard.mutex);
+        for (const auto& [key, entry] : shard.entries) {
+            if (entry.held != nullptr ? anyIdle(*entry.held, frame, frames) : entry.poisonedUntil <= frame) keys.push_back(key);
         }
     }
+    if (keys.empty()) return;
+    std::size_t evicted = 0;
+    std::lock_guard lock(shard.mutex);
+    for (const auto key : keys) {
+        const auto at = shard.entries.find(key);
+        if (at == shard.entries.end()) continue;
+        if (at->second.held != nullptr) evicted += drop(at->second, [&](const Plan& plan) { return idle(plan, frame, frames); });
+        if (at->second.held == nullptr && at->second.poisonedUntil <= frame) shard.entries.erase(at);
+    }
     if (evicted != 0u) Note(Count::Evicted, evicted);
-    return evicted;
+}
+
+void sweepAll(std::uint64_t frame, std::uint64_t frames) {
+    for (auto& shard : table().shards) sweep(shard, frame, frames);
 }
 
 bool overCap() {
     auto& all = table();
-    const std::size_t byteCap = std::max<std::size_t>(CpuCacheProfile::Current().planCacheBudgetBytes, std::size_t{32} << 20u);
-    return all.plans.load(std::memory_order_relaxed) >= PlanCap || all.bytes.load(std::memory_order_relaxed) >= byteCap;
+    constexpr std::size_t ByteCap = std::size_t{128} << 20u;
+    return all.plans.load(std::memory_order_relaxed) >= PlanCap || all.bytes.load(std::memory_order_relaxed) >= ByteCap;
 }
+
+std::uint64_t mixChoice(std::uint64_t hash, std::uint64_t value) {
+    hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+    return hash * 0xbf58476d1ce4e5b9ull;
+}
+
+std::uint64_t mixWord(std::uint64_t hash, std::uint32_t value, std::uint32_t mask, bool zero) {
+    return mixChoice(hash, (static_cast<std::uint64_t>(zero && (value & ~mask) == 0u ? 1u : 0u) << 32u) | (value & mask));
+}
+
+bool sameChoice(const Plan& left, const Plan& right) {
+    if (!SameLists(left, right) || left.patchCount != right.patchCount || left.compared != right.compared || left.overlaps != right.overlaps || left.partialThreads != right.partialThreads || left.addresses.size() != right.addresses.size()) return false;
+    for (std::size_t index = 0; index < left.addresses.size(); ++index) {
+        const auto& x = left.addresses[index];
+        const auto& y = right.addresses[index];
+        if (x.position != y.position || x.keyMask != y.keyMask || x.learned.source != y.learned.source || ((x.learned.value ^ y.learned.value) & x.keyMask) != 0u) return false;
+    }
+    for (std::size_t index = 0; index < left.stages.size(); ++index) {
+        if (left.stages[index].program.vertexKey != right.stages[index].program.vertexKey || left.stages[index].slots != right.stages[index].slots) return false;
+    }
+    return true;
+}
+
+bool stillHolds(const Plan& held, const Plan& plan) {
+    if (held.stages.empty() || held.stages[0].program.result == nullptr || held.layout.split != plan.layout.split || held.layout.keys != plan.layout.keys || held.targetUses.size() != plan.targetUses.size()) return false;
+    for (std::size_t index = 0; index < held.targetUses.size(); ++index) {
+        if (held.targetUses[index].write != plan.targetUses[index].write) return false;
+    }
+    for (std::size_t index = 0; index < held.stages.size(); ++index) {
+        const auto& x = held.stages[index];
+        const auto& y = plan.stages[index];
+        if (x.program.result != y.program.result || x.program.variant != y.program.variant || x.tableMap != y.tableMap || x.deferredImages.size() != y.deferredImages.size() || x.learn.owners.size() != y.learn.owners.size() || x.learn.storageWrittenVersion != y.learn.storageWrittenVersion || x.learn.imageSpans.size() != y.learn.imageSpans.size()) return false;
+        for (std::size_t owner = 0; owner < x.learn.owners.size(); ++owner) {
+            const auto now = x.learn.owners[owner].lock();
+            if (now == nullptr || now != y.learn.owners[owner].lock()) return false;
+        }
+    }
+    return true;
+}
+
+bool olderThan(const Plan& left, const Plan& right) {
+    const auto leftFrame = left.used.load(std::memory_order_relaxed);
+    const auto rightFrame = right.used.load(std::memory_order_relaxed);
+    if (leftFrame != rightFrame) return leftFrame < rightFrame;
+    return left.lastAccess.load(std::memory_order_relaxed) < right.lastAccess.load(std::memory_order_relaxed);
+}
+
+constexpr auto byChoice = [](const auto& plan, std::uint64_t chosen) { return plan.first < chosen; };
 
 constexpr std::size_t ImageWords = 8;
 
@@ -355,6 +446,12 @@ bool IsTargetAddress(std::uint32_t contextOffset) {
     return baseRegisterOf(contextOffset).base < TargetBases;
 }
 
+std::uint32_t InstancePatches(const Graphics::State& state, const DrawFacts& facts) {
+    const auto& tessellation = state.stages.tessellation;
+    if (!tessellation || facts.instanceCount <= 1u || tessellation->breakAtInstance || tessellation->inputControlPoints == 0u) return 0u;
+    return facts.indexCount / tessellation->inputControlPoints;
+}
+
 void LearnPatch(Plan& plan, std::span<const PatchWord> patch) {
     plan.compared.clear();
     plan.addresses.clear();
@@ -418,220 +515,198 @@ void NoteFlip() {
     EndFrame(frame);
 }
 
+std::size_t KeyPlans::Count() const {
+    std::size_t count = 0;
+    for (const auto& group : groups) count += group.plans.size();
+    return count;
+}
+
 Found Lookup(std::uint64_t key, std::uint64_t frame) {
     Found found;
     auto& shard = shardOf(key);
-    bool needsPrune = false;
-    {
-        std::shared_lock lock(shard.mutex);
-        const auto at = shard.entries.find(key);
-        if (at == shard.entries.end()) return found;
-        const auto& entry = at->second;
-        if (entry.poisonedUntil > frame) {
-            found.poisoned = true;
-            return found;
-        }
-        for (const auto& plan : entry.plans) {
-            if (plan == nullptr || (plan->refusal != nullptr && plan->until <= frame)) {
-                needsPrune = true;
-                continue;
-            }
-            if (found.count < Ways) found.plans[found.count++] = plan;
-        }
-    }
-    if (needsPrune) {
-        found = {};
-        std::lock_guard lock(shard.mutex);
-        const auto at = shard.entries.find(key);
-        if (at == shard.entries.end()) return found;
-        auto& entry = at->second;
-        if (entry.poisonedUntil > frame) {
-            found.poisoned = true;
-            return found;
-        }
-        for (std::size_t index = 0; index < entry.plans.size();) {
-            auto& plan = entry.plans[index];
-            if (plan == nullptr) {
-                entry.plans[index] = std::move(entry.plans.back());
-                entry.plans.pop_back();
-                continue;
-            }
-            if (plan->refusal != nullptr && plan->until <= frame) {
-                release(plan);
-                entry.plans[index] = std::move(entry.plans.back());
-                entry.plans.pop_back();
-                continue;
-            }
-            if (found.count < Ways) found.plans[found.count++] = plan;
-            ++index;
-        }
-    }
-    if (found.count == 2u) {
-        const auto a0 = found.plans[0]->lastAccess.load(std::memory_order_relaxed);
-        const auto a1 = found.plans[1]->lastAccess.load(std::memory_order_relaxed);
-        if (a1 > a0 || (a1 == a0 && found.plans[1]->used.load(std::memory_order_relaxed) > found.plans[0]->used.load(std::memory_order_relaxed))) {
-            std::swap(found.plans[0], found.plans[1]);
-        }
-    } else if (found.count > 2u) {
-        struct RankedPlan {
-            std::uint64_t access = 0u;
-            std::uint64_t used = 0u;
-            std::shared_ptr<const Plan> plan;
-        };
-        std::array<RankedPlan, Ways> ranked{};
-        for (std::size_t index = 0; index < found.count; ++index) {
-            ranked[index] = {
-                found.plans[index]->lastAccess.load(std::memory_order_relaxed),
-                found.plans[index]->used.load(std::memory_order_relaxed),
-                std::move(found.plans[index])};
-        }
-        std::sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(found.count), [](const RankedPlan& left, const RankedPlan& right) {
-            if (left.access != right.access) return left.access > right.access;
-            return left.used > right.used;
-        });
-        for (std::size_t index = 0; index < found.count; ++index) {
-            found.plans[index] = std::move(ranked[index].plan);
-        }
-    }
+    std::shared_lock lock(shard.mutex);
+    const auto at = shard.entries.find(key);
+    if (at == shard.entries.end()) return found;
+    found.poisoned = at->second.poisonedUntil > frame;
+    if (found.poisoned || at->second.held == nullptr) return found;
+    if (const auto& refusal = at->second.held->refusal; refusal != nullptr && refusal->until <= frame) return found;
+    found.held = at->second.held;
     return found;
 }
 
+void Choose(Plan& plan) {
+    plan.choice = {};
+    plan.chosen = 0u;
+    if (plan.stages.size() > MaxStages) return;
+    auto& choice = plan.choice;
+    std::uint64_t hash = 0;
+    for (std::size_t index = 0; index < plan.stages.size(); ++index) {
+        const auto& stage = plan.stages[index];
+        if (stage.source.decodesVertex) {
+            choice.vertexStages |= 1u << index;
+            hash = mixChoice(hash, stage.program.vertexKey);
+        }
+        const auto& list = stage.program.readList;
+        if (list == nullptr || list->shape == nullptr) continue;
+        const auto masks = ReadLists::KeyMasks(*list);
+        for (const auto leaf : list->shape->userChecks) {
+            const auto kind = list->shape->kinds[leaf];
+            const auto mask = masks[leaf];
+            const bool zero = kind != ReadLists::LeafKind::Image && mask != ~std::uint32_t{0};
+            if (kind == ReadLists::LeafKind::Pass || (mask == 0u && !zero)) continue;
+            choice.words.push_back({static_cast<std::uint8_t>(index), static_cast<std::uint8_t>(leaf), zero, mask});
+            hash = mixWord(hash, list->learned[leaf], mask, zero);
+        }
+    }
+    for (const auto& [position, word] : plan.compared) {
+        choice.patched.emplace_back(position, ~std::uint32_t{0});
+        hash = mixWord(hash, word.value, ~std::uint32_t{0}, false);
+    }
+    for (const auto& address : plan.addresses) {
+        choice.patched.emplace_back(address.position, address.keyMask);
+        hash = mixWord(hash, address.learned.value, address.keyMask, false);
+    }
+    plan.chosen = hash;
+}
+
+namespace {
+
+std::uint64_t chosenBy(const Choice& choice, const Plan& sample, const Live& live, DrawInputs& inputs) {
+    std::uint64_t hash = 0;
+    std::size_t next = 0;
+    for (std::size_t index = 0; index < sample.stages.size(); ++index) {
+        const bool decodes = ((choice.vertexStages >> index) & 1u) != 0u;
+        if (!decodes && (next >= choice.words.size() || choice.words[next].stage != index)) continue;
+        auto& stage = inputs.At(inputs.Of(sample.stages[index].source, *live.shader, live.registry, live.lookup));
+        if (decodes) {
+            if (!stage.decoded && stage.snapshot != nullptr) DrawInputs::DecodeVertex(stage);
+            hash = mixChoice(hash, stage.vertexFormat);
+        }
+        for (; next < choice.words.size() && choice.words[next].stage == index; ++next) {
+            const auto& word = choice.words[next];
+            hash = mixWord(hash, word.word < stage.userData.size() ? stage.userData[word.word] : 0u, word.mask, word.zero);
+        }
+    }
+    for (const auto& [position, mask] : choice.patched) hash = mixWord(hash, position < live.patch.size() ? live.patch[position].value : 0u, mask, false);
+    return hash;
+}
+
+}
+
+void Select(const Found& found, const Live& live, Candidates& out) try {
+    out.clear();
+    if (found.held == nullptr || live.shader == nullptr || live.lookup == nullptr) return;
+    static FastTls<DrawInputs> ownInputs;
+    if (live.inputs == nullptr) ownInputs.Get().Begin(live.operation != nullptr ? &live.operation->draw : nullptr);
+    auto& inputs = live.inputs != nullptr ? *live.inputs : ownInputs.Get();
+    for (const auto& group : found.held->groups) {
+        const auto chosen = chosenBy(group.choice, *group.plans.front().second, live, inputs);
+        for (auto at = std::lower_bound(group.plans.begin(), group.plans.end(), chosen, byChoice); at != group.plans.end() && at->first == chosen; ++at) out.push_back({at->second->lastAccess.load(std::memory_order_relaxed), &at->second});
+    }
+    if (out.size() > 1u) std::ranges::sort(out, std::ranges::greater{}, &Candidate::access);
+} catch (const std::exception&) {
+    out.clear();
+}
+
 void Touch(const Plan& plan, std::uint64_t frame) {
-    plan.used.store(frame, std::memory_order_relaxed);
-    plan.lastAccess.store(table().accessClock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+    if (plan.used.load(std::memory_order_relaxed) != frame) plan.used.store(frame, std::memory_order_relaxed);
+    plan.lastAccess.store(static_cast<std::uint64_t>(Waits::Now()), std::memory_order_relaxed);
 }
 
 void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
     if (plan == nullptr || plan->key == 0u) return;
     if (plan->refusal == nullptr && overCap()) {
-        sweep(frame, 1u);
+        sweepAll(frame, 1u);
         if (overCap()) {
             Note(Count::Refused);
             NoteRefusal("plan memory cap");
             return;
         }
     }
-    auto& all = table();
-    plan->used.store(frame, std::memory_order_relaxed);
-    plan->lastAccess.store(all.accessClock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+    Touch(*plan, frame);
     auto& shard = shardOf(plan->key);
     std::lock_guard lock(shard.mutex);
     auto& entry = shard.entries[plan->key];
     if (entry.poisonedUntil > frame) return;
-    std::size_t way = Ways;
     if (plan->refusal != nullptr) {
-        for (auto& held : entry.plans) {
-            if (held != nullptr && held->refusal == nullptr) return;
-        }
-        for (auto& held : entry.plans) release(held);
-        entry.plans.clear();
-        all.plans.fetch_add(1, std::memory_order_relaxed);
-        all.bytes.fetch_add(plan->bytes, std::memory_order_relaxed);
-        entry.plans.push_back(std::move(plan));
+        if (entry.held != nullptr && entry.held->Count() != 0u) return;
+        releaseAll(entry);
+        hold(*plan);
+        auto next = std::make_shared<KeyPlans>();
+        next->refusal = std::move(plan);
+        entry.held = std::move(next);
         return;
     }
-    for (std::size_t index = 0; index < entry.plans.size();) {
-        if (entry.plans[index] == nullptr || entry.plans[index]->refusal != nullptr) {
-            release(entry.plans[index]);
-            entry.plans[index] = std::move(entry.plans.back());
-            entry.plans.pop_back();
-        } else {
-            ++index;
+    if (entry.held != nullptr) {
+        for (const auto& group : entry.held->groups) {
+            if (!(group.choice == plan->choice)) continue;
+            for (auto at = std::lower_bound(group.plans.begin(), group.plans.end(), plan->chosen, byChoice); at != group.plans.end() && at->first == plan->chosen; ++at) {
+                const auto& held = *at->second;
+                if (!sameChoice(held, *plan) || !stillHolds(held, *plan)) continue;
+                for (std::size_t index = 0; index < held.stages.size(); ++index) held.stages[index].learn.stamps.Store(plan->stages[index].learn.stamps.Load());
+                Touch(held, frame);
+                return;
+            }
         }
     }
-    for (std::size_t index = 0; index < entry.plans.size() && way == Ways; ++index) {
-        if (entry.plans[index] != nullptr && SameLists(*entry.plans[index], *plan)) {
-            const auto& cur = *entry.plans[index];
-            bool sameVar = cur.patchCount == plan->patchCount && cur.compared == plan->compared && cur.overlaps == plan->overlaps && cur.partialThreads == plan->partialThreads && cur.addresses.size() == plan->addresses.size();
-            for (std::size_t a = 0; sameVar && a < cur.addresses.size(); ++a) {
-                const auto& x = cur.addresses[a];
-                const auto& y = plan->addresses[a];
-                sameVar = x.position == y.position && x.keyMask == y.keyMask && x.learned.source == y.learned.source && ((x.learned.value ^ y.learned.value) & x.keyMask) == 0u;
-            }
-            for (std::size_t s = 0; sameVar && s < cur.stages.size(); ++s) {
-                sameVar = cur.stages[s].program.vertexKey == plan->stages[s].program.vertexKey && cur.stages[s].slots == plan->stages[s].slots;
-            }
-            if (sameVar) way = index;
-        }
-    }
-    if (way < entry.plans.size() && entry.plans[way] != nullptr) {
-        const auto& cur = *entry.plans[way];
-        bool liveSame = !cur.stages.empty() && cur.stages[0].program.result != nullptr && cur.layout.split == plan->layout.split && cur.layout.keys == plan->layout.keys && cur.targetUses.size() == plan->targetUses.size();
-        for (std::size_t t = 0; liveSame && t < cur.targetUses.size(); ++t) {
-            liveSame = cur.targetUses[t].write == plan->targetUses[t].write;
-        }
-        for (std::size_t s = 0; liveSame && s < cur.stages.size(); ++s) {
-            const auto& x = cur.stages[s];
-            const auto& y = plan->stages[s];
-            liveSame = x.program.result == y.program.result && x.program.variant == y.program.variant && x.tableMap == y.tableMap && x.deferredImages.size() == y.deferredImages.size() && x.learn.owners.size() == y.learn.owners.size() && x.learn.storageWrittenVersion == y.learn.storageWrittenVersion && x.learn.imageSpans.size() == y.learn.imageSpans.size();
-            for (std::size_t k = 0; liveSame && k < x.learn.owners.size(); ++k) {
-                const auto curOwner = x.learn.owners[k].lock();
-                const auto newOwner = y.learn.owners[k].lock();
-                if (curOwner == nullptr || curOwner != newOwner) liveSame = false;
-            }
-        }
-        if (liveSame) {
-            for (std::size_t s = 0; s < cur.stages.size(); ++s) {
-                cur.stages[s].learn.stamps.Store(plan->stages[s].learn.stamps.Load());
-            }
-            cur.used.store(frame, std::memory_order_relaxed);
-            cur.lastAccess.store(all.accessClock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
-            return;
-        }
-    }
-    if (way < entry.plans.size()) {
-        release(entry.plans[way]);
+    auto next = entry.held != nullptr ? std::make_shared<KeyPlans>(*entry.held) : std::make_shared<KeyPlans>();
+    if (next->refusal != nullptr) release(next->refusal.get());
+    next->refusal.reset();
+    hold(*plan);
+    const auto evict = [&](PlanGroup& from, std::size_t index) {
+        release(from.plans[index].second.get());
         Note(Count::Evicted);
-        all.plans.fetch_add(1, std::memory_order_relaxed);
-        all.bytes.fetch_add(plan->bytes, std::memory_order_relaxed);
-        entry.plans[way] = std::move(plan);
-        return;
-    }
-    if (entry.plans.size() < Ways) {
-        all.plans.fetch_add(1, std::memory_order_relaxed);
-        all.bytes.fetch_add(plan->bytes, std::memory_order_relaxed);
-        entry.plans.push_back(std::move(plan));
-        return;
-    }
-    way = 0;
-    auto oldestFrame = entry.plans[0]->used.load(std::memory_order_relaxed);
-    auto oldestAccess = entry.plans[0]->lastAccess.load(std::memory_order_relaxed);
-    for (std::size_t index = 1; index < entry.plans.size(); ++index) {
-        const auto curFrame = entry.plans[index]->used.load(std::memory_order_relaxed);
-        const auto curAccess = entry.plans[index]->lastAccess.load(std::memory_order_relaxed);
-        if (curFrame < oldestFrame || (curFrame == oldestFrame && curAccess < oldestAccess)) {
-            way = index;
-            oldestFrame = curFrame;
-            oldestAccess = curAccess;
+        from.plans.erase(from.plans.begin() + static_cast<std::ptrdiff_t>(index));
+    };
+    if (next->Count() >= PlansPerKey) {
+        PlanGroup* from = nullptr;
+        std::size_t oldest = 0;
+        for (auto& group : next->groups) {
+            for (std::size_t index = 0; index < group.plans.size(); ++index) {
+                if (from != nullptr && !olderThan(*group.plans[index].second, *from->plans[oldest].second)) continue;
+                from = &group;
+                oldest = index;
+            }
         }
+        if (from != nullptr) evict(*from, oldest);
+        std::erase_if(next->groups, [](const PlanGroup& group) { return group.plans.empty(); });
     }
-    release(entry.plans[way]);
-    Note(Count::Evicted);
-    all.plans.fetch_add(1, std::memory_order_relaxed);
-    all.bytes.fetch_add(plan->bytes, std::memory_order_relaxed);
-    entry.plans[way] = std::move(plan);
+    auto group = std::ranges::find_if(next->groups, [&](const PlanGroup& held) { return held.choice == plan->choice; });
+    if (group == next->groups.end()) group = next->groups.insert(next->groups.end(), PlanGroup{plan->choice, {}});
+    const auto first = static_cast<std::size_t>(std::lower_bound(group->plans.begin(), group->plans.end(), plan->chosen, byChoice) - group->plans.begin());
+    std::size_t count = 0;
+    std::size_t oldest = first;
+    std::size_t same = PlansPerKey + 1u;
+    for (; first + count < group->plans.size() && group->plans[first + count].first == plan->chosen; ++count) {
+        const auto& held = *group->plans[first + count].second;
+        if (sameChoice(held, *plan)) same = first + count;
+        if (olderThan(held, *group->plans[oldest].second)) oldest = first + count;
+    }
+    if (same <= PlansPerKey) evict(*group, same);
+    else if (count >= PlansPerChoice) evict(*group, oldest);
+    group->plans.emplace(group->plans.begin() + static_cast<std::ptrdiff_t>(first), plan->chosen, std::move(plan));
+    entry.held = std::move(next);
 }
 
 void Poison(std::uint64_t key, std::uint64_t frame) {
     auto& shard = shardOf(key);
     std::lock_guard lock(shard.mutex);
     auto& entry = shard.entries[key];
-    for (auto& plan : entry.plans) release(plan);
-    entry.plans.clear();
+    releaseAll(entry);
+    entry.held.reset();
     entry.poisonedUntil = frame + PoisonFrames;
     Note(Count::Poisoned);
 }
 
 void EndFrame(std::uint64_t frame) {
-    sweep(frame, IdleFrames);
+    static_assert(Shards == SweepFrames);
+    sweep(table().shards[static_cast<std::size_t>(frame % SweepFrames)], frame, IdleFrames);
 }
 
 void Clear() {
     for (auto& shard : table().shards) {
         std::lock_guard lock(shard.mutex);
-        for (auto& [key, entry] : shard.entries) {
-            for (auto& plan : entry.plans) release(plan);
-        }
+        for (const auto& [key, entry] : shard.entries) releaseAll(entry);
         shard.entries.clear();
     }
 }
@@ -693,7 +768,7 @@ Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans
 std::uint32_t DrawInputs::Of(const StageSource& source, const Registers& shader, const void* registry, ProgramLookup lookup) {
     for (std::uint32_t index = 0; index < count; ++index) {
         const auto& known = held[index];
-        if (known.address == source.address && known.type == source.type && known.resourceRegister == source.resourceRegister && known.userDataBase == source.userDataBase && known.hiddenUserWords == source.hiddenUserWords && known.compute == source.compute && known.nullPixel == source.nullPixel) return index;
+        if (known.address == source.address && known.type == source.type && known.resourceRegister == source.resourceRegister && known.userDataBase == source.userDataBase && known.hiddenUserWords == source.hiddenUserWords && known.mergedPointer == source.mergedPointer && known.compute == source.compute && known.nullPixel == source.nullPixel) return index;
     }
     if (count == held.size()) held.emplace_back();
     auto& made = held[count];
@@ -702,6 +777,7 @@ std::uint32_t DrawInputs::Of(const StageSource& source, const Registers& shader,
     made.resourceRegister = source.resourceRegister;
     made.userDataBase = source.userDataBase;
     made.hiddenUserWords = source.hiddenUserWords;
+    made.mergedPointer = source.mergedPointer;
     made.compute = source.compute;
     made.nullPixel = source.nullPixel;
     made.decoded = false;
@@ -716,8 +792,23 @@ std::uint32_t DrawInputs::Of(const StageSource& source, const Registers& shader,
         words = ((resources >> 1u) & 0x1fu) | (((resources >> 27u) & 1u) << 5u);
     }
     made.countRefused = words > 32u;
-    if (!made.countRefused) {
-        for (std::uint32_t word = 0; word < words; ++word) made.userData.push_back(DriverDetail::readUserData(shader, source.userDataBase + word));
+    if (made.countRefused) return count++;
+    if (source.mergedPointer != 0u) {
+        constexpr std::size_t MergedWords = 8;
+        const auto pointer = [&](std::uint32_t offset) {
+            const auto found = shader.find(offset);
+            return found == shader.end() ? 0u : static_cast<std::uint32_t>((*found).second);
+        };
+        made.userData.assign(MergedWords, 0u);
+        made.userData[0] = pointer(source.mergedPointer);
+        made.userData[1] = pointer(source.mergedPointer + 1u);
+        const auto address = static_cast<std::uint64_t>(made.userData[0]) | (static_cast<std::uint64_t>(made.userData[1]) << 32u);
+        if (source.mergedPointerRequired && (address == 0u || !GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), 8u))) made.countRefused = true;
+    }
+    for (std::uint32_t word = 0; word < words; ++word) made.userData.push_back(DriverDetail::readUserData(shader, source.userDataBase + word));
+    if (source.readsIndices) {
+        if (facts == nullptr || made.userData.size() < ShaderRecompiler::MeshIndexBufferUserWord + 4u) made.countRefused = true;
+        else std::ranges::copy(MeshIndexWords(*facts), made.userData.begin() + ShaderRecompiler::MeshIndexBufferUserWord);
     }
     return count++;
 }
@@ -737,6 +828,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     if (plan.refusal != nullptr || live.operation == nullptr || live.shader == nullptr || live.lookup == nullptr || live.bufferUses == nullptr) return Miss::Unplanned;
     const auto& operation = *live.operation;
     if (plan.patchCount != live.patch.size()) return fail(Check::Patch);
+    if (plan.state != nullptr && plan.instancePatches != InstancePatches(*plan.state, operation.draw)) return fail(Check::Patch);
     for (const auto& [position, word] : plan.compared) {
         if (position >= live.patch.size() || !(live.patch[position] == word)) return fail(Check::Patch);
     }
@@ -773,7 +865,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     };
     static FastTls<ReplayScratch> scratchTls;
     auto& scratch = scratchTls.Get();
-    if (live.inputs == nullptr) scratch.inputs.Begin();
+    if (live.inputs == nullptr) scratch.inputs.Begin(&operation.draw);
     auto& inputs = live.inputs != nullptr ? *live.inputs : scratch.inputs;
     auto& runStates = scratch.runStates;
     if (stageCount > MaxStages) return Miss::Unplanned;
@@ -810,7 +902,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     for (std::size_t index = 0; index < stageCount; ++index) {
         const auto& stage = plan.stages[index];
         const auto& stageInputs = inputs.At(inputOf[index]);
-        if (index == 0u && !plan.dispatch && stage.program.result != nullptr) out.offsets = OffsetsOf(*stage.program.result, stageInputs.userData, 8u - stage.source.hiddenUserWords, stage.source.userDataBase, 0u);
+        if (index == 0u && !plan.dispatch && stage.program.result != nullptr) out.offsets = OffsetsOf(*stage.program.result, stageInputs.userData, 8u - stage.source.hiddenUserWords, stage.source.userDataBase, stage.source.mergedPointer != 0u ? 8u : 0u);
         if (!stage.source.decodesVertex) continue;
         for (const auto& read : stageInputs.reads) {
             if (read.address != 0u && read.size != 0u) out.decodeReads.emplace_back(read.address, static_cast<std::uint64_t>(read.size));

@@ -44,6 +44,23 @@ std::string topReasons(std::map<std::string, std::uint64_t, std::less<>>& reason
     return text.empty() ? " none" : text;
 }
 
+bool userWordsMatch(const ReadList& list, std::span<const std::uint32_t> userData) {
+    if (userData.size() < list.userWords) return false;
+    const auto& masks = keyMasksOf(list);
+    return std::ranges::all_of(list.shape->userChecks, [&](std::uint16_t leaf) {
+        const auto now = userData[leaf];
+        const auto before = list.learned[leaf];
+        const auto mask = masks[leaf];
+        if (((now ^ before) & mask) != 0u) return false;
+        return list.shape->kinds[leaf] == LeafKind::Image || ((now & ~mask) == 0u) == ((before & ~mask) == 0u);
+    });
+}
+
+bool stale(const Entry& entry, std::uint64_t clock) {
+    constexpr std::uint64_t StaleTouches = std::uint64_t{1} << 20u;
+    return (entry.list != nullptr ? entry.list->used.Load() : entry.used) + StaleTouches < clock;
+}
+
 ReadStatus readGuestWord(void* context, std::uint64_t address, std::uint64_t learnedAddress, std::uint32_t& value) {
     auto& cache = *static_cast<GuestPageCache*>(context);
     if (cache.memo != nullptr) {
@@ -139,24 +156,27 @@ std::uint64_t StageKey::Hash() const {
     return hash ^ (hash >> 29u);
 }
 
-Found Lookup(const StageKey& key) {
-    Found found;
-    std::array<std::pair<std::uint64_t, std::shared_ptr<const ReadList>>, Ways> matched;
+std::span<const std::uint32_t> KeyMasks(const ReadList& list) {
+    return keyMasksOf(list);
+}
+
+void Lookup(const StageKey& key, std::span<const std::uint32_t> userData, Found& found) {
+    found.lists.clear();
+    found.other = false;
+    found.refused = false;
     auto& held = table();
     const auto hash = key.Hash();
     const auto set = static_cast<std::size_t>(hash % Table::Sets);
-    std::lock_guard lock(held.stripes[set % Table::Stripes]);
-    for (auto& entry : held.sets[set]) {
-        if (entry.list == nullptr || !(entry.key == key)) continue;
-        if (found.count < Ways) matched[found.count++] = {entry.list->used.Load(), entry.list};
+    {
+        std::lock_guard lock(held.stripes[set % Table::Stripes]);
+        for (const auto& entry : held.sets[set]) {
+            if (entry.list == nullptr || !(entry.key == key)) continue;
+            if (entry.list->shape == nullptr) found.refused = true;
+            else if (!userWordsMatch(*entry.list, userData)) found.other = true;
+            else found.lists.emplace_back(entry.list->used.Load(), entry.list);
+        }
     }
-    if (found.count > 1u) {
-        std::sort(matched.begin(), matched.begin() + static_cast<std::ptrdiff_t>(found.count), [](const auto& left, const auto& right) {
-            return left.first > right.first;
-        });
-    }
-    for (std::size_t index = 0; index < found.count; ++index) found.lists[index] = std::move(matched[index].second);
-    return found;
+    if (found.lists.size() > 1u) std::ranges::sort(found.lists, std::ranges::greater{}, [](const auto& list) { return list.first; });
 }
 
 void Touch(const ReadList& list) {
@@ -201,7 +221,7 @@ void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {
             }
         }
     }
-    if (target == nullptr && ways.size() < Ways) {
+    if (target == nullptr && ways.size() < Ways && std::ranges::none_of(ways, [&](const Entry& entry) { return stale(entry, held.clock.load(std::memory_order_relaxed)); })) {
         ways.emplace_back();
         target = &ways.back();
     }

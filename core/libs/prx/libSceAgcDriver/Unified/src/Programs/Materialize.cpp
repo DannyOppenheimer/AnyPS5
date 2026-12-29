@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/src/Programs/Shared.hpp"
+#include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 
 namespace AgcDriver::Unified::Resolve {
 
@@ -123,6 +124,9 @@ std::optional<SpanDigest> trackedDigest(std::uint64_t address, std::size_t bytes
     return digestBytes(out.data(), bytes);
 }
 
+constexpr std::uint32_t HitsBeforeList = 2;
+constexpr std::uint64_t FramesBetweenLists = 60;
+
 template <typename Lap>
 bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRequest& request, const DriverDetail::ShaderSnapshot& snapshot, std::size_t codeOffset, std::uint32_t budget, ShaderMemory& shaderMemory, ProgramSet& out, const Lap& lap, StageProgram& stage, std::string& reason) {
     struct OutcomeTimer {
@@ -154,6 +158,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     static FastTls<ReadListHit> readHitTls;
     auto& readHit = readHitTls.Get();
     readHit.list.reset();
+    bool learnsList = false;
     if (canMemo) {
         auto& table = captureMemoTable();
         const std::uint64_t lookupMask = lookupArtifactMask(table, source->artifact.get(), allUsedMask) & allUsedMask;
@@ -318,6 +323,10 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     }
                 }
             }
+            if (matched && readMode == ReadLists::Mode::On && !readHit.found.refused && entry.hitCount.load(std::memory_order_relaxed) >= HitsBeforeList && entry.listTried + FramesBetweenLists <= Plans::Frame()) {
+                learnsList = true;
+                break;
+            }
             if (matched) {
                 entry.hitCount.fetch_add(1u, std::memory_order_relaxed);
                 if (!anyRelocated) entry.verifiedSerial.store(currentShared, std::memory_order_relaxed);
@@ -366,7 +375,9 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             if (entry.relocatableMask != 0u) continue;
             break;
         }
-        if (foundKey) {
+        if (learnsList) {
+            outcomeTimer.outcome = 1;
+        } else if (foundKey) {
             outcomeTimer.outcome = 1;
             table.invalidated.fetch_add(1, std::memory_order_relaxed);
             if (!lastAllocMatched) table.missAllocGen.fetch_add(1, std::memory_order_relaxed);
@@ -565,6 +576,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             body->used.store(table.clock.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             body->allocationsGeneration = capture->snapshot.registeredImages.empty() ? std::uint64_t{0} : GuestAllocations::GuestAllocationsGeneration_nid_postfix();
             body->verifiedSerial.store(capturedSerial, std::memory_order_relaxed);
+            body->listTried = learnsList ? Plans::Frame() : 0u;
             body->relocatableMask = relocatable;
             body->patchWords = relocatable & plain;
             body->templateKey = templateKey;

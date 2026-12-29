@@ -115,6 +115,7 @@ struct CaptureMemoBody {
     mutable std::atomic<std::uint64_t> verifiedSerial{0};
     mutable std::atomic<std::uint64_t> used{0};
     mutable std::atomic<std::uint32_t> hitCount{0};
+    std::uint64_t listTried = 0;
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
     std::shared_ptr<const ShaderRecompiler::ResultTemplate> shape;
@@ -187,6 +188,7 @@ struct CaptureMemoTable {
 struct ReadListHit {
     std::shared_ptr<const ReadLists::ReadList> list;
     ReadLists::RunState state;
+    ReadLists::Found found;
 };
 
 std::array<std::uint64_t, MissPartNames.size()> missParts(const ShaderRecompiler::ResourceSnapshot& snapshot);
