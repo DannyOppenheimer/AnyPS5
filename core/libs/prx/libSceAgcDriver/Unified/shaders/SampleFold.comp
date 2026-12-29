@@ -1,0 +1,77 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Words { uint words[]; };
+layout(push_constant) uniform Parameters {
+    Words counter;
+    Words dumps;
+    uint firstDump;
+    uint dumpCount;
+    uint firstSegment;
+    uint lastSegment;
+    uint phase;
+} parameters;
+
+const uint SumPhase = 3u;
+shared uvec2 sums[gl_WorkGroupSize.x];
+
+uvec2 plus(uvec2 left, uvec2 right) {
+    uint carry;
+    uint low = uaddCarry(left.x, right.x, carry);
+    return uvec2(low, left.y + right.y + carry);
+}
+
+uvec2 pairAt(uint word) {
+    return uvec2(parameters.counter.words[word], parameters.counter.words[word + 1u]);
+}
+
+void storeAt(uint word, uvec2 value) {
+    parameters.counter.words[word] = value.x;
+    parameters.counter.words[word + 1u] = value.y;
+}
+
+void sumSegments() {
+    uint own = gl_LocalInvocationIndex;
+    uint count = parameters.lastSegment - parameters.firstSegment;
+    uint each = (count + gl_WorkGroupSize.x - 1u) / gl_WorkGroupSize.x;
+    uint begin = parameters.firstSegment + min(own * each, count);
+    uint end = parameters.firstSegment + min((own + 1u) * each, count);
+    uvec2 before = pairAt(0u);
+    uvec2 sum = uvec2(0u);
+    for (uint segment = begin; segment < end; ++segment) sum = plus(sum, pairAt(4u + 2u * segment));
+    sums[own] = sum;
+    memoryBarrierBuffer();
+    memoryBarrierShared();
+    barrier();
+    uvec2 running = before;
+    for (uint earlier = 0u; earlier < own; ++earlier) running = plus(running, sums[earlier]);
+    for (uint segment = begin; segment < end; ++segment) {
+        running = plus(running, pairAt(4u + 2u * segment));
+        storeAt(4u + 2u * segment, running);
+    }
+    if (own == 0u) storeAt(2u, before);
+    if (own == gl_WorkGroupSize.x - 1u) storeAt(0u, running);
+}
+
+void main() {
+    if (parameters.phase == SumPhase) {
+        sumSegments();
+        return;
+    }
+    if (gl_GlobalInvocationID.x >= parameters.dumpCount) return;
+    uint entry = (parameters.firstDump + gl_GlobalInvocationID.x) * 4u;
+    uint end = parameters.dumps.words[entry + 2u];
+    uvec2 total = pairAt(end > parameters.firstSegment ? 2u + 2u * end : 2u);
+    Words target = Words(uvec2(parameters.dumps.words[entry], parameters.dumps.words[entry + 1u]));
+    uint blocks = parameters.dumps.words[entry + 3u];
+    uint first = uint(findLSB(blocks));
+    for (uint db = 0u; db < 16u; ++db) {
+        if ((blocks & (1u << db)) == 0u) continue;
+        uvec2 value = db == first ? total : uvec2(0u);
+        if (parameters.phase == 0u) target.words[db * 4u + 1u] = value.y & 0x7fffffffu;
+        else if (parameters.phase == 1u) target.words[db * 4u] = value.x;
+        else target.words[db * 4u + 1u] = value.y | 0x80000000u;
+    }
+}

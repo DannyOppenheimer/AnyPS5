@@ -94,6 +94,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
+#include "prx/libSceAgcDriver/Unified/include/SampleFold.hpp"
 
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ShaderStages.hpp"
@@ -1873,6 +1874,9 @@ Recorder::~Recorder() {
     if (boundChangedCopySetLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, boundChangedCopySetLayout, nullptr);
     if (sampleCounterState > 0) {
         samplesPassed.store(SamplesTotal(), std::memory_order_release);
+#if ANYPS5_UNIFIED
+        sampleFold.reset();
+#endif
         if (samplePools != nullptr) std::static_pointer_cast<SamplePoolCache>(samplePools)->close();
         if (segmentPools != nullptr) std::static_pointer_cast<SamplePoolCache>(segmentPools)->close();
         context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, samplePipeline, nullptr);
@@ -4396,6 +4400,9 @@ bool Recorder::gpuSampleCounter() {
         std::fprintf(stderr, "[gpu] occlusion counter dumps drain the device: %s\n", error.what());
         return false;
     }
+#if ANYPS5_UNIFIED
+    sampleFold = Unified::SampleFold::Make(context);
+#endif
     sampleCounterState = 1;
     return true;
 }
@@ -4609,12 +4616,25 @@ void Recorder::recordQueuedDumps(VkCommandBuffer commands, std::span<const Batch
         list.insert(list.end(), {static_cast<std::uint32_t>(write.dumpTarget), static_cast<std::uint32_t>(write.dumpTarget >> 32u), write.dumpSegments, write.dumpBlocks});
     }
     Require(list.size() <= 4u * DumpFoldCapacity, "queued occlusion dumps exceed the fold capacity");
+#if ANYPS5_UNIFIED
+    foldTargets.clear();
+    for (const auto& write : writes) {
+        if (write.dumpTarget != 0) foldTargets.push_back(write.dumpTarget);
+    }
+    foldsApart = sampleFold != nullptr && Unified::SampleFold::SlotsApart(foldTargets);
+#endif
     copySegments(commands, segments);
     function(cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, sampleCounter->Handle(), DumpListOffset, list.size() * sizeof(std::uint32_t), list.data());
 }
 
 void Recorder::dispatchDumps(VkCommandBuffer commands, std::uint32_t firstDump, std::uint32_t dumps, std::uint32_t firstSegment, std::uint32_t lastSegment) {
     recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+#if ANYPS5_UNIFIED
+    if (foldsApart || (dumps == 0 && sampleFold != nullptr)) {
+        sampleFold->Record(commands, {sampleCounter->DeviceAddress(), sampleCounter->DeviceAddress() + DumpListOffset, firstDump, dumps, firstSegment, lastSegment});
+        return;
+    }
+#endif
     context.BindComputePipeline(commands, dumpPipeline);
     struct {
         VkDeviceAddress counter;

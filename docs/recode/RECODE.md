@@ -1543,6 +1543,15 @@ Optimisations have broken these before, so:
   the gap around the last address until the list changes (`ThreadSnapshotOverlaps`, `publishGeneration`); variables of a thread on this path are `ThreadVariable`, the runtime's own cost a call and a lookup each.
   The order stays: a write into a range the card still writes waits as before. Tests: `agc_unified_host_writes`, `guest_arena*`.
 
+- **I113. Occlusion counters are added up side by side only while no two dumps share a slot.** No picture fault behind it. Stray asks about 1,050 boxes a frame; every question dumps the counter twice, and the driver writes
+  each dump to the mirror and to the memory it lands from. One GPU thread walked all segments and dumps three times, reading its list over the bus: 8.65 of 18.7 ms of the card a frame, in front of the results the game waits for.
+  Rule: (a) `SampleFold` turns the segments into running totals in one job (64 invocations, carries kept in two words) and then writes the dumps in three jobs, 64 to a group. The three steps stay: upper half without the ready bit,
+  lower half, upper half with it, with a barrier between them, because the processor may read a slot at any time.
+  (b) Side by side means that the order of the dumps is lost. So the targets of a run are compared first (`SampleFold::SlotsApart`): a slot is 8 bytes every 16, two dumps 8 bytes apart lie between each other's slots, everything
+  else within 248 bytes shares one. Then the old shader adds them up one after the other, and the last dump wins as before.
+  (c) The total before the run is kept in the third and fourth word of the counter buffer, for dumps with no segment before them. Nothing else may use those words.
+  `APS5_RECODE_SAMPLE_FOLD=0` brings the old way back. Tests: `agc_unified_sample_fold`, `agc_driver_unified_sample_folds`, `agc_sample_dumps`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
@@ -2077,6 +2086,7 @@ that part. `work/clean/doccheck.py` in the maintainer's work folder checks that 
 | Pictures shown | `DrawRecorder/FlipRecords.cpp`, `DriverFlips.cpp` | the image behind a flip |
 | Reports | `DrawRecorder/Reports.cpp`, `DrawRecorder/Captures.cpp` | the `[recode-record]` line, traces, dumps, census of image contents |
 | Rows written by the encoder thread | `DrawRecorder/EncodedBlocks.cpp`, `EncodedDraws.cpp` | what the recorder sends for a row of draws, and what the encoder thread makes of it (I103) |
+| Occlusion counters | `SampleFold.cpp` | adds up what the draws of a batch passed and writes the dumps the game asked for (I113) |
 | Vulkan calls on their own thread | `CommandEncoder.cpp` | the encoder's ring; a command without an entry stops the recorder (I95) |
 | Completions | `Releases.cpp`, `LabelTable.cpp`, `LabelImports.cpp`, `PendingRanges.cpp` | what happens when a batch is done, labels |
 

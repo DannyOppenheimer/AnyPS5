@@ -26,6 +26,7 @@ if(ANYPS5_GPU_BACKEND STREQUAL "unified")
         "CmaskColorClearSint.frag|CmaskColorClearSintFrag|CMASK_COLOR_CLEAR_SINT_FRAG_SPV"
         "HtileScan.comp|HtileScan|HTILE_SCAN_SPV"
         "HtileClear.vert|HtileClearVert|HTILE_CLEAR_VERT_SPV"
+        "SampleFold.comp|SampleFold|SAMPLE_FOLD_SPV"
         "UploadScatter.comp|UploadScatter|UPLOAD_SCATTER_SPV"
         "DispatchArguments.comp|DispatchArguments|DISPATCH_ARGUMENTS_SPV"
         "TextureDetile.comp|TextureDetile|TEXTURE_DETILE_SPV"

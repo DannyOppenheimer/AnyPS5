@@ -28,6 +28,12 @@
 #include <string>
 #include <vector>
 
+#if ANYPS5_UNIFIED
+namespace AgcDriver::Unified {
+class SampleFold;
+}
+#endif
+
 namespace AgcDriver::Graphics {
 
 inline bool QueryBatchesNeedFence(VkDriverId driver) {
@@ -1322,6 +1328,9 @@ private:
     VkPipeline dumpPipeline = VK_NULL_HANDLE;
     std::shared_ptr<void> segmentPools;
 #if ANYPS5_UNIFIED
+    std::unique_ptr<Unified::SampleFold> sampleFold;
+    std::vector<std::uint64_t> foldTargets;
+    bool foldsApart = false;
     int drawArgumentState = 0;
     VkPipelineLayout drawArgumentLayout = VK_NULL_HANDLE;
     VkPipeline drawArgumentPipeline = VK_NULL_HANDLE;
