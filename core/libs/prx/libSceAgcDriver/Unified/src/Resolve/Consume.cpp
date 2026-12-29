@@ -19,7 +19,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
     watch.kind.store(static_cast<std::uint32_t>(operation.kind), std::memory_order_relaxed);
     std::optional<LaneStage> watched;
     if (!IsDraw(operation.kind)) watched.emplace(operation.queue, "resolving");
-    if (!IsDraw(operation.kind) && !StaysAmongDraws(operation.kind)) sendHeldDraws(operation.queue);
+    if (!IsDraw(operation.kind) && !StaysAmongDraws(operation)) sendHeldDraws(operation.queue);
     if (operation.kind == OpKind::Flip) {
         NoteLaneFlip();
         if (Plans::Enabled()) Plans::NoteFlip();

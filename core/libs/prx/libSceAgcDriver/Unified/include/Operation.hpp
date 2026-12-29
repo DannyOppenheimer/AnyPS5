@@ -140,8 +140,8 @@ struct Operation {
     return kind == OpKind::Dispatch || kind == OpKind::DispatchIndirect;
 }
 
-[[nodiscard]] constexpr bool StaysAmongDraws(OpKind kind) {
-    return kind == OpKind::Marker || kind == OpKind::SampleDump;
+[[nodiscard]] constexpr bool StaysAmongDraws(const Operation& operation) {
+    return operation.kind == OpKind::Marker || operation.kind == OpKind::SampleDump || (operation.kind == OpKind::LabelStore && operation.function == 0u);
 }
 
 }

@@ -81,7 +81,7 @@ inline void Resolver::holdDraw(const Operation& operation, const ResolveInput& s
 }
 
 inline bool Resolver::holdMarker(const Operation& operation, const ResolveInput& state) {
-    if (!StaysAmongDraws(operation.kind) || operation.queue >= LaneQueues || heldDraws[operation.queue].Empty()) return false;
+    if (!StaysAmongDraws(operation) || operation.queue >= LaneQueues || heldDraws[operation.queue].Empty()) return false;
     auto job = newJob(operation.queue);
     job->passthrough = true;
     job->held = loopItem(operation, nullptr, state);

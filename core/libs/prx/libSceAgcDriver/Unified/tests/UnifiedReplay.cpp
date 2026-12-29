@@ -793,7 +793,7 @@ void testHeldBatch() {
     Expect(ordered, "batch: keeps the order of draws and markers");
     Expect(taken.work.size() == 2u && taken.work[0] == taken.ordered[0] && taken.work[1] == taken.ordered[2], "batch: only draws are work");
     held.Hold(std::make_shared<int>(0), true);
-    for (int marker = 0; marker < 7; ++marker) held.Hold(std::make_shared<int>(marker), false);
+    for (int marker = 0; marker < 15; ++marker) held.Hold(std::make_shared<int>(marker), false);
     Expect(held.Full(2u), "batch: many markers fill it too");
 }
 

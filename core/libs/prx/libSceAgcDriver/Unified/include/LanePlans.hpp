@@ -319,7 +319,7 @@ public:
     };
 
     [[nodiscard]] bool Empty() const { return ordered.empty(); }
-    [[nodiscard]] bool Full(std::size_t limit) const { return places.size() >= limit || ordered.size() >= 4u * limit; }
+    [[nodiscard]] bool Full(std::size_t limit) const { return places.size() >= limit || ordered.size() >= 8u * limit; }
 
     void Hold(std::shared_ptr<Job> job, bool works) {
         if (ordered.capacity() == 0u) ordered.reserve(Room);
@@ -336,7 +336,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t Room = 32;
+    static constexpr std::size_t Room = 128;
 
     std::vector<std::shared_ptr<Job>> ordered;
     std::vector<std::size_t> places;
