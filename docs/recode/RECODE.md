@@ -1760,6 +1760,16 @@ Optimisations have broken these before, so:
   (c) A cache that is keyed by a Vulkan handle also compares the object that owns the handle (`Pipeline::AcquireFramebuffer` does the same).
   Test: `agc_unified_heap` (`testReusedHandleIsWrittenWhileAnOldHolderLives`; fails with the driver before). The report counts them as "for a new view under an old handle".
 
+- **I135. A stored plan follows the images a shader writes when they move, not only the ones it reads.** No picture fault behind it. 007 has about 73 compute jobs a frame that write an image at another address every frame; each of them tried up to 32 stored plans and
+  was then built in full.
+  Rule: (a) `Plans::PlaceImages` gives every image of a stage its own use, by address and by whether it is written; if one image or one use is left over, the plan doesn't follow moves.
+  (b) A written image that moved is reported (`ResolvedDraw::writtenMoved`) and its new range is noted as written by the GPU before the job is handed on (`finishReplayed`, `noteTargetWrites`), as the full path does (`storageImage`). Without the note a lookup or a new
+  record would take the content of guest memory for current.
+  (c) Only with the image table: without it the resolver keeps its own list of written ranges, and such plans stay where they were learned.
+  (d) The recorder takes the image from the job, never from its record plan.
+  Tests: `agc_unified_replay` (`testWrittenImageMoves`), `agc_driver_unified_dispatch_storm` (518,400 jobs, a sixth of them store or load moving images, 0 wrong), `agc_driver_unified_table_storm`.
+  007 cabin, one run each: 233 to 222 ms of processor time a frame, frame 21.3 to 20.7 ms.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

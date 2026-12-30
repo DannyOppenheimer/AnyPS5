@@ -109,6 +109,7 @@ struct ResolvedDraw {
     std::vector<ResolvedStage> stages;
     std::vector<GuestUse> uses;
     bool complete = true;
+    bool writtenMoved = false;
     std::size_t targetBegin = 0;
     std::size_t targetEnd = 0;
     std::size_t imageBegin = 0;

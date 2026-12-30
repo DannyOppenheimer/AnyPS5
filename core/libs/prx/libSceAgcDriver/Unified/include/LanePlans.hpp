@@ -141,6 +141,11 @@ struct PlanStage {
     std::vector<std::uint16_t> deferredUseIndex;
 };
 
+struct ImagePlaces {
+    std::vector<std::uint16_t> images;
+    std::vector<std::uint16_t> uses;
+};
+
 struct AddressWord {
     std::uint32_t position = 0;
     std::uint32_t keyMask = 0;
@@ -296,6 +301,7 @@ struct Live {
 [[nodiscard]] std::uint32_t InstancePatches(const Graphics::State& state, const DrawFacts& facts);
 void LearnPatch(Plan& plan, std::span<const PatchWord> patch);
 void LearnUserWords(StageSource& source, std::span<const PatchWord> patch, std::uint32_t count);
+[[nodiscard]] std::optional<ImagePlaces> PlaceImages(std::span<const Heap::DeferredImage> deferred, std::span<const Heap::ImageUse> uses, std::size_t imageCount, bool writtenMove);
 [[nodiscard]] bool ReadsRegisters(const Found& found);
 void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& pattern);
 [[nodiscard]] Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans = true);

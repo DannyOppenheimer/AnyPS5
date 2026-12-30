@@ -98,6 +98,7 @@ inline void Resolver::takeAttempt(BuiltDrawJob& job, PlanAttempt attempt) {
 
 inline void Resolver::finishReplayed(const Operation& operation, const ResolvedDraw& draw, bool dispatch) {
     if (!dispatch) noteTargetWrites(std::span<const GuestUse>(draw.uses).subspan(draw.targetBegin, draw.targetEnd - draw.targetBegin));
+    if (draw.writtenMoved) noteTargetWrites(std::span<const GuestUse>(draw.uses).subspan(draw.imageBegin));
     noteWriters(operation, &draw);
     const auto device = attachedShared.load(std::memory_order_acquire);
     const auto* bound = context.get();
@@ -230,50 +231,11 @@ inline void Resolver::learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw) {
         if (!resolved.program.targetMerges.empty()) return refuse("target merges");
         if (resolved.program.capture == nullptr || resolved.program.variant == nullptr || resolved.program.result == nullptr) return refuse("stage without its program");
         if (resolved.program.stage != (job.dispatch ? ShaderRecompiler::ShaderStage::Compute : job.Programs().decode.programs[index].binary.stage) || resolved.program.codeAddress != sources[index].address) return refuse("stage order");
-        bool allDirectImagesDeferred = learned.owners.empty() && !resolved.deferredImages.empty();
-        std::vector<std::uint16_t> deferredImageIndex;
-        std::vector<std::uint16_t> deferredUseIndex;
-        if (allDirectImagesDeferred) {
-            const auto imageCount = resolved.program.capture->snapshot.images.size();
-            deferredImageIndex.reserve(resolved.deferredImages.size());
-            deferredUseIndex.reserve(resolved.deferredImages.size());
-            std::vector<std::uint8_t> useClaimed(learned.imageUses.size(), 0u);
-            for (const auto& deferred : resolved.deferredImages) {
-                if ((deferred.request.flags & Heap::RequestFlag::Written) != 0u || deferred.request.resource >= imageCount || deferred.request.resource > 0xfffeu) {
-                    allDirectImagesDeferred = false;
-                    break;
-                }
-                deferredImageIndex.push_back(static_cast<std::uint16_t>(deferred.request.resource));
-                std::uint16_t matchedUse = 0xffffu;
-                try {
-                    const auto baseAddr = Graphics::DecodeTextureResource(deferred.request.words).baseAddress;
-                    if (baseAddr != 0u) {
-                        const bool isWrite = (deferred.request.flags & Heap::RequestFlag::Written) != 0u;
-                        for (std::size_t u = 0; u < learned.imageUses.size() && u <= 0xfffeu; ++u) {
-                            if (useClaimed[u] == 0u && learned.imageUses[u].memory.address == baseAddr && learned.imageUses[u].write == isWrite) {
-                                useClaimed[u] = 1u;
-                                matchedUse = static_cast<std::uint16_t>(u);
-                                break;
-                            }
-                        }
-                    }
-                } catch (const std::exception&) {
-                }
-                if (matchedUse == 0xffffu) {
-                    allDirectImagesDeferred = false;
-                    break;
-                }
-                deferredUseIndex.push_back(matchedUse);
-            }
-            if (allDirectImagesDeferred && !std::ranges::all_of(useClaimed, [](std::uint8_t claimed) { return claimed != 0u; })) {
-                allDirectImagesDeferred = false;
-            }
-            if (!allDirectImagesDeferred) {
-                deferredImageIndex.clear();
-                deferredUseIndex.clear();
-            }
-        }
-        plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, servedTable ? resolved.tableMap : nullptr, allDirectImagesDeferred, std::move(deferredImageIndex), std::move(deferredUseIndex)});
+        std::optional<Plans::ImagePlaces> places;
+        if (learned.owners.empty() && !resolved.deferredImages.empty()) places = Plans::PlaceImages(resolved.deferredImages, learned.imageUses, resolved.program.capture->snapshot.images.size(), surfaces != nullptr);
+        const bool allDirectImagesDeferred = places.has_value();
+        if (!places) places.emplace();
+        plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, servedTable ? resolved.tableMap : nullptr, allDirectImagesDeferred, std::move(places->images), std::move(places->uses)});
         if (picksEntries) plan->stages.back().learn.tableUses.clear();
     }
     plan->layout = draw.layout;

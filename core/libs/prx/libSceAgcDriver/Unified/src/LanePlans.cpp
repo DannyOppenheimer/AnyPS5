@@ -359,6 +359,29 @@ bool ReadsRegisters(const Found& found) {
     return std::ranges::any_of(found.held->groups.front().plans.front().second->stages, [](const PlanStage& stage) { return !stage.source.wordsKnown && !stage.source.nullPixel; });
 }
 
+std::optional<ImagePlaces> PlaceImages(std::span<const Heap::DeferredImage> deferred, std::span<const Heap::ImageUse> uses, std::size_t imageCount, bool writtenMove) {
+    constexpr std::size_t PlaceLimit = 0xffffu;
+    ImagePlaces places;
+    places.images.reserve(deferred.size());
+    places.uses.reserve(deferred.size());
+    std::vector<std::uint8_t> claimed(uses.size(), 0u);
+    for (const auto& image : deferred) {
+        const auto& request = image.request;
+        const bool written = (request.flags & Heap::RequestFlag::Written) != 0u;
+        if ((written && !writtenMove) || request.resource >= imageCount || request.resource >= PlaceLimit) return std::nullopt;
+        const auto decoded = Graphics::TryDecodeTextureResource(request.words);
+        if (decoded.rejection || decoded.resource.baseAddress == 0u) return std::nullopt;
+        std::size_t place = 0;
+        while (place < uses.size() && (claimed[place] != 0u || uses[place].memory.address != decoded.resource.baseAddress || uses[place].write != written)) ++place;
+        if (place >= std::min(uses.size(), PlaceLimit)) return std::nullopt;
+        claimed[place] = 1u;
+        places.images.push_back(static_cast<std::uint16_t>(request.resource));
+        places.uses.push_back(static_cast<std::uint16_t>(place));
+    }
+    if (std::ranges::any_of(claimed, [](std::uint8_t used) { return used == 0u; })) return std::nullopt;
+    return places;
+}
+
 std::uint32_t InstancePatches(const Graphics::State& state, const DrawFacts& facts) {
     const auto& tessellation = state.stages.tessellation;
     if (!tessellation || facts.instanceCount <= 1u || tessellation->breakAtInstance || tessellation->inputControlPoints == 0u) return 0u;
@@ -948,6 +971,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
                 const auto curBase = Graphics::DecodeTextureResource(deferred[k].request.words).baseAddress;
                 if (curBase == 0u) return fail(Check::Slots);
                 movedImageUses[index][useIdx].memory.address = curBase;
+                out.writtenMoved = out.writtenMoved || movedImageUses[index][useIdx].write;
             }
         }
         auto tableMap = stage.tableMap;

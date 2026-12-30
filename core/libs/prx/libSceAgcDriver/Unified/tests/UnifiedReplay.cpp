@@ -494,6 +494,50 @@ void testResizedImage() {
     ExpectMiss(replay(s, out, check), Plans::Miss::None, "resized: a new size with the same levels replays");
 }
 
+void testWrittenImageMoves() {
+    constexpr auto Stored = Heap::RequestFlag::Storage | Heap::RequestFlag::Written;
+    auto other = PlainImage;
+    other[0] += 0x4000u;
+    const auto plain = *ImageSpan(PlainImage);
+    const std::vector<Heap::DeferredImage> requests{{0u, {0u, 0u, PlainImage, 0u}}, {1u, {0u, Stored, PlainImage, 1u}}, {2u, {0u, Stored, other, 2u}}};
+    std::vector<Heap::ImageUse> uses{{*ImageSpan(other), true}, {plain, true}, {plain, false}};
+    const auto places = Plans::PlaceImages(requests, uses, 3u, true);
+    Expect(places.has_value() && places->images == std::vector<std::uint16_t>{0u, 1u, 2u} && places->uses == std::vector<std::uint16_t>{2u, 1u, 0u}, "written: every image finds its own use, a read and a write of one picture apart");
+    Expect(!Plans::PlaceImages(requests, uses, 3u, false).has_value(), "written: without an image table written pictures stay where they are");
+    Expect(!Plans::PlaceImages(requests, uses, 2u, true).has_value(), "written: a picture outside the program's list is refused");
+    uses[1].write = false;
+    Expect(!Plans::PlaceImages(requests, uses, 3u, true).has_value(), "written: a write without a written use is refused");
+    uses[1].write = true;
+    uses.push_back({plain, true});
+    Expect(!Plans::PlaceImages(requests, uses, 3u, true).has_value(), "written: a use without a picture is refused");
+    auto scene = MakeScene(true);
+    if (scene == nullptr) return;
+    auto& s = *scene;
+    s.imageSpan = &ImageSpan;
+    auto& stage = s.plan->stages[0];
+    const auto replayAt = [&](std::uint32_t base, ResolvedDraw& out) {
+        s.moved = s.third;
+        s.moved.words[16] = base;
+        s.Point(s.second, 2, s.moved);
+        s.cache.Restart();
+        out = {};
+        auto check = Plans::Check::Count;
+        return Plans::Replay(*s.plan, s.Live(), out, check);
+    };
+    ResolvedDraw out;
+    ExpectMiss(replayAt(0x00300000u, out), Plans::Miss::None, "written: a picture that is only read moves");
+    Expect(!out.writtenMoved, "written: a moved read isn't reported as a write");
+    stage.deferredImages[0].request.flags = Stored;
+    stage.learn.imageUses[0].write = true;
+    ExpectMiss(replayAt(PlainImage[0], out), Plans::Miss::None, "written: the learned picture replays");
+    Expect(!out.writtenMoved, "written: the learned picture hasn't moved");
+    ExpectMiss(replayAt(0x00300000u, out), Plans::Miss::None, "written: a moved picture replays");
+    const auto written = std::ranges::find_if(out.uses, [](const GuestUse& use) { return use.write && use.address == 0x1200300000ull << 8u; });
+    Expect(out.writtenMoved && written != out.uses.end() && written->size == plain.bytes && static_cast<std::size_t>(written - out.uses.begin()) >= out.imageBegin, "written: the write is at the new place and reported");
+    Expect(out.stages.size() == 1u && out.stages[0].deferredImages[0].request.words[0] == 0x00300000u && out.stages[0].deferredImages[0].request.flags == Stored, "written: the request names the new place");
+    Expect(!Uses(out, plain.address, plain.bytes), "written: the learned place isn't used");
+}
+
 struct PickedAnswers {
     std::vector<std::pair<ReadLists::PickedEntry, Tables::PickedTable>> made;
     bool refuses = false;
@@ -1951,6 +1995,7 @@ int main() {
     testFillerBufferSpan();
     testLearnThenHit();
     testResizedImage();
+    testWrittenImageMoves();
     testPickedEntryReplays();
     testPickedTablesAreFoundByContent();
     testKeyChanges();
