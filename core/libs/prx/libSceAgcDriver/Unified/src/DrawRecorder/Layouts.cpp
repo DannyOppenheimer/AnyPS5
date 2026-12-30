@@ -82,9 +82,8 @@ inline void DrawRecorder::noteColorInAttachmentLayout(const std::shared_ptr<Imag
 
 inline void DrawRecorder::transitionColorsForSamplingCommands(const Context& context, VkCommandBuffer commands, std::span<const std::shared_ptr<Images::Surface>> keepAttached) {
     if (colorsInAttachmentLayout.empty()) return;
-    std::vector<VkImageMemoryBarrier> barriers;
+    std::vector<VkImageMemoryBarrier2> barriers;
     barriers.reserve(colorsInAttachmentLayout.size());
-    VkPipelineStageFlags srcStages = 0u;
     std::size_t kept = 0;
     for (std::size_t index = 0; index < colorsInAttachmentLayout.size(); ++index) {
         auto& record = colorsInAttachmentLayout[index];
@@ -117,19 +116,20 @@ inline void DrawRecorder::transitionColorsForSamplingCommands(const Context& con
             if (context.recorder != nullptr) context.recorder->Keep(record->device);
             continue;
         }
-        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         if (from == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-            barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            srcStages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
         } else if (from == VK_IMAGE_LAYOUT_UNDEFINED) {
             const bool reused = vulkan->TakeRecycled() || vulkan->Initialized();
-            barrier.srcAccessMask = reused ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
-            srcStages |= reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            barrier.srcStageMask = reused ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            barrier.srcAccessMask = reused ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : 0u;
         } else {
-            barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            srcStages |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
         }
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
         barrier.oldLayout = from;
         barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -142,9 +142,7 @@ inline void DrawRecorder::transitionColorsForSamplingCommands(const Context& con
         if (context.recorder != nullptr) context.recorder->Keep(record->device);
     }
     colorsInAttachmentLayout.resize(kept);
-    if (!barriers.empty()) {
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, srcStages != 0u ? srcStages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(barriers.size()), barriers.data());
-    }
+    if (!barriers.empty()) Sync2::RecordImageBarriers(context, commands, barriers);
 }
 
 inline void DrawRecorder::transitionColorsForSampling(const Context& context, Graphics::Recorder& recorder) {

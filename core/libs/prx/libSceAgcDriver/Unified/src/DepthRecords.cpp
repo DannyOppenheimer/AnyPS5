@@ -246,6 +246,7 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
     destroyImage = context.Function<PFN_vkDestroyImage>("vkDestroyImage");
     freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
     pipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    if (context.synchronization2) pipelineBarrier2 = context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier2, "vkCmdPipelineBarrier2KHR");
     clearImage = context.Function<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage");
     aspects = (hasDepth(key.format) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | (hasStencil(key.format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
     if (const auto spare = takeSpareDepthImage(device, key)) {
@@ -313,6 +314,26 @@ DepthRecord::~DepthRecord() {
 
 namespace {
 
+void recordImageBarrier(PFN_vkCmdPipelineBarrier legacyFn, PFN_vkCmdPipelineBarrier2KHR sync2Fn, VkCommandBuffer commands, const VkImageMemoryBarrier2& barrier) {
+    if (sync2Fn != nullptr) {
+        VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        info.imageMemoryBarrierCount = 1u;
+        info.pImageMemoryBarriers = &barrier;
+        sync2Fn(commands, &info);
+        return;
+    }
+    VkImageMemoryBarrier legacy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    legacy.srcAccessMask = static_cast<VkAccessFlags>(barrier.srcAccessMask);
+    legacy.dstAccessMask = static_cast<VkAccessFlags>(barrier.dstAccessMask);
+    legacy.oldLayout = barrier.oldLayout;
+    legacy.newLayout = barrier.newLayout;
+    legacy.srcQueueFamilyIndex = barrier.srcQueueFamilyIndex;
+    legacy.dstQueueFamilyIndex = barrier.dstQueueFamilyIndex;
+    legacy.image = barrier.image;
+    legacy.subresourceRange = barrier.subresourceRange;
+    legacyFn(commands, static_cast<VkPipelineStageFlags>(barrier.srcStageMask), static_cast<VkPipelineStageFlags>(barrier.dstStageMask), 0, 0, nullptr, 0, nullptr, 1, &legacy);
+}
+
 void depthLayoutSync(VkImageLayout layout, VkPipelineStageFlags& stages, VkAccessFlags& access) {
     switch (layout) {
         case VK_IMAGE_LAYOUT_UNDEFINED:
@@ -358,8 +379,10 @@ void DepthRecord::EnsureLayout(VkCommandBuffer commands, VkImageLayout target) {
         pendingPriorUse = false;
     }
     depthLayoutSync(target, dstStage, dstAccess);
-    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = srcStage;
     barrier.srcAccessMask = srcAccess;
+    barrier.dstStageMask = dstStage;
     barrier.dstAccessMask = dstAccess;
     barrier.oldLayout = currentLayout;
     barrier.newLayout = target;
@@ -367,7 +390,7 @@ void DepthRecord::EnsureLayout(VkCommandBuffer commands, VkImageLayout target) {
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {aspects, 0u, 1u, 0u, 1u};
-    pipelineBarrier(commands, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    recordImageBarrier(pipelineBarrier, pipelineBarrier2, commands, barrier);
     currentLayout = target;
 }
 
@@ -376,25 +399,31 @@ void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::ui
     const bool priorUse = initialized || reusedImage;
     const VkImageLayout clearLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const VkImageLayout finalLayout = Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcAccessMask = priorUse ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
-    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = priorUse ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    barrier.srcAccessMask = priorUse ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : 0u;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = clearLayout;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {aspects, 0u, 1u, 0u, 1u};
-    pipelineBarrier(commands, priorUse ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    recordImageBarrier(pipelineBarrier, pipelineBarrier2, commands, barrier);
     const VkClearDepthStencilValue value{clearDepth, clearStencil};
     const VkImageSubresourceRange range{aspects, 0u, 1u, 0u, 1u};
     clearImage(commands, image, clearLayout, &value, 1, &range);
-    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     VkPipelineStageFlags nextStages = 0u;
-    depthLayoutSync(finalLayout, nextStages, barrier.dstAccessMask);
+    VkAccessFlags nextAccess = 0u;
+    depthLayoutSync(finalLayout, nextStages, nextAccess);
+    barrier.dstStageMask = nextStages;
+    barrier.dstAccessMask = nextAccess;
     barrier.oldLayout = clearLayout;
     barrier.newLayout = finalLayout;
-    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, nextStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    recordImageBarrier(pipelineBarrier, pipelineBarrier2, commands, barrier);
     currentLayout = finalLayout;
     SetInitialized();
     reusedImage = false;
@@ -405,16 +434,18 @@ void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::ui
 void DepthRecord::TransitionForAttachmentClear(VkCommandBuffer commands, VkImageLayout requestedLayout) {
     const bool priorUse = pendingPriorUse || reusedImage;
     const VkImageLayout targetLayout = requestedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? requestedLayout : Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcAccessMask = priorUse ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
-    barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = priorUse ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    barrier.srcAccessMask = priorUse ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : 0u;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = targetLayout;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {aspects, 0u, 1u, 0u, 1u};
-    pipelineBarrier(commands, priorUse ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    recordImageBarrier(pipelineBarrier, pipelineBarrier2, commands, barrier);
     currentLayout = targetLayout;
     pendingPriorUse = false;
     reusedImage = false;
@@ -428,25 +459,31 @@ void DepthRecord::FlushPendingClear(VkCommandBuffer commands) {
     reusedImage = false;
     const VkImageLayout clearLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const VkImageLayout finalLayout = Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcAccessMask = priorUse ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
-    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = priorUse ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    barrier.srcAccessMask = priorUse ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : 0u;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = clearLayout;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {aspects, 0u, 1u, 0u, 1u};
-    pipelineBarrier(commands, priorUse ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    recordImageBarrier(pipelineBarrier, pipelineBarrier2, commands, barrier);
     const VkClearDepthStencilValue value{pendingClearDepth, pendingClearStencil};
     const VkImageSubresourceRange range{aspects, 0u, 1u, 0u, 1u};
     clearImage(commands, image, clearLayout, &value, 1, &range);
-    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     VkPipelineStageFlags nextStages = 0u;
-    depthLayoutSync(finalLayout, nextStages, barrier.dstAccessMask);
+    VkAccessFlags nextAccess = 0u;
+    depthLayoutSync(finalLayout, nextStages, nextAccess);
+    barrier.dstStageMask = nextStages;
+    barrier.dstAccessMask = nextAccess;
     barrier.oldLayout = clearLayout;
     barrier.newLayout = finalLayout;
-    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, nextStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    recordImageBarrier(pipelineBarrier, pipelineBarrier2, commands, barrier);
     currentLayout = finalLayout;
 }
 
@@ -487,6 +524,7 @@ DepthArray::DepthArray(const Graphics::Context& context, VkFormat format, std::u
     destroyImage = context.Function<PFN_vkDestroyImage>("vkDestroyImage");
     freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
     pipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    if (context.synchronization2) pipelineBarrier2 = context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier2, "vkCmdPipelineBarrier2KHR");
     copyImage = context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage");
     clearImage = context.Function<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage");
     if (const auto spare = takeSpareDepthArray(device, format, width, height, layers)) {
@@ -582,19 +620,18 @@ bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_
         savedLayouts.push_back(source->CurrentLayout());
         source->EnsureLayout(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     }
-    std::vector<VkImageMemoryBarrier> barriers;
-    barriers.reserve(sources.size() + 1u);
-    VkImageMemoryBarrier target{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    target.srcAccessMask = initialized ? VK_ACCESS_SHADER_READ_BIT : 0u;
-    target.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    VkImageMemoryBarrier2 target{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    target.srcStageMask = depthStages | shaderStages | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    target.srcAccessMask = initialized ? VK_ACCESS_2_SHADER_READ_BIT : 0u;
+    target.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    target.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     target.oldLayout = initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
     target.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     target.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     target.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     target.image = image;
     target.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, layers};
-    barriers.push_back(target);
-    pipelineBarrier(commands, depthStages | shaderStages | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(barriers.size()), barriers.data());
+    recordImageBarrier(pipelineBarrier, pipelineBarrier2, commands, target);
     const VkClearDepthStencilValue clearValue{1.0f, 0u};
     const VkImageLayout srcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
@@ -610,17 +647,12 @@ bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_
             clearImage(commands, image, VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &layerRange);
         }
     }
-    for (auto& barrier : barriers) {
-        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        if (barrier.image == image) {
-            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        } else {
-            barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        }
-    }
-    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, depthStages | shaderStages, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(barriers.size()), barriers.data());
+    target.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    target.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    target.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    target.dstStageMask = depthStages | shaderStages;
+    target.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+    recordImageBarrier(pipelineBarrier, pipelineBarrier2, commands, target);
     for (std::size_t index = 0; index < sources.size(); ++index) {
         const auto& source = sources[index];
         if (source == nullptr) continue;

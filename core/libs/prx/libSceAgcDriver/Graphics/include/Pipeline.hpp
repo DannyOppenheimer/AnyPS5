@@ -74,6 +74,7 @@ public:
         std::array<VkImageLayout, 8> colorLayouts{};
     };
     void Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked = nullptr, bool secondaryContents = false, VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, const BeginOps* beginOps = nullptr) const;
+    void Begin(CommandState& recording, std::span<const VkImageView> views, VkExtent2D extent, const State& state, const State* masked = nullptr, bool secondaryContents = false, VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, const BeginOps* beginOps = nullptr) const;
 #else
     void Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked = nullptr, bool secondaryContents = false, VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) const;
 #endif

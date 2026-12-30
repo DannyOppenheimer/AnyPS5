@@ -1777,6 +1777,12 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
         endCommandBuffer = context.Function<PFN_vkEndCommandBuffer>("vkEndCommandBuffer");
         queueSubmit = context.Function<PFN_vkQueueSubmit>("vkQueueSubmit");
         cmdPipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+#if ANYPS5_UNIFIED
+        if (context.synchronization2) {
+            queueSubmit2 = context.Function<PFN_vkQueueSubmit2KHR>("vkQueueSubmit2KHR");
+            cmdPipelineBarrier2 = context.Function<PFN_vkCmdPipelineBarrier2KHR>("vkCmdPipelineBarrier2KHR");
+        }
+#endif
         cmdBeginQuery = context.Function<PFN_vkCmdBeginQuery>("vkCmdBeginQuery");
         cmdEndQuery = context.Function<PFN_vkCmdEndQuery>("vkCmdEndQuery");
         cmdResetQueryPool = context.Function<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool");
@@ -3326,6 +3332,20 @@ void Recorder::RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const
 }
 
 void Recorder::recordBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const {
+#if ANYPS5_UNIFIED
+    if (context.synchronization2) {
+        VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = sourceStage;
+        barrier.srcAccessMask = sourceAccess;
+        barrier.dstStageMask = destinationStage;
+        barrier.dstAccessMask = destinationAccess;
+        VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        info.memoryBarrierCount = 1u;
+        info.pMemoryBarriers = &barrier;
+        function(cmdPipelineBarrier2, "vkCmdPipelineBarrier2KHR")(commands, &info);
+        return;
+    }
+#endif
     if (cmdPipelineBarrier == nullptr) {
         RecordMemoryBarrier(context, commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
         return;
@@ -7203,8 +7223,35 @@ void Recorder::Submit() {
                 const QueueAccess access(context.queue);
 #if ANYPS5_UNIFIED
                 std::shared_lock gate(GuestMemory::SubmitGate());
-#endif
+                if (context.synchronization2) {
+                    VkSemaphoreSubmitInfoKHR waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO_KHR};
+                    waitInfo.semaphore = hold;
+                    waitInfo.value = holdValue;
+                    waitInfo.stageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                    VkCommandBufferSubmitInfoKHR commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO_KHR};
+                    commandInfo.commandBuffer = batch->commands;
+                    VkSemaphoreSubmitInfoKHR signalInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO_KHR};
+                    signalInfo.semaphore = timeline;
+                    signalInfo.value = serial;
+                    signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    VkSubmitInfo2KHR submission2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2_KHR};
+                    if (hold != VK_NULL_HANDLE) {
+                        submission2.waitSemaphoreInfoCount = 1u;
+                        submission2.pWaitSemaphoreInfos = &waitInfo;
+                    }
+                    submission2.commandBufferInfoCount = 1u;
+                    submission2.pCommandBufferInfos = &commandInfo;
+                    if (timeline != VK_NULL_HANDLE) {
+                        submission2.signalSemaphoreInfoCount = 1u;
+                        submission2.pSignalSemaphoreInfos = &signalInfo;
+                    }
+                    result = function(queueSubmit2, "vkQueueSubmit2KHR")(context.queue, 1u, &submission2, batch->fence);
+                } else {
+                    result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
+                }
+#else
                 result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
+#endif
             }
             if (batchTrace != nullptr) submitEnd = std::chrono::steady_clock::now();
             if (result == VK_ERROR_DEVICE_LOST) {

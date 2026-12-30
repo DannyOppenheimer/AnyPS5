@@ -359,6 +359,20 @@ void CopyBuffer(const Context& context, VkCommandBuffer commands, VkBuffer sourc
 }
 
 void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) {
+#if ANYPS5_UNIFIED
+    if (context.synchronization2) {
+        VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = sourceStage;
+        barrier.srcAccessMask = sourceAccess;
+        barrier.dstStageMask = destinationStage;
+        barrier.dstAccessMask = destinationAccess;
+        VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        info.memoryBarrierCount = 1u;
+        info.pMemoryBarriers = &barrier;
+        context.Resolved(&DeviceFunctions::cmdPipelineBarrier2, "vkCmdPipelineBarrier2KHR")(commands, &info);
+        return;
+    }
+#endif
     const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, sourceAccess, destinationAccess};
     context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, sourceStage, destinationStage, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
@@ -366,7 +380,10 @@ void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPip
 void FillDeviceFunctions(const Context& context, DeviceFunctions& functions) {
     functions.cmdPipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
 #if ANYPS5_UNIFIED
-    if (context.synchronization2) functions.cmdPipelineBarrier2 = context.Function<PFN_vkCmdPipelineBarrier2KHR>("vkCmdPipelineBarrier2KHR");
+    if (context.synchronization2) {
+        functions.cmdPipelineBarrier2 = context.Function<PFN_vkCmdPipelineBarrier2KHR>("vkCmdPipelineBarrier2KHR");
+        functions.queueSubmit2 = context.Function<PFN_vkQueueSubmit2KHR>("vkQueueSubmit2KHR");
+    }
 #endif
     functions.cmdCopyBuffer = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
     functions.cmdUpdateBuffer = context.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer");

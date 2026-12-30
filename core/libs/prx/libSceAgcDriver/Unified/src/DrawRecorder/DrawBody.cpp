@@ -413,15 +413,20 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
     if (meshWindow) Graphics::PrepareMeshWindow(context);
     passReady = passReady && planned.replay;
     const auto framebufferExtent = ((static_cast<std::uint64_t>(state.renderExtent.width) << 32u) | state.renderExtent.height) ^ (static_cast<std::uint64_t>(state.renderLayers) << 48u);
+    const bool dynamicPass = pipeline->DynamicRendering();
     std::shared_ptr<Graphics::Framebuffer> framebuffer;
     bool framebufferFromPass = false;
-    if (passReady) {
-        if (auto kept = tapePass.Framebuffer(reinterpret_cast<std::uintptr_t>(pipeline.get()), framebufferExtent); kept != nullptr) {
-            framebuffer = std::static_pointer_cast<Graphics::Framebuffer>(std::move(kept));
-            framebufferFromPass = true;
+    if (dynamicPass) {
+        framebufferFromPass = passReady;
+    } else {
+        if (passReady) {
+            if (auto kept = tapePass.Framebuffer(reinterpret_cast<std::uintptr_t>(pipeline.get()), framebufferExtent); kept != nullptr) {
+                framebuffer = std::static_pointer_cast<Graphics::Framebuffer>(std::move(kept));
+                framebufferFromPass = true;
+            }
         }
+        if (framebuffer == nullptr) framebuffer = pipeline->AcquireFramebuffer(views, owners, state.renderExtent, state.renderLayers);
     }
-    if (framebuffer == nullptr) framebuffer = pipeline->AcquireFramebuffer(views, owners, state.renderExtent, state.renderLayers);
     std::optional<Graphics::State> maskedMade;
     const std::optional<Graphics::State>* maskedFrom = planned.replay ? static_cast<const std::optional<Graphics::State>*>(planned.plan->masked.get()) : nullptr;
     std::uint32_t outputMask = 0;
@@ -1262,7 +1267,11 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
         }
         Graphics::Pipeline::BeginOps beginOps{};
         const bool hasBeginOps = settleTargets(commands, *pipeline, state, targetRecords, depthRecord, desiredColorLayouts, desiredDepthLayout, beginOps);
-        pipeline->Begin(recording, *framebuffer, state.renderExtent, state, maskedState, false, VK_IMAGE_LAYOUT_GENERAL, hasBeginOps ? &beginOps : nullptr);
+        if (dynamicPass) {
+            pipeline->Begin(recording, views, state.renderExtent, state, maskedState, false, VK_IMAGE_LAYOUT_GENERAL, hasBeginOps ? &beginOps : nullptr);
+        } else {
+            pipeline->Begin(recording, *framebuffer, state.renderExtent, state, maskedState, false, VK_IMAGE_LAYOUT_GENERAL, hasBeginOps ? &beginOps : nullptr);
+        }
         lastGraphicsHeapLayout = VK_NULL_HANDLE;
         lastGraphicsHeapSet = VK_NULL_HANDLE;
     }
@@ -1468,7 +1477,15 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
         planned.plan->keptSerial = keepSerial;
         planned.plan->keptHandle = pipelineHandle;
     }
-    if (!framebufferFromPass || keepSerial != passBefore.serial) recorder->Keep(framebuffer);
+    if (dynamicPass) {
+        if (!start.continued || keepSerial != passBefore.serial) {
+            for (const auto& owner : owners) {
+                if (owner != nullptr) recorder->Keep(owner);
+            }
+        }
+    } else if (!framebufferFromPass || keepSerial != passBefore.serial) {
+        recorder->Keep(framebuffer);
+    }
     if (meshArgumentOwned != nullptr) recorder->Keep(meshArgumentOwned);
     for (std::size_t index = 0; index < stages.size(); ++index) {
         const auto& stage = stages[index];
@@ -1546,7 +1563,7 @@ inline void DrawRecorder::rememberPass(Graphics::Recorder& recorder, bool onPass
     }
     if (seeded.has_value()) tapePass.Seed(*seeded, result);
     tapePass.RememberKey(keyShape, key);
-    tapePass.RememberFramebuffer(pipelineHandle, framebufferExtent, framebuffer);
+    if (framebuffer != nullptr) tapePass.RememberFramebuffer(pipelineHandle, framebufferExtent, framebuffer);
 }
 
 }

@@ -285,6 +285,7 @@ struct DeviceFunctions {
     PFN_vkCmdPipelineBarrier cmdPipelineBarrier = nullptr;
 #if ANYPS5_UNIFIED
     PFN_vkCmdPipelineBarrier2KHR cmdPipelineBarrier2 = nullptr;
+    PFN_vkQueueSubmit2KHR queueSubmit2 = nullptr;
 #endif
     PFN_vkCmdCopyBuffer cmdCopyBuffer = nullptr;
     PFN_vkCmdUpdateBuffer cmdUpdateBuffer = nullptr;

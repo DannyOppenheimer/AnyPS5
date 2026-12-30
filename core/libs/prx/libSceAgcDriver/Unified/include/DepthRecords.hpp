@@ -180,6 +180,7 @@ private:
     PFN_vkDestroyImage destroyImage = nullptr;
     PFN_vkFreeMemory freeMemory = nullptr;
     PFN_vkCmdPipelineBarrier pipelineBarrier = nullptr;
+    PFN_vkCmdPipelineBarrier2KHR pipelineBarrier2 = nullptr;
     PFN_vkCmdClearDepthStencilImage clearImage = nullptr;
     DepthKey key;
     VkImage image = VK_NULL_HANDLE;
@@ -242,6 +243,7 @@ private:
     PFN_vkDestroyImage destroyImage = nullptr;
     PFN_vkFreeMemory freeMemory = nullptr;
     PFN_vkCmdPipelineBarrier pipelineBarrier = nullptr;
+    PFN_vkCmdPipelineBarrier2KHR pipelineBarrier2 = nullptr;
     PFN_vkCmdCopyImage copyImage = nullptr;
     PFN_vkCmdClearDepthStencilImage clearImage = nullptr;
     VkImage image = VK_NULL_HANDLE;

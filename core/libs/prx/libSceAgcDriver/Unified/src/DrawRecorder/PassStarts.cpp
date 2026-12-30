@@ -217,7 +217,8 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     if (depthRecord != nullptr && depthRecord->HasPendingUpdates()) return refusesStart(PassStartMiss::DepthUpdates);
     if (targetsTouched(*recorder, state, depthRecord) || (!startWritesScratch.empty() && queuedStoresTouch(*recorder, startWritesScratch))) return refusesStart(PassStartMiss::QueuedStores);
     if (RouteMemory::UploadsPendingNow()) recordUploads(*recorder);
-    const auto framebuffer = pipeline->AcquireFramebuffer(views, owners, state.renderExtent, state.renderLayers);
+    const bool dynamicPass = pipeline->DynamicRendering();
+    const auto framebuffer = dynamicPass ? std::shared_ptr<Graphics::Framebuffer>{} : pipeline->AcquireFramebuffer(views, owners, state.renderExtent, state.renderLayers);
     recorder->OpenBatch();
     const auto key = Graphics::DrawRenderPassKey(context, state, views);
     if (wish == PassWish::Targets && recorder->RenderPassOpen() && openPassGeneration == recorder->RenderPassGeneration() && openPassKey == key) return refusesStart(PassStartMiss::SamePass);
@@ -241,12 +242,22 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     shaders.clear();
     for (const auto& stage : draw.stages) shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
     const auto masked = maskedOutputs(state, fragmentOutputs(shaders));
-    pipeline->Begin(recorder->GraphicsState(), *framebuffer, state.renderExtent, state, masked ? &*masked : nullptr, false, VK_IMAGE_LAYOUT_GENERAL, hasBeginOps ? &beginOps : nullptr);
+    if (dynamicPass) {
+        pipeline->Begin(recorder->GraphicsState(), views, state.renderExtent, state, masked ? &*masked : nullptr, false, VK_IMAGE_LAYOUT_GENERAL, hasBeginOps ? &beginOps : nullptr);
+    } else {
+        pipeline->Begin(recorder->GraphicsState(), *framebuffer, state.renderExtent, state, masked ? &*masked : nullptr, false, VK_IMAGE_LAYOUT_GENERAL, hasBeginOps ? &beginOps : nullptr);
+    }
     lastGraphicsHeapLayout = VK_NULL_HANDLE;
     lastGraphicsHeapSet = VK_NULL_HANDLE;
     recorder->LeaveRenderPassOpen(key, Graphics::Recorder::NoTiming, true, access);
     recorder->Keep(pipeline);
-    recorder->Keep(framebuffer);
+    if (dynamicPass) {
+        for (const auto& owner : owners) {
+            if (owner != nullptr) recorder->Keep(owner);
+        }
+    } else {
+        recorder->Keep(framebuffer);
+    }
     openPassKey = key;
     openPassGeneration = recorder->RenderPassGeneration();
     rememberRecordTargets(*recorder, state, views, targetRecords, depthRecord);

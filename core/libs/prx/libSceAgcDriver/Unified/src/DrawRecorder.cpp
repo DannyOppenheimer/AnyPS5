@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/Sync2.hpp"
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/Operations.cpp"
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/DrawPipelines.cpp"
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/IndirectArguments.cpp"
