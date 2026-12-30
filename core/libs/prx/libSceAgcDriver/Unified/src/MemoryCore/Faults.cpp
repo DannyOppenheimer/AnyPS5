@@ -23,9 +23,11 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
     if (CoreMutex::HeldByThisThread()) return declined(address, write, PageState::Untracked, "while this thread already holds the memory core's lock");
     const auto entered = std::chrono::steady_clock::now();
     const auto writeEpoch = write ? firstWriteEpoch() : std::uint64_t{0};
-    if (write && !isSharedPage(address & ~(PageBytes - 1u)) && pages.BeginWriteFault(address, writeEpoch)) {
+    if (write && pages.BeginWriteFault(address, writeEpoch)) {
         writeFaultEpoch.fetch_add(1, std::memory_order_release);
         const auto page = address & ~(PageBytes - 1);
+        if (isSharedPage(page)) sharedFaults.fetch_add(1, std::memory_order_relaxed);
+        keepOpenedImage(page);
         Downgrades::WatchTouch("a CPU write fault", page, PageBytes);
         Events::Shared().NoteCpuFound(page, PageBytes, "write faults");
         faultTableNanoseconds.fetch_add(since(entered), std::memory_order_relaxed);

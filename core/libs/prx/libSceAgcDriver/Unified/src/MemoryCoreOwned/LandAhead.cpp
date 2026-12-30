@@ -107,7 +107,7 @@ void MemoryCore::applyLandAhead(std::span<const std::uint64_t> due, std::span<co
                 watchedUnchangedDwords.erase(watched);
             }
             landWholePageThrough(page, view, src, snapshot.completed, generation);
-            sharedPreImages.erase(page);
+            sharedImages().erase(page);
             const auto reclaimed = pages.Reclaim(page, PageBytes, false);
             retirement.unlock();
             changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
@@ -194,7 +194,7 @@ MemoryCore::BlockLanding MemoryCore::LandAheadBlocks(std::span<const std::uint64
             if (!retirement) continue;
             const auto* mirrorPage = mirror.data() + offset;
             landWholePageThrough(page, view, mirrorPage, snapshot.completed, generation);
-            sharedPreImages.erase(page);
+            sharedImages().erase(page);
             auto reclaimed = pages.Reclaim(page, PageBytes, false);
             retirement.unlock();
             landed.push_back({page, std::move(reclaimed)});

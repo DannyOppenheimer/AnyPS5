@@ -219,9 +219,10 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, size}}};
         watchedRuns = pages.WatchedRunsIn(span);
     }
+    const CleaningScope cleaning(*this);
     auto take = pages.TakeForGpu(address, size, takeDirty);
     if (!take.changes.empty()) readableGen.fetch_add(1, std::memory_order_release);
-    protector.Apply(take.changes);
+    closePages(take.changes);
     const auto registered = pages.Register(address, size);
     protector.Apply(registered);
     if (isOpen) compareOpenTake(address, size, take, registered.empty());
@@ -278,7 +279,7 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
             }
         }
     }
-    if (!take.dirty.empty() && (anySharedPage() || !sharedPreImages.empty())) take.dirty = narrowShared(std::move(take.dirty), true);
+    if (!take.dirty.empty()) take.dirty = narrowShared(std::move(take.dirty), true);
     std::uint64_t owned = 0;
     for (const auto& range : take.owned) owned += range.size / PageBytes;
     std::uint64_t open = 0;

@@ -24,6 +24,23 @@ bool PageTable::SharedPage(std::uint64_t address) const {
     return (region->shared[slot / 64u].load(std::memory_order_seq_cst) & (std::uint64_t{1} << (slot % 64u))) != 0u;
 }
 
+bool PageTable::OpenSharedIn(std::uint64_t address, std::uint64_t size) const {
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end;) {
+        const auto slot = slotOf(page);
+        const auto span = std::min<std::uint64_t>(end - page, 64u - slot % 64u);
+        const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (slot % 64u);
+        const auto* region = tracked(page);
+        page += span;
+        if (region == nullptr) continue;
+        for (auto bits = region->shared[slot / 64u].load(std::memory_order_acquire) & mask; bits != 0u; bits &= bits - 1u) {
+            const auto at = slot / 64u * 64u + static_cast<std::size_t>(std::countr_zero(bits));
+            if (region->states[at].load(std::memory_order_acquire) == PageState::CpuDirty) return true;
+        }
+    }
+    return false;
+}
+
 void PageTable::NoteWriteProof(std::uint64_t address) {
     const auto page = firstPage(address);
     auto* region = tracked(page);

@@ -240,6 +240,7 @@ public:
     [[nodiscard]] bool GpuWrittenIn(std::uint64_t address, std::uint64_t size) const;
     std::size_t MarkShared(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool SharedPage(std::uint64_t address) const;
+    [[nodiscard]] bool OpenSharedIn(std::uint64_t address, std::uint64_t size) const;
     void NoteWriteProof(std::uint64_t address);
     [[nodiscard]] bool TakeWriteProof(std::uint64_t address);
     void NoteChanged(std::span<const std::uint64_t> addresses);
@@ -282,6 +283,7 @@ public:
     void EndWriteFault(std::uint64_t address, bool opened = true);
     [[nodiscard]] bool OpeningForWrite(std::uint64_t address) const;
     [[nodiscard]] bool WaitOpening(std::uint64_t address) const;
+    void AwaitOpenings(std::uint64_t address, std::uint64_t size) const;
     using Hasher = bool (*)(std::uint64_t page, std::uint64_t& hash);
     void SetHasher(Hasher next) { hasher = next; }
     void SetWindowed(bool next) { windowed = next; }

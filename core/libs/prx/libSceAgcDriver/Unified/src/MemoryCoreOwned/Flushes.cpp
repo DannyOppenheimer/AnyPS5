@@ -276,7 +276,7 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
                                 if (!retirement) continue;
                                 const auto* mirrorPage = mirror.data() + pageIdx * PageBytes;
                                 landWholePageThrough(page, view, mirrorPage, snapshot.completed, generation);
-                                sharedPreImages.erase(page);
+                                sharedImages().erase(page);
                                 const auto reclaimed = pages.Reclaim(page, PageBytes, false);
                                 retirement.unlock();
                                 changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
@@ -316,7 +316,7 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
                         if (!retirement) continue;
                         const auto* mirrorPage = mirror.data() + index * PageBytes;
                         landWholePageThrough(page, view, mirrorPage, subSnapshot.completed, generation);
-                        sharedPreImages.erase(page);
+                        sharedImages().erase(page);
                         const auto reclaimed = pages.Reclaim(page, PageBytes, false);
                         retirement.unlock();
                         changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());

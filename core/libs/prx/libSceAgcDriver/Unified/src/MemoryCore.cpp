@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/Hashes.cpp"
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/Consume.cpp"
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/SharedRuns.cpp"
+#include "prx/libSceAgcDriver/Unified/src/MemoryCore/UploadReads.cpp"
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/Faults.cpp"
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/HostWrites.cpp"
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/GpuWrites.cpp"

@@ -159,6 +159,7 @@ void MemoryCore::recordLandedPage(std::uint64_t page, const std::byte* view, con
 
 void MemoryCore::landWholePageThrough(std::uint64_t page, std::byte* view, const std::byte* data, std::uint64_t serial, std::uint64_t generation) {
     if (view == nullptr || data == nullptr) return;
+    const SideGate::Leading results(imageGate);
     const ViewWriteGuard viewGuard(viewWriteSeq, viewWriteActive);
     const auto prevIt = serial != 0u ? landedPages.find(page) : landedPages.end();
     if (prevIt != landedPages.end() && prevIt->second.view == reinterpret_cast<std::uintptr_t>(view) && prevIt->second.hasSerialAbove(0u, static_cast<std::uint16_t>(PageBytes), serial)) {
@@ -239,6 +240,7 @@ void MemoryCore::recordLandedRange(std::uint64_t address, const std::byte* view,
 void MemoryCore::landGpuWriteThrough(std::uint64_t address, std::byte* view, std::span<const std::byte> bytes, std::uint64_t serial, std::uint64_t generation) {
     if (bytes.empty() || view == nullptr) return;
     const ViewWriteGuard viewGuard(viewWriteSeq, viewWriteActive);
+    std::optional<SideGate::Leading> results(std::in_place, imageGate);
     const auto currentGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     std::uint64_t cachedChangesGen = 0;
     bool cachedChangesReady = false;
@@ -274,8 +276,9 @@ void MemoryCore::landGpuWriteThrough(std::uint64_t address, std::byte* view, std
         }
         const auto preIt = preImages.find(pg);
         auto* preBytes = preIt != preImages.end() ? preIt->second.data() : nullptr;
-        const auto sharedIt = sharedPreImages.find(pg);
-        auto* sharedBytes = sharedIt != sharedPreImages.end() ? sharedIt->second.data() : nullptr;
+        auto& images = sharedImages();
+        const auto sharedIt = images.find(pg);
+        auto* sharedBytes = sharedIt != images.end() ? sharedIt->second.data() : nullptr;
         if (prev == nullptr || !prev->hasSerialAbove(pgOff, pgEnd, serial)) {
             std::memcpy(view + offset, bytes.data() + offset, chunk);
             if (preBytes != nullptr) std::memcpy(preBytes + pgOff, bytes.data() + offset, chunk);
@@ -307,6 +310,7 @@ void MemoryCore::landGpuWriteThrough(std::uint64_t address, std::byte* view, std
         }
         offset += chunk;
     }
+    results.reset();
     recordLandedRange(address, view, bytes, serial, generation);
 }
 
@@ -356,6 +360,7 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std:
     bool cachedChangesReady = false;
     bool cachedChangesOk = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> cachedChanges;
+    std::optional<SideGate::Leading> results(std::in_place, imageGate);
     for (std::size_t atBase = 0; atBase < bytes;) {
         const auto curAddr = address + atBase;
         const auto pg = pageOf(curAddr);
@@ -390,8 +395,9 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std:
         }
         const auto preIt = preImages.find(pg);
         auto* preBytes = preIt != preImages.end() ? preIt->second.data() : nullptr;
-        const auto sharedIt = sharedPreImages.find(pg);
-        auto* sharedBytes = sharedIt != sharedPreImages.end() ? sharedIt->second.data() : nullptr;
+        auto& images = sharedImages();
+        const auto sharedIt = images.find(pg);
+        auto* sharedBytes = sharedIt != images.end() ? sharedIt->second.data() : nullptr;
         std::size_t changeIdx = 0;
         if (pageChanges != nullptr) {
             while (changeIdx < pageChanges->size() && (*pageChanges)[changeIdx].second <= curAddr) ++changeIdx;
@@ -458,6 +464,7 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std:
         flushChangedRun(atBase + chunk);
         atBase += chunk;
     }
+    results.reset();
     recordLandedRange(address, view, after, serial, generation);
     if ((chained != 0 || foreign != 0) && diffReports.fetch_add(1, std::memory_order_relaxed) < DiffReports) {
         std::fprintf(stderr, "[recode-gpu-owned] diff landing 0x%llx+0x%llx (batch %llu): %llu bytes behind an older landing%s, %llu bytes left unlike the mirror\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(serial), static_cast<unsigned long long>(chained), " brought up", static_cast<unsigned long long>(foreign));

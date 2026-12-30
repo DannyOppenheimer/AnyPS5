@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Unified/include/PageHashes.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
+#include "prx/libSceAgcDriver/Unified/include/SideGate.hpp"
 #include <array>
 #include <atomic>
 #include <utility>
@@ -269,6 +270,8 @@ public:
     void Uninstall();
     void SetStagedHashes(bool enabled);
     void StageBusy(std::uint64_t address, std::span<const std::byte> bytes);
+    [[nodiscard]] std::uint64_t UploadReadStamp(std::uint64_t address, std::uint64_t size) const;
+    void SettleUploadRead(std::uint64_t address, std::span<std::byte> read, std::uint64_t stamp);
     void SettleUnmirrored(std::uint64_t address, std::uint64_t size);
     void ForgetBusy(std::uint64_t address, std::uint64_t size);
     void Register(std::uint64_t address, std::uint64_t size);
@@ -377,6 +380,7 @@ public:
     struct SharedFaultCounts {
         std::uint64_t faults = 0;
         std::uint64_t pages = 0;
+        std::uint64_t comparedReads = 0;
     };
     [[nodiscard]] SharedFaultCounts SharedFaults() const;
     void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
@@ -597,9 +601,22 @@ private:
         std::uint64_t sequence = 0;
     };
     std::atomic<std::uint64_t> sharedFaults{0};
+    std::atomic<std::uint64_t> comparedReads{0};
     std::atomic<std::uint64_t> sharedPageCount{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(FastHostWrite::Count)> fastHostWrites{};
-    std::unordered_map<std::uint64_t, std::vector<std::byte>> sharedPreImages;
+    using PageImages = std::unordered_map<std::uint64_t, std::vector<std::byte>>;
+    struct OpenedImage {
+        OpenedImage* next = nullptr;
+        std::uint64_t page = 0;
+        std::vector<std::byte> bytes;
+    };
+    void keepOpenedImage(std::uint64_t page);
+    void readCompared(std::uint64_t page, std::uint64_t address, std::span<std::byte> read);
+    [[nodiscard]] PageImages& sharedImages();
+    void closePages(std::span<const ProtectionChange> changes);
+    PageImages sharedPreImages;
+    std::atomic<OpenedImage*> openedImages{nullptr};
+    SideGate imageGate;
     std::unordered_map<std::uint64_t, std::vector<std::pair<std::size_t, std::size_t>>> landedInShared;
     std::vector<DirtyRange> quietOpen;
     std::vector<std::uint64_t> changedOpenScratch;

@@ -336,6 +336,66 @@ void testBusyUploadReceipts() {
     trackStaging(*core, uploads, false);
 }
 
+void testUploadsOfASharedPageMatchItsCompare() {
+    GuestBlock guest;
+    const auto base = guest.base;
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    auto& core = MemoryCore::Get();
+    uploads.TrackBusy(core);
+    Expect(residency.Add(base, ChunkBytes), "the test buffer is mapped");
+    core.Register(base, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.Pages().NoteGpuWritten(base, PageBytes);
+    core.TrackGpuShared(base, PageBytes);
+    std::vector<std::byte> card(ChunkBytes);
+    const auto write = [&](std::uint8_t value) {
+        core.PrepareHostWrite(base + 8u, 1u);
+        *guest.At(8) = static_cast<std::byte>(value);
+    };
+    const auto draw = [&] {
+        for (const auto& part : uploads.Take()) std::memcpy(card.data() + (part.guest - base), part.bytes.data(), part.bytes.size());
+    };
+    const auto collect = [&] {
+        static_cast<void>(core.BumpCheckEpoch());
+        return core.WithoutGpuWritten(core.ConsumeDirty());
+    };
+    write(1u);
+    static_cast<void>(collect());
+    write(2u);
+    Expect(uploads.Prepare(base, PageBytes, 1), "the test page is resident");
+    write(1u);
+    draw();
+    uploads.NoteDirty(collect());
+    draw();
+    Expect(card[8] == std::byte{1}, "a first upload that read a value between two compares is made good");
+    bool same = true;
+    for (unsigned frame = 0; frame < 24u; ++frame) {
+        core.AdvanceFrame();
+        const auto value = static_cast<std::uint8_t>(3u + frame * 2u);
+        write(value);
+        const auto changed = collect();
+        write(static_cast<std::uint8_t>(value + 1u));
+        uploads.NoteDirty(changed);
+        write(value);
+        draw();
+        uploads.NoteDirty(collect());
+        draw();
+        same = same && card[8] == static_cast<std::byte>(value);
+    }
+    Expect(same, "a value that comes back before the next compare is what the card has");
+    write(90u);
+    const auto changed = collect();
+    write(91u);
+    *guest.At(8) = std::byte{92};
+    core.NoteStoredBeside(base + 8u, 1u);
+    uploads.NoteDirty(changed);
+    draw();
+    Expect(card[8] == std::byte{92}, "a result that landed after the compare is read from memory");
+    core.Unregister(base, PageBytes);
+}
+
 void testPagesWithoutAMirrorSettle() {
     GuestBlock guest;
     const auto base = guest.base;
@@ -1478,6 +1538,7 @@ int main() {
     testRejectedRemovePreservesSharedHolder();
     testReleaseKeepsPendingSlices();
     testBusyUploadReceipts();
+    testUploadsOfASharedPageMatchItsCompare();
     testPagesWithoutAMirrorSettle();
     testLargeUploadsLieInRooms();
     testRangesLargerThanARoomAreDivided();

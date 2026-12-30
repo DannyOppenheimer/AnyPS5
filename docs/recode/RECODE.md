@@ -1845,6 +1845,21 @@ Optimisations have broken these before, so:
   Switched inside one run in Stray: 0.26 ms a frame less (error 0.07), the slices alone 0.06 (error 0.08). Counter: "pieces ... stored in slices". Tests: `agc_unified_gpu_owned` (the random memory model stores several parts), `agc_unified_pending_ranges`, `agc_unified_polling_sleep` (485 to 6 us until a result is seen, none of 20,000 missed).
 
 
+- **I144. A page both sides have written opens without the core's lock, and never without a copy of its old content.** In Stray 246 of 458 write faults a frame hit pages the card has written at some time; each took the lock of the memory core, and the game's threads waited 1.35 ms a frame for it.
+  Rule: (a) The fault marks the page as opening, copies it, hands the copy over in a list (`openedImages`), opens the page and takes the mark away. Whoever else opens such a page changes its state first and copies it then: `keepSharedPreImage` waits for an opening under way and looks whether there is a copy already.
+  (b) Everything that looks at the old copies goes through `MemoryCore::sharedImages()`, under the core's lock; it takes the list in first, the oldest copy of a page stays.
+  (c) Whoever takes written pages takes the list in before they are closed (`closePages`), and `narrowShared` compares with what was there then. A copy made later holds the game's last writes already: a page that became shared while it was open has no older one, and those writes would never be sent.
+  (d) Results of the card change a page and its copy together. While a copy is made none may land in the page: `SideGate` keeps the two apart. The fault steps back while a result lands (`Yielding`), the result waits only for copies already begun (`Leading`). Inside `Leading` nobody may ask the page table: its lock may be held by someone who waits for the opening.
+  (e) Stores of the driver (I42) need no gate, their bytes are noted and sent whatever the comparison says. The same goes for a host write that a collection overtook (`FinishHostWrite`), also if it covers the whole page.
+  (f) `Unregister` forgets everything about its pages, also the card's writes that have not landed: they would be cut out of every upload of the memory that comes to that address next.
+  Tests: `agc_unified_gpu_owned` (`testResultsLandBesideOpeningPages`: three writing threads, one landing thread and a collection, pages that open again and again; `testAWriteDuringACollectionHidesNoEarlierOne`; `testSharedPagesStayOpenAndExact`). A test in which pages open only once finds neither a missing gate nor a missing copy.
+- **I145. An upload of a page both sides write reads what the next comparison measures against.** Found with the test of I144, not seen in a game; possible as long as such pages are compared at all (I40). The comparison works on a copy of the page, the upload read the memory again a moment later. If the game wrote in between and the old value came back before the next comparison, that one found no change and the card kept the value in between.
+  Rule: (a) `ResidentUploads::copy`, the one place where uploads read, asks before it reads whether a shared page of the range is open (`UploadReadStamp`) and afterwards whether one opened meanwhile. Then the bytes come from the page's old copy, or from memory once more if the page is closed again (`SettleUploadRead`).
+  (b) Bytes that were stored beside since the last comparison come from memory; the next one sends them in any case.
+  (c) A page looks closed between the change of its state and the change of its protection, but can still be written. Whoever closes pages therefore holds a `CleaningScope`, and the check before the read counts a scope under way like an open page.
+  (d) Pages only the game writes need none of this, they are sent whole whenever they were open. Pages that stay open keep the hash of the bytes that were sent (`StageBusy`).
+  Tests: `agc_unified_residency` (`testUploadsOfASharedPageMatchItsCompare`, a fixed order of events), `agc_unified_gpu_owned` (`testResultsLandBesideOpeningPages` with values that come back).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

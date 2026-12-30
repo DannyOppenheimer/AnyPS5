@@ -26,7 +26,7 @@ void MemoryCore::openWithPreImage(std::uint64_t page, std::byte* preResolvedView
     if (view != nullptr) {
         std::vector<std::byte> image(PageBytes);
         if (tryCopyGuest(reinterpret_cast<std::uintptr_t>(view), image.data(), PageBytes)) {
-            if (isSharedPage(page)) sharedPreImages[page] = image;
+            if (isSharedPage(page)) sharedImages()[page] = image;
             preImages[page] = std::move(image);
             activePreImages.store(preImages.size(), std::memory_order_release);
             preImageCount.fetch_add(1, std::memory_order_relaxed);
@@ -57,11 +57,13 @@ std::uint64_t MemoryCore::applyLandOpenPieces(MemoryHost& current, std::uint64_t
         (nowMapping == mapping || (nowMapping.second == mapping.second && GuestAllocations::GuestAllocationsMappingUnchanged_nid_no_patch(begin, span, mapping.first, nowMapping.first)));
     if (found == preImages.end() || view == nullptr || !mappingValid) return 0;
     const ViewWriteGuard viewGuard(viewWriteSeq, viewWriteActive);
+    std::optional<SideGate::Leading> results(std::in_place, imageGate);
     std::vector<WrittenRange> pieces;
     auto retirement = written.TakeOpen(begin, span, snapshot, pieces);
     auto& before = found->second;
-    const auto sharedIt = sharedPreImages.find(page);
-    auto* sharedBefore = sharedIt != sharedPreImages.end() ? sharedIt->second.data() : nullptr;
+    auto& images = sharedImages();
+    const auto sharedIt = images.find(page);
+    auto* sharedBefore = sharedIt != images.end() ? sharedIt->second.data() : nullptr;
     const auto currentGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     const auto pageView = reinterpret_cast<std::uintptr_t>(view) - static_cast<std::size_t>(begin - page);
     const auto prevIt = landedPages.find(page);
@@ -107,6 +109,7 @@ std::uint64_t MemoryCore::applyLandOpenPieces(MemoryHost& current, std::uint64_t
             }
         }
     }
+    results.reset();
     std::vector<DirtyRange> diffUploads;
     for (std::size_t i = 0; i < static_cast<std::size_t>(span); ++i) {
         if (view[i] == mirror[i]) continue;

@@ -150,12 +150,12 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
                 }
             }
             if (at == page && write) {
-                if (isSharedPage(at)) sharedPreImages[at].assign(view, view + PageBytes);
+                if (isSharedPage(at)) sharedImages()[at].assign(view, view + PageBytes);
                 reclaimedWrite = true;
                 consumeEpoch.fetch_add(1, std::memory_order_release);
                 writeFaultEpoch.fetch_add(1, std::memory_order_release);
             } else {
-                sharedPreImages.erase(at);
+                sharedImages().erase(at);
             }
             const auto reclaimed = pages.Reclaim(at, PageBytes, at == page && write);
             retirement.unlock();

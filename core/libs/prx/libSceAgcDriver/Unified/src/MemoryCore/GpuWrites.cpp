@@ -127,6 +127,7 @@ std::vector<DirtyRange> MemoryCore::NoteDriverWrite(std::uint64_t address, std::
     std::vector<std::pair<std::uint64_t, std::uint64_t>> notCpu;
     if (storedSize != 0) notCpu.emplace_back(storedAddress, storedAddress + storedSize);
     MemoryCoreHold lock(mutex);
+    const CleaningScope cleaning(*this);
     std::vector<DirtyRange> watchedRanges;
     std::vector<ProtectionChange> fallbackRearm;
     if (pages.HasWatchedIn(address, size)) {
@@ -152,7 +153,7 @@ std::vector<DirtyRange> MemoryCore::NoteDriverWrite(std::uint64_t address, std::
             }
         }
     }
-    protector.Apply(deviceChanges);
+    closePages(deviceChanges);
     driverPagesSettled.fetch_add((size + PageBytes - 1) / PageBytes, std::memory_order_relaxed);
     if (!watchedRanges.empty()) {
         for (const auto& range : watchedRanges) {

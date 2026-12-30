@@ -206,15 +206,11 @@ void MemoryCore::FinishHostWrite(std::uint64_t address, std::uint64_t size) {
             if (state != PageState::CpuClean && state != PageState::CpuDirty) continue;
             const auto first = std::max(page, address) - page;
             const auto last = std::min(page + PageBytes, end) - page;
-            if (first == 0u && last == PageBytes) {
-                sharedPreImages.erase(page);
-                landedInShared.erase(page);
-            } else if (isSharedPage(page) && (state == PageState::CpuClean || sharedPreImages.contains(page))) {
-                keepSharedPreImage(page);
-                landedInShared[page].emplace_back(first, last);
-            }
             if (state == PageState::CpuClean) static_cast<void>(pages.HandleWrite(page, changes));
             else pages.NoteWriteProof(page);
+            if (!isSharedPage(page)) continue;
+            if (state == PageState::CpuClean) keepSharedPreImage(page);
+            noteStoredIn(landedInShared[page], static_cast<std::size_t>(first), static_cast<std::size_t>(last));
         }
         protector.Apply(changes);
         consumeEpoch.fetch_add(1, std::memory_order_release);

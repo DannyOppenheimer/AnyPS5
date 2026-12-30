@@ -97,8 +97,8 @@ std::string frameLine() {
         each(table.adjacentFaults, lastTable.adjacentFaults), each(table.chunkFirstFaults, lastTable.chunkFirstFaults), each(table.grownFaults, lastTable.grownFaults), each(table.wholeFaults, lastTable.wholeFaults), each(table.grownPages, lastTable.grownPages), each(table.unprovenUnchanged, lastTable.unprovenUnchanged), each(table.unprovenChanged, lastTable.unprovenChanged));
     static MemoryCore::SharedFaultCounts lastShared;
     const auto shared = MemoryCore::Get().SharedFaults();
-    char marks[192];
-    std::snprintf(marks, sizeof(marks), "[recode-frame] write faults on pages shared with the GPU %.1f per frame; %llu shared pages\n", each(shared.faults, lastShared.faults), static_cast<unsigned long long>(shared.pages));
+    char marks[256];
+    std::snprintf(marks, sizeof(marks), "[recode-frame] write faults on pages shared with the GPU %.1f per frame, uploads taken from the compared copy of an open one %.1f per frame; %llu shared pages\n", each(shared.faults, lastShared.faults), each(shared.comparedReads, lastShared.comparedReads), static_cast<unsigned long long>(shared.pages));
     lastShared = shared;
     lastTable = table;
     last = now;

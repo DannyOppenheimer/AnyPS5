@@ -1181,6 +1181,186 @@ void testOwnedPagesLandOnFault() {
     VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
 }
 
+void testResultsLandBesideOpeningPages(bool returns) {
+    constexpr std::size_t PageCount = 64;
+    constexpr std::size_t PageWords = PageBytes / sizeof(std::uint32_t);
+    constexpr std::size_t CardFrom = PageWords / 2u;
+    constexpr std::size_t Writers = 3;
+    constexpr std::uint32_t RestFrames = 2u * PageTable::HistoryFrames;
+    constexpr std::uint32_t Frames = 6000;
+    const TwiceMapped memory(PageCount * PageBytes);
+    Expect(memory.guest != nullptr && memory.alias != nullptr, "a section is mapped twice");
+    if (memory.guest == nullptr || memory.alias == nullptr) return;
+    auto& core = MemoryCore::Get();
+    FakeHost fake;
+    fake.base = reinterpret_cast<std::uintptr_t>(memory.guest);
+    fake.alias = memory.alias;
+    _putenv_s("APS5_PROTECT_TRACKING", "1");
+    Expect(core.Install(), "forcing write faults installs the handler");
+    core.SetHost(&fake);
+    void* handler = AddVectoredExceptionHandler(1, routeToGuestArena);
+    core.Register(fake.base, memory.bytes);
+    core.Pages().Watch(fake.base, memory.bytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.Pages().NoteGpuWritten(fake.base, memory.bytes);
+    core.TrackGpuShared(fake.base, memory.bytes);
+    const auto wordAt = [&](std::size_t word) { return *reinterpret_cast<volatile std::uint32_t*>(memory.guest + word * sizeof(std::uint32_t)); };
+    std::vector<std::uint32_t> card(PageCount * PageWords);
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint32_t> now{0};
+    std::atomic<std::uint64_t> landings{0};
+    const auto activePage = [&](std::uint32_t random) {
+        const auto frame = now.load(std::memory_order_relaxed);
+        return static_cast<std::size_t>(random % (PageCount / RestFrames) * RestFrames + frame % RestFrames);
+    };
+    std::vector<std::thread> threads;
+    for (std::size_t worker = 0; worker < Writers; ++worker) {
+        threads.emplace_back([&, worker] {
+            std::mt19937 random(static_cast<std::uint32_t>(worker + 1u));
+            for (std::uint32_t value = 1; !stop.load(std::memory_order_relaxed);) {
+                const auto word = activePage(random()) * PageWords + (random() % (CardFrom / Writers)) * Writers + worker;
+                *reinterpret_cast<volatile std::uint32_t*>(memory.guest + word * sizeof(std::uint32_t)) = returns ? random() % 5u : value++;
+                if (random() % 16u == 0u) std::this_thread::yield();
+            }
+        });
+    }
+    threads.emplace_back([&] {
+        std::mt19937 random(77u);
+        std::vector<std::uint32_t> values;
+        for (std::uint32_t value = 1; !stop.load(std::memory_order_relaxed); ++value) {
+            const auto word = CardFrom + random() % (PageWords - CardFrom);
+            values.assign(1u + random() % std::min<std::size_t>(PageWords - word, 64u), value);
+            core.LandGpuWrite(fake.base + (activePage(random()) * PageWords + word) * sizeof(std::uint32_t), std::as_bytes(std::span(values)));
+            landings.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    std::uint64_t foreign = 0;
+    std::vector<std::uint32_t> read;
+    const auto collect = [&] {
+        core.AdvanceFrame();
+        static_cast<void>(core.BumpCheckEpoch());
+        for (const auto& range : core.ConsumeDirty()) {
+            const auto first = static_cast<std::size_t>((range.address - fake.base) / sizeof(std::uint32_t));
+            read.resize(static_cast<std::size_t>(range.size) / sizeof(std::uint32_t));
+            const auto stamp = core.UploadReadStamp(range.address, range.size);
+            for (std::size_t index = 0; index < read.size(); ++index) read[index] = wordAt(first + index);
+            core.SettleUploadRead(range.address, std::as_writable_bytes(std::span(read)), stamp);
+            for (std::size_t index = 0; index < read.size(); ++index) {
+                if ((first + index) % PageWords >= CardFrom) ++foreign;
+                else card[first + index] = read[index];
+            }
+        }
+    };
+    const auto faults = core.SharedFaults().faults;
+    const auto opened = [&] { return core.SharedFaults().faults - faults; };
+    const auto enough = [&] { return landings.load() > Frames && opened() > Frames; };
+    const auto latest = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    std::uint32_t frames = 0;
+    for (; frames < Frames || (!enough() && std::chrono::steady_clock::now() < latest); ++frames) {
+        now.store(frames, std::memory_order_relaxed);
+        collect();
+    }
+    stop.store(true);
+    for (auto& thread : threads) thread.join();
+    for (std::uint32_t frame = 0; frame < 3u; ++frame) collect();
+    bool same = true;
+    for (std::size_t word = 0; word < card.size(); ++word) same = same && (word % PageWords >= CardFrom || card[word] == wordAt(word));
+    Expect(enough(), "results landed and pages opened all the time");
+    if (foreign != 0u) std::fprintf(stderr, "%llu words of the card came back in %u frames, %llu pages opened, %llu results landed\n", static_cast<unsigned long long>(foreign), frames, static_cast<unsigned long long>(opened()), static_cast<unsigned long long>(landings.load()));
+    Expect(foreign == 0u, "a landed result is never taken for a change of the game");
+    Expect(same, "every write of the game reaches the card");
+    RemoveVectoredExceptionHandler(handler);
+    core.SetHost(nullptr);
+    core.Uninstall();
+    core.Unregister(fake.base, memory.bytes);
+}
+
+class SharedPagesFixture {
+public:
+    explicit SharedPagesFixture(std::size_t count) : memory(count * PageBytes) {
+        if (memory.guest == nullptr || memory.alias == nullptr) return;
+        fake.base = reinterpret_cast<std::uintptr_t>(memory.guest);
+        fake.alias = memory.alias;
+        _putenv_s("APS5_PROTECT_TRACKING", "1");
+        Expect(core.Install(), "forcing write faults installs the handler");
+        core.SetHost(&fake);
+        handler = AddVectoredExceptionHandler(1, routeToGuestArena);
+        core.Register(fake.base, memory.bytes);
+        core.Pages().Watch(fake.base, memory.bytes);
+        static_cast<void>(core.ConsumeDirty());
+    }
+    ~SharedPagesFixture() {
+        if (handler == nullptr) return;
+        RemoveVectoredExceptionHandler(handler);
+        core.SetHost(nullptr);
+        core.Uninstall();
+        core.Unregister(fake.base, memory.bytes);
+    }
+    SharedPagesFixture(const SharedPagesFixture&) = delete;
+    SharedPagesFixture& operator=(const SharedPagesFixture&) = delete;
+
+    [[nodiscard]] bool Ready() const { return handler != nullptr; }
+    [[nodiscard]] std::size_t Unshared() {
+        while (next + PageBytes < memory.bytes && core.Pages().SharedPage(fake.base + next)) next += PageBytes;
+        return std::exchange(next, next + PageBytes);
+    }
+    void Share(std::size_t page) {
+        core.Pages().NoteGpuWritten(fake.base + page, PageBytes);
+        core.TrackGpuShared(fake.base + page, PageBytes);
+    }
+    void Write(std::size_t offset, std::uint32_t value) { *reinterpret_cast<volatile std::uint32_t*>(memory.guest + offset) = value; }
+    void WriteElsewhere(std::size_t offset, std::uint32_t value) {
+        std::thread writer([&] { Write(offset, value); });
+        writer.join();
+    }
+    std::vector<DirtyRange> CollectWhile(const std::function<void()>& closed) {
+        const ConsumeHooks hooks{const_cast<std::function<void()>*>(&closed), nullptr, nullptr, [](void* context, std::span<const DirtyRange>) { (*static_cast<std::function<void()>*>(context))(); }};
+        core.AdvanceFrame();
+        static_cast<void>(core.BumpCheckEpoch());
+        return core.ConsumeDirty(nullptr, hooks);
+    }
+    [[nodiscard]] bool Holds(const std::vector<DirtyRange>& ranges, std::size_t offset) const {
+        const auto address = fake.base + offset;
+        return std::ranges::any_of(ranges, [&](const DirtyRange& range) { return range.address <= address && address < range.address + range.size; });
+    }
+
+    MemoryCore& core = MemoryCore::Get();
+    const TwiceMapped memory;
+    FakeHost fake;
+
+private:
+    void* handler = nullptr;
+    std::size_t next = 0;
+};
+
+void testAWriteDuringACollectionHidesNoEarlierOne() {
+    SharedPagesFixture shared(256);
+    Expect(shared.Ready(), "a section is mapped twice");
+    if (!shared.Ready()) return;
+    const auto opened = shared.Unshared();
+    shared.Write(opened + 0x40, 1u);
+    shared.Share(opened);
+    auto ranges = shared.CollectWhile([&] { shared.WriteElsewhere(opened + 0x80, 2u); });
+    Expect(shared.Holds(ranges, opened + 0x40), "a write from before the page was shared is sent, also when the page opens again while it is collected");
+    const auto closed = shared.Unshared();
+    shared.Share(closed);
+    shared.Write(closed + 0x80, 4u);
+    ranges = shared.CollectWhile([&] { shared.WriteElsewhere(closed + 0xc0, 5u); });
+    Expect(shared.Holds(ranges, closed + 0x80), "a write to a shared page is sent, also when the page opens again while it is collected");
+    const bool later = shared.Holds(ranges, closed + 0xc0);
+    ranges = shared.CollectWhile([] {});
+    Expect(later || shared.Holds(ranges, closed + 0xc0), "the write during the collection is sent by it or by the next one");
+    const auto host = shared.Unshared();
+    shared.Share(host);
+    shared.core.NoteHostWriteBegin(shared.fake.base + host, PageBytes);
+    static_cast<void>(shared.CollectWhile([] {}));
+    std::memset(shared.memory.alias + host, 0x5a, PageBytes);
+    shared.WriteElsewhere(host + 0x40, 6u);
+    shared.core.FinishHostWrite(shared.fake.base + host, PageBytes);
+    ranges = shared.CollectWhile([] {});
+    Expect(shared.Holds(ranges, host) && shared.Holds(ranges, host + 0x40) && shared.Holds(ranges, host + PageBytes - 4u), "a page written by the host while it was closed is sent whole, whoever opened it");
+}
+
 std::atomic<int> resolverCalls{0};
 std::atomic<int> resolverBusyCalls{0};
 std::atomic<std::uint8_t*> resolverView{nullptr};
@@ -1810,6 +1990,9 @@ int main() {
     testSharedPagesStayOpenAndExact(true);
 #ifdef _WIN32
     testOwnedPagesLandOnFault();
+    testResultsLandBesideOpeningPages(false);
+    testResultsLandBesideOpeningPages(true);
+    testAWriteDuringACollectionHidesNoEarlierOne();
     testAViewLookupWaitsOutABusyResolver();
     testAWriteOverTwoMappingsIsSplitAtTheirBoundary();
 #endif

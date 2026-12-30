@@ -258,9 +258,9 @@ bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryH
         }
     }
     if (write) {
-        if (isSharedPage(page)) sharedPreImages[page].assign(view, view + PageBytes);
+        if (isSharedPage(page)) sharedImages()[page].assign(view, view + PageBytes);
     } else {
-        sharedPreImages.erase(page);
+        sharedImages().erase(page);
     }
     if (write) {
         consumeEpoch.fetch_add(1, std::memory_order_release);

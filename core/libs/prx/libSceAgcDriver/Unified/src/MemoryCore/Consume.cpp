@@ -156,7 +156,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     if (busySharedLock.owns_lock()) busySharedLock.unlock();
     tryPromoteToWatch(changes);
     if (!fallbackRearm.empty()) changes.insert(changes.end(), fallbackRearm.begin(), fallbackRearm.end());
-    protector.Apply(changes);
+    closePages(changes);
     reopenRacedDirty(changes);
     if (!watchedRanges.empty()) ranges.insert(ranges.end(), watchedRanges.begin(), watchedRanges.end());
     okBegin = okEnd = 0;
@@ -314,7 +314,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
         std::vector<ProtectionChange> changes;
         auto ranges = pages.ConsumeDirty(changes);
         tryPromoteToWatch(changes);
-        protector.Apply(changes);
+        closePages(changes);
         reopenRacedDirty(changes);
         if (!ranges.empty()) notifyRanges = ranges;
         quietOpen.clear();
@@ -456,7 +456,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     if (changes.empty() && ranges.empty() && watchedRanges.empty() && fallbackRearm.empty()) return {};
     tryPromoteToWatch(changes);
     if (!fallbackRearm.empty()) changes.insert(changes.end(), fallbackRearm.begin(), fallbackRearm.end());
-    protector.Apply(changes);
+    closePages(changes);
     reopenRacedDirty(changes);
     if (!unchanged.empty()) {
         const ProbeReadGuard probeGuard;

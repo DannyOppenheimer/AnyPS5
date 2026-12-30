@@ -173,8 +173,9 @@ void MemoryCore::Unregister(std::uint64_t address, std::uint64_t size) {
         eraseIn(landedPages);
         eraseIn(preImages);
         activePreImages.store(preImages.size(), std::memory_order_release);
-        eraseIn(sharedPreImages);
+        eraseIn(sharedImages());
         eraseIn(landedInShared);
+        written.Discard(startPage, endPage - startPage);
     }
     ForgetBusy(address, size);
 }

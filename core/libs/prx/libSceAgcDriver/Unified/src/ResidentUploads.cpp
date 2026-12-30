@@ -246,13 +246,17 @@ bool ResidentUploads::copy(std::byte* destination, std::uint64_t address, std::s
     for (int attempt = 0; attempt < MaxAttempts; ++attempt) {
         const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const auto mapping = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+        const auto stamp = busy != nullptr ? busy->UploadReadStamp(address, bytes) : 0u;
         const auto* source = resolve();
         if (source == nullptr || !readBytes(destination, source, bytes)) return false;
         const auto* sourceAfter = resolve();
         if (source != sourceAfter) return false;
         const auto genAfter = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const auto mapAfter = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
-        if (allocationsUnchanged(address, bytes, generation, genAfter, mapping, mapAfter)) return true;
+        if (allocationsUnchanged(address, bytes, generation, genAfter, mapping, mapAfter)) {
+            if (busy != nullptr) busy->SettleUploadRead(address, {destination, bytes}, stamp);
+            return true;
+        }
         if (attempt + 1 < MaxAttempts) std::this_thread::yield();
     }
     return false;

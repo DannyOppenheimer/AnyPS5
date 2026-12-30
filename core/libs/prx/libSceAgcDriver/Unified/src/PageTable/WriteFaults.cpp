@@ -108,6 +108,17 @@ bool PageTable::WaitOpening(std::uint64_t address) const {
     return false;
 }
 
+void PageTable::AwaitOpenings(std::uint64_t address, std::uint64_t size) const {
+    if (size == 0u || !HasOpeningFaults()) return;
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end; ++page) {
+        const auto* region = tracked(page);
+        if (region == nullptr) continue;
+        const auto slot = slotOf(page);
+        while ((region->opening[slot / 64].load(std::memory_order_acquire) >> (slot % 64) & 1u) != 0u) std::this_thread::yield();
+    }
+}
+
 std::vector<DirtyRange> PageTable::GrowWriteFault(std::uint64_t address, std::uint64_t epoch) {
     std::vector<DirtyRange> runs;
     if (hasher == nullptr) return runs;
