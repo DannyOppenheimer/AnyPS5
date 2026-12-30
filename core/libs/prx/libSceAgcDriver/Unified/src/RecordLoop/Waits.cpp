@@ -104,7 +104,6 @@ inline bool Runner::takeOver(const Operation& operation) {
         return false;
     }
     handedFloor = answer->floor;
-    QueueFor(queue).RaiseAhead(handedFloor);
     totals().waitsHandedOver.fetch_add(1, std::memory_order_relaxed);
     return true;
 }

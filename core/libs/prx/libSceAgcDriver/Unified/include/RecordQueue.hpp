@@ -33,10 +33,6 @@ struct ResolvedDraw;
 struct EarlyDispatch;
 }
 
-namespace AgcDriver::Unified::RecordAhead {
-class Feed;
-}
-
 namespace AgcDriver::Unified::DrawPacks {
 struct Pack;
 }
@@ -60,7 +56,6 @@ struct Item {
     std::shared_ptr<Resolve::EarlyDispatch> early;
     std::shared_ptr<const DrawPacks::Pack> pack;
     std::uint32_t packDraw = 0;
-    bool prepared = false;
     [[nodiscard]] bool ReplacesDraw() const { return colorMetadataPass != nullptr || depthExpandPass != nullptr; }
     void Reset();
 };
@@ -119,8 +114,6 @@ public:
     std::size_t CollectLeadingDraws(std::size_t skip, std::size_t limit, std::vector<std::shared_ptr<const Resolve::ResolvedDraw>>& out) const;
     std::size_t CollectLeadingPipelineOps(std::size_t skip, std::size_t limit, std::vector<std::pair<bool, std::shared_ptr<const Resolve::ResolvedDraw>>>& out) const;
     void Close();
-    void FeedAhead(RecordAhead::Feed* feed) { ahead = feed; }
-    void RaiseAhead(std::uint64_t floor);
     [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] std::optional<std::uint64_t> FrontSubmission() const;
     [[nodiscard]] std::optional<std::uint64_t> ExpectedSubmission() const;
@@ -136,7 +129,6 @@ private:
     void takeWaitingLocked();
     void syncExpectedLocked();
     void noteTakenLocked(const Item& item);
-    void feedAheadLocked(const Item& item);
 
     mutable SrwMutex mutex;
     SrwCondVar ready;
@@ -152,7 +144,6 @@ private:
     std::atomic<std::size_t> left{0};
     bool closed = false;
     std::uint32_t popWaiters = 0;
-    RecordAhead::Feed* ahead = nullptr;
     std::atomic<bool> hasFront{false};
     std::atomic<std::uint64_t> frontSubmission{0};
     std::atomic<std::uint64_t> expectedSubmission{NoSubmission};

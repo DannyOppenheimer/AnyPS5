@@ -131,7 +131,6 @@ private:
     void learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw);
     bool deferBehindBuilds(const Operation& operation, const ResolveInput& state);
     void askCommit(std::uint32_t queue);
-    void commitLoop();
     SrwMutex& commitMutexFor(std::uint32_t queue);
     void takeReady(std::uint32_t queue, std::size_t keepLimit, CommitBatch& batch, std::shared_ptr<BuiltDrawJob>& waitFor);
     void commitBatch(std::uint32_t queue, CommitBatch& batch);
@@ -234,10 +233,7 @@ private:
     SrwMutex roomMutex;
     SrwCondVar roomCv;
     std::atomic<std::uint32_t> roomWaiters{0};
-    SrwMutex commitThreadMutex;
-    SrwCondVar commitThreadCv;
-    std::set<std::uint32_t> commitAsked;
-    bool commitThreadStarted = false;
+    std::array<std::atomic<std::uint32_t>, LaneQueues> commitsAsked{};
     ProgramBuilderPool builderPool;
     std::unique_ptr<Tables::TableMirror> mirror;
     static std::size_t tableMemoBudgetBytes();

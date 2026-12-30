@@ -321,8 +321,8 @@ Optimisations have broken these before, so:
   newest check. A finished wait on a label raises the floor of its queue, to the moment itself if the game wrote the label (I123), to the floor of the
   work that stored it otherwise (I122); a new submission raises it only for itself (`NoteSubmissionEpoch`). Any new place where the game can hand data to work already
   submitted must raise the floor of the queue that waited (`Runner::handedFloor`), or draws read old bytes. Only code that records an operation
-  may pass `BusyCheckFloor()` to a consume; everything else uses the current epoch. The helper thread
-  `rc ahead` (`RecordAhead`) counts as such code under one condition: it sets
+  may pass `BusyCheckFloor()` to a consume; everything else uses the current epoch. A builder that
+  looks ahead (I65) counts as such code under one condition: it sets
   `MemoryCore::RecordingSubmission` to the operation's submission first. It may look past queued and parked
   label waits. A wait on a label the game wrote raises the floor before anything behind it is recorded, also
   when the order reaches another queue through GPU labels, so a check made too early no longer counts there;
@@ -538,8 +538,8 @@ Optimisations have broken these before, so:
   a setup that samples a target the pass writes does not exist. Until 28 Dec it dropped everything, which sent about 1,000 draws a second in
   Astro Bot down the normal path. A draw notes its own targets as written when it is done; that is not meant here, so what to close is decided
   before its commands are written.
-  (z) If `rc ahead` has not reached a draw yet, the recorder looks its pipeline up itself before it tries the short path. It does so under its own lock, which `Detach` holds as well, and without `aheadMutex`: waiting for
-  `rc ahead` there cost 0.7 ms a frame. Where both locks are taken, `aheadMutex` comes first.
+  (z) If no builder has found a draw's pipeline yet, the recorder looks it up itself before it tries the short path. It does so under its own lock, which `Detach` holds as well, and without `aheadMutex`: waiting for
+  that one cost 0.7 ms a frame. Where both locks are taken, `aheadMutex` comes first.
   (aa) The self-check has to run in the scene it is meant for. `compare:N` works every N-th draw out both ways and draws the others on the
   short path. Until 27 Dec all draws of a checked run took the normal path; Astro Bot's replay fell behind on the map, and its checks never
   saw the flight. `scripts/checkread.py` (outside the repository) says whether a run reached its scene.
@@ -1127,10 +1127,10 @@ Optimisations have broken these before, so:
   this alone for every draw (17.6 ms a frame in Astro Bot) and ran so close to the recorder that the recorder met changed memory first and
   ended the pass for the upload. Now the builder that has replayed a draw does it at once (`Record::PrepareOnBuilder`, called in
   `replayHeld`): uploads that end a pass went from 14,700 to 760 per 10 s.
-  Rule: (a) The builders are bound by I16 like `rc ahead`: the draw's submission is set first (`MemoryCore::RecordingSubmission`), and the
+  Rule: (a) The builders are bound by I16: the draw's submission is set first (`MemoryCore::RecordingSubmission`), and the
   recorder repeats every check. A check made too early costs time, never a wrong picture.
-  (b) A draw counts as prepared only if its pipeline exists and none of its pages was busy. Every other draw still goes to `rc ahead`, which
-  looks again after a raised floor.
+  (b) What a builder does not get, because the pipeline does not exist yet or the memory is busy, is left to the recorder. Until I147 `rc ahead`
+  looked a second time.
   (c) `FindPipelineAhead` now runs on many threads at once: they hold `aheadMutex` shared, `Detach` holds it alone.
   (d) The quick answer of the write log, "the GPU wrote nothing here" (`GpuWritten::mayOverlap`), may only err towards "maybe". Pieces of up to
   256 KiB are counted in blocks of 16 KiB, larger ones in regions of 256 KiB, and a question looks at both. A piece leaves the filter with
@@ -1212,7 +1212,7 @@ Optimisations have broken these before, so:
   wrong "changed" only costs time. For an image the GPU drew into it means "the CPU overwrote it", and the drawn picture is dropped. Only such
   records may ask with `RecordChangedSince`, which does not look for sleepers.
   (i) A page that the recorder had to wake stays awake for up to 2,048 frames (since I139 for 128 the first time). Reads of a closed page are not seen, so memory that is written and
-  read now and then would otherwise fall asleep again and again and be collected by the recorder each time. Builders and `rc ahead` wake what an
+  read now and then would otherwise fall asleep again and again and be collected by the recorder each time. Builders wake what an
   operation reads before the recorder gets there (`wakeAhead`); such pages may sleep again as soon as nobody reads them.
   (k) Two changes in eight frames are enough. Astro Bot keeps three sets of per-frame memory, 15 MB each, and rewrites one of them in every
   frame; 3,700 of the 5,300 pages collected per frame lay there, although nearly all of their constants are copied and never read in the mirror.
@@ -1510,7 +1510,7 @@ Optimisations have broken these before, so:
   `APS5_RECODE_CONSUME_AHEAD=0` leaves it to the lane. Test: `agc_unified_consume_publishes`.
 - **I106. A builder never waits for the lock of the memory core.** No picture fault behind it. The builders look at the memory of the draws they made; eight of them stood in line for one lock, and the record
   thread stood behind them, 1.3 of its 21 ms a frame in Astro Bot.
-  Rule: whoever only looks ahead tries the lock (`RouteMemory::TryConsumeIn`). If it is taken, the operation is not `prepared` and `rc ahead` looks at it. The record thread itself always waits: its look is the
+  Rule: whoever only looks ahead tries the lock (`RouteMemory::TryConsumeIn`). If it is taken, the memory is left to the recorder. The record thread itself always waits: its look is the
   one that counts.
 - **I107. The lane copies no shader registers.** No picture fault behind it. Every draw took a copy of 1 KB of registers along, 2.5 of the lane's 18 ms a frame, for the few that are worked out anew.
   (a) A job holds the words that differ from draw to draw (its patch) and a shared copy of the registers with the same contents beside them, found by that content (`SharedBases`, `StructKeys::DrawShaderBase`).
@@ -1592,7 +1592,7 @@ Optimisations have broken these before, so:
   at 22 us, because draws with image tables take no plan (`learnPlan`, "image tables"; comparing the table memory was tried on 11 Dec and missed too often). The thread was full (30.3 of 32.9 ms), the recorder waited for it and eight builders were idle for two thirds of the time.
   Rule: (a) `finishJob` runs on the builder right after the build. What it needs for itself, counts, lists and the memo of layouts, belongs to the thread (`Finishing`); the report adds the threads up.
   (b) The lock `mutex` covers the refill of descriptors, the table maps and the rectangle shaders, nothing else, and their pointers are read only under it: a change of the device takes them away.
-  (c) `rc commit` hands over in order and does for every draw what a replayed draw needs there (`finishReplayed`). Whatever is added to it is paid by one thread for all draws.
+  (c) The handover (I147) goes in order and does for every draw what a replayed draw needs there (`finishReplayed`). Whatever is added to it is paid by one thread for all draws of a queue.
   (d) Versions of a table map are no longer made in the order of the game. Each version is complete in itself; the list of changes against its predecessor only saves time.
   (e) A batch goes into one pack, replayed and built draws alike, so the recorder sees fewer and longer blocks.
   Result, 007 cutscene: 32.9 to 26.4 ms a frame, 1 % worst 88 to 44 ms, `rc commit` 30.3 to 6.6 ms. The memo of finished stages is gone: it answered 2 % of the stages. Tests: `agc_driver_image_table*`, `agc_driver_bindless*`, `agc_driver_heap_device_replacement`, `agc_driver_unified_*`.
@@ -1635,7 +1635,7 @@ Optimisations have broken these before, so:
   Rule: (a) A wait for the display and a flip only count the check number on (`BumpCheckEpoch`).
   (b) A wait that guest memory answers takes the check number of that moment as its floor, for the queue that waited; other queues get it through signals (I122). `BumpConsumeEpoch` raises the floor of everything and is left to changes inside the driver (`SetStagedHashes`, stack pages on Linux). The count of releases beside it is gone, `Pack::epoch` says the same.
   (c) What answered a wait stays found (`Runner::answer`): the wait passes when the collection has ended, also if the value changes meanwhile.
-  (d) `rc ahead` looks past waits for the display and knows the floor of each queue (`Feed::Raise`); after a raise it looks again at kept work with that floor.
+  (d) Whoever looks ahead looks past waits for the display (until I147 `rc ahead`, with the floor of each queue).
   Stray, switched inside one run: 1.98 ms a frame less (error 0.14), record thread 0.46 ms less (error 0.10). 007 after the cabin 20.5 to 18.6 ms.
   Tests: `testAheadTakesWorkInOrder`, `testKeptWorkIsLookedAtOncePerFloor` (`UnifiedRecordQueue.cpp`), the cases "the game signals" in `agc_driver_unified_signal_handover`.
 
@@ -1866,6 +1866,11 @@ Optimisations have broken these before, so:
   (b) Unlike an upload (I145 b) it takes bytes that were stored beside from the copy as well: the card does not have them yet.
   (c) A byte that is unlike the result but whose old content equals it belongs to the game: it stays and is sent to the card (`landDiffThrough`, foreign bytes).
   Test: `agc_unified_gpu_owned` (`testALandingKeepsWhatTheGameWroteSinceTheCompare`).
+- **I147. Builders hand over by themselves, and nobody looks at an operation ahead a second time.** No picture fault behind it. In Stray `rc commit` was woken 200 times a frame to push what a builder had just finished. `rc ahead` looked at 1.78 million operations in a run and took memory for 2,521 of them (007 6,339 of 1.44 million, Astro Bot 536 of 1.94 million). They cost 3.5 and 4.5 ms of processor time a frame; both threads are gone.
+  Rule: (a) Whoever finishes a build asks for the handover of its queue (`askCommit`). One does it for all: the first to raise `commitsAsked` hands over, the others only leave their number, and it goes on until it has answered every one. A build is marked as done before it is asked for, so none stays behind.
+  (b) A queue is handed over under its own lock (`commitMutexFor`), also by a lane that waits for room (`drainQueue`). Nobody calls `askCommit` with that lock held.
+  (c) What the builder has taken ahead (I65) is the only look ahead. The rest the recorder does in its turn; it checks everything anyway. With fewer than eight processor threads nothing is taken ahead (`RecordAhead::OnBuilders`).
+  Result, Stray, switched every 32 frames in one run: -0.29 ms a frame (error 0.08). Tests: `agc_unified_record_queue`, `agc_driver_unified_draw_storm`, `agc_driver_image_table*`.
 
 **Checking a change against these rules**
 
@@ -1886,7 +1891,6 @@ game threads --submit (copy only)--> lane, one per queue
    lane: decode -> structural key
             draws      --16 at a time--> builders (plan replayed, or resolve and capture) --+
             dispatches --plan replayed on the lane, else--> builders ----------------------+--> commit, in order
-   rc ahead: looks at queued operations before the recorder (memory taken, pipelines found)
    rc record: one thread, all queues, guest order, a core of its own
    rc encoder (Vulkan calls) -> GPU -> completion -> host copy (landings) -> release of labels and flips
 ```
@@ -1895,9 +1899,7 @@ game threads --submit (copy only)--> lane, one per queue
 |---|---|---|
 | Submit | game thread | Copies the submission and its register lists. |
 | Lane | `rc lane`, one per queue | Decode, structural key, read lists, replay, the consume of dirty memory. |
-| Builders | `rc builder`, a pool | Replay of plans; without a plan the capture, the program build and the whole resolve (I118); texture tables. |
-| Commit | `rc commit` | Hands finished builds to the recorder in order. |
-| Ahead | `rc ahead` | Prepares memory and pipelines for operations the recorder has not reached. |
+| Builders | `rc builder`, a pool | Replay of plans; without a plan the capture, the program build and the whole resolve (I118); texture tables; memory and pipelines ahead of the recorder (I65); the handover in order (I147). |
 | Record | `rc record` | Barriers, images, passes, descriptor sets, draws and dispatches. |
 | Encoder | `rc encoder` | Makes the Vulkan calls the recorder queued. |
 | Host copy | host copy thread | Lands GPU results in guest memory, then labels and flips are released. |
@@ -2369,7 +2371,7 @@ that part. `work/clean/doccheck.py` in the maintainer's work folder checks that 
 | Descriptors | `Heap.cpp`, `VulkanHeap.cpp`, `SlotRequests.cpp`, `SlotPatch.cpp`, `Refill.cpp`, `Templates.cpp` | the large descriptor heap, slots and their owners |
 | Texture tables | `TableMirror.cpp`, `TableResolutions.cpp`, `TableChanges.cpp`, `TableColumns.cpp`, `TableUploads.cpp` | the tables of the game resolved once and kept |
 | Image table on the card | `GpuImages/Keys.cpp`, `GpuImages/Primers.cpp`, `GpuImages/Directory.cpp`, `GpuImages/DirectoryBinding.cpp`, `GpuImages/DeviceTable.cpp`, `GpuImages/Census.cpp` | keys a shader looks up itself, which image stands behind each, the table in video memory |
-| Early answers | `EarlyResolve.cpp`, `EarlyWitness.cpp`, `RecordAhead.cpp`, `Touches.cpp` | work done before its turn and the check that it still holds; `rc ahead`; cache lines fetched ahead |
+| Early answers | `EarlyResolve.cpp`, `EarlyWitness.cpp`, `RecordAhead.cpp`, `Touches.cpp` | work done before its turn and the check that it still holds; pipelines found ahead; cache lines fetched ahead |
 | Bindings of a shader | `DrawBindings.cpp`, `DrawInputs.cpp`, `DrawOffsets.cpp`, `KnownBuffers.cpp` | layout of a module, inputs, constants known by address |
 | Shaders made ready early | `InterfaceHistory.cpp`, `HostWrites.cpp` | with which inputs each program was used in earlier runs, so it can be compiled when the game registers it; when prepared state is out of date |
 

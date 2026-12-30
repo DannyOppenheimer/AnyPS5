@@ -1,5 +1,4 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
-#include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include <algorithm>
@@ -70,7 +69,6 @@ void Item::Reset() {
     early.reset();
     pack.reset();
     packDraw = 0;
-    prepared = false;
 }
 
 ItemPtr NewItem() {
@@ -157,9 +155,7 @@ void RecordQueue::takeWaitingLocked() {
 
 void RecordQueue::noteTaken(std::size_t count) {
     left.store(taken.size() - cursor, std::memory_order_relaxed);
-    const auto total = popped.load(std::memory_order_relaxed) + count;
-    popped.store(total, std::memory_order_release);
-    if (ahead != nullptr) ahead->NotePopped(total);
+    popped.store(popped.load(std::memory_order_relaxed) + count, std::memory_order_release);
 }
 
 Item& RecordQueue::takeNext() {
@@ -276,15 +272,6 @@ void RecordQueue::noteTakenLocked(const Item& item) {
     syncExpectedLocked();
 }
 
-void RecordQueue::feedAheadLocked(const Item& item) {
-    const auto kind = item.operation.kind;
-    if (item.resolved != nullptr && !item.prepared && !item.ReplacesDraw() && (IsDraw(kind) || IsDispatch(kind))) ahead->Push({item.resolved, counts.pushed, item.operation.submission});
-}
-
-void RecordQueue::RaiseAhead(std::uint64_t floor) {
-    if (ahead != nullptr) ahead->Raise(floor);
-}
-
 void RecordQueue::Expect(std::uint64_t submission) {
     std::lock_guard lock(mutex);
     expected.push_back(submission);
@@ -298,7 +285,6 @@ std::optional<std::uint64_t> RecordQueue::ExpectedSubmission() const {
 }
 
 void RecordQueue::pushLocked(ItemPtr item) {
-    if (ahead != nullptr) feedAheadLocked(*item);
     if (!hasFront.load(std::memory_order_relaxed)) frontSubmission.store(item->operation.submission, std::memory_order_relaxed);
     if (takesArguments(*item)) {
         if (indirects.empty()) nextIndirect.store(counts.pushed, std::memory_order_relaxed);
@@ -458,7 +444,6 @@ RecordQueue& QueueFor(std::uint32_t queue) {
     if (held == nullptr) {
         held = std::make_unique<Entry>();
         held->id = queue;
-        held->items.FeedAhead(RecordAhead::Attach());
         for (std::size_t step = 0; step < KnownQueues; ++step) {
             auto& slot = known[(first + step) % KnownQueues];
             if (slot.load(std::memory_order_relaxed) != nullptr) continue;

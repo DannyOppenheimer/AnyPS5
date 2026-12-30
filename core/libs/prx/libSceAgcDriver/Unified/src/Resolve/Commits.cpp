@@ -5,29 +5,12 @@ namespace AgcDriver::Unified::Resolve {
 namespace {
 
 inline void Resolver::askCommit(std::uint32_t queue) {
-    {
-        std::lock_guard lock(commitThreadMutex);
-        commitAsked.insert(queue);
-        if (!commitThreadStarted) {
-            commitThreadStarted = true;
-            std::thread([this] {
-                AgcDriver::DriverDetail::NameDriverThread("rc commit");
-                commitLoop();
-            }).detach();
-        }
-    }
-    commitThreadCv.notify_one();
-}
-
-inline void Resolver::commitLoop() {
-    for (;;) {
-        std::set<std::uint32_t> queues;
-        {
-            std::unique_lock lock(commitThreadMutex);
-            commitThreadCv.wait(lock, [&] { return !commitAsked.empty(); });
-            queues.swap(commitAsked);
-        }
-        for (const auto queue : queues) commitReady(queue);
+    if (queue >= LaneQueues) return commitReady(queue);
+    auto& asked = commitsAsked[queue];
+    if (asked.fetch_add(1u, std::memory_order_acq_rel) != 0u) return;
+    for (std::uint32_t answers = 1; answers != 0u;) {
+        commitReady(queue);
+        answers = asked.fetch_sub(answers, std::memory_order_acq_rel) - answers;
     }
 }
 
@@ -100,7 +83,7 @@ inline void Resolver::finishJob(void* resolver, BuiltDrawJob& job) {
         if (job.learn) self.learnPlan(job, *draw);
         if (!job.dispatch) {
             if (item.parameters) item.offsetRefusal = ApplyDrawOffsets(*draw, *item.parameters);
-            item.prepared = Record::PrepareOnBuilder(*draw, job.Op().submission);
+            Record::PrepareOnBuilder(*draw, job.Op().submission);
             if (item.parameters && item.offsetRefusal == nullptr) item.follows = DrawPacks::NoteCall({item.pack, item.packDraw}, draw, *item.parameters);
         }
     }

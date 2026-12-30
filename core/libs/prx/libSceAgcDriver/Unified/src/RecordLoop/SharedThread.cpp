@@ -275,7 +275,6 @@ void runSharedThread() {
             std::fprintf(stderr, "[recode-record-thread] stalls with every queue parked that released a held flip: %llu\n", static_cast<unsigned long long>(shared.stallReleases.load()));
             std::fprintf(stderr, "[recode-record-thread] queues %zu, operations %llu, parks %llu, resumes %llu, token yields %llu, idle sleeps %llu, holds for earlier work %llu (%llu given up)\n", held.size(), static_cast<unsigned long long>(shared.operations.load()), static_cast<unsigned long long>(shared.parks.load()), static_cast<unsigned long long>(shared.resumes.load()), static_cast<unsigned long long>(shared.yields.load()), static_cast<unsigned long long>(shared.idles.load()), static_cast<unsigned long long>(earlier.Holding()), static_cast<unsigned long long>(earlier.GivenUp()));
             if (blocks) std::fprintf(stderr, "%s\n%s\n", Waits::CensusLine().c_str(), ConsumePublishes::CensusLine().c_str());
-            if (RecordAhead::Enabled()) std::fprintf(stderr, "%s\n", RecordAhead::CensusLine().c_str());
         }
         if (auto* hook = parkedStallHook.load(std::memory_order_acquire); hook != nullptr) {
             if (ran || !allParked || anyAwaitsOwn || chosen != nullptr) {
@@ -330,11 +329,6 @@ void ensureShared(std::uint32_t queue) {
     if (shared.started) return;
     shared.started = true;
     std::thread([] { runRecordWorker(runSharedThread); }).detach();
-    if (!RecordAhead::Enabled()) return;
-    std::thread([] {
-        AgcDriver::DriverDetail::NameDriverThread("rc ahead");
-        RecordAhead::Run(&Record::PrepareAhead);
-    }).detach();
 }
 
 }

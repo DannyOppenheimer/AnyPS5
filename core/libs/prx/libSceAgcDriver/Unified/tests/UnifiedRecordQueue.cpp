@@ -281,65 +281,6 @@ Loop::Item workOf(std::uint64_t submission, OpKind kind, const int& slot) {
     return item;
 }
 
-void testAheadTakesWorkInOrder() {
-    static const int slots[4] = {};
-    Loop::RecordQueue queue;
-    RecordAhead::Feed feed;
-    queue.FeedAhead(&feed);
-    std::vector<RecordAhead::Entry> taken;
-    Expect(feed.Take(taken, 16) == 0 && feed.Stopped() == RecordAhead::Stop::None, "nothing is taken from an empty queue");
-    queue.Push(workOf(3, OpKind::Draw, slots[0]));
-    queue.Push(itemOf(0, OpKind::LabelStore));
-    queue.Push(workOf(4, OpKind::Dispatch, slots[1]));
-    auto metadata = workOf(4, OpKind::Draw, slots[2]);
-    metadata.colorMetadataPass = std::shared_ptr<const AgcDriver::Graphics::ColorMetadataPass>(reinterpret_cast<const AgcDriver::Graphics::ColorMetadataPass*>(&slots[3]), [](const AgcDriver::Graphics::ColorMetadataPass*) {});
-    queue.Push(std::move(metadata));
-    queue.Push(itemOf(0, OpKind::RenderingWait));
-    queue.Push(workOf(5, OpKind::Draw, slots[2]));
-    Expect(feed.Take(taken, 16) == 3 && taken.size() == 3, "resolved draws and dispatches are taken, also behind a rendering wait");
-    Expect(taken[0].index == 0 && taken[0].submission == 3 && taken[1].index == 2 && taken[1].submission == 4 && taken[2].index == 5 && taken[2].submission == 5, "each keeps its place in the queue and its submission");
-    Expect(taken[1].work.get() == reinterpret_cast<const Resolve::ResolvedDraw*>(&slots[1]), "the taken work is the queued one");
-}
-
-void testAheadPassesLabelWaits() {
-    static const int slots[3] = {};
-    Loop::RecordQueue queue;
-    RecordAhead::Feed feed;
-    queue.FeedAhead(&feed);
-    queue.Push(workOf(3, OpKind::Draw, slots[0]));
-    queue.Push(itemOf(0, OpKind::Wait));
-    queue.Push(workOf(4, OpKind::Dispatch, slots[1]));
-    std::vector<RecordAhead::Entry> taken;
-    Expect(feed.Take(taken, 16) == 2 && taken[1].index == 2 && taken[1].submission == 4, "work behind a queued label wait is taken with its place in the queue");
-    static_cast<void>(queue.TryPop());
-    static_cast<void>(queue.TryPop());
-    queue.Push(workOf(5, OpKind::Draw, slots[2]));
-    taken.clear();
-    Expect(feed.Take(taken, 16) == 1 && taken.front().submission == 5, "work queued behind a label wait that is being waited for is taken");
-}
-
-void testKeptWorkIsLookedAtOncePerFloor() {
-    static const int slot = 0;
-    Loop::RecordQueue queue;
-    RecordAhead::Feed feed;
-    queue.FeedAhead(&feed);
-    for (std::uint64_t index = 0; index < 6u; ++index) queue.Push(workOf(index, OpKind::Draw, slot));
-    std::vector<RecordAhead::Entry> taken;
-    std::vector<RecordAhead::Entry> again;
-    queue.RaiseAhead(7);
-    Expect(feed.TakeKept(again) == 0 && feed.Take(taken, 16) == 6, "nothing is kept at first");
-    for (auto& entry : taken) {
-        if (entry.index % 2u == 1u) feed.Keep(std::move(entry));
-    }
-    Expect(feed.TakeKept(again) == 0, "kept work rests while the floor stays");
-    static_cast<void>(queue.TryPop());
-    static_cast<void>(queue.TryPop());
-    queue.RaiseAhead(8);
-    Expect(feed.Floor() == 8u && feed.TakeKept(again) == 2 && again[0].index == 3 && again[1].index == 5, "a raised floor brings back the kept work that is still queued, in queue order");
-    queue.RaiseAhead(9);
-    Expect(feed.TakeKept(again) == 0 && again.size() == 2, "work that was not kept again is gone");
-}
-
 void testAFoundPipelineStaysWithItsOperation() {
     const auto make = [](std::uint64_t hash) {
         auto found = std::make_unique<RecordAhead::FoundPipeline>();
@@ -383,70 +324,6 @@ void testAPipelineOfAnEarlierDeviceIsNotOffered() {
     slot.Publish(make(11));
     slot.Publish(std::move(late));
     Expect(slot.Get()->hash == 9, "and stays, also against a late one of the earlier device");
-}
-
-void testAheadKeepsItsLead() {
-    static const int slot = 0;
-    constexpr std::uint64_t Lead = RecordAhead::Feed::Lead;
-    Loop::RecordQueue queue;
-    RecordAhead::Feed feed;
-    queue.FeedAhead(&feed);
-    for (std::uint64_t index = 0; index < 3u * Lead; ++index) queue.Push(workOf(1, OpKind::Draw, slot));
-    std::vector<RecordAhead::Entry> taken;
-    while (feed.Take(taken, 16) != 0u) {}
-    Expect(taken.size() == Lead && taken.back().index == Lead - 1u && feed.Stopped() == RecordAhead::Stop::Lead, "the helper stops a limited lead in front of the queue");
-    for (std::uint64_t index = 0; index < Lead / 2u - 1u; ++index) static_cast<void>(queue.TryPop());
-    Expect(feed.Take(taken, 16) == 0, "it goes on only once half the lead is used up");
-    static_cast<void>(queue.TryPop());
-    while (feed.Take(taken, 16) != 0u) {}
-    Expect(taken.size() == Lead + Lead / 2u && taken.back().index == Lead + Lead / 2u - 1u, "then it fills the lead again");
-    for (std::uint64_t index = 0; index < 2u * Lead; ++index) static_cast<void>(queue.TryPop());
-    taken.clear();
-    Expect(feed.Take(taken, 1) == 1 && taken.front().index == 2u * Lead + Lead / 2u && feed.Late() == Lead, "work the queue has given out already is passed over");
-}
-
-void testAheadBesideAProducerAndAConsumer() {
-    static const int slot = 0;
-    constexpr std::uint64_t Items = 200000u;
-    Loop::RecordQueue queue;
-    RecordAhead::Feed feed;
-    queue.FeedAhead(&feed);
-    std::atomic<bool> done{false};
-    std::thread producer([&] {
-        for (std::uint64_t index = 0; index < Items; ++index) queue.Push(index % 97u == 96u ? itemOf(0, OpKind::RenderingWait) : workOf(index / 97u, OpKind::Draw, slot));
-    });
-    std::thread consumer([&] {
-        for (std::uint64_t index = 0; index < Items;) {
-            const auto item = queue.TryPop();
-            if (!item) {
-                std::this_thread::yield();
-                continue;
-            }
-            ++index;
-        }
-        done.store(true, std::memory_order_release);
-    });
-    std::vector<RecordAhead::Entry> taken;
-    std::uint64_t next = 0;
-    std::uint64_t seen = 0;
-    bool ordered = true;
-    bool placed = true;
-    while (!done.load(std::memory_order_acquire)) {
-        taken.clear();
-        if (feed.Take(taken, 16) == 0u) std::this_thread::yield();
-        for (const auto& entry : taken) {
-            ordered = ordered && entry.index >= next;
-            next = entry.index + 1u;
-            placed = placed && entry.submission == entry.index / 97u && entry.index % 97u != 96u;
-            ++seen;
-        }
-    }
-    producer.join();
-    consumer.join();
-    taken.clear();
-    while (feed.Take(taken, 16) != 0u) {}
-    Expect(ordered && placed, "work comes in queue order with its own submission");
-    Expect(seen + taken.size() + feed.Late() == Items - Items / 97u, "every resolved operation is taken or passed over once");
 }
 
 void testRunsGoOnIntoTheNextBlock() {
@@ -624,7 +501,6 @@ void testItemsComeBackClean() {
         item->offsetRefusal = "refused";
         item->packDraw = index;
         item->follows = true;
-        item->prepared = true;
         known.push_back(item.get());
         batch.push_back(std::move(item));
     }
@@ -635,7 +511,7 @@ void testItemsComeBackClean() {
     for (std::size_t index = 0; index < known.size(); ++index) {
         batch.push_back(Loop::NewItem());
         const auto& item = *batch.back();
-        clean = clean && std::ranges::find(known, &item) != known.end() && item.resolved == nullptr && item.words.empty() && item.payload.empty() && item.offsetRefusal == nullptr && item.packDraw == 0u && !item.follows && !item.prepared;
+        clean = clean && std::ranges::find(known, &item) != known.end() && item.resolved == nullptr && item.words.empty() && item.payload.empty() && item.offsetRefusal == nullptr && item.packDraw == 0u && !item.follows;
     }
     Expect(clean, "a kept item comes back empty");
 }
@@ -675,13 +551,8 @@ int main() {
     testBlocksAreTakenWhileOthersPush();
     testExpectedSubmissionsEndInOrder();
     testEarlierWorkIsHeldForABoundedTime();
-    testAheadTakesWorkInOrder();
-    testAheadPassesLabelWaits();
-    testKeptWorkIsLookedAtOncePerFloor();
     testAFoundPipelineStaysWithItsOperation();
     testAPipelineOfAnEarlierDeviceIsNotOffered();
-    testAheadKeepsItsLead();
-    testAheadBesideAProducerAndAConsumer();
     if (failures != 0) return 1;
     std::printf("agc_unified_record_queue_tests passed\n");
     return 0;
