@@ -130,18 +130,8 @@ inline void LandingList::put(const Entry& entry) {
     }
 }
 
-inline bool LandingList::fits(const Entry& entry) const {
-    if (pieces.empty()) return true;
-    const auto pageOf = [](std::uint64_t address) { return address / WindowPage; };
-    const auto end = std::max(entry.address + entry.length, entry.address + 1u);
-    return pageOf(end - 1u) + 1u >= pageOf(window.first) && pageOf(entry.address) <= pageOf(window.last - 1u) + 1u && std::max(end, window.last) - std::min(entry.address, window.first) <= WindowBytes;
-}
-
 inline void LandingList::addPiece(std::uint64_t address, std::span<const std::byte> bytes, bool asStore) {
-    window.first = pieces.empty() ? address : std::min(window.first, address);
-    window.last = pieces.empty() ? address + bytes.size() : std::max(window.last, address + bytes.size());
-    window.stores = window.stores || asStore;
-    pieces.push_back({address, gathered.size(), bytes.size()});
+    pieces.push_back({address, gathered.size(), bytes.size(), asStore});
     gathered.insert(gathered.end(), bytes.begin(), bytes.end());
 }
 
@@ -161,26 +151,99 @@ inline std::size_t LandingList::joinData(std::size_t from) {
     return end;
 }
 
-inline void LandingList::landWindow(std::size_t end) {
-    if (!pieces.empty()) {
-        const auto bytesAt = [&](const Piece& piece) { return std::span<const std::byte>(gathered).subspan(piece.at, piece.bytes); };
-        try {
-            if (window.stores) {
-                stores.clear();
-                for (const auto& piece : pieces) stores.push_back({piece.address, bytesAt(piece)});
-                GuestMemory::WriteTogether(stores);
-            } else {
-                for (const auto& piece : pieces) MemoryCore::Get().LandGpuWrite(piece.address, bytesAt(piece));
-            }
-        } catch (const std::exception&) {
-            for (const auto& piece : pieces) landAlone(piece.address, bytesAt(piece));
-        }
+inline std::byte* LandingList::viewOf(std::uint64_t page) {
+    const auto holds = [&](const auto& lease) { return lease != nullptr && page >= lease->address && page + WindowPage <= lease->address + lease->bytes; };
+    if (leases.empty() || !holds(leases.back())) {
+        auto lease = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(page), false);
+        if (!holds(lease)) return nullptr;
+        leases.push_back(std::move(lease));
     }
-    for (auto at = window.from; at < end; ++at) finishStore(entries[at]);
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(page)), WindowPage, true)) return nullptr;
+    auto* const view = GuestMemory::OwnStoreTarget(page, WindowPage);
+    return view == reinterpret_cast<void*>(page) ? nullptr : static_cast<std::byte*>(view);
+}
+
+inline bool LandingList::addParts(const Piece& piece) {
+    const auto before = parts.size();
+    for (std::size_t done = 0; done < piece.bytes;) {
+        const auto address = piece.address + done;
+        const auto page = address & ~(WindowPage - 1u);
+        if (place.page != page) place = {page, viewOf(page)};
+        if (place.view == nullptr) {
+            parts.resize(before);
+            return false;
+        }
+        const auto bytes = static_cast<std::size_t>(std::min<std::uint64_t>(piece.bytes - done, page + WindowPage - address));
+        parts.push_back({address, place.view + (address - page), bytesOf(piece).subspan(done, bytes)});
+        done += bytes;
+    }
+    return true;
+}
+
+inline std::size_t LandingList::landInParts(std::size_t from) {
+    while (from < pieces.size()) {
+        parts.clear();
+        partsUpTo.clear();
+        leases.clear();
+        place = {};
+        for (auto at = from; at < pieces.size() && parts.size() < PartsTogether && addParts(pieces[at]); ++at) partsUpTo.push_back(parts.size());
+        if (parts.empty()) return from;
+        const auto stored = MemoryCore::Get().StoreParts(parts);
+        const auto whole = static_cast<std::size_t>(std::ranges::upper_bound(partsUpTo, stored) - partsUpTo.begin());
+        from += whole;
+        if (whole < partsUpTo.size()) return from;
+    }
+    return from;
+}
+
+inline std::size_t LandingList::landWindow(std::size_t from) {
+    auto first = pieces[from].address;
+    auto last = first + pieces[from].bytes;
+    bool asStores = pieces[from].stores;
+    auto to = from + 1u;
+    const auto pageOf = [](std::uint64_t address) { return address / WindowPage; };
+    for (; to < pieces.size(); ++to) {
+        const auto& piece = pieces[to];
+        const auto end = std::max(piece.address + piece.bytes, piece.address + 1u);
+        if (pageOf(end - 1u) + 1u < pageOf(first) || pageOf(piece.address) > pageOf(last - 1u) + 1u || std::max(end, last) - std::min(piece.address, first) > WindowBytes) break;
+        first = std::min(first, piece.address);
+        last = std::max(last, end);
+        asStores = asStores || piece.stores;
+    }
+    const auto window = std::span(pieces).subspan(from, to - from);
+    try {
+        if (asStores) {
+            stores.clear();
+            for (const auto& piece : window) stores.push_back({piece.address, bytesOf(piece)});
+            GuestMemory::WriteTogether(stores);
+        } else {
+            for (const auto& piece : window) MemoryCore::Get().LandGpuWrite(piece.address, bytesOf(piece));
+        }
+    } catch (const std::exception&) {
+        for (const auto& piece : window) landAlone(piece.address, bytesOf(piece));
+    }
+    return to;
+}
+
+inline void LandingList::landPieces(std::size_t end) {
+    const bool inParts = direct && std::ranges::any_of(pieces, &Piece::stores);
+    if (inParts) GuestMemory::BreakProofs(GuestMemory::StoreSite::OwnStore);
+    for (std::size_t at = 0; at < pieces.size();) {
+        const auto from = at;
+        if (inParts) at = landInParts(from);
+        totals().landedInParts.fetch_add(at - from, std::memory_order_relaxed);
+        if (at < pieces.size()) at = landWindow(at);
+    }
+    if (inParts) {
+        stores.clear();
+        for (const auto& piece : pieces) stores.push_back({piece.address, bytesOf(piece)});
+        GuestMemory::NoteUntrackedStores(stores);
+    }
+    totals().landedPieces.fetch_add(pieces.size(), std::memory_order_relaxed);
+    leases.clear();
+    finishStores(end);
     pieces.clear();
     gathered.clear();
-    window = {};
-    window.from = end;
 }
 
 inline void LandingList::landAlone(std::uint64_t address, std::span<const std::byte> bytes) {
@@ -191,18 +254,24 @@ inline void LandingList::landAlone(std::uint64_t address, std::span<const std::b
     }
 }
 
-inline void LandingList::finishStore(const Entry& entry) {
-    if (entry.kind == Kind::Stamp) {
-        auto& stamp = stamps[nextStamp++];
-        finishStamp(stamp, stamp.read ? std::optional(entry.value) : std::nullopt);
-        if (!stamp.read) return;
-    } else if (entry.kind == Kind::Label || entry.kind == Kind::Bytes) {
-        pendingLabels().Drop(entry.address, entry.length);
-    } else {
-        return;
+inline void LandingList::finishStores(std::size_t end) {
+    static const bool census = ReadbackAhead::CensusOn();
+    dropped.clear();
+    for (; landed < end; ++landed) {
+        const auto& entry = entries[landed];
+        if (entry.kind == Kind::Stamp) {
+            auto& stamp = stamps[nextStamp++];
+            finishStamp(stamp, stamp.read ? std::optional(entry.value) : std::nullopt);
+            if (!stamp.read) continue;
+        } else if (entry.kind == Kind::Label || entry.kind == Kind::Bytes) {
+            dropped.emplace_back(entry.address, entry.length);
+        } else {
+            continue;
+        }
+        if (entry.kind != Kind::Bytes) noteLabelLanded(entry.address);
+        if (census) ReadbackAhead::Released(labelFence(entry.address, bytesOf(entry), entry.opcode));
     }
-    if (entry.kind != Kind::Bytes) noteLabelLanded(entry.address);
-    ReadbackAhead::Released(labelFence(entry.address, bytesOf(entry), entry.opcode));
+    pendingLabels().Drop(dropped);
 }
 
 inline void LandingList::finishStamp(Stamp& stamp, std::optional<std::uint64_t> value) const {
@@ -231,18 +300,19 @@ inline void LandingList::landInterrupt(std::size_t at, TickClock::time_point don
 
 inline void LandingList::Land(TickClock::time_point done) {
     if (samples != nullptr) samples->buffer->Invalidate();
-    window = {};
+    direct = GuestMemory::StoresUntracked();
+    landed = 0;
     nextStamp = 0;
     std::size_t stamp = 0;
     for (std::size_t at = 0; at < entries.size();) {
         const auto& entry = entries[at];
         if (entry.kind == Kind::Interrupt) {
-            landWindow(at);
+            landPieces(at);
             landInterrupt(at, done);
             ++at;
             continue;
         }
-        if (entry.kind != Kind::Gone && !fits(entry)) landWindow(at);
+        if (gathered.size() >= GatheredBytes) landPieces(at);
         if (entry.IsData()) {
             at = joinData(at);
             continue;
@@ -250,8 +320,9 @@ inline void LandingList::Land(TickClock::time_point done) {
         if (entry.kind == Kind::Label || (entry.kind == Kind::Stamp && stamps[stamp++].read)) addPiece(entry.address, bytesOf(entry), true);
         ++at;
     }
-    landWindow(entries.size());
+    landPieces(entries.size());
     dropSamples();
+    KernelWakeSleepers_nid_no_patch();
     noteLabelChange();
 }
 

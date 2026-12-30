@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RECORDLOOP_SHARED_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RECORDLOOP_SHARED_HPP
 
+#include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libc/include/StoryWait.hpp"
 #include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
@@ -105,6 +106,8 @@ struct Totals {
     std::atomic<std::uint64_t> interruptsJoined{0};
     std::atomic<std::uint64_t> timestamps{0};
     std::atomic<std::uint64_t> landings{0};
+    std::atomic<std::uint64_t> landedPieces{0};
+    std::atomic<std::uint64_t> landedInParts{0};
     std::atomic<std::uint64_t> interruptToDoneNanoseconds{0};
     std::atomic<std::uint64_t> interruptDoneToDeliveredNanoseconds{0};
     std::atomic<std::uint64_t> waits{0};

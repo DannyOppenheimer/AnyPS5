@@ -1191,6 +1191,29 @@ bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_
 #endif
 }
 
+#if ANYPS5_UNIFIED && defined(_WIN32)
+bool SleepUntilChanged(std::uint32_t milliseconds, const std::atomic<std::uint64_t>& counter, std::uint64_t observed) {
+    Waiter* waiter = ThisThreadWaiter();
+    if (!waiter->wake) waiter->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!waiter->wake) {
+        ::Sleep(milliseconds);
+        return false;
+    }
+    {
+        std::lock_guard lock(ChangeSleepersMutex());
+        ChangeSleepers().push_back(waiter->wake);
+    }
+    ChangeSleeperCount().fetch_add(1, std::memory_order_seq_cst);
+    ResetEvent(waiter->wake);
+    if (counter.load(std::memory_order_seq_cst) == observed) WaitForSingleObject(waiter->wake, milliseconds);
+    ChangeSleeperCount().fetch_sub(1, std::memory_order_seq_cst);
+    std::lock_guard lock(ChangeSleepersMutex());
+    auto& sleepers = ChangeSleepers();
+    sleepers.erase(std::find(sleepers.begin(), sleepers.end(), waiter->wake));
+    return counter.load(std::memory_order_seq_cst) != observed;
+}
+
+#endif
 void WakeChangeSleepers() {
     if (ChangeSleeperCount().load(std::memory_order_seq_cst) == 0) return;
     std::lock_guard lock(ChangeSleepersMutex());

@@ -6,6 +6,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Unified::Labels {
@@ -23,6 +25,7 @@ public:
 
     void Note(std::uint64_t address, std::uint64_t bytes);
     bool Drop(std::uint64_t address, std::uint64_t bytes);
+    void Drop(std::span<const std::pair<std::uint64_t, std::uint64_t>> dropped);
     [[nodiscard]] bool Overlaps(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::size_t Size() const noexcept { return count.load(std::memory_order_acquire); }
 
@@ -46,6 +49,7 @@ private:
     [[nodiscard]] bool marked(std::uint32_t bucket) const noexcept { return (filter[bucket >> 6u].load(std::memory_order_acquire) >> (bucket & 63u) & 1u) != 0u; }
     void hold(std::uint32_t bucket, const Range& range);
     bool release(std::uint32_t bucket, const Range& range);
+    bool drop(const Range& range);
 
     mutable SrwMutex mutex;
     std::vector<Node> nodes;

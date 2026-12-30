@@ -1836,6 +1836,15 @@ Optimisations have broken these before, so:
   Found with a film and a log laid side by side to 3 ms (`work/blocks/filmalign.py`): the first black picture is the one with the late clear. Counter: "metadata clears ... older than the content". Tests: `agc_unified_metadata_clears` (`testAClearOlderThanThePictureIsLeftForTheNext`, `testTheSameClearWrittenAgainIsNew`).
 
 
+- **I143. Results of the card reach the game in slices, and the thread that polls for them is woken.** No picture fault behind it. Stray reads 1,000 visibility queries a frame. Each comes back as a clear, two counters and a label; a list of 2,400 entries fell into 113 windows, and every window went through the allocation, view, change and tracker notes of
+  `GuestMemory::WriteTogether`: 0.57 ms, with the game waiting. The game's `RenderThread` polls with `scePthreadYield`. After 512 tries it slept 1.4 ms, seven times a frame, and nothing woke it when the results were there; the wake-up came when the card was done, before they were in memory.
+  Rule: (a) `MemoryCore::StoreParts` writes up to 64 parts in the order of the list under one hold of the core's lock. The note of I42 and the bytes lie in the same hold, so one note is enough; the change log is told once before and once after each page.
+  (b) A page with bytes of the card that have not landed, memory without a second view and an old write tracker somebody asks (`StoresUntracked`) take the way of I114. A list is never sorted: a label may not overtake the data before it.
+  (c) `KernelWakeSleepers` comes after the bytes are in guest memory (end of `LandingList::Land`, landed copies). The wake-up at the end of a batch stays for labels the card writes itself.
+  (d) A polling thread compares the count of wake-ups it saw at the end of its last yield, so a result that lands between its look and its sleep is not missed. The millisecond stays as the limit.
+  Switched inside one run in Stray: 0.26 ms a frame less (error 0.07), the slices alone 0.06 (error 0.08). Counter: "pieces ... stored in slices". Tests: `agc_unified_gpu_owned` (the random memory model stores several parts), `agc_unified_pending_ranges`, `agc_unified_polling_sleep` (485 to 6 us until a result is seen, none of 20,000 missed).
+
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

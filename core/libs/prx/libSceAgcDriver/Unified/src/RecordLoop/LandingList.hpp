@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RECORDLOOP_LANDINGLIST_HPP
 
 #include "prx/libSceAgcDriver/Unified/include/LandingBytes.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Unified/src/RecordLoop/Sections.hpp"
 
 namespace AgcDriver::Unified::Loop {
@@ -13,6 +14,8 @@ public:
     static constexpr std::size_t MostPayload = std::size_t{1} << 20u;
     static constexpr std::uint64_t WindowPage = 4096;
     static constexpr std::uint64_t WindowBytes = std::uint64_t{1} << 18u;
+    static constexpr std::size_t GatheredBytes = std::size_t{1} << 16u;
+    static constexpr std::size_t PartsTogether = 64;
 
     struct Stamp {
         VkQueryPool pool = VK_NULL_HANDLE;
@@ -80,25 +83,28 @@ private:
     static void giveBack(LandingList* list);
     [[nodiscard]] std::span<const std::byte> bytesOf(const Entry& entry) const;
     void put(const Entry& entry);
-    struct Window {
-        std::uint64_t first = 0;
-        std::uint64_t last = 0;
-        std::size_t from = 0;
-        bool stores = false;
-    };
     struct Piece {
         std::uint64_t address = 0;
         std::size_t at = 0;
         std::size_t bytes = 0;
+        bool stores = false;
+    };
+    struct Place {
+        std::uint64_t page = ~std::uint64_t{0};
+        std::byte* view = nullptr;
     };
 
     [[nodiscard]] std::size_t joinData(std::size_t from);
     void addPiece(std::uint64_t address, std::span<const std::byte> bytes, bool stores);
-    [[nodiscard]] bool fits(const Entry& entry) const;
-    void landWindow(std::size_t end);
+    [[nodiscard]] std::span<const std::byte> bytesOf(const Piece& piece) const { return std::span<const std::byte>(gathered).subspan(piece.at, piece.bytes); }
+    [[nodiscard]] std::byte* viewOf(std::uint64_t page);
+    [[nodiscard]] bool addParts(const Piece& piece);
+    [[nodiscard]] std::size_t landInParts(std::size_t from);
+    [[nodiscard]] std::size_t landWindow(std::size_t from);
+    void landPieces(std::size_t end);
     static void landAlone(std::uint64_t address, std::span<const std::byte> bytes);
     void landInterrupt(std::size_t at, TickClock::time_point done) const;
-    void finishStore(const Entry& entry);
+    void finishStores(std::size_t end);
     void finishStamp(Stamp& stamp, std::optional<std::uint64_t> value) const;
     void dropSamples();
 
@@ -109,8 +115,14 @@ private:
     std::shared_ptr<Record::SampleSlots> samples;
     std::uint64_t dumps = 0;
     LandingBytes joined;
-    Window window;
     std::vector<Piece> pieces;
+    std::vector<MemoryCore::StorePart> parts;
+    std::vector<std::size_t> partsUpTo;
+    std::vector<std::shared_ptr<const GuestAllocations::Range>> leases;
+    Place place;
+    std::size_t landed = 0;
+    bool direct = false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> dropped;
     std::vector<std::byte> gathered;
     std::vector<GuestMemory::StorePiece> stores;
     std::size_t nextStamp = 0;

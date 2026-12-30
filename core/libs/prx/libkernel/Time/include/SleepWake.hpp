@@ -10,6 +10,10 @@ constexpr unsigned EARLY_WAKES_PER_RUN = 8;
 
 void Sleep(std::uint64_t nanos);
 void Sleep(std::uint64_t nanos, std::uint64_t requestedNanos);
+#if ANYPS5_UNIFIED && defined(_WIN32)
+std::uint64_t Completions();
+bool SleepPolling(std::uint32_t milliseconds, std::uint64_t observed);
+#endif
 
 }
 

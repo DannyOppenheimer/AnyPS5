@@ -52,8 +52,19 @@ void PendingRanges::Note(std::uint64_t address, std::uint64_t bytes) {
 
 bool PendingRanges::Drop(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0u) return false;
-    const Range range{address, address + bytes};
     std::lock_guard lock(mutex);
+    return drop({address, address + bytes});
+}
+
+void PendingRanges::Drop(std::span<const std::pair<std::uint64_t, std::uint64_t>> dropped) {
+    if (dropped.empty()) return;
+    std::lock_guard lock(mutex);
+    for (const auto& [address, bytes] : dropped) {
+        if (bytes != 0u) static_cast<void>(drop({address, address + bytes}));
+    }
+}
+
+bool PendingRanges::drop(const Range& range) {
     if (isWide(range)) {
         const auto found = std::ranges::find(wide, range);
         if (found == wide.end()) return false;

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -69,6 +70,10 @@ void testAgainstList() {
         if (choice == 0u && list.size() < 400u) {
             list.emplace_back(address(), size());
             pending.Note(list.back().first, list.back().second);
+        } else if (choice == 1u && list.size() > 8u && random() % 8u == 0u) {
+            const auto many = 1u + random() % 8u;
+            pending.Drop(std::span(list).last(many));
+            list.resize(list.size() - many);
         } else if (choice == 1u && !list.empty()) {
             const auto index = random() % list.size();
             same = pending.Drop(list[index].first, list[index].second);

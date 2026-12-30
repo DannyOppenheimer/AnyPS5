@@ -8229,7 +8229,11 @@ void Recorder::finish(ReadyBatch ready, bool releaseNow, bool publishActions) {
             }
         }
     }
+#if ANYPS5_UNIFIED
+    if (!batch->completions.empty() && progressHook.load(std::memory_order_acquire) == nullptr) KernelWakeSleepers_nid_no_patch();
+#else
     if (!batch->completions.empty()) KernelWakeSleepers_nid_no_patch();
+#endif
     if (profile) holdCounters.completions += batch->completions.size();
     const auto keptStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // Deferred only from inside a hold: the unlock that releases the list is this thread's own, and

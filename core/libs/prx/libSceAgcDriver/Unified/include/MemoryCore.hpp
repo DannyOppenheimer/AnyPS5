@@ -382,6 +382,12 @@ public:
     void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
     void NoteStoredBeside(std::uint64_t address, std::uint64_t size);
     void NoteStoredBeside(std::span<const std::pair<std::uint64_t, std::uint64_t>> stored);
+    struct StorePart {
+        std::uint64_t address = 0;
+        std::byte* view = nullptr;
+        std::span<const std::byte> bytes;
+    };
+    [[nodiscard]] std::size_t StoreParts(std::span<const StorePart> parts);
     [[nodiscard]] bool HoldsStoredBeside(std::uint64_t address, std::uint64_t size);
     void LandDiff(std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, bool pipelined = false);
     void FlushGpuWrites(std::uint64_t address, std::uint64_t size);

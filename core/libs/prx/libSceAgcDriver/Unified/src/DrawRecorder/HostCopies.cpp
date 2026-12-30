@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/Recorder.hpp"
+#include "prx/libkernel/Time/include/SleepWake.hpp"
 
 namespace AgcDriver::Unified::Record {
 
@@ -50,6 +51,7 @@ void applyLandedMirrorPieces(const std::vector<KnownWrite>& writes, const Memory
         landings.landedBytes.fetch_add(written.bytes, std::memory_order_relaxed);
     }
     if (!ahead.pages.empty() && !pieces.empty()) core.ApplyLandAhead(ahead, pieces);
+    KernelWakeSleepers_nid_no_patch();
     landings.ran.fetch_add(1, std::memory_order_relaxed);
 }
 

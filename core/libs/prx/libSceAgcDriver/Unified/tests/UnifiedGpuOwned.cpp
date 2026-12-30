@@ -688,6 +688,8 @@ public:
     [[nodiscard]] bool Ready() const { return memory.guest != nullptr && memory.alias != nullptr; }
     [[nodiscard]] std::uint64_t KeptOpen() const { return core->Pages().Counts().sharedKeptOpen; }
     [[nodiscard]] std::uint64_t Slept() const { return core->Pages().Counts().fellAsleep; }
+    [[nodiscard]] std::uint64_t StoredTogether() const { return storedTogether; }
+    [[nodiscard]] std::uint64_t RefusedParts() const { return refusedParts; }
 
     [[nodiscard]] const char* Step() {
         switch (random() % 16u) {
@@ -697,7 +699,10 @@ public:
         case 3:
         case 4: storeByCard(); break;
         case 5: complete(); break;
-        case 6: storeBeside(random() % (PageCount - 1u)); break;
+        case 6:
+            if (random() % 2u == 0u) storeParts();
+            else storeBeside(random() % (PageCount - 1u));
+            break;
         case 7:
             if (random() % 8u == 0u) writeBack();
             break;
@@ -885,6 +890,28 @@ private:
         known[word] = false;
     }
 
+    void storeParts() {
+        std::vector<std::uint32_t> values(1u + random() % 5u);
+        std::vector<std::size_t> words;
+        std::vector<MemoryCore::StorePart> parts;
+        const auto home = random() % (PageCount - 1u);
+        for (auto& value : values) {
+            value = valueOf();
+            words.push_back((random() % 3u == 0u ? random() % (PageCount - 1u) : home) * PageWords + random() % 24u);
+            parts.push_back({addressOf(words.back()), memory.alias + words.back() * sizeof(value), std::as_bytes(std::span(&value, 1u))});
+        }
+        const auto taken = core->StoreParts(parts);
+        for (std::size_t part = 0; part < taken; ++part) {
+            game[words[part]] = values[part];
+            known[words[part]] = false;
+        }
+        storedTogether += taken;
+        if (taken == parts.size()) return;
+        ++refusedParts;
+        const auto page = words[taken] / PageWords;
+        Expect(stateOf(page) == PageState::GpuOwned || core->Written().Any(host.base + page * PageBytes, PageBytes), "only a page with bytes of the card that have not landed refuses a store");
+    }
+
     void storeByDriver() {
         const auto page = random() % PageCount;
         if (pendingIn(page) || stateOf(page) == PageState::GpuOwned) return;
@@ -939,6 +966,8 @@ private:
     std::array<std::uint32_t, Words> game{};
     std::array<std::uint32_t, Words> card{};
     std::array<bool, Words> known{};
+    std::uint64_t storedTogether = 0;
+    std::uint64_t refusedParts = 0;
     std::array<bool, Words> dirty{};
     std::array<bool, PageCount> stored{};
     std::array<bool, PageCount> ahead{};
@@ -949,6 +978,8 @@ private:
 void testSharedPagesStayOpenAndExact(bool sleeps) {
     std::uint64_t kept = 0;
     std::uint64_t slept = 0;
+    std::uint64_t together = 0;
+    std::uint64_t refused = 0;
     for (std::uint32_t seed = 1; seed <= (sleeps ? 200u : 60u); ++seed) {
         const auto model = std::make_unique<SharedMemoryModel>(seed, sleeps);
         Expect(model->Ready(), "a section is mapped twice");
@@ -962,8 +993,11 @@ void testSharedPagesStayOpenAndExact(bool sleeps) {
         }
         kept += model->KeptOpen();
         slept += model->Slept();
+        together += model->StoredTogether();
+        refused += model->RefusedParts();
     }
     Expect(kept > 5000u, "shared pages stayed open meanwhile");
+    Expect(together > 1000u && refused > 100u, "stores of several parts were taken and refused");
     Expect(sleeps ? slept > 200u : slept == 0u, "unread pages slept meanwhile, where they may");
 }
 

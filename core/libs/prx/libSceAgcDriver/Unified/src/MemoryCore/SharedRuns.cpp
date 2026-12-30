@@ -77,6 +77,19 @@ bool MemoryCore::copiesWithoutProbe(std::uint64_t page) const {
     return Protector::Readable(page);
 }
 
+using StoredIn = std::vector<std::pair<std::size_t, std::size_t>>;
+
+static void noteStoredIn(StoredIn& ranges, std::size_t first, std::size_t last) {
+    if (!ranges.empty() && ranges.back().first <= first && last <= ranges.back().second) return;
+    std::erase_if(ranges, [&](const auto& range) {
+        if (range.second < first || last < range.first) return false;
+        first = std::min(first, range.first);
+        last = std::max(last, range.second);
+        return true;
+    });
+    ranges.emplace_back(first, last);
+}
+
 static std::size_t sharedRunUnit() {
     static const std::size_t unit = sizeof(std::uint32_t);
     return unit;
@@ -243,7 +256,7 @@ void MemoryCore::NoteStoredBeside(std::span<const std::pair<std::uint64_t, std::
     };
     std::optional<MemoryCoreHold> lock;
     std::uint64_t held = 0;
-    std::vector<std::pair<std::size_t, std::size_t>>* ranges = nullptr;
+    StoredIn* ranges = nullptr;
     for (const auto& [address, end] : stored) {
         for (auto page = address & ~(PageBytes - 1u); page < end; page += PageBytes) {
             if (!isTracked(page)) continue;
@@ -255,18 +268,40 @@ void MemoryCore::NoteStoredBeside(std::span<const std::pair<std::uint64_t, std::
                 ranges = &landedInShared[page];
                 held = page;
             }
-            auto first = static_cast<std::size_t>(std::max(page, address) - page);
-            auto last = static_cast<std::size_t>(std::min(page + PageBytes, end) - page);
-            if (!ranges->empty() && ranges->back().first <= first && last <= ranges->back().second) continue;
-            std::erase_if(*ranges, [&](const auto& range) {
-                if (range.second < first || last < range.first) return false;
-                first = std::min<std::size_t>(first, range.first);
-                last = std::max<std::size_t>(last, range.second);
-                return true;
-            });
-            ranges->emplace_back(first, last);
+            noteStoredIn(*ranges, static_cast<std::size_t>(std::max(page, address) - page), static_cast<std::size_t>(std::min(page + PageBytes, end) - page));
         }
     }
+}
+
+std::size_t MemoryCore::StoreParts(std::span<const StorePart> parts) {
+    if (parts.empty() || CoreMutex::HeldByThisThread()) return 0u;
+    auto& changes = Events::Shared();
+    MemoryCoreHold lock(mutex);
+    BeginViewWrite();
+    std::size_t done = 0;
+    while (done < parts.size()) {
+        const auto page = parts[done].address & ~(PageBytes - 1u);
+        if (written.Any(page, PageBytes) || !pages.NoGpuOwnedIn(page, PageBytes)) break;
+        auto end = done;
+        auto first = page + PageBytes;
+        auto last = page;
+        for (; end < parts.size() && (parts[end].address & ~(PageBytes - 1u)) == page; ++end) {
+            first = std::min(first, parts[end].address);
+            last = std::max(last, parts[end].address + parts[end].bytes.size());
+        }
+        changes.Note(first, last - first, 0u, "guest store");
+        const auto state = pages.StateOf(page);
+        auto* const ranges = state == PageState::Untracked || state == PageState::Reserved ? nullptr : &landedInShared[page];
+        for (; done < end; ++done) {
+            const auto& part = parts[done];
+            const auto from = static_cast<std::size_t>(part.address - page);
+            if (ranges != nullptr) noteStoredIn(*ranges, from, from + part.bytes.size());
+            std::memcpy(part.view, part.bytes.data(), part.bytes.size());
+        }
+        changes.Note(first, last - first, 0u, "guest store");
+    }
+    EndViewWrite();
+    return done;
 }
 
 bool MemoryCore::HoldsStoredBeside(std::uint64_t address, std::uint64_t size) {

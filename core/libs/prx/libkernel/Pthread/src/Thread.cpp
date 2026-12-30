@@ -1,5 +1,6 @@
 #include "prx/libc/include/StoryWait.hpp"
 #include "prx/libc/include/GuestGs.hpp"
+#include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -2066,6 +2067,11 @@ void APS5_VABI scePthreadYield() {
 #ifdef _WIN32
     thread_local unsigned int spins = 0;
     thread_local std::uint64_t lastTsc = 0;
+#if ANYPS5_UNIFIED
+    constexpr unsigned int SpinsAfterWake = 32;
+    thread_local std::uint64_t seen = 0;
+    const auto observed = std::exchange(seen, SleepWake::Completions());
+#endif
     const auto now = __rdtsc();
     if (now - lastTsc > 10000) {
         spins = 0;
@@ -2080,7 +2086,12 @@ void APS5_VABI scePthreadYield() {
         return;
     }
     spins = 0;
+#if ANYPS5_UNIFIED
+    if (SleepWake::SleepPolling(1, observed)) spins = 512 - SpinsAfterWake;
+    seen = SleepWake::Completions();
+#else
     Sleep(1);
+#endif
     lastTsc = __rdtsc();
 #else
     std::this_thread::yield();

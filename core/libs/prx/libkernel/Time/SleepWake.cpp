@@ -61,6 +61,18 @@ void Sleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
     state.seenCompletions = completions.load(std::memory_order_seq_cst);
 }
 
+#if ANYPS5_UNIFIED && defined(_WIN32)
+std::uint64_t Completions() {
+    return completions.load(std::memory_order_seq_cst);
+}
+
+bool SleepPolling(std::uint32_t milliseconds, std::uint64_t observed) {
+    if (Enabled()) return TimedWait::SleepUntilChanged(milliseconds, completions, observed);
+    ::Sleep(milliseconds);
+    return false;
+}
+#endif
+
 }
 
 extern "C" {

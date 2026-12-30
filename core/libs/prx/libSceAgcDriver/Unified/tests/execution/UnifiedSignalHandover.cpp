@@ -69,6 +69,7 @@ alignas(64) std::atomic<std::uint32_t> GameSignal{0};
 alignas(64) std::atomic<std::uint32_t> Relay{0};
 alignas(64) std::atomic<std::uint32_t> Pulse{0};
 alignas(64) std::atomic<std::uint32_t> Finished{0};
+alignas(64) std::atomic<std::uint32_t> ReadBefore{0};
 
 struct Header {
     Shader shader{};
@@ -201,7 +202,10 @@ void Await(const std::atomic<std::uint32_t>& label, std::uint32_t value, const s
         std::vector<std::uint32_t> waiting;
         const auto earlier = constants;
         const auto earlierInput = input;
-        if (test.split) AppendDispatch(waiting, block, test, BeforeAt);
+        if (test.split) {
+            AppendDispatch(waiting, block, test, BeforeAt);
+            AppendStore(waiting, ReadBefore, signal);
+        }
         const auto& awaited = test.relayed ? Relay : test.signals == Game ? GameSignal : Signal;
         AppendWait(waiting, awaited, signal);
         AppendDispatch(waiting, block, test, output);
@@ -215,6 +219,7 @@ void Await(const std::atomic<std::uint32_t>& label, std::uint32_t value, const s
             Submit(test.waits == GraphicsQueue ? ComputeQueue : GraphicsQueue, relaying);
         }
         std::this_thread::sleep_for(DecodeTime);
+        if (test.split) Await(ReadBefore, signal, std::string(test.name) + ", the job in front of the wait, round " + std::to_string(round));
         if (test.changes == Changes::Input || test.changes == Changes::Both) WriteInput(block, input = signal);
         if (test.changes == Changes::Constants || test.changes == Changes::Both) WriteConstants(block, constants = signal);
         if (test.changes == Changes::Table) WriteTable(block, input = signal);
@@ -237,9 +242,12 @@ void Await(const std::atomic<std::uint32_t>& label, std::uint32_t value, const s
             }
             return true;
         };
-        bool right = holds(output, constants, input) && (!test.split || holds(BeforeAt, earlier, earlierInput));
-        for (std::uint32_t job = 0; test.split && job < Jobs; ++job) right = right && holds(JobsAt + job * ResultStride, constants, input);
-        if (!right) ++wrong;
+        const bool before = !test.split || holds(BeforeAt, earlier, earlierInput);
+        bool behind = holds(output, constants, input);
+        for (std::uint32_t job = 0; test.split && job < Jobs; ++job) behind = behind && holds(JobsAt + job * ResultStride, constants, input);
+        if (before && behind) continue;
+        ++wrong;
+        std::printf("%s, round %u: wrong %s the wait\n", test.name, round, before ? "behind" : behind ? "in front of" : "on both sides of");
     }
     std::printf("%s: %u of %u rounds read the wrong memory\n", test.name, wrong, Rounds);
     return wrong;

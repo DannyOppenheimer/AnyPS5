@@ -6231,6 +6231,24 @@ void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t
 }
 
 #if ANYPS5_UNIFIED
+bool StoresUntracked() {
+#ifdef _WIN32
+    if (storeGuard.Get() != nullptr || DigestEpochMemo() != DigestMemoMode::Off) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    return tracker.idle();
+#else
+    return false;
+#endif
+}
+
+void NoteUntrackedStores(std::span<const StorePiece> pieces) {
+    BreakProofs(StoreSite::OwnStore);
+    if (StoresUntracked()) return;
+    for (const auto& piece : pieces) StoreOwnBytes(piece.address, piece.bytes.size(), std::function<void()>([] {}));
+}
+
 void WriteTogether(std::span<const StorePiece> pieces) {
     std::vector<OwnStoreRange> runs;
     runs.reserve(pieces.size());

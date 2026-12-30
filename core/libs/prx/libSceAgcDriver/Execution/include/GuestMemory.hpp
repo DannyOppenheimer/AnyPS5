@@ -120,6 +120,8 @@ struct StorePiece {
     std::span<const std::byte> bytes;
 };
 void WriteTogether(std::span<const StorePiece> pieces);
+[[nodiscard]] bool StoresUntracked();
+void NoteUntrackedStores(std::span<const StorePiece> pieces);
 #endif
 // Stores the parts of `current` that differ from `original` (the guest bytes the GPU started from), so
 // guest writes made meanwhile to untouched bytes survive. Compares in 256-byte blocks.
