@@ -1723,6 +1723,15 @@ Optimisations have broken these before, so:
   Tests: `agc_unified_table_mirror` (`testJoinedPlacesCoverTheSameMemory`, `testRecentIdsForgetTheOldest`), `agc_unified_images`
   (`testWhichRecordMayServeAWaitingShape`), `agc_driver_unified_table_storm` (two shapes on one memory, pictures overwritten whole and by half).
 
+- **I131. An image record made ahead is checked when it is first used.** Found by the random test of the image tables; in games it would show as a
+  texture that stays old. A lookup on a builder makes a record, and the recorder fills it with the next pictures it brings up to date, maybe long
+  before the first draw or job that shows it. When the memory changed in between (by a buffer job or by the program), the first use took the old
+  content as fresh. A table then kept it until the memory changed once more, since it follows only the changes after its first bind.
+  Rule: `SurfaceTable::Seed` compares the age of the content with the change log and queues the record again if its memory changed. A record that
+  somebody else made comes into use only through `Seed`.
+  Tests: `agc_unified_images` (`testARecordMadeAheadIsCheckedAtItsFirstUse`), `agc_driver_unified_table_storm` (`AGC_STORM_SEED=7930` failed in the
+  first submission).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

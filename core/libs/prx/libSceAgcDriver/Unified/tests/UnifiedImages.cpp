@@ -481,6 +481,24 @@ void testWaitersHearOfNewAndSeededRecords() {
     Expect(table.CreatedSince(cursor, shapes) && shapes.empty(), "seeding it again tells nobody");
 }
 
+void testARecordMadeAheadIsCheckedAtItsFirstUse() {
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable table(device, shared, gpuWrites);
+    std::string reason;
+    for (const bool changes : {false, true}) {
+        const auto key = Key(changes ? 0xc00100000ull : 0xc00200000ull);
+        const auto ahead = table.Find(key, words, reason);
+        Expect(ahead.has_value() && ahead->surface != nullptr && !ahead->surface->seeded && table.TakeWork().size() == 1u, "a lookup makes the record ahead and queues its first content");
+        const auto record = ahead->surface;
+        table.MarkReady(*record, shared.Serial(), gpuWrites.Serial());
+        if (changes) static_cast<void>(shared.Note(key.address + 0x1000u, 0x100));
+        static_cast<void>(table.Seed(record));
+        Expect(table.TakeWork().size() == (changes ? 1u : 0u), "a record made ahead is filled again at its first use only if its memory changed");
+    }
+}
+
 void testWhichRecordMayServeAWaitingShape() {
     const auto asked = Key(0xc00080000ull);
     auto made = asked;
@@ -1147,6 +1165,7 @@ int main() {
     testBudgetDropsLeastRecentlyUsed();
     testCpuWrittenRecordIsDetiledAgain();
     testWaitersHearOfNewAndSeededRecords();
+    testARecordMadeAheadIsCheckedAtItsFirstUse();
     testWhichRecordMayServeAWaitingShape();
     testReclaimEvictsIdleReadySurfaces();
     testReliefKeepsImagesUntilTheGpuIsDone();

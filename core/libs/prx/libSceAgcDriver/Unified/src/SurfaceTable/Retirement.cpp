@@ -94,6 +94,12 @@ std::shared_ptr<Surface> SurfaceTable::Seed(const std::shared_ptr<Surface>& surf
         newerFilter.InvalidateLocked();
     }
     RaiseGeneration(*surface);
+    if (surface->state == State::Ready && !surface->gpuNewer && !surface->mirrorStale && shared.ChangedSincePrecise(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) {
+        watchLife("memory changed before its first use", *surface);
+        surface->state = State::Pending;
+        surface->refreshing = true;
+        counts.stale++;
+    }
     if (surface->state == State::Pending && !surface->gpuNewer) {
         work.push_back(surface);
         hasWork.store(true, std::memory_order_release);
