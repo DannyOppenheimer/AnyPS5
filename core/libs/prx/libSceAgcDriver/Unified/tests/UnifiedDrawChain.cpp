@@ -74,7 +74,11 @@ std::unique_ptr<Resolve::ResolvedDraw> makeDraw(const DrawParts& parts, std::uin
 
 Resolve::ResolvedDraw keyed(const Resolve::ResolvedDraw& draw) {
     Resolve::ResolvedDraw copy = draw;
-    auto found = std::make_unique<RecordAhead::FoundPipeline>(*draw.aheadPipeline.Get());
+    const auto& made = *draw.aheadPipeline.Get();
+    auto found = std::make_unique<RecordAhead::FoundPipeline>();
+    found->device = made.device;
+    found->hash = made.hash;
+    found->pipeline = made.pipeline;
     found->shape = DrawChain::ShapeOf(draw);
     copy.aheadPipeline.Publish(std::move(found));
     return copy;

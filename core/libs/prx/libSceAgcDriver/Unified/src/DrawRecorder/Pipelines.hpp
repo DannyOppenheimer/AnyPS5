@@ -245,6 +245,7 @@ bool excludedStages(const Resolve::ResolvedDraw& draw, std::string& reason) {
 }
 
 struct DrawPipelineFastEntry {
+    std::uint64_t detachments = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkDescriptorSetLayout heap = VK_NULL_HANDLE;
     const Graphics::State* stateRaw = nullptr;
@@ -297,7 +298,7 @@ public:
 
     [[nodiscard]] const DrawPipelineFastEntry* Find(const Place& place, const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, const Graphics::VertexInputLayout& vertexInput, VkDescriptorSetLayout heap) const {
         const auto& entry = entries[place.slot];
-        if (entry.device != context.device || entry.heap != heap || entry.stateRaw != draw.state.get() || entry.stageCount != stages.size() || entry.split != draw.layout.split || entry.vertexHash != place.vertexHash) return nullptr;
+        if (entry.detachments != RecordAhead::Detachments().load(std::memory_order_acquire) || entry.device != context.device || entry.heap != heap || entry.stateRaw != draw.state.get() || entry.stageCount != stages.size() || entry.split != draw.layout.split || entry.vertexHash != place.vertexHash) return nullptr;
         if (entry.key0 != draw.layout.keys[0] || entry.key1 != draw.layout.keys[1] || entry.state.expired() || entry.state.owner_before(draw.state) || draw.state.owner_before(entry.state) || !sameVertexInput(entry.vertexInput, vertexInput)) return nullptr;
         for (std::size_t i = 0; i < stages.size(); ++i) {
             const auto& st = stages[i].program;
@@ -308,6 +309,7 @@ public:
 
     void Store(const Place& place, const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, const Graphics::VertexInputLayout& vertexInput, const Graphics::PipelineSetLayouts& sets, std::uint64_t hash, const std::shared_ptr<Graphics::Pipeline>& pipeline) {
         auto& entry = entries[place.slot];
+        entry.detachments = RecordAhead::Detachments().load(std::memory_order_acquire);
         entry.device = context.device;
         entry.heap = sets.heap;
         entry.stateRaw = draw.state.get();

@@ -200,6 +200,7 @@ struct Plan {
     std::array<std::uint32_t, 3> partialThreads{};
     std::uint32_t instancePatches = 0;
     std::size_t bytes = 0;
+    RecordAhead::PipelineSlot pipeline;
     mutable std::atomic<std::uint64_t> used{0};
     mutable std::atomic<std::uint64_t> lastAccess{0};
 };

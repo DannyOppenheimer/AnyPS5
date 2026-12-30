@@ -10,6 +10,7 @@ constexpr std::uint64_t PackArenaBytes = 32ull << 20u;
 inline void DrawRecorder::Detach(const Context& context) {
     const VkDevice replaced = context.device;
     std::lock_guard aheadLock(aheadMutex);
+    RecordAhead::Detachments().fetch_add(1u, std::memory_order_acq_rel);
     {
         auto& builds = drawPipelineBuilds();
         std::unique_lock buildLock(builds.mutex);

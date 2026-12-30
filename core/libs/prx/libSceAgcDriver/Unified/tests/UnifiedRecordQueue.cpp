@@ -365,6 +365,26 @@ void testAFoundPipelineStaysWithItsOperation() {
     Expect(weak.Get()->pipeline.expired(), "a found pipeline is not kept alive");
 }
 
+void testAPipelineOfAnEarlierDeviceIsNotOffered() {
+    const auto make = [](std::uint64_t hash) {
+        auto found = std::make_unique<RecordAhead::FoundPipeline>();
+        found->detachments = RecordAhead::Detachments().load();
+        found->hash = hash;
+        return found;
+    };
+    RecordAhead::PipelineSlot slot;
+    slot.Publish(make(7));
+    const auto* const first = slot.Get();
+    auto late = make(8);
+    RecordAhead::Detachments().fetch_add(1u);
+    Expect(slot.Get() == nullptr && first->hash == 7, "a pipeline found before the recorder left its device isn't offered, but stays readable");
+    slot.Publish(make(9));
+    Expect(slot.Get() != nullptr && slot.Get()->hash == 9 && first->hash == 7, "one found afterwards takes its place");
+    slot.Publish(make(11));
+    slot.Publish(std::move(late));
+    Expect(slot.Get()->hash == 9, "and stays, also against a late one of the earlier device");
+}
+
 void testAheadKeepsItsLead() {
     static const int slot = 0;
     constexpr std::uint64_t Lead = RecordAhead::Feed::Lead;
@@ -659,6 +679,7 @@ int main() {
     testAheadPassesLabelWaits();
     testKeptWorkIsLookedAtOncePerFloor();
     testAFoundPipelineStaysWithItsOperation();
+    testAPipelineOfAnEarlierDeviceIsNotOffered();
     testAheadKeepsItsLead();
     testAheadBesideAProducerAndAConsumer();
     if (failures != 0) return 1;

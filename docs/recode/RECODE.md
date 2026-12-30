@@ -1752,9 +1752,10 @@ Optimisations have broken these before, so:
   Tests: `agc_unified_read_list` (`testPickedEntriesMatchTheCapture`: 4,000 random changes against the full capture), `agc_unified_replay` (`testPickedEntryReplays`, `testPickedTablesAreFoundByContent`), `agc_driver_unified_draw_storm` (a quarter of the draws picks).
   007 cabin, one run each: builders 119.5 to 87.9 ms of processor time a frame, all threads 271 to 233, frame 22.5 to 21.3 ms.
 
-- **I134. A descriptor slot belongs to a view, not to the view's handle.** Found while looking for a rare wrong picture in `agc_driver_unified_table_storm` (about one wrong job in ten million, still open); this gap wasn't shown to be its cause.
+- **I134. A descriptor slot belongs to a view, not to the view's handle.** The cause of a rare wrong picture in `agc_driver_unified_table_storm` (about one job in ten million showed the content of another texture).
   The slot table finds a slot by the handle of the image view. The graphics driver gives the handle of a destroyed view to a new one. If a holder of the old entry still lived at that moment, the table took the new view for the known one and the shaders went on
-  reading the memory of the old image. In 007 about 50,000 handles come back in 90 s, up to now always after the last holder had gone.
+  reading the memory of the old image. Shown by an event record on 30 Dec (`work/lane/kept-i134`): one thread destroyed the images of a finished batch, the recorder made a view that got the handle of one of them and asked for its slot, and only then
+  the first thread let go of the lease; the job that read the slot showed the old image. In 007 about 50,000 handles come back in 90 s, up to now always after the last holder had gone.
   Rule: (a) `SlotTable::ImageSlot` answers from an entry only if the entry was made for the same image (`viewOwner`, compared by control block); a handle that names another view is written again in place, also while an old holder lives.
   (b) Every caller that binds a view of an image names the image, not only the lease of its record.
   (c) A cache that is keyed by a Vulkan handle also compares the object that owns the handle (`Pipeline::AcquireFramebuffer` does the same).
@@ -1769,6 +1770,14 @@ Optimisations have broken these before, so:
   (d) The recorder takes the image from the job, never from its record plan.
   Tests: `agc_unified_replay` (`testWrittenImageMoves`), `agc_driver_unified_dispatch_storm` (518,400 jobs, a sixth of them store or load moving images, 0 wrong), `agc_driver_unified_table_storm`.
   007 cabin, one run each: 233 to 222 ms of processor time a frame, frame 21.3 to 20.7 ms.
+
+- **I136. A stored plan knows its pipeline, and nothing found on one device is used on the next.** The builders looked up the pipeline of every replayed draw again (about 2 us), although a plan always leads to the same one; when render targets move, the cache of each thread
+  missed as well. Rule: (a) The first draw of a plan publishes the pipeline and its layouts in the plan (`Plan::pipeline`); the draws after it take them from there. What depends on the draw itself (`ShapeOf`, `NamesBuffers`) is still worked out for each.
+  (b) A found pipeline counts only until the recorder leaves its device (`RecordAhead::Detachments`, raised in `DrawRecorder::Detach` before the layouts are destroyed). The handles of the device and of the heap don't tell: the next device can get the same values.
+  The first version went without this and crashed in `agc_driver_unified_draw_storm`, which replaces its device; the caches of the threads had the same gap. (c) An entry of an earlier device stays readable for whoever holds it, the new one takes its place (`PipelineSlot::Publish`).
+  (d) Packs that come back are kept (up to 1,024, half of the idle ones are given up every 4,096 returns) instead of being freed above 256 and faulted in again.
+  Tests: `agc_unified_record_queue` (`testAPipelineOfAnEarlierDeviceIsNotOffered`), `agc_driver_unified_draw_storm`; a counting build compared 400,000 pipelines from plans with the usual search, none differed.
+  One run each: 007 cabin 222 to 218 ms of processor time a frame, a builder thread 10.4 to 9.6; no change of the frame time in 007, Stray and Astro Bot.
 
 **Checking a change against these rules**
 

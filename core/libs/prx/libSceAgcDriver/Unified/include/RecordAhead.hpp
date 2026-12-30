@@ -61,7 +61,13 @@ private:
     Stop stopped = Stop::None;
 };
 
+inline std::atomic<std::uint64_t>& Detachments() noexcept {
+    static std::atomic<std::uint64_t> count{0};
+    return count;
+}
+
 struct FoundPipeline {
+    std::uint64_t detachments = 0;
     std::uint64_t device = 0;
     std::uint64_t heap = 0;
     std::uint64_t mainLayout = 0;
@@ -70,6 +76,9 @@ struct FoundPipeline {
     std::weak_ptr<void> pipeline;
     std::uint64_t shape = 0;
     bool namesBuffers = false;
+    std::unique_ptr<const FoundPipeline> before;
+
+    [[nodiscard]] bool Current() const noexcept { return detachments == Detachments().load(std::memory_order_acquire); }
 };
 
 class PipelineSlot {
@@ -79,10 +88,16 @@ public:
     PipelineSlot& operator=(const PipelineSlot&) noexcept { return *this; }
     ~PipelineSlot() { delete held.load(std::memory_order_acquire); }
 
-    [[nodiscard]] const FoundPipeline* Get() const noexcept { return held.load(std::memory_order_acquire); }
-    void Publish(std::unique_ptr<const FoundPipeline> made) const noexcept {
-        const FoundPipeline* none = nullptr;
-        if (held.compare_exchange_strong(none, made.get(), std::memory_order_release, std::memory_order_relaxed)) static_cast<void>(made.release());
+    [[nodiscard]] const FoundPipeline* Get() const noexcept {
+        const auto* const found = held.load(std::memory_order_acquire);
+        return found != nullptr && found->Current() ? found : nullptr;
+    }
+    void Publish(std::unique_ptr<FoundPipeline> made) const noexcept {
+        const auto* last = held.load(std::memory_order_acquire);
+        if (last != nullptr && last->Current()) return;
+        made->before.reset(last);
+        if (held.compare_exchange_strong(last, made.get(), std::memory_order_acq_rel, std::memory_order_acquire)) static_cast<void>(made.release());
+        else static_cast<void>(made->before.release());
     }
 
 private:

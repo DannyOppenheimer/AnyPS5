@@ -138,15 +138,17 @@ inline bool DrawRecorder::DrawPipelinePending(const Context& context, const Reso
             VkDescriptorSetLayout heap = VK_NULL_HANDLE;
             const void* raw = nullptr;
             std::weak_ptr<const void> plan;
+            std::uint64_t detachments = 0;
         };
+        const auto detachments = RecordAhead::Detachments().load(std::memory_order_acquire);
         static FastTls<std::array<PlanBuiltEntry, 2048>> builtCacheTls;
         auto& builtCache = builtCacheTls.Get();
         const auto* raw = draw.lanePlan.get();
         const auto slot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(raw) >> 6u) ^ (reinterpret_cast<std::uintptr_t>(raw) >> 17u)) & (builtCache.size() - 1u);
         const auto& entry = builtCache[slot];
-        if (entry.device == context.device && entry.heap == heap->Layout() && entry.raw == raw && !entry.plan.expired() && !entry.plan.owner_before(draw.lanePlan) && !draw.lanePlan.owner_before(entry.plan)) return false;
+        if (entry.device == context.device && entry.heap == heap->Layout() && entry.raw == raw && entry.detachments == detachments && !entry.plan.expired() && !entry.plan.owner_before(draw.lanePlan) && !draw.lanePlan.owner_before(entry.plan)) return false;
         const bool pending = drawPipeline(context, draw, true, prioritize);
-        if (!pending) builtCache[slot] = {context.device, heap->Layout(), raw, draw.lanePlan};
+        if (!pending) builtCache[slot] = {context.device, heap->Layout(), raw, draw.lanePlan, detachments};
         return pending;
     }
     if (draw.state != nullptr && !draw.stages.empty() && draw.stages.size() <= 4u) {
@@ -271,7 +273,18 @@ inline bool DrawRecorder::FindPipelineAhead(const Context& context, const Resolv
 inline bool DrawRecorder::findPipeline(const Context& context, const Resolve::ResolvedDraw& draw) {
     if (attachedDevice.load(std::memory_order_acquire) != context.device) return false;
     const auto* heap = Resolve::HeapDevice();
-    if (heap == nullptr || draw.state == nullptr || draw.stages.empty() || draw.stages.size() > 4u || DrawPipelinePending(context, draw)) return false;
+    if (heap == nullptr || draw.state == nullptr || draw.stages.empty() || draw.stages.size() > 4u) return false;
+    const auto* const plan = static_cast<const Resolve::Plans::Plan*>(draw.lanePlan.get());
+    const auto publish = [&](std::uint64_t main, std::uint64_t fragment, std::uint64_t hash, const std::weak_ptr<void>& pipeline) {
+        const auto make = [&](std::uint64_t shape, bool namesBuffers) { return std::make_unique<RecordAhead::FoundPipeline>(RecordAhead::Detachments().load(std::memory_order_acquire), handleBits(context.device), handleBits(heap->Layout()), main, fragment, hash, pipeline, shape, namesBuffers); };
+        if (plan != nullptr && plan->pipeline.Get() == nullptr) plan->pipeline.Publish(make(0u, false));
+        draw.aheadPipeline.Publish(make(DrawChain::ShapeOf(draw), DrawChain::NamesBuffers(draw)));
+        return true;
+    };
+    if (const auto* known = plan != nullptr ? plan->pipeline.Get() : nullptr; known != nullptr && known->device == handleBits(context.device) && known->heap == handleBits(heap->Layout()) && !known->pipeline.expired()) {
+        return publish(known->mainLayout, known->fragmentLayout, known->hash, known->pipeline);
+    }
+    if (DrawPipelinePending(context, draw)) return false;
     const auto& attributes = draw.stages.front().program.vertexAttributes;
     Graphics::VertexInputLayout vertexInput;
     if (!attributes.empty()) {
@@ -282,15 +295,9 @@ inline bool DrawRecorder::findPipeline(const Context& context, const Resolve::Re
     }
     static FastTls<DrawPipelineFastCache> cacheTls;
     auto& cache = cacheTls.Get();
-    const auto publish = [&](VkDescriptorSetLayout main, VkDescriptorSetLayout fragment, std::uint64_t hash, const std::shared_ptr<Graphics::Pipeline>& pipeline) {
-        auto made = std::make_unique<RecordAhead::FoundPipeline>();
-        *made = {handleBits(context.device), handleBits(heap->Layout()), handleBits(main), handleBits(fragment), hash, pipeline, DrawChain::ShapeOf(draw), DrawChain::NamesBuffers(draw)};
-        draw.aheadPipeline.Publish(std::move(made));
-        return true;
-    };
     const auto place = DrawPipelineFastCache::PlaceOf(draw, draw.stages, vertexInput, heap->Layout());
     if (const auto* found = cache.Find(place, context, draw, draw.stages, vertexInput, heap->Layout()); found != nullptr) {
-        if (const auto kept = found->pipeline.lock(); kept != nullptr) return publish(found->mainLayout, found->fragmentLayout, found->pipelineHash, kept);
+        if (!found->pipeline.expired()) return publish(handleBits(found->mainLayout), handleBits(found->fragmentLayout), found->pipelineHash, found->pipeline);
     }
     Graphics::PipelineSetLayouts sets;
     sets.split = draw.layout.split;
@@ -307,7 +314,7 @@ inline bool DrawRecorder::findPipeline(const Context& context, const Resolve::Re
     const auto pipeline = Graphics::CachedPipeline(context, *draw.state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL, nullptr, &hash);
     if (pipeline == nullptr || hash == 0u) return false;
     cache.Store(place, context, draw, draw.stages, vertexInput, sets, hash, pipeline);
-    return publish(sets.main, sets.fragment, hash, pipeline);
+    return publish(handleBits(sets.main), handleBits(sets.fragment), hash, pipeline);
 }
 
 inline bool DrawRecorder::DispatchPipelinePending(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch) {

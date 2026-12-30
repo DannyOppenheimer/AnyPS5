@@ -92,6 +92,7 @@ public:
                 pack = std::move(spare.back());
                 spare.pop_back();
             }
+            fewest = std::min(fewest, spare.size());
         }
         if (pack == nullptr) pack = std::make_unique_for_overwrite<Pack>();
         pack->ready.store(0u, std::memory_order_relaxed);
@@ -100,16 +101,28 @@ public:
     }
 
 private:
-    static constexpr std::size_t SpareLimit = 256;
+    static constexpr std::size_t SpareLimit = 1024;
+    static constexpr std::size_t LeastKept = 64;
+    static constexpr std::size_t GivenPerLook = 4096;
 
     void give(std::unique_ptr<Pack> pack) {
         for (auto& chunk : pack->chunks) chunk.reset();
+        std::vector<std::unique_ptr<Pack>> unused;
         std::lock_guard lock(mutex);
         if (spare.size() < SpareLimit) spare.push_back(std::move(pack));
+        if (++given < GivenPerLook) return;
+        given = 0;
+        if (const auto idle = std::min(std::exchange(fewest, spare.size()), spare.size()); idle > LeastKept) {
+            const auto end = spare.begin() + static_cast<std::ptrdiff_t>(idle / 2u);
+            unused.assign(std::make_move_iterator(spare.begin()), std::make_move_iterator(end));
+            spare.erase(spare.begin(), end);
+        }
     }
 
     SrwMutex mutex;
     std::vector<std::unique_ptr<Pack>> spare;
+    std::size_t fewest = 0;
+    std::size_t given = 0;
     std::atomic<std::uint64_t> next{0};
 };
 
