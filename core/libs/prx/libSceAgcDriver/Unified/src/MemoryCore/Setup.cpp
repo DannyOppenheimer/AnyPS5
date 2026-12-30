@@ -75,6 +75,7 @@ bool MemoryCore::Install() {
     GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch(prepareGuestHostWrite);
 #ifdef __linux__
     GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(notifyGuestHostWrite);
+    GuestArena::GuestArenaSetGpuHostWriteDoneHook_nid_no_patch(finishGuestHostWrite);
     protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
     protector.KeepStacksDirty(pages, GuestArena::GuestArenaStackIn_nid_postfix, [this] {
         BumpConsumeEpoch();
