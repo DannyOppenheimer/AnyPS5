@@ -139,12 +139,12 @@ inline DrawChain::Miss DrawRecorder::placeArguments(Hand& hand, const Context& c
     return Miss::None;
 }
 
-inline bool DrawRecorder::copiesChangedInput(const Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) const {
+inline bool DrawRecorder::copiesChangedInput(const Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) {
     if (bytes > DrawInputs::InputCopyLimitBytes) return false;
     DrawChain::Served served;
     if (hand.chainRanges.Find(address, bytes, served) || constantClean(address, bytes)) return false;
     const auto& pages = MemoryCore::Get().Pages();
-    return pages.NoGpuOwnedIn(address, bytes) && !pages.GpuWrittenIn(address, bytes) && !gpuPending(address, bytes) && !recorder.PendingWriteOverlaps(address, static_cast<std::size_t>(bytes));
+    return pages.NoGpuOwnedIn(address, bytes) && !pages.GpuWrittenIn(address, bytes) && !gpuPending(address, bytes) && !recorder.PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)) && rangeReadableCached(address, bytes);
 }
 
 inline std::optional<DrawChain::Served> DrawRecorder::copyChangedInput(Hand& hand, std::uint64_t address, std::uint64_t bytes, std::uint64_t completed) {

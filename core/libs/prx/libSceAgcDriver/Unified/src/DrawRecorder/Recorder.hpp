@@ -1016,7 +1016,7 @@ private:
 
     DrawChain::Miss findArguments(Hand& hand, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
     DrawChain::Miss placeArguments(Hand& hand, const Context& context, const Pm4::DrawParameters& parameters, std::uint64_t completed);
-    [[nodiscard]] bool copiesChangedInput(const Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] bool copiesChangedInput(const Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes);
     [[nodiscard]] std::optional<DrawChain::Served> copyChangedInput(Hand& hand, std::uint64_t address, std::uint64_t bytes, std::uint64_t completed);
     void askInput(Hand& hand, const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, bool vertex);
     DrawChain::Miss copyChangedInputs(Hand& hand, std::uint64_t completed);
