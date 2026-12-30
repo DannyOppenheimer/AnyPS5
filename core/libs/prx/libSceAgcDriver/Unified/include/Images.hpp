@@ -146,6 +146,7 @@ struct Surface {
     bool speculative = false;
     std::uint64_t checkedNotes = 0;
     bool rawWritten = false;
+    std::uint64_t contentClock = 0;
     bool handedToWrite = false;
     std::uint64_t handedToWriteSerial = 0;
     std::uint64_t mirrorUse = 0;

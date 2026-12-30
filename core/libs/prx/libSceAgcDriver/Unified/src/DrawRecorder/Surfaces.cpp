@@ -362,6 +362,7 @@ inline void DrawRecorder::absorbLayers(const Context& context, Images::SurfaceTa
             context.recorder->Keep(held);
             if (table.ChangedSinceWrite(*held)) totals.layersAbsorbedOverChanges++;
             totals.layersAbsorbed++;
+            record->contentClock = std::max(record->contentClock, held->contentClock);
             copied = true;
         }
     }

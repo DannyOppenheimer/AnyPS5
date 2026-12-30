@@ -263,6 +263,7 @@ struct Totals {
     std::uint64_t depthHtileExpandRefusals = 0;
     std::uint64_t metadataClears = 0;
     std::uint64_t staleMetadataClears = 0;
+    std::uint64_t outdatedMetadataClears = 0;
     std::uint64_t surfacesPromoted = 0;
     std::array<std::uint64_t, 6> surfacesPromotedBy{};
     std::uint64_t depthRecordsSampled = 0;

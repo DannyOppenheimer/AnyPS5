@@ -161,6 +161,7 @@ inline void DrawRecorder::noteDrawWritten(const Context& context, Graphics::Reco
         for (std::size_t index = 0; index < targetRecords.size(); ++index) {
             const auto& record = targetRecords[index];
             record->rawWritten = false;
+            record->contentClock = Images::MetadataClears::Clock();
             const auto owner = Images::OwnerOf(*record);
             const bool isMarked = record->gpuNewer && record->mirrorStale && !record->retired && record->state == Images::State::Ready && !record->refreshing;
             const bool stillNoted = !skipEvents && canCoalesceTargets && looksCloser && isMarked && depthGenNow == lastNotedDepthGen && !censusWatched().any.load(std::memory_order_acquire) &&

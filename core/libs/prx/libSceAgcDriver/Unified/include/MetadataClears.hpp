@@ -81,6 +81,9 @@ public:
     [[nodiscard]] bool PlaceIsSettled(std::uint64_t target, std::uint64_t bytes, std::uint64_t metadata) const noexcept;
     bool NotePlace(std::uint64_t target, std::uint64_t bytes, std::uint64_t metadata, const MetadataShape& shape = {});
     void Forget(std::uint64_t target);
+    [[nodiscard]] static std::uint64_t Clock() noexcept;
+    [[nodiscard]] bool PrecedesContent(std::uint64_t target, std::uint64_t contentClock) const;
+    void LeaveToOthers(std::uint64_t target);
     void NoteWrite(std::uint64_t address, std::uint64_t size);
     void NoteWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     [[nodiscard]] bool AnyPending() const noexcept { return pendingCount.load(std::memory_order_acquire) != 0u; }
@@ -92,6 +95,12 @@ public:
     [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeExpanded();
 
 private:
+    struct MetadataWrite {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t clock = 0;
+    };
+
     struct Target {
         std::uint64_t bytes = 0;
         std::uint64_t dcc = 0;
@@ -104,7 +113,9 @@ private:
         std::array<std::uint32_t, 2> clearWords{};
         bool dccPending = false;
         bool cmaskPending = false;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingWrites;
+        std::vector<MetadataWrite> pendingWrites;
+        std::uint64_t writtenAt = 0;
+        std::uint64_t leftThrough = 0;
     };
 
     static constexpr std::size_t SpanBloomWords = 256u;
@@ -122,8 +133,6 @@ private:
     static std::uint32_t spanBloomBit2(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0xbf58476d1ce4e5b9ull) >> 50u); }
     static std::uint32_t regionBloomBit1(std::uint64_t region2m) { return static_cast<std::uint32_t>((region2m * 0x9e3779b97f4a7c15ull) >> 50u); }
     static std::uint32_t regionBloomBit2(std::uint64_t region2m) { return static_cast<std::uint32_t>((region2m * 0xbf58476d1ce4e5b9ull) >> 50u); }
-    void publishLastEarlyLocked(std::uint64_t begin, std::uint64_t end) noexcept;
-    [[nodiscard]] bool matchesLastEarlyFast(std::uint64_t begin, std::uint64_t end) const noexcept;
     [[nodiscard]] bool mayOverlapSpans(std::uint64_t address, std::uint64_t size) const noexcept;
     void rebuildSpanFilterLocked();
     void noteSpanErasedLocked();
@@ -134,13 +143,13 @@ private:
     void setPending(std::uint64_t address, Target& target, bool dcc, bool cmask);
     void forgetLocked(std::uint64_t address);
     bool detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes);
-    void addEarlyLocked(std::uint64_t begin, std::uint64_t end);
+    void addEarlyLocked(const MetadataWrite& write);
     void carryPendingLocked(const Target& target);
     bool consumeEarlyLocked(std::uint64_t address, Target& target);
     void publishSpansLocked(const Target& target, bool erasedSpan);
     void dropPlaceLocked(std::uint64_t address) noexcept { knownPlaces[placeSlot(address)].store(0u, std::memory_order_release); }
-    static void addPendingWrite(Target& target, std::uint64_t begin, std::uint64_t end);
-    void noteWriteLocked(std::uint64_t address, std::uint64_t size);
+    static void addPendingWrite(Target& target, MetadataWrite write);
+    void noteWriteLocked(std::uint64_t address, std::uint64_t size, std::uint64_t now);
     bool applyDcc(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
     bool applyDccOptimal(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
     bool applyCmask(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
@@ -171,7 +180,8 @@ private:
     std::vector<Span> spans;
     [[nodiscard]] std::vector<Span>::iterator spanAtLocked(std::uint64_t begin, std::uint64_t owner);
     [[nodiscard]] std::span<Span> spansNearLocked(std::uint64_t begin, std::uint64_t end);
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyWrites;
+    static std::atomic<std::uint64_t> clock;
+    std::vector<MetadataWrite> earlyWrites;
     std::size_t earlyNext = 0;
     std::atomic<std::uint64_t> earlyWriteSerial{0};
     std::uint64_t batch = 0;
@@ -213,9 +223,6 @@ private:
     std::array<std::atomic<std::uint64_t>, SpanBloomWords> spanBloom{};
     std::array<std::atomic<std::uint64_t>, SpanBloomWords> regionBloom{};
     std::array<std::atomic<std::uint64_t>, PlaceSlots> knownPlaces{};
-    std::atomic<std::uint64_t> lastEarlySeq{0};
-    std::atomic<std::uint64_t> lastEarlyBegin{0};
-    std::atomic<std::uint64_t> lastEarlyEnd{0};
 };
 
 }

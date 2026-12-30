@@ -41,6 +41,12 @@ inline void DrawRecorder::applyMetadataClear(const Context& context, const std::
         totals.staleMetadataClears++;
         return;
     }
+    if (metadataClears->PrecedesContent(record->key.address, record->contentClock)) {
+        if (Images::WatchesRecords()) Images::WatchRecord("metadata clear older than the content", *record, std::to_string(program));
+        metadataClears->LeaveToOthers(record->key.address);
+        totals.outdatedMetadataClears++;
+        return;
+    }
     if (Images::WatchesRecords()) Images::WatchRecord("metadata clear pending", *record, std::to_string(program));
     auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
     auto* table = Resolve::Surfaces();
@@ -65,6 +71,7 @@ inline void DrawRecorder::applyMetadataClear(const Context& context, const std::
             noteColorInAttachmentLayout(record);
         }
         markRecordWritten(*context.recorder, *table, *record);
+        record->contentClock = Images::MetadataClears::Clock();
         totals.metadataClears++;
         return;
     }

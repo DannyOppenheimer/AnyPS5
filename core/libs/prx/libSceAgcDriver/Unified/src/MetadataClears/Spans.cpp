@@ -146,7 +146,7 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
 
 bool MetadataClears::consumeEarlyLocked(std::uint64_t address, Target& target) {
     if (earlyWrites.empty()) return false;
-    const auto covers = [](const auto& write, std::uint64_t begin, std::uint64_t bytes) { return begin != 0u && bytes != 0u && write.first < begin + bytes && begin < write.second; };
+    const auto covers = [through = target.leftThrough](const MetadataWrite& write, std::uint64_t begin, std::uint64_t bytes) { return write.clock > through && begin != 0u && bytes != 0u && write.begin < begin + bytes && begin < write.end; };
     const auto covered = [&](std::uint64_t begin, std::uint64_t bytes) { return std::ranges::any_of(earlyWrites, [&](const auto& write) { return covers(write, begin, bytes); }); };
     bool claimed = false;
     if (!target.dccPending && covered(target.dcc, target.dccKeys)) {
@@ -161,12 +161,11 @@ bool MetadataClears::consumeEarlyLocked(std::uint64_t address, Target& target) {
         counts.earlyWrites++;
         claimed = true;
     }
-    const auto erased = std::erase_if(earlyWrites, [&](const auto& write) {
+    std::erase_if(earlyWrites, [&](const auto& write) {
         if (!covers(write, target.dcc, target.dccKeys) && !covers(write, target.cmask, target.cmaskBytes)) return false;
-        addPendingWrite(target, write.first, write.second);
+        addPendingWrite(target, write);
         return true;
     });
-    if (erased != 0u) publishLastEarlyLocked(0u, 0u);
     earlyNext = std::min(earlyNext, earlyWrites.size());
     return claimed;
 }
@@ -195,7 +194,7 @@ bool MetadataClears::NotePlace(std::uint64_t address, std::uint64_t bytes, std::
     auto found = targets.find(address);
     if (found == targets.end()) {
         const auto keys = Graphics::DccKeyBytes(bytes);
-        const bool cleared = shape.format != VK_FORMAT_UNDEFINED && std::ranges::any_of(earlyWrites, [&](const auto& write) { return write.first < metadata + keys && metadata < write.second; });
+        const bool cleared = shape.format != VK_FORMAT_UNDEFINED && std::ranges::any_of(earlyWrites, [&](const auto& write) { return write.begin < metadata + keys && metadata < write.end; });
         if (!cleared) {
             knownPlaces[slot].store(waitingTag(tag, earlyWriteSerial.load(std::memory_order_relaxed)), std::memory_order_release);
             return false;
@@ -226,24 +225,6 @@ bool MetadataClears::NotePlace(std::uint64_t address, std::uint64_t bytes, std::
     if (claimed) counts.movedPlaceClears++;
     knownPlaces[slot].store(tag, std::memory_order_release);
     return claimed;
-}
-
-void MetadataClears::publishLastEarlyLocked(std::uint64_t begin, std::uint64_t end) noexcept {
-    const auto seq = lastEarlySeq.load(std::memory_order_relaxed);
-    lastEarlySeq.store(seq + 1u, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    lastEarlyBegin.store(begin, std::memory_order_relaxed);
-    lastEarlyEnd.store(end, std::memory_order_relaxed);
-    lastEarlySeq.store(seq + 2u, std::memory_order_release);
-}
-
-bool MetadataClears::matchesLastEarlyFast(std::uint64_t begin, std::uint64_t end) const noexcept {
-    const auto seq = lastEarlySeq.load(std::memory_order_acquire);
-    if ((seq & 1u) != 0u || seq == 0u) return false;
-    const auto cachedBegin = lastEarlyBegin.load(std::memory_order_relaxed);
-    const auto cachedEnd = lastEarlyEnd.load(std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_acquire);
-    return lastEarlySeq.load(std::memory_order_relaxed) == seq && cachedEnd != 0u && cachedBegin == begin && cachedEnd == end;
 }
 
 void MetadataClears::addSpanToFilterLocked(std::uint64_t begin, std::uint64_t end) {

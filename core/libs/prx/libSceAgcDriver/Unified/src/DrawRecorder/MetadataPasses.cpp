@@ -163,6 +163,7 @@ inline bool DrawRecorder::RecordColorMetadataPass(const Context& context, const 
             destVulkan->SetInitialized();
         }
         markRecordWritten(*context.recorder, *table, *destRecord);
+        destRecord->contentClock = Images::MetadataClears::Clock();
         context.recorder->Keep(srcRecord->device);
         context.recorder->Keep(srcRecord);
         context.recorder->Keep(destRecord->device);

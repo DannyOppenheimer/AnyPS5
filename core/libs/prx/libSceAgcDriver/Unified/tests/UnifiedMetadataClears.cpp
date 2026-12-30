@@ -231,6 +231,52 @@ void testADescriptorFindsTheClearOfAPictureNeverDrawnTo() {
     Expect(clears.Pending(Picture, TargetBytes), "a first draw to the picture keeps the clear pending");
 }
 
+void testAClearOlderThanThePictureIsLeftForTheNext() {
+    using Unified::Images::MetadataClears;
+    constexpr std::uint64_t Picture = 0x4270580000u;
+    constexpr std::uint64_t Next = 0x4271000000u;
+    constexpr std::uint64_t Place = 0x4270940000u;
+    constexpr std::uint64_t Other = 0x4270a40000u;
+    constexpr std::uint64_t KeyBytes = TargetBytes / 256u;
+    MetadataClears clears(fakeContext());
+    clears.NoteWrite(Place, KeyBytes * 4u);
+    const auto written = MetadataClears::Clock();
+    clears.NoteTarget(dccTarget(Picture, Place));
+    Expect(clears.Pending(Picture, TargetBytes), "a first draw finds the clear of an earlier picture at its metadata");
+    Expect(clears.PrecedesContent(Picture, written), "a picture a shader wrote after that clear is newer");
+    Expect(!clears.PrecedesContent(Picture, written - 1u) && !clears.PrecedesContent(Picture, 0u), "a picture written before it, or never, is cleared");
+    clears.LeaveToOthers(Picture);
+    Expect(!clears.Pending(Picture, TargetBytes), "the clear no longer waits for the newer picture");
+    clears.NoteTarget(dccTarget(Picture, Other));
+    clears.NoteTarget(dccTarget(Picture, Place));
+    Expect(!clears.Pending(Picture, TargetBytes), "and is not found again when its metadata comes back");
+    clears.NoteTarget(dccTarget(Next, Place));
+    Expect(clears.Pending(Next, TargetBytes) && !clears.PrecedesContent(Next, 0u), "the next picture at that place is cleared by it");
+    clears.NoteTarget(dccTarget(Picture, Place));
+    clears.NoteWrite(Place, KeyBytes);
+    Expect(clears.Pending(Picture, TargetBytes) && !clears.PrecedesContent(Picture, written), "a clear written after the picture counts as before");
+}
+
+void testTheSameClearWrittenAgainIsNew() {
+    using Unified::Images::MetadataClears;
+    constexpr std::uint64_t Picture = 0x4270580000u;
+    constexpr std::uint64_t Place = 0x4270940000u;
+    constexpr std::uint64_t KeyBytes = TargetBytes / 256u;
+    MetadataClears unknown(fakeContext());
+    unknown.NoteWrite(Place, KeyBytes);
+    auto written = MetadataClears::Clock();
+    unknown.NoteWrite(Place, KeyBytes);
+    unknown.NoteTarget(dccTarget(Picture, Place));
+    Expect(unknown.Pending(Picture, TargetBytes) && !unknown.PrecedesContent(Picture, written), "a clear repeated before its target is known is newer than what was written in between");
+    MetadataClears known(fakeContext());
+    known.NoteTarget(dccTarget(Picture, Place));
+    known.NoteWrite(Place, KeyBytes);
+    written = MetadataClears::Clock();
+    Expect(known.PrecedesContent(Picture, written), "a picture written over a waiting clear is newer");
+    known.NoteWrite(Place, KeyBytes);
+    Expect(known.Pending(Picture, TargetBytes) && !known.PrecedesContent(Picture, written), "a clear repeated on a known target is newer again");
+}
+
 void testTheMetadataPlaceOfADescriptor() {
     using Unified::Images::MetadataPlaceOf;
     std::array<std::uint32_t, 8> descriptor{0x5168c017u, 0u, 0u, 0x1bu << 20u, 0u, 0u, (1u << 21u) | (0xb0u << 24u), 0x0570a7u};
@@ -250,6 +296,8 @@ int main() {
     testATargetThatLostItsPlaceTakesANewOne();
     testADescriptorFindsTheClearOfAPictureNeverDrawnTo();
     testTheMetadataPlaceOfADescriptor();
+    testAClearOlderThanThePictureIsLeftForTheNext();
+    testTheSameClearWrittenAgainIsNew();
     testAClearSkipsRawComputeResults();
     testASkippedClearReachesTheNextTarget();
     testClearBeforeTheTargetIsKnown();

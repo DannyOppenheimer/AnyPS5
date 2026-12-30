@@ -122,6 +122,7 @@ inline void DrawRecorder::noteStorageWrites(const Context& context, Graphics::Re
         static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, owner));
         static_cast<void>(Events::Shared().Note(record->key.address, record->key.bytes, owner));
         if (surfaceTable != nullptr) markRecordWritten(recorder, *surfaceTable, *record);
+        record->contentClock = Images::MetadataClears::Clock();
         if (program != 0u && dumpsRecords()) maybeDumpRecord(context, recorder, record, program);
         totals.recordWrites++;
     }
