@@ -71,7 +71,8 @@ alignas(256) std::array<float, Width * Height> CopyTarget{};
 alignas(256) std::array<float, Width * Height> ReferenceTarget{};
 constexpr std::uint32_t LaterSlice = 2;
 constexpr std::uint32_t DepthSwizzle = 24;
-constexpr std::size_t DepthFloats = 16384 * (LaterSlice + 1u);
+constexpr std::size_t SliceFloats = 16384;
+constexpr std::size_t DepthFloats = SliceFloats * (LaterSlice + 1u);
 constexpr std::size_t DepthAlignment = 65536;
 std::array<float, DepthFloats + DepthAlignment / sizeof(float)> DepthStorage{};
 const std::span<float, DepthFloats> DepthMemory{reinterpret_cast<float*>((reinterpret_cast<std::uintptr_t>(DepthStorage.data()) + DepthAlignment - 1) & ~(DepthAlignment - 1)), DepthFloats};
@@ -307,7 +308,7 @@ float* GuestPlane(float seed) {
     Require(plane && GuestArena::GuestArenaContains_nid_postfix(plane, DepthAlignment), "missing guest plane");
     Require(reinterpret_cast<std::uintptr_t>(plane) % DepthAlignment == 0, "misaligned guest plane");
     GuestArena::GuestArenaCommit_nid_postfix(plane, DepthAlignment, 0x04, DepthAlignment);
-    std::fill_n(plane, DepthFloats, seed);
+    std::fill_n(plane, SliceFloats, seed);
     GuestAllocations::Mutation().Add(plane, DepthAlignment, true, true, true);
     return plane;
 }
@@ -424,7 +425,7 @@ void Contrast(std::string_view mode) {
     const auto control = mode == "control" ? 0x80u : 0x84u;
     Require(Unified::Intake::Takes() && Unified::Record::RecordActive() && Unified::Loop::OwnsLoop(), "expected unified intake, recording and loop");
     constexpr auto swizzle = Graphics::XorSwizzleMode(Graphics::TextureTileMode::kZ64KBX);
-    static_assert(DepthFloats * sizeof(float) == DepthAlignment);
+    static_assert(SliceFloats * sizeof(float) == DepthAlignment);
     Require(Graphics::DepthSliceBytes({Width, Height}, sizeof(float)) == DepthAlignment, "depth plane must fit one Z tile");
     auto* plane = GuestPlane(MemoryDepth);
     auto* copy = GuestPlane(-2.0f);
