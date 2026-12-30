@@ -24,12 +24,12 @@ bool SurfaceTable::RetiredSince(std::uint64_t& cursor, std::vector<const Surface
     return true;
 }
 
-void SurfaceTable::noteCreatedLocked(std::uint64_t address) {
-    createdLog.emplace_back(creations.fetch_add(1, std::memory_order_release) + 1u, address);
+void SurfaceTable::noteCreatedLocked(const SurfaceKey& shape) {
+    createdLog.emplace_back(creations.fetch_add(1, std::memory_order_release) + 1u, shape);
     if (createdLog.size() > RetiredLogEntries) createdLog.pop_front();
 }
 
-bool SurfaceTable::CreatedSince(std::uint64_t& cursor, std::vector<std::uint64_t>& addresses) const {
+bool SurfaceTable::CreatedSince(std::uint64_t& cursor, std::vector<SurfaceKey>& shapes) const {
     std::lock_guard lock(mutex);
     const auto latest = creations.load(std::memory_order_acquire);
     if (cursor >= latest) return true;
@@ -38,7 +38,7 @@ bool SurfaceTable::CreatedSince(std::uint64_t& cursor, std::vector<std::uint64_t
         return false;
     }
     const auto from = std::partition_point(createdLog.begin(), createdLog.end(), [&](const auto& entry) { return entry.first <= cursor; });
-    for (auto entry = from; entry != createdLog.end(); ++entry) addresses.push_back(entry->second);
+    for (auto entry = from; entry != createdLog.end(); ++entry) shapes.push_back(entry->second);
     cursor = latest;
     return true;
 }
@@ -88,7 +88,7 @@ std::shared_ptr<Surface> SurfaceTable::Seed(const std::shared_ptr<Surface>& surf
     std::lock_guard lock(mutex);
     if (surface == nullptr || surface->seeded) return surface;
     surface->seeded = true;
-    noteCreatedLocked(surface->key.address);
+    noteCreatedLocked(surface->key);
     if (surface->gpuNewer) {
         newerFlatDirty = true;
         newerFilter.InvalidateLocked();

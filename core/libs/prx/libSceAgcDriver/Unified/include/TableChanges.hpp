@@ -15,6 +15,12 @@ struct ChangeFeedCounts {
     std::uint64_t lost = 0;
 };
 
+struct ChangedPlace {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::uint64_t position = 0;
+};
+
 class ChangeFeed {
 public:
     static constexpr std::uint64_t BlockBytes = 0x10000;
@@ -33,6 +39,8 @@ public:
     void Since(std::uint64_t since, Visit&& visit) const {
         for (auto at = newest; at != None && entries[at].position >= since; at = entries[at].older) visit(entries[at].begin, entries[at].end, entries[at].position);
     }
+
+    void JoinedSince(std::uint64_t since, std::vector<ChangedPlace>& places) const;
 
 private:
     static constexpr std::uint32_t None = ~0u;

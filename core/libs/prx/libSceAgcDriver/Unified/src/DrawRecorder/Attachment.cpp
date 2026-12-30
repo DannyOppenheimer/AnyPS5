@@ -139,10 +139,8 @@ inline void DrawRecorder::Detach(const Context& context) {
     staticSetCache.clear();
     staticSetVictim.clear();
     tableImages.clear();
-    lineageLastId.clear();
     recordTables.clear();
-    lineageTables.clear();
-    lineageKeeps.clear();
+    tableFamilies.clear();
     tableImagesSweepAt = TableImagesExpiredSweepMin;
     lastTableLineage = 0;
     lastTableEntry = nullptr;

@@ -102,6 +102,38 @@ struct TableImages {
     }
 };
 
+struct TableFamily {
+    struct Member {
+        std::uint64_t key = 0;
+        TableImages* table = nullptr;
+    };
+
+    void Join(std::uint64_t key, TableImages& table) {
+        const auto held = std::ranges::find(members, key, &Member::key);
+        if (held == members.end()) members.push_back({key, &table});
+        else held->table = &table;
+    }
+    void Leave(std::uint64_t key) {
+        std::erase_if(members, [&](const Member& member) { return member.key == key; });
+        if (last == key) last = 0;
+    }
+
+    std::vector<Member> members;
+    std::uint64_t last = 0;
+    std::uint32_t keeps = 0;
+    Tables::RecentIds bound;
+};
+
+struct WaitingElement {
+    std::uint64_t group = 0;
+    std::uint64_t holder = 0;
+    std::uint32_t position = 0;
+    std::uint64_t shape = 0;
+    Images::SurfaceKey key;
+
+    [[nodiscard]] bool SamePlace(const WaitingElement& other) const { return group == other.group && holder == other.holder && position == other.position && shape == other.shape; }
+};
+
 struct TouchedElement {
     std::uint32_t position = 0;
     std::uint64_t notedAt = 0;

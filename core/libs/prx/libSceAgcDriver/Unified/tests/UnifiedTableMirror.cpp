@@ -1023,6 +1023,50 @@ void testVersionsKeptDependOnTheSize() {
     for (const auto& [elements, versions] : {std::pair<std::size_t, std::size_t>{0u, 64u}, {3u, 64u}, {256u, 64u}, {512u, 32u}, {2048u, 8u}, {3400u, 8u}, {65000u, 8u}}) {
         Expect(Tables::VersionsKept(elements) == versions, "a family keeps another number of versions than its size allows");
     }
+    Expect(Tables::CopiesVersions(16u) && Tables::CopiesVersions(1024u) && !Tables::CopiesVersions(3400u), "a very large table is taken over, not copied");
+}
+
+void testRecentIdsForgetTheOldest() {
+    Tables::RecentIds ids;
+    for (std::uint64_t id = 1; id <= Tables::RecentIds::Kept; ++id) ids.Note(id);
+    ids.Note(5u);
+    Expect(ids.Holds(1u) && ids.Holds(Tables::RecentIds::Kept), "an id is held until as many others came after it");
+    ids.Note(1000u);
+    Expect(!ids.Holds(1u) && ids.Holds(2u) && ids.Holds(1000u), "a new id takes the place of the oldest");
+}
+
+void testJoinedPlacesCoverTheSameMemory() {
+    std::mt19937 random(20261230u);
+    Events::ChangeLog log;
+    Tables::ChangeFeed feed(log);
+    constexpr std::uint64_t Base = 0x4000000000ull;
+    constexpr std::uint64_t Cell = 0x1000;
+    constexpr std::uint64_t Cells = 4096;
+    constexpr std::uint64_t MostCells = 64;
+    feed.Watch(Base, Cells * Cell);
+    for (int turn = 0; turn < 200; ++turn) {
+        const auto before = feed.Pull();
+        const auto notes = random() % 40u;
+        for (std::uint32_t note = 0; note < notes; ++note) static_cast<void>(log.Note(Base + random() % (Cells - MostCells) * Cell, (1u + random() % MostCells) * Cell));
+        static_cast<void>(feed.Pull());
+        std::vector<std::uint64_t> newest(Cells + MostCells, 0u);
+        feed.Since(before, [&](std::uint64_t begin, std::uint64_t end, std::uint64_t at) {
+            for (auto cell = (begin - Base) / Cell; cell < (end - Base) / Cell; ++cell) newest[cell] = std::max(newest[cell], at + 1u);
+        });
+        std::vector<Tables::ChangedPlace> places;
+        feed.JoinedSince(before, places);
+        std::vector<bool> joined(newest.size(), false);
+        std::uint64_t last = 0;
+        for (const auto& place : places) {
+            Expect(place.begin < place.end && place.begin > last, "joined places are in order and apart");
+            last = place.end;
+            for (auto cell = (place.begin - Base) / Cell; cell < (place.end - Base) / Cell; ++cell) {
+                joined[cell] = true;
+                Expect(place.position + 1u >= newest[cell], "a joined place carries the newest note in it");
+            }
+        }
+        for (std::size_t cell = 0; cell < newest.size(); ++cell) Expect(joined[cell] == (newest[cell] != 0u), "joined places cover the changed memory and nothing else");
+    }
 }
 
 void testSharedColumnsMatchPlainVectors() {
@@ -1185,6 +1229,8 @@ int main() {
     testListedChangesBuildTheSameMirror();
     testEveryChainHasItsLineage();
     testVersionsKeptDependOnTheSize();
+    testRecentIdsForgetTheOldest();
+    testJoinedPlacesCoverTheSameMemory();
     testSharedColumnsMatchPlainVectors();
     testOwnerRunsMatchTheirElements();
     testPreparedTablesBuildTheSameMirror();

@@ -206,7 +206,7 @@ inline void DrawRecorder::noteOverwrittenShape(const Images::SurfaceKey& key, st
     overwrittenShapes[shapeHash(key)] = serial;
 }
 
-inline bool DrawRecorder::overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& address, std::uint64_t& serial, const Images::ImageKey* predecoded, bool isNew) {
+inline bool DrawRecorder::overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, Images::SurfaceKey& shape, std::uint64_t& serial, const Images::ImageKey* predecoded, bool isNew) {
     if (overwrittenShapes.empty() || table == nullptr) return false;
     std::string why;
     std::optional<Images::ImageKey> decoded;
@@ -232,7 +232,7 @@ inline bool DrawRecorder::overwrittenShapeKept(const Heap::SlotRequest& request,
         totals.overwrittenShapesDropped++;
         return false;
     }
-    address = key.surface.address;
+    shape = key.surface;
     serial = std::max<std::uint64_t>(found->second, 1u);
     totals.overwrittenShapesKept++;
     return true;
@@ -273,7 +273,7 @@ inline void DrawRecorder::followTable(TableImages& held, const TableImages& from
     return;
 }
 
-inline bool DrawRecorder::keepsOverwritten(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& stamp, std::uint64_t& address) {
+inline bool DrawRecorder::keepsOverwritten(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& stamp, Images::SurfaceKey& shape) {
     if (table == nullptr) return false;
     std::string why;
     const auto key = Images::KeyOf(request.words, why);
@@ -286,8 +286,48 @@ inline bool DrawRecorder::keepsOverwritten(const Heap::SlotRequest& request, Ima
         totals.tableOverwrittenRevived++;
         return false;
     }
-    address = key->surface.address;
+    shape = key->surface;
     return true;
+}
+
+inline bool DrawRecorder::staysOverwritten(const Images::SurfaceKey& created, const WaitingElement& waiting) const {
+    return !Images::MayServe(created, waiting.key) && overwrittenShapes.contains(waiting.shape);
+}
+
+inline void DrawRecorder::waitForShape(WaitingElement&& waiting) {
+    constexpr std::size_t MostAddresses = 262144;
+    constexpr std::size_t MostAtOneAddress = 1024;
+    if (overwrittenWaiting.size() >= MostAddresses) forgetWaitingElements();
+    auto& list = overwrittenWaiting[waiting.key.address];
+    if (std::ranges::any_of(list, [&](const WaitingElement& held) { return held.SamePlace(waiting); })) return;
+    if (list.size() >= MostAtOneAddress) forgetWaitingElements();
+    overwrittenWaiting[waiting.key.address].push_back(std::move(waiting));
+}
+
+inline void DrawRecorder::wakeWaiting(const Images::SurfaceTable& surfaces) {
+    createdScratch.clear();
+    if (!surfaces.CreatedSince(createdCursor, createdScratch)) {
+        forgetWaitingElements();
+        return;
+    }
+    for (const auto& created : createdScratch) {
+        const auto found = overwrittenWaiting.find(created.address);
+        if (found == overwrittenWaiting.end()) continue;
+        std::erase_if(found->second, [&](const WaitingElement& waiting) {
+            if (staysOverwritten(created, waiting)) return false;
+            const auto family = tableFamilies.find(waiting.group);
+            if (family == tableFamilies.end()) return true;
+            for (const auto& member : family->second.members) {
+                auto& held = *member.table;
+                if (held.holder != waiting.holder || held.Overwritten(waiting.position) == 0u) continue;
+                if (!held.retiredScanAll) held.retiredPositions.push_back(waiting.position);
+                held.SetOverwritten(waiting.position, 0u);
+                totals.tableOverwrittenWoken++;
+            }
+            return true;
+        });
+        if (found->second.empty()) overwrittenWaiting.erase(found);
+    }
 }
 
 inline bool DrawRecorder::layerRunIn(const Images::Surface& record, const Images::SurfaceKey& key, std::uint32_t& first) {

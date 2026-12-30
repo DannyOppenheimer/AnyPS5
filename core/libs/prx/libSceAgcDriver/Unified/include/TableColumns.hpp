@@ -20,6 +20,25 @@ namespace AgcDriver::Unified::Tables {
     return std::clamp(FamilyElements / std::max<std::size_t>(elements, 1u), Fewest, Most);
 }
 
+[[nodiscard]] constexpr bool CopiesVersions(std::size_t elements) {
+    constexpr std::size_t MostCopied = 1024;
+    return elements <= MostCopied;
+}
+
+class RecentIds {
+public:
+    static constexpr std::size_t Kept = 64;
+
+    void Note(std::uint64_t id) {
+        if (!Holds(id)) ids[next++ % Kept] = id;
+    }
+    [[nodiscard]] bool Holds(std::uint64_t id) const { return std::ranges::find(ids, id) != ids.end(); }
+
+private:
+    std::array<std::uint64_t, Kept> ids{};
+    std::size_t next = 0;
+};
+
 template <typename Value>
 class SharedList {
 public:

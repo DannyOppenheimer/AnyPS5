@@ -90,7 +90,7 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     heldBytes += key.bytes;
     watchLife("created", *surface);
     counts.created++;
-    noteCreatedLocked(key.address);
+    noteCreatedLocked(key);
     if (budget != 0u && heldBytes > budget && heldBytes >= evictRetryBytes) evict();
     relievePendingLocked();
     return surface;

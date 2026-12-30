@@ -367,7 +367,7 @@ Optimisations have broken these before, so:
   (`TableImages::taken`), so a missed event leaves the image black for good. The events are: a record made
   at its address, a record there that gets its content (`SurfaceTable::Seed`), and a CPU write to its
   memory. A woken element gets the full lookup, and dropping the waiting list
-  (`forgetWaitingElements`) makes every table look all of them up again. A new way for a record to start
+  (`forgetWaitingElements`) makes every table look all of them up again. A record that can't serve the image wakes nobody (I130). A new way for a record to start
   backing an address calls `noteCreatedLocked`. A map written ahead (`Tables::Uploads`) is taken once and
   only while its device is attached. Tests: `testWaitersHearOfNewAndSeededRecords`, `testUploadsSurviveADetachWhileWriting`.
 
@@ -1703,6 +1703,25 @@ Optimisations have broken these before, so:
   on in the test. No game is known to show it.
   Tests: `agc_driver_unified_table_storm` (random changes by program and card, tables whose content goes round; with the old limit it makes
   1,187 of 1,200 tables again), `agc_unified_table_mirror` (`testVersionsKeptDependOnTheSize`).
+
+- **I130. A new version of a very large image table looks at each image once.** No picture fault behind it. 007 has nine families of tables with
+  3,400 images. 18 new versions a frame, each with about 8 changed images, cost the recorder 0.1 ms apiece.
+  Rule: (a) The places changed since the last use are sorted and joined (`ChangeFeed::JoinedSince`), and each image is looked at once, with the
+  newest note of all places that touch it. An older note could hide a change (`checkedNotes`). Before: 164 places, 3,100 comparisons and
+  335 finds for 51 images.
+  (b) An image that waits because its memory holds another shape (I20) is woken by a new record only if that record could serve it
+  (`Images::MayServe`: the same backing, or the same picture with more layers) or if its shape is no longer remembered as overwritten
+  (`overwrittenShapes`). Of 255 woken a frame 6 found something. Until then it keeps its place in the waiting list, and the same place is
+  never listed twice.
+  (c) A family copies the version before, instead of taking it over, only after one of its last 64 versions was asked for again
+  (`Tables::RecentIds`). A lower number does not mean that: several builders number the versions.
+  Tables of more than 1,024 images are always taken over (`Tables::CopiesVersions`): a copy shares its columns, every change then copies 64
+  entries first, and that costs as much as making the version again (93 against 49 us).
+  (d) `TableFamily` holds all there is about a family: its tables with their place in memory, the last version, the lately used ones. Whoever
+  gives up a table calls `leaveFamily`, or a pointer to it stays behind.
+  Counted in the cabin: a version of such a table 110 to about 60 us. Together with I129 and I127 the 007 cabin went from 25.0 to 22.7 ms and the scene after it from 18.2 to 16.7 ms (one run each).
+  Tests: `agc_unified_table_mirror` (`testJoinedPlacesCoverTheSameMemory`, `testRecentIdsForgetTheOldest`), `agc_unified_images`
+  (`testWhichRecordMayServeAWaitingShape`), `agc_driver_unified_table_storm` (two shapes on one memory, pictures overwritten whole and by half).
 
 **Checking a change against these rules**
 

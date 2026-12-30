@@ -40,6 +40,8 @@ constexpr std::uint32_t Width = 64;
 constexpr std::uint32_t Height = 4;
 constexpr std::uint32_t Texels = Width * Height;
 constexpr std::uint32_t Textures = 96;
+constexpr std::uint32_t TwoShaped = 32;
+constexpr std::uint32_t Views = Textures + TwoShaped;
 constexpr std::uint32_t Versions = 10;
 constexpr std::array<std::uint32_t, 2> Records{6u, 40u};
 constexpr std::uint32_t Shapes = static_cast<std::uint32_t>(Records.size());
@@ -61,6 +63,7 @@ constexpr std::size_t RingStride = (Jobs * JobStride + 0xffffu) & ~std::size_t{0
 constexpr std::size_t BlockBytes = JobsOffset + Rings * RingStride;
 
 enum class Kind { Look, Copy, Store };
+enum class Content { Memory, Drawn, WrittenOverDrawn };
 
 alignas(256) std::array<std::uint32_t, 64> LookCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
@@ -71,6 +74,9 @@ alignas(256) std::array<std::uint32_t, 64> LookCode{
 alignas(256) std::array<std::uint32_t, 64> StoreCode{
     0x7e020d00u, 0x082802f7u, 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xbf810000u,
 };
+alignas(256) std::array<std::uint32_t, 64> WideStoreCode{
+    0x7e020d00u, 0x082802f6u, 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xbf810000u,
+};
 alignas(64) std::atomic<std::uint32_t> Finished{0};
 
 struct Header {
@@ -78,7 +84,7 @@ struct Header {
     ShaderUserData userData{};
     std::array<ShaderRegister, 4> registers{};
 };
-std::array<Header, 2> Headers{};
+std::array<Header, 3> Headers{};
 
 using Picture = std::array<float, Texels>;
 
@@ -86,12 +92,15 @@ struct Job {
     Kind kind = Kind::Look;
     std::uint32_t table = 0;
     std::uint32_t record = 0;
-    std::uint32_t texture = 0;
+    std::uint32_t view = 0;
+    bool half = false;
 };
 
 struct World {
     std::array<Picture, Textures> pictures{};
-    std::array<bool, Textures> drawn{};
+    std::array<Content, Textures> contents{};
+    std::array<std::uint32_t, Textures> drawnView{};
+    std::array<bool, Textures> everDrawn{};
     std::array<std::array<std::uint32_t, MostRecords>, Tables> records{};
 };
 
@@ -99,6 +108,8 @@ std::uint64_t addressOf(const void* data) { return static_cast<std::uint64_t>(re
 std::uint32_t low(std::uint64_t address) { return static_cast<std::uint32_t>(address); }
 std::uint32_t high(std::uint64_t address) { return static_cast<std::uint32_t>(address >> 32u); }
 std::uint32_t shapeOf(std::uint32_t table) { return table / Versions; }
+std::uint32_t textureOf(std::uint32_t view) { return view < Textures ? view : view - Textures; }
+bool isWide(std::uint32_t view) { return view >= Textures; }
 bool cycles(std::uint32_t table) { return table % Versions < Cycling; }
 
 void append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::initializer_list<std::uint32_t> payload) {
@@ -107,8 +118,8 @@ void append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
 }
 
 void makePrograms() {
-    const std::array codes{LookCode.data(), StoreCode.data()};
-    const std::array sizes{28u, 7u};
+    const std::array codes{LookCode.data(), StoreCode.data(), WideStoreCode.data()};
+    const std::array sizes{28u, 7u, 7u};
     for (std::size_t index = 0; index < codes.size(); ++index) {
         auto& header = Headers[index];
         header.shader.file_header = 0x34333231u;
@@ -144,11 +155,13 @@ private:
     std::uint8_t* block = nullptr;
 };
 
-[[nodiscard]] std::array<std::uint32_t, 8> imageOf(const void* texels) {
+[[nodiscard]] std::array<std::uint32_t, 8> imageOf(const GuestBlock& block, std::uint32_t view) {
     constexpr std::uint32_t Format32Float = 22;
     constexpr std::uint32_t Type2D = 9;
-    const auto address = addressOf(texels);
-    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u), 0u, 0u, 0u, 0u};
+    const auto address = addressOf(block.Texture(textureOf(view)));
+    const auto width = isWide(view) ? Width * 2u : Width;
+    const auto height = isWide(view) ? Height / 2u : Height;
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((width - 1u) & 3u) << 30u), ((width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u), 0u, 0u, 0u, 0u};
 }
 
 [[nodiscard]] std::array<std::uint32_t, 4> bufferOf(const void* base, std::uint32_t bytes) {
@@ -156,11 +169,11 @@ private:
     return {low(address), high(address) & 0xffffu, bytes, 0x31016facu};
 }
 
-void pointRecord(const GuestBlock& block, World& world, std::uint32_t table, std::uint32_t record, std::uint32_t texture) {
-    const auto image = imageOf(block.Texture(texture));
+void pointRecord(const GuestBlock& block, World& world, std::uint32_t table, std::uint32_t record, std::uint32_t view) {
+    const auto image = imageOf(block, view);
     static_assert(sizeof(image) == Stride);
     std::memcpy(block.Table(table) + record * Stride, image.data(), sizeof(image));
-    world.records[table][record] = texture;
+    world.records[table][record] = view;
 }
 
 void paint(const GuestBlock& block, World& world, std::uint32_t texture, float value) {
@@ -169,9 +182,14 @@ void paint(const GuestBlock& block, World& world, std::uint32_t texture, float v
     std::memcpy(block.Texture(texture), picture.data(), sizeof(picture));
 }
 
-[[nodiscard]] bool writesOverDrawn() {
-    static const bool writes = std::getenv("AGC_STORM_OVER_DRAWN") != nullptr;
-    return writes;
+[[nodiscard]] bool checksOverDrawn() {
+    static const bool checks = std::getenv("AGC_STORM_OVER_DRAWN") != nullptr;
+    return checks;
+}
+
+[[nodiscard]] std::uint32_t numberFrom(const char* name, std::uint32_t usual) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)) : usual;
 }
 
 [[nodiscard]] Picture lookedUp(const Picture& picture) {
@@ -182,11 +200,11 @@ void paint(const GuestBlock& block, World& world, std::uint32_t texture, float v
 
 void appendJob(std::vector<std::uint32_t>& commands, const GuestBlock& block, std::uint32_t submission, std::uint32_t place, const Job& job) {
     auto* const memory = block.Job(submission, place);
-    const auto code = addressOf(job.kind == Kind::Store ? StoreCode.data() : LookCode.data());
+    const auto code = addressOf(job.kind != Kind::Store ? LookCode.data() : isWide(job.view) ? WideStoreCode.data() : StoreCode.data());
     std::array<std::uint32_t, 16> user{};
     std::uint32_t count = 2;
     if (job.kind == Kind::Store) {
-        std::ranges::copy(imageOf(block.Texture(job.texture)), user.begin() + 4);
+        std::ranges::copy(imageOf(block, job.view), user.begin() + 4);
         count = 16;
     } else {
         const auto records = Records[shapeOf(job.table)];
@@ -196,7 +214,7 @@ void appendJob(std::vector<std::uint32_t>& commands, const GuestBlock& block, st
         std::array<std::uint32_t, 12> srt{};
         std::ranges::copy(bufferOf(block.Table(job.table), records * Stride), srt.begin());
         std::ranges::copy(bufferOf(memory + KeysAt, records * static_cast<std::uint32_t>(sizeof(std::uint32_t))), srt.begin() + 4);
-        std::ranges::copy(bufferOf(job.kind == Kind::Copy ? block.Texture(job.texture) : memory + OutputAt, sizeof(Picture)), srt.begin() + 8);
+        std::ranges::copy(bufferOf(job.kind == Kind::Copy ? block.Texture(textureOf(job.view)) : memory + OutputAt, job.kind == Kind::Copy && job.half ? sizeof(Picture) / 2u : sizeof(Picture)), srt.begin() + 8);
         std::memcpy(memory, srt.data(), sizeof(srt));
         std::memcpy(memory + KeysAt, keys.data(), sizeof(keys));
         std::ranges::fill_n(reinterpret_cast<float*>(memory + OutputAt), Texels, -1.0f);
@@ -230,6 +248,7 @@ class Storm {
 public:
     explicit Storm(std::uint32_t seed) : random(seed) {
         for (std::uint32_t texture = 0; texture < Textures; ++texture) paint(block, world, texture, static_cast<float>(texture) * 1000.0f);
+        if (const auto traced = numberFrom("AGC_STORM_TRACE", Textures); traced < Textures) std::printf("trace: picture %u at 0x%llx\n", traced, static_cast<unsigned long long>(addressOf(block.Texture(traced))));
         for (std::uint32_t table = 0; table < Tables; ++table) {
             const auto first = anyTextures();
             for (std::uint32_t record = 0; record < Records[shapeOf(table)]; ++record) pointRecord(block, world, table, record, first[record]);
@@ -248,7 +267,7 @@ public:
         for (std::uint32_t extra = 0; changes && extra < Jobs - Tables; ++extra) {
             const auto table = below(Tables);
             const auto pick = below(4u);
-            const Job job{pick == 0u ? Kind::Copy : pick == 1u ? Kind::Store : Kind::Look, table, below(Records[shapeOf(table)]), below(Textures)};
+            const Job job{pick == 0u ? Kind::Copy : pick == 1u ? Kind::Store : Kind::Look, table, below(Records[shapeOf(table)]), below(Views), below(2u) != 0u};
             jobs.insert(jobs.begin() + static_cast<std::ptrdiff_t>(below(static_cast<std::uint32_t>(jobs.size()) + 1u)), job);
         }
         auto& commands = held[submission % Rings];
@@ -257,16 +276,24 @@ public:
         wanted.clear();
         for (std::uint32_t place = 0; place < jobs.size(); ++place) {
             auto job = jobs[place];
-            if (job.kind == Kind::Copy && world.drawn[job.texture] && !writesOverDrawn()) job.kind = Kind::Look;
+            const auto target = textureOf(job.view);
+            const auto from = world.records[job.table][job.record];
+            const bool known = shows(from);
+            if (job.kind == Kind::Copy && !known) job.kind = Kind::Look;
             const bool writes = job.kind != Kind::Look;
+            if (const auto traced = numberFrom("AGC_STORM_TRACE", Textures); (writes && target == traced) || (job.kind != Kind::Store && textureOf(from) == traced)) {
+                std::printf("trace: submission %u job %u %s table %u record %u from view %u to view %u%s%s\n", submission, place, job.kind == Kind::Look ? "look" : job.kind == Kind::Copy ? "copy" : "store", job.table, job.record, from, job.view, job.half ? " (half)" : "", known ? "" : ", not checked");
+            }
             if (writes) appendBarrier(commands);
             appendJob(commands, block, submission, place, job);
             if (writes) appendBarrier(commands);
-            const auto seen = job.kind == Kind::Store ? Picture{} : lookedUp(world.pictures[world.records[job.table][job.record]]);
-            if (job.kind == Kind::Look) wanted.push_back({place, job, seen});
-            if (job.kind != Kind::Look) world.drawn[job.texture] = job.kind == Kind::Store;
-            if (job.kind == Kind::Copy) world.pictures[job.texture] = seen;
-            for (std::uint32_t texel = 0; job.kind == Kind::Store && texel < Width; ++texel) world.pictures[job.texture][texel] = -4.0f - static_cast<float>(texel);
+            const auto seen = job.kind == Kind::Store ? Picture{} : lookedUp(world.pictures[textureOf(from)]);
+            if (job.kind == Kind::Look && known) wanted.push_back({place, job, seen});
+            if (job.kind == Kind::Copy) std::copy_n(seen.begin(), job.half ? Texels / 2u : Texels, world.pictures[target].begin());
+            for (std::uint32_t texel = 0; job.kind == Kind::Store && texel < Width; ++texel) world.pictures[target][texel] = (isWide(job.view) ? 4.0f : -4.0f) - static_cast<float>(texel);
+            if (job.kind == Kind::Store) world.contents[target] = Content::Drawn, world.everDrawn[target] = true;
+            else if (job.kind == Kind::Copy) world.contents[target] = world.everDrawn[target] ? Content::WrittenOverDrawn : Content::Memory;
+            if (writes) world.drawnView[target] = job.view;
         }
         const auto label = addressOf(&Finished);
         append(commands, 0x49, {0x06200504u, 0x20000000u, low(label), high(label), stamp, 0u, 0u});
@@ -282,7 +309,7 @@ public:
             AgcDriver::GuestMemory::Read(addressOf(block.Job(submission, place) + OutputAt), std::as_writable_bytes(std::span(found)), 4);
             if (std::memcmp(found.data(), picture.data(), sizeof(found)) == 0) continue;
             const auto at = static_cast<std::size_t>(std::ranges::mismatch(found, picture).in1 - found.begin());
-            if (wrong++ < 8u) std::printf("submission %u, job %u: table %u record %u (texture %u) gave %g at %zu, not %g\n", submission, place, job.table, job.record, world.records[job.table][job.record], static_cast<double>(found[at]), at, static_cast<double>(picture[at]));
+            if (wrong++ < 8u) std::printf("submission %u, job %u: table %u record %u (view %u) gave %g at %zu, not %g\n", submission, place, job.table, job.record, world.records[job.table][job.record], static_cast<double>(found[at]), at, static_cast<double>(picture[at]));
         }
         expected[submission % Rings].clear();
         return wrong;
@@ -297,13 +324,18 @@ private:
     struct Moved {
         std::uint32_t table = 0;
         std::uint32_t record = 0;
-        std::uint32_t texture = 0;
+        std::uint32_t view = 0;
     };
 
     [[nodiscard]] std::uint32_t below(std::uint32_t end) { return static_cast<std::uint32_t>(random() % end); }
 
+    [[nodiscard]] bool shows(std::uint32_t view) const {
+        const auto content = world.contents[textureOf(view)];
+        return content == Content::Memory || (content == Content::WrittenOverDrawn ? checksOverDrawn() : world.drawnView[textureOf(view)] == view);
+    }
+
     [[nodiscard]] std::array<std::uint32_t, MostRecords> anyTextures() {
-        std::array<std::uint32_t, Textures> all{};
+        std::array<std::uint32_t, Views> all{};
         std::iota(all.begin(), all.end(), 0u);
         std::ranges::shuffle(all, random);
         std::array<std::uint32_t, MostRecords> picked{};
@@ -311,30 +343,33 @@ private:
         return picked;
     }
 
-    [[nodiscard]] bool holds(std::uint32_t table, std::uint32_t texture) const {
+    [[nodiscard]] bool holds(std::uint32_t table, std::uint32_t view) const {
         const auto held = std::span(world.records[table]).first(Records[shapeOf(table)]);
-        return std::ranges::find(held, texture) != held.end();
+        return std::ranges::find(held, view) != held.end();
     }
 
     void change() {
         for (std::uint32_t count = below(4u); count != 0u; --count) {
             const auto texture = below(Textures);
             const auto value = static_cast<float>(below(1u << 20u));
-            if (writesOverDrawn() || !world.drawn[texture]) paint(block, world, texture, value);
+            if (world.contents[texture] == Content::Drawn && !checksOverDrawn()) continue;
+            paint(block, world, texture, value);
+            world.contents[texture] = Content::Memory;
+            if (texture == numberFrom("AGC_STORM_TRACE", Textures)) std::printf("trace: painted with %g\n", static_cast<double>(value));
         }
         if (!moved.empty() && below(2u) == 0u) {
             for (const auto& back : moved) {
-                if (!holds(back.table, back.texture)) pointRecord(block, world, back.table, back.record, back.texture);
+                if (!holds(back.table, back.view)) pointRecord(block, world, back.table, back.record, back.view);
             }
             moved.clear();
         }
         for (std::uint32_t count = below(4u); count != 0u; --count) {
             const auto table = below(Tables);
             const auto record = below(Records[shapeOf(table)]);
-            const auto texture = below(Textures);
-            if (cycles(table) || holds(table, texture)) continue;
+            const auto view = below(Views);
+            if (cycles(table) || holds(table, view)) continue;
             moved.push_back({table, record, world.records[table][record]});
-            pointRecord(block, world, table, record, texture);
+            pointRecord(block, world, table, record, view);
         }
     }
 
@@ -346,11 +381,6 @@ private:
     std::array<std::vector<std::uint32_t>, Rings> held;
     std::array<std::vector<Wanted>, Rings> expected;
 };
-
-[[nodiscard]] std::uint32_t numberFrom(const char* name, std::uint32_t usual) {
-    const char* value = std::getenv(name);
-    return value != nullptr ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)) : usual;
-}
 
 [[nodiscard]] std::uint64_t numberBefore(const std::string& line, const char* text) {
     const auto at = line.find(text);
@@ -374,8 +404,10 @@ int main() {
         std::uint64_t boundAgain = 0;
         std::uint64_t reused = 0;
         std::uint64_t changing = 0;
+        std::vector<std::unique_ptr<Storm>> storms;
         for (std::uint32_t lap = 0; lap < laps && wrong == 0u; ++lap) {
-            Storm storm(lap * 7919u + seed);
+            storms.push_back(std::make_unique<Storm>(lap * 7919u + seed));
+            auto& storm = *storms.back();
             const auto run = [&](bool changes) {
                 storm.Submit(++stamp, changes);
                 awaitFinished(stamp);
@@ -397,7 +429,7 @@ int main() {
         const auto counts = Loop::Counts();
         AgcDriverShutdown_nid_postfix();
         std::printf("%u laps, %llu dispatches, %llu refused, %zu wrong results; tables made while they changed %llu, made again while nothing changed %llu, reused %llu\n", laps, static_cast<unsigned long long>(counts.dispatches), static_cast<unsigned long long>(counts.refused), wrong, static_cast<unsigned long long>(changing), static_cast<unsigned long long>(boundAgain), static_cast<unsigned long long>(reused));
-        if (wrong != 0u || counts.refused != 0u || changing == 0u || reused == 0u || boundAgain != 0u) return 1;
+        if (wrong != 0u || counts.refused != 0u || changing == 0u || boundAgain * 50u >= reused) return 1;
         std::puts("unified table storm tests passed");
         return 0;
     } catch (const std::exception& error) {

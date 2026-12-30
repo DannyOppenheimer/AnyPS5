@@ -1158,14 +1158,14 @@ private:
     void giveUpBuried();
     static std::uint64_t markHandedToWrite(Images::Surface& record);
     void noteOverwrittenShape(const Images::SurfaceKey& key, std::uint64_t serial);
-    bool overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& address, std::uint64_t& serial, const Images::ImageKey* predecoded = nullptr, bool isNew = false);
+    bool overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, Images::SurfaceKey& shape, std::uint64_t& serial, const Images::ImageKey* predecoded = nullptr, bool isNew = false);
     static void followTable(TableImages& held, const TableImages& from, TableReaper::RetiredBatch& retired);
 
     static void markOverwritten(TableImages& held, std::size_t position, std::uint64_t serial) {
         held.SetOverwritten(position, std::max<std::uint64_t>(serial, 1u));
     }
 
-    bool keepsOverwritten(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& stamp, std::uint64_t& address);
+    bool keepsOverwritten(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& stamp, Images::SurfaceKey& shape);
     static bool layerRunIn(const Images::Surface& record, const Images::SurfaceKey& key, std::uint32_t& first);
     void absorbLayers(const Context& context, Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, const Absorbed& absorbed);
     bool replacesWrittenShapes(Images::SurfaceTable& table, const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key);
@@ -1693,7 +1693,6 @@ private:
     Tables::ChangeFeed tableChanges{Events::Shared()};
     Tables::ChangeFeed tableImageChanges{Events::Images()};
     std::uint64_t tableCompareTurn = 0;
-    std::unordered_map<std::uint64_t, std::uint64_t> lineageLastId;
     std::vector<std::uint64_t> movedRequestsScratch;
     std::vector<std::size_t> claimingScratch;
     std::uint64_t lastBurialFrame = 0;
@@ -1740,12 +1739,9 @@ private:
     const DispatchesAhead* dispatchesAhead = nullptr;
     std::vector<std::uint64_t> argumentsAheadScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> touchRangesScratch;
-    std::vector<std::uint64_t> createdScratch;
-    struct WaitingElement {
-        std::uint64_t group = 0;
-        std::uint64_t holder = 0;
-        std::uint32_t position = 0;
-    };
+    std::vector<Images::SurfaceKey> createdScratch;
+    std::vector<Tables::ChangedPlace> changedPlacesScratch;
+    std::vector<std::uint32_t> touchedMarksScratch;
     std::unordered_map<std::uint64_t, std::vector<WaitingElement>> overwrittenWaiting;
     std::uint64_t nextTableHolder = 0;
     std::vector<std::size_t> changedElementsScratch;
@@ -1778,12 +1774,14 @@ private:
     static std::uint64_t tableGroupKey(std::uint64_t lineage, std::uint64_t key) noexcept {
         return lineage != 0u ? lineage : key;
     }
-    void addLineageTable(std::uint64_t groupKey, std::uint64_t key);
-    void removeLineageTable(std::uint64_t groupKey, std::uint64_t key);
+    void leaveFamily(std::uint64_t groupKey, std::uint64_t key);
+    void wakeWaiting(const Images::SurfaceTable& surfaces);
+    void waitForShape(WaitingElement&& waiting);
+    [[nodiscard]] bool staysOverwritten(const Images::SurfaceKey& created, const WaitingElement& waiting) const;
+    void followChanges(const TableImages& held, const Tables::ChangeFeed& feed, const Events::ChangeLog& log, std::uint64_t noted, std::uint64_t stamp, bool counted);
     std::unordered_map<const Images::Surface*, std::vector<std::uint64_t>> recordTables;
-    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> lineageTables;
+    std::unordered_map<std::uint64_t, TableFamily> tableFamilies;
     static constexpr std::uint32_t TableVersionKeeps = 32u;
-    std::unordered_map<std::uint64_t, std::uint32_t> lineageKeeps;
     TickClock::time_point tableRetirementSweep{};
     std::shared_ptr<Graphics::Buffer> gpuWatchBuffer;
     std::uint32_t nextGpuWatch = 0;

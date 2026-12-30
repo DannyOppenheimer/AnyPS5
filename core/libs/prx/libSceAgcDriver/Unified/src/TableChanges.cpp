@@ -99,6 +99,25 @@ void ChangeFeed::add(std::uint64_t begin, std::uint64_t end, std::uint64_t posit
     lead(at);
 }
 
+void ChangeFeed::JoinedSince(std::uint64_t since, std::vector<ChangedPlace>& places) const {
+    places.clear();
+    Since(since, [&](std::uint64_t begin, std::uint64_t end, std::uint64_t position) { places.push_back({begin, end, position}); });
+    if (places.size() < 2u) return;
+    std::ranges::sort(places, {}, &ChangedPlace::begin);
+    std::size_t last = 0;
+    for (std::size_t index = 1; index < places.size(); ++index) {
+        const auto next = places[index];
+        auto& held = places[last];
+        if (next.begin > held.end) {
+            places[++last] = next;
+            continue;
+        }
+        held.end = std::max(held.end, next.end);
+        held.position = std::max(held.position, next.position);
+    }
+    places.resize(last + 1u);
+}
+
 std::uint64_t ChangeFeed::Pull() {
     if (!follows) return 0u;
     const auto end = log.NotesTaken();

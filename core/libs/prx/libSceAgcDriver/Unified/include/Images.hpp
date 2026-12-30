@@ -76,6 +76,7 @@ struct ImageKey {
 [[nodiscard]] bool HoldsImage(const SurfaceKey& held, const SurfaceKey& wanted);
 [[nodiscard]] bool SameBacking(const SurfaceKey& left, const SurfaceKey& right);
 [[nodiscard]] bool SameBlockTexels(const SurfaceKey& left, const SurfaceKey& right);
+[[nodiscard]] bool MayServe(const SurfaceKey& made, const SurfaceKey& asked);
 [[nodiscard]] bool CompressedSiblings(std::uint32_t left, std::uint32_t right);
 
 enum class State : std::uint8_t { Pending, Ready, Stale };
@@ -388,7 +389,7 @@ public:
     [[nodiscard]] std::uint64_t Retirements() const { return retirements.load(std::memory_order_acquire); }
     bool RetiredSince(std::uint64_t& cursor, std::vector<const Surface*>& out) const;
     [[nodiscard]] std::uint64_t Creations() const { return creations.load(std::memory_order_acquire); }
-    bool CreatedSince(std::uint64_t& cursor, std::vector<std::uint64_t>& addresses) const;
+    bool CreatedSince(std::uint64_t& cursor, std::vector<SurfaceKey>& shapes) const;
     [[nodiscard]] bool Occupied(std::uint64_t address, std::uint64_t bytes) const { return occupancy.Occupied(address, bytes); }
     [[nodiscard]] bool OccupiedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     [[nodiscard]] bool HasEvicted() const noexcept { return hasEvicted.load(std::memory_order_acquire); }
@@ -465,7 +466,7 @@ private:
     mutable SrwMutex mutex;
     std::unordered_map<SurfaceKey, std::shared_ptr<Surface>, KeyHash> surfaces;
     std::unordered_map<SurfaceKey, std::weak_ptr<DeviceSurface>, KeyHash> recentlyRetired;
-    void noteCreatedLocked(std::uint64_t address);
+    void noteCreatedLocked(const SurfaceKey& shape);
     static constexpr std::uint64_t AddressBucketShift = 18u;
     static constexpr std::uint64_t AddressBucketSpanLimit = 17u;
     std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<Surface>>> addressBuckets;
@@ -492,7 +493,7 @@ private:
     std::atomic<std::uint64_t> retirements{0};
     std::deque<std::pair<std::uint64_t, const Surface*>> retiredLog;
     std::atomic<std::uint64_t> creations{0};
-    std::deque<std::pair<std::uint64_t, std::uint64_t>> createdLog;
+    std::deque<std::pair<std::uint64_t, SurfaceKey>> createdLog;
     std::vector<std::pair<std::string, std::uint64_t>> refusals;
     std::uint64_t refusedImages = 0;
     mutable SrwMutex staleMutex;

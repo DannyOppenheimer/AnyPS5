@@ -200,16 +200,15 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
     if (tableImages.size() >= tableImagesSweepAt || crowded) {
         TableReaper::RetiredBatch batch;
         for (auto it = tableImages.begin(); it != tableImages.end();) {
-            const auto lin = it->second.lineage != 0u ? lineageLastId.find(it->second.lineage) : lineageLastId.end();
-            const bool isLatestLineage = lin != lineageLastId.end() && lin->second == it->first;
+            const auto family = it->second.lineage != 0u ? tableFamilies.find(it->second.lineage) : tableFamilies.end();
+            const bool isLatestLineage = family != tableFamilies.end() && family->second.last == it->first;
             const bool expired = tableBaseUnreferenced(it->second);
             const bool idle = tableImagesClock > it->second.lastUse && (tableImagesClock - it->second.lastUse) >= TableImagesIdleUses;
             const bool unused = crowded && tableNow - it->second.usedAt >= TableImagesIdleTime;
             if (unused) totals.tablesDroppedUnused++;
             if (unused || (expired && (!isLatestLineage || idle))) {
-                if (isLatestLineage) lineageLastId.erase(lin);
                 if (it->second.bound != nullptr) retireMapId(it->second.bound->id);
-                removeLineageTable(tableGroupKey(it->second.lineage, it->first), it->first);
+                leaveFamily(tableGroupKey(it->second.lineage, it->first), it->first);
                 batch.tables.push_back(std::move(it->second));
                 it = tableImages.erase(it);
             } else {
@@ -245,10 +244,7 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                 if (tableImages.size() <= countTarget && (effectiveBudget == 0u || totalBytes <= byteTarget)) break;
                 if (const auto it = tableImages.find(candidate.key); it != tableImages.end()) {
                     if (it->second.bound != nullptr) retireMapId(it->second.bound->id);
-                    if (it->second.lineage != 0u) {
-                        if (const auto lin = lineageLastId.find(it->second.lineage); lin != lineageLastId.end() && lin->second == it->first) lineageLastId.erase(lin);
-                    }
-                    removeLineageTable(tableGroupKey(it->second.lineage, it->first), it->first);
+                    leaveFamily(tableGroupKey(it->second.lineage, it->first), it->first);
                     batch.tables.push_back(std::move(it->second));
                     tableImages.erase(it);
                     totalBytes -= std::min(totalBytes, candidate.bytes);
@@ -342,10 +338,8 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                     std::sort(dirtyGroupsScratch.begin(), dirtyGroupsScratch.end());
                     dirtyGroupsScratch.erase(std::unique(dirtyGroupsScratch.begin(), dirtyGroupsScratch.end()), dirtyGroupsScratch.end());
                     for (const auto group : dirtyGroupsScratch) {
-                        if (const auto lt = lineageTables.find(group); lt != lineageTables.end()) {
-                            for (const auto key : lt->second) {
-                                if (const auto held = tableImages.find(key); held != tableImages.end()) releaseRetiredMatching(held->second, matchedRetiredScratch);
-                            }
+                        if (const auto family = tableFamilies.find(group); family != tableFamilies.end()) {
+                            for (const auto& member : family->second.members) releaseRetiredMatching(*member.table, matchedRetiredScratch);
                         }
                     }
                 }
@@ -358,44 +352,14 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
             if (held.retirements != retirements) releaseRetired(held);
         }
     }
-    if (surfaces != nullptr && !overwrittenWaiting.empty() && surfaces->Creations() != createdCursor) {
-        createdScratch.clear();
-        if (!surfaces->CreatedSince(createdCursor, createdScratch)) {
-            for (auto& [lineage, held] : tableImages) {
-                if (!held.anyOverwritten) continue;
-                held.retiredScanAll = true;
-                held.retiredPositions.clear();
-            }
-            overwrittenWaiting.clear();
-        } else {
-            for (const auto address : createdScratch) {
-                const auto found = overwrittenWaiting.find(address);
-                if (found == overwrittenWaiting.end()) continue;
-                for (const auto& waiting : found->second) {
-                    const auto group = lineageTables.find(waiting.group);
-                    if (group == lineageTables.end()) continue;
-                    for (const auto key : group->second) {
-                        const auto held = tableImages.find(key);
-                        if (held == tableImages.end() || held->second.holder != waiting.holder) continue;
-                        if (held->second.Overwritten(waiting.position) != 0u) {
-                            if (!held->second.retiredScanAll) held->second.retiredPositions.push_back(waiting.position);
-                            held->second.SetOverwritten(waiting.position, 0u);
-                            totals.tableOverwrittenWoken++;
-                        }
-                    }
-                }
-                overwrittenWaiting.erase(found);
-            }
-        }
-    }
+    if (surfaces != nullptr && !overwrittenWaiting.empty() && surfaces->Creations() != createdCursor) wakeWaiting(*surfaces);
     const std::uint64_t tableKey = base->id != 0u ? base->id : base->lineage;
     TableImages* entryPtr = (tableKey != 0u && tableKey == lastTableLineage) ? lastTableEntry : nullptr;
     bool opened = false;
     if (entryPtr == nullptr) {
         auto found = tableImages.find(tableKey);
-        if (found != tableImages.end() && base->lineage != 0u) {
-            if (const auto lin = lineageLastId.find(base->lineage); lin != lineageLastId.end() && lin->second != tableKey) lineageKeeps[base->lineage] = TableVersionKeeps;
-        }
+        auto& family = tableFamilies[tableGroupKey(base->lineage, tableKey)];
+        if (found != tableImages.end() && family.last != 0u && family.last != tableKey) family.keeps = TableVersionKeeps;
         if (found == tableImages.end() && base->lineage != 0u) {
             const auto stealEntry = [&](std::unordered_map<std::uint64_t, TableImages>::iterator victimIt, std::uint64_t victimKey) {
                 if (victimKey == lastTableLineage) {
@@ -407,13 +371,13 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                     retireMapId(stolen.bound->id);
                     retiredBatch.bounds.push_back(std::move(stolen.bound));
                 }
-                removeLineageTable(tableGroupKey(stolen.lineage, victimKey), victimKey);
+                family.Leave(victimKey);
                 stolen.taken = true;
                 tableImages.erase(victimIt);
                 return tableImages.emplace(tableKey, std::move(stolen)).first;
             };
-            const auto linIt = lineageLastId.find(base->lineage);
-            if (const auto built = tableImages.find(base->previous); linIt == lineageLastId.end() && built != tableImages.end() && !built->second.elements.empty()) {
+            const auto lastKey = family.last;
+            if (const auto built = tableImages.find(base->previous); lastKey == 0u && built != tableImages.end() && !built->second.elements.empty()) {
                 auto& pred = built->second;
                 if (pred.retirements != retirements) releaseRetired(pred);
                 found = tableImages.emplace(tableKey, TableImages{}).first;
@@ -426,8 +390,7 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                 for (std::size_t position = 0; position < held.rows.size(); ++position) held.SetIndexed(position, nullptr);
                 opened = true;
                 totals.tableLineagesOpened++;
-            } else if (linIt != lineageLastId.end() && linIt->second != tableKey) {
-                const auto lastKey = linIt->second;
+            } else if (lastKey != 0u && lastKey != tableKey) {
                 auto predKey = lastKey;
                 if (base->previous != 0u && base->previous != lastKey) {
                     if (const auto built = tableImages.find(base->previous); built != tableImages.end() && built->second.lineage == base->lineage && !built->second.elements.empty()) {
@@ -437,13 +400,12 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                 }
                 if (const auto predIt = tableImages.find(predKey); predIt != tableImages.end() && !predIt->second.elements.empty()) {
                     const bool unreferenced = tableBaseUnreferenced(predIt->second);
-                    if (tableKey < lastKey) {
+                    if (family.bound.Holds(tableKey)) {
                         totals.tablesReturned++;
-                        lineageKeeps[base->lineage] = TableVersionKeeps;
+                        family.keeps = TableVersionKeeps;
                     }
-                    const auto keeps = lineageKeeps.find(base->lineage);
-                    const bool keepsVersions = keeps != lineageKeeps.end();
-                    if (keepsVersions && --keeps->second == 0u) lineageKeeps.erase(keeps);
+                    const bool keepsVersions = family.keeps != 0u && Tables::CopiesVersions(base->deferred.size());
+                    if (keepsVersions) --family.keeps;
                     if (unreferenced || (!keepsVersions && !boundByThisOperation(predIt->second))) {
                         if (!unreferenced) totals.tablesTakenOver++;
                         found = stealEntry(predIt, predKey);
@@ -451,16 +413,13 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                         auto victimIt = tableImages.end();
                         std::uint64_t victimKey = 0u;
                         std::uint64_t victimUse = ~std::uint64_t{0};
-                        if (const auto lt = lineageTables.find(base->lineage); lt != lineageTables.end() && lt->second.size() >= Tables::VersionsKept(base->deferred.size())) {
-                            for (const auto key : lt->second) {
-                                if (key == predKey) continue;
-                                const auto cand = tableImages.find(key);
-                                if (cand != tableImages.end() && !cand->second.elements.empty() && cand->second.lastUse < victimUse) {
-                                    victimUse = cand->second.lastUse;
-                                    victimIt = cand;
-                                    victimKey = key;
-                                }
+                        if (family.members.size() >= Tables::VersionsKept(base->deferred.size())) {
+                            for (const auto& member : family.members) {
+                                if (member.key == predKey || member.table->elements.empty() || member.table->lastUse >= victimUse) continue;
+                                victimUse = member.table->lastUse;
+                                victimKey = member.key;
                             }
+                            if (victimKey != 0u) victimIt = tableImages.find(victimKey);
                         }
                         auto& pred = predIt->second;
                         if (pred.retirements != retirements) releaseRetired(pred);
@@ -482,8 +441,9 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
         }
         entryPtr = &found->second;
         entryPtr->lineage = base->lineage;
-        addLineageTable(tableGroupKey(entryPtr->lineage, tableKey), tableKey);
-        if (base->lineage != 0u) lineageLastId[base->lineage] = tableKey;
+        family.Join(tableKey, *entryPtr);
+        if (base->lineage != 0u) family.last = tableKey;
+        family.bound.Note(tableKey);
         lastTableLineage = tableKey;
         lastTableEntry = entryPtr;
     }
@@ -622,22 +582,9 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
     auto& touched = touchedScratch;
     touched.clear();
     if (!fresh) {
-        const auto follow = [&](const Tables::ChangeFeed& feed, const Events::ChangeLog& log, std::uint64_t noted, std::uint64_t stamp, bool counted) {
-            const bool known = tableChangesFollowed() != TableCheck::Off && feed.Knows(noted);
-            if (known && prev.index.Size() > FewElements) {
-                feed.Since(noted, [&](std::uint64_t begin, std::uint64_t end, std::uint64_t at) {
-                    prev.index.In(begin, end, [&](std::uint32_t position) { touched.push_back({position, counted ? at : EveryNote}); });
-                });
-                return;
-            }
-            elementCandidatesScratch.clear();
-            prev.index.Changed(log, stamp, elementCandidatesScratch);
-            for (const auto position : elementCandidatesScratch) touched.push_back({position, EveryNote});
-            if (!known) totals.tableChangesWhole++;
-        };
-        follow(tableChanges, Events::Shared(), entry.sharedNoted, entry.sharedStamp, true);
+        followChanges(prev, tableChanges, Events::Shared(), entry.sharedNoted, entry.sharedStamp, true);
         if (tableChangesFollowed() == TableCheck::Compare) compareTouched(prev, touched, entry.sharedNoted, entry.comparedStamp, sharedNoted);
-        if (entry.hasUnowned) follow(tableImageChanges, Events::Images(), entry.imagesNoted, entry.imagesStamp, false);
+        if (entry.hasUnowned) followChanges(prev, tableImageChanges, Events::Images(), entry.imagesNoted, entry.imagesStamp, false);
     }
     if (!touched.empty()) {
         auto* table = Resolve::Surfaces();
@@ -1044,11 +991,11 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
         }
         const auto slotMark = splitTimers ? TickClock::now() : TickClock::time_point{};
         const auto hitsBefore = totals.sampledMemoHits;
-        std::uint64_t keptAddress = 0;
+        Images::SurfaceKey keptShape;
         std::uint64_t keptSerial = 0;
         const bool isNew = !claiming.empty() && std::ranges::binary_search(claiming, position);
         auto overwritten = entry.Overwritten(position);
-        bool kept = overwritten != 0u && !(isNew && (overwritten & BuriedMark) != 0u) && keepsOverwritten(deferred.request, hoist.table, overwritten, keptAddress);
+        bool kept = overwritten != 0u && !(isNew && (overwritten & BuriedMark) != 0u) && keepsOverwritten(deferred.request, hoist.table, overwritten, keptShape);
         if (!kept && isNew) overwritten = 0u;
         entry.SetOverwritten(position, overwritten);
         const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, slot, &entry.owners.At(position), &entry.records.At(position), &hoist, nullptr, feedbackDepthAddress, feedbackStencilAddress);
@@ -1061,15 +1008,14 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
                 decodedKey = Images::KeyOf(deferred.request.words, keyWhy);
                 if (decodedKey.has_value()) {
                     decodedPtr = &*decodedKey;
-                    if (overwrittenShapeKept(deferred.request, hoist.table, keptAddress, keptSerial, decodedPtr, isNew)) {
+                    if (overwrittenShapeKept(deferred.request, hoist.table, keptShape, keptSerial, decodedPtr, isNew)) {
                         kept = true;
                         entry.SetOverwritten(position, keptSerial);
                     }
                 }
             }
             if (kept) {
-                if (overwrittenWaiting.size() >= 262144u) forgetWaitingElements();
-                overwrittenWaiting[keptAddress].push_back({groupKey, entry.holder, static_cast<std::uint32_t>(position)});
+                waitForShape({groupKey, entry.holder, static_cast<std::uint32_t>(position), shapeHash(keptShape), keptShape});
                 slot = 0u;
                 if (entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(entry.owners.Take(position));
                 if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(entry.records.Take(position));
@@ -1327,18 +1273,39 @@ inline void DrawRecorder::noteTableStorage(const Context& context, const TableIm
     }
 }
 
-inline void DrawRecorder::addLineageTable(std::uint64_t groupKey, std::uint64_t key) {
-    auto& list = lineageTables[groupKey];
-    if (std::ranges::find(list, key) == list.end()) list.push_back(key);
+inline void DrawRecorder::leaveFamily(std::uint64_t groupKey, std::uint64_t key) {
+    const auto family = tableFamilies.find(groupKey);
+    if (family == tableFamilies.end()) return;
+    family->second.Leave(key);
+    if (family->second.members.empty()) tableFamilies.erase(family);
 }
 
-inline void DrawRecorder::removeLineageTable(std::uint64_t groupKey, std::uint64_t key) {
-    const auto it = lineageTables.find(groupKey);
-    if (it == lineageTables.end()) return;
-    std::erase(it->second, key);
-    if (it->second.empty()) {
-        lineageTables.erase(it);
-        lineageKeeps.erase(groupKey);
+inline void DrawRecorder::followChanges(const TableImages& held, const Tables::ChangeFeed& feed, const Events::ChangeLog& log, std::uint64_t noted, std::uint64_t stamp, bool counted) {
+    auto& touched = touchedScratch;
+    const bool known = tableChangesFollowed() != TableCheck::Off && feed.Knows(noted);
+    if (!known || held.index.Size() <= FewElements) {
+        elementCandidatesScratch.clear();
+        held.index.Changed(log, stamp, elementCandidatesScratch);
+        for (const auto position : elementCandidatesScratch) touched.push_back({position, EveryNote});
+        if (!known) totals.tableChangesWhole++;
+        return;
+    }
+    auto& places = changedPlacesScratch;
+    feed.JoinedSince(noted, places);
+    if (places.empty()) return;
+    auto& marks = touchedMarksScratch;
+    marks.assign(held.index.Size(), 0u);
+    for (const auto& place : places) {
+        const auto at = counted ? place.position : EveryNote;
+        held.index.In(place.begin, place.end, [&](std::uint32_t position) {
+            if (marks[position] != 0u) {
+                auto& seen = touched[marks[position] - 1u];
+                seen.notedAt = std::max(seen.notedAt, at);
+                return;
+            }
+            touched.push_back({position, at});
+            marks[position] = static_cast<std::uint32_t>(touched.size());
+        });
     }
 }
 

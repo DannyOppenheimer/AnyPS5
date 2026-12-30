@@ -225,11 +225,9 @@ inline void DrawRecorder::promoteSurfaceToStorage(const Context& context, const 
         std::sort(groups.begin(), groups.end());
         groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
         for (const auto group : groups) {
-            if (const auto lt = lineageTables.find(group); lt != lineageTables.end()) {
-                for (const auto key : lt->second) {
-                    if (const auto held = tableImages.find(key); held != tableImages.end()) {
-                        for (std::size_t pos = 0; pos < held->second.records.size(); ++pos) invalidateTablePos(held->second, pos);
-                    }
+            if (const auto family = tableFamilies.find(group); family != tableFamilies.end()) {
+                for (const auto& member : family->second.members) {
+                    for (std::size_t pos = 0; pos < member.table->records.size(); ++pos) invalidateTablePos(*member.table, pos);
                 }
             }
         }

@@ -469,16 +469,31 @@ void testWaitersHearOfNewAndSeededRecords() {
     SurfaceTable table(device, shared, gpuWrites);
     std::string reason;
     std::uint64_t cursor = table.Creations();
-    std::vector<std::uint64_t> addresses;
+    std::vector<SurfaceKey> shapes;
     const auto record = table.Create(Key(0xc00080000ull), words, reason);
-    Expect(record != nullptr && table.CreatedSince(cursor, addresses) && addresses == std::vector<std::uint64_t>{0xc00080000ull}, "a new record is told to waiting table elements");
-    addresses.clear();
+    Expect(record != nullptr && table.CreatedSince(cursor, shapes) && shapes == std::vector<SurfaceKey>{Key(0xc00080000ull)}, "a new record is told to waiting table elements");
+    shapes.clear();
     Expect(!table.HoldsSeededBacking(Key(0xc00080000ull)), "a record without content does not back an element yet");
     static_cast<void>(table.Seed(record));
-    Expect(table.HoldsSeededBacking(Key(0xc00080000ull)) && table.CreatedSince(cursor, addresses) && addresses == std::vector<std::uint64_t>{0xc00080000ull}, "a record that starts to back an element is told again");
-    addresses.clear();
+    Expect(table.HoldsSeededBacking(Key(0xc00080000ull)) && table.CreatedSince(cursor, shapes) && shapes == std::vector<SurfaceKey>{Key(0xc00080000ull)}, "a record that starts to back an element is told again");
+    shapes.clear();
     static_cast<void>(table.Seed(record));
-    Expect(table.CreatedSince(cursor, addresses) && addresses.empty(), "seeding it again tells nobody");
+    Expect(table.CreatedSince(cursor, shapes) && shapes.empty(), "seeding it again tells nobody");
+}
+
+void testWhichRecordMayServeAWaitingShape() {
+    const auto asked = Key(0xc00080000ull);
+    auto made = asked;
+    Expect(MayServe(made, asked), "a record serves its own shape");
+    made.depth = 6u;
+    made.bytes *= 6u;
+    Expect(MayServe(made, asked), "a record with more layers may hold the shape as one of them");
+    made = asked;
+    made.width *= 2u;
+    Expect(!MayServe(made, asked), "a record of another size can't serve the shape");
+    made = asked;
+    made.address += 0x10000u;
+    Expect(!MayServe(made, asked), "a record elsewhere can't serve the shape");
 }
 
 void testCpuWrittenRecordIsDetiledAgain() {
@@ -1132,6 +1147,7 @@ int main() {
     testBudgetDropsLeastRecentlyUsed();
     testCpuWrittenRecordIsDetiledAgain();
     testWaitersHearOfNewAndSeededRecords();
+    testWhichRecordMayServeAWaitingShape();
     testReclaimEvictsIdleReadySurfaces();
     testReliefKeepsImagesUntilTheGpuIsDone();
     testReliefNeeded();

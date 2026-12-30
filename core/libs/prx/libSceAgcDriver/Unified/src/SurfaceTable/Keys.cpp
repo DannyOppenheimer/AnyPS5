@@ -107,6 +107,11 @@ bool SameBacking(const SurfaceKey& left, const SurfaceKey& right) {
     return Graphics::BlockWidth(left.format) == 1u && Graphics::BlockWidth(right.format) == 1u && Graphics::BytesPerElement(left.format) == Graphics::BytesPerElement(right.format);
 }
 
+bool MayServe(const SurfaceKey& made, const SurfaceKey& asked) {
+    if (SameBacking(made, asked)) return true;
+    return made.address == asked.address && made.format == asked.format && made.tileMode == asked.tileMode && made.width == asked.width && made.height == asked.height && made.mips == asked.mips && made.samples == asked.samples;
+}
+
 bool SameBlockTexels(const SurfaceKey& left, const SurfaceKey& right) {
     if (left.address != right.address || left.bytes != right.bytes || left.mips != right.mips || left.samples != right.samples) return false;
     const auto leftBlock = Graphics::BlockWidth(left.format);
