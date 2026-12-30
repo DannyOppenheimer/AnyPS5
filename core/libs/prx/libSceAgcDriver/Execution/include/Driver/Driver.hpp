@@ -714,6 +714,7 @@ private:
     std::atomic<std::uint32_t> flipHolders{0};
     std::shared_ptr<FlipWork> lastFlipWork;
 #if ANYPS5_UNIFIED
+    std::mutex trailingMutex;
     std::map<std::uint64_t, std::shared_ptr<FlipWork>> trailingFlips;
     std::atomic<std::uint32_t> trailingFlipCount{0};
 #endif

@@ -1732,6 +1732,14 @@ Optimisations have broken these before, so:
   Tests: `agc_unified_images` (`testARecordMadeAheadIsCheckedAtItsFirstUse`), `agc_driver_unified_table_storm` (`AGC_STORM_SEED=7930` failed in the
   first submission).
 
+- **I132. The record thread does not wait for, or work out, what another thread can do.** No picture fault behind it; three small places in the cabin of 007.
+  (a) The report at the end of a frame (`finishTrailingFlip`) needs the driver's one large lock. When that is taken, the entry goes to the thread for releases. The map of open entries has a lock of its own (`trailingMutex`).
+  An entry only marks its own flip as finished, so the order between two of them does not matter.
+  (b) Preparing the arguments of indirect draws ahead records waiting uploads only when one of them touches these arguments (`UploadsPendingBeside`), not whenever any upload waits.
+  (c) The builder works out the number under which the record thread finds the setup of a compute job (`Draw::computeShape`, `DrawChain::ComputeShapeOf`). The number is made of addresses of the program's parts; a setup keeps these parts alive (`Chain::opener`), so an
+  address cannot come back with another program while its setup is held. A setup without its opener breaks this.
+  Record thread, 007 cabin, by samples: finding a setup 0.30 to 0.07 ms a frame, the report 0.28 to 0, the arguments 0.19 to 0.08. Fetching the draw state into the cache two draws early was tried with it and gave nothing.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

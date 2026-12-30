@@ -146,9 +146,16 @@ inline void DrawRecorder::PrepatchIndirectArguments(const Context& context, std:
     if (!attach(context, attachReason) || ring == nullptr || !space.has_value() || ringAddress == 0u) return;
     auto* recorder = context.recorder;
     const auto commands = recorder->Commands();
-    if (RouteMemory::UploadsPending()) {
+    auto& asked = touchRangesScratch;
+    asked.clear();
+    for (const auto& item : items) {
+        if (item.parameters == nullptr || !item.parameters->indirect.has_value()) continue;
+        const auto& args = *item.parameters->indirect;
+        if (const auto bytes = args.RangeBytes(); bytes != 0u) asked.emplace_back(args.arguments, args.arguments + bytes);
+    }
+    if (RouteMemory::UploadsPendingBeside(asked)) {
         std::vector<std::shared_ptr<void>> kept;
-        if (RouteMemory::RecordUploads(commands, kept) != 0u) totals.residencyLands++;
+        if (RouteMemory::RecordPendingUploads(commands, kept) != 0u) totals.residencyLands++;
         for (auto& object : kept) recorder->Keep(std::move(object));
     }
     const auto serial = recorder->OpenBatchSerial();

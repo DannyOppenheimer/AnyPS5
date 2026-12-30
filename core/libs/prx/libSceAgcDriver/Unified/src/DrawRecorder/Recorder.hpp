@@ -821,7 +821,13 @@ private:
     };
 
     Hand compute;
-    std::array<std::unique_ptr<ComputeSetup>, 2048> computeSetups;
+    struct ComputePlace {
+        std::uint64_t shape = 0;
+        bool usable = false;
+        std::unique_ptr<ComputeSetup> setup;
+    };
+
+    std::array<ComputePlace, 2048> computeSetups;
     ComputeCounts computeCounts;
     ComputeCounts computeCountsBefore;
     ComputeExpected computeExpected;
@@ -916,7 +922,7 @@ private:
         using DrawChain::Miss;
         return miss == Miss::ImageNotReady || miss == Miss::Records || miss == Miss::Ghosts || miss == Miss::Uploads || miss == Miss::Work || miss == Miss::Known || miss == Miss::UnnamedReads;
     }
-    [[nodiscard]] bool readyDispatch(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer);
+    [[nodiscard]] bool readyDispatch(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup* setup);
     [[nodiscard]] static bool passSolves(DrawChain::Miss miss) { return miss == DrawChain::Miss::NotOpen || miss == DrawChain::Miss::Broken || miss == DrawChain::Miss::Pass || miss == DrawChain::Miss::Targets || miss == DrawChain::Miss::State || miss == DrawChain::Miss::Feedback || miss == DrawChain::Miss::Submission || miss == DrawChain::Miss::Surfaces || miss == DrawChain::Miss::Depths || miss == DrawChain::Miss::Clears || miss == DrawChain::Miss::Residency || readySolves(miss); }
     [[nodiscard]] PassStartMiss passFits(const Resolve::ResolvedDraw& draw);
     [[nodiscard]] bool refusesStart(PassStartMiss why);
@@ -1104,7 +1110,7 @@ private:
     DrawChain::Miss recordOnChain(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool direct, bool& emitted);
     static bool shortDispatchAllowed();
     [[nodiscard]] bool prepareCompute(const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup& setup);
-    [[nodiscard]] ComputeSetup* computeSetup(const std::shared_ptr<const Resolve::ResolvedDraw>& offer);
+    [[nodiscard]] ComputeSetup* computeSetup(const std::shared_ptr<const Resolve::ResolvedDraw>& offer, std::uint64_t shape);
     void openComputeRanges(Hand& hand, const Resolve::ResolvedDraw& dispatch);
     [[nodiscard]] DrawChain::Miss computeApart(const Images::SurfaceTable& table);
     [[nodiscard]] DrawChain::Miss computeImages(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& dispatch);

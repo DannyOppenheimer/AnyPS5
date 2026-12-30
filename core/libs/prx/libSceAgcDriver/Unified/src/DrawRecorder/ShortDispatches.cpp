@@ -37,21 +37,16 @@ inline bool DrawRecorder::prepareCompute(const std::shared_ptr<const Resolve::Re
     return true;
 }
 
-inline DrawRecorder::ComputeSetup* DrawRecorder::computeSetup(const std::shared_ptr<const Resolve::ResolvedDraw>& offer) {
-    const auto& program = offer->stages.front().program;
-    if (program.result == nullptr || program.variant == nullptr) return nullptr;
-    auto key = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(program.variant.get()) ^ (reinterpret_cast<std::uintptr_t>(program.result.get()) >> 3u)) + offer->stages.front().slots.size();
-    for (const auto part : offer->layout.keys[0]) key = (key ^ part) * 0xbf58476d1ce4e5b9ull;
-    auto& place = computeSetups[static_cast<std::size_t>((key * 0x9e3779b97f4a7c15ull) >> 53u)];
-    if (place != nullptr) {
-        const auto& held = *place->chain.opener;
-        if (held.stages.front().program.variant == program.variant && held.stages.front().program.result == program.result && held.layout.keys[0] == offer->layout.keys[0] && held.stages.front().slots.size() == offer->stages.front().slots.size()) return place->usable ? place.get() : nullptr;
+inline DrawRecorder::ComputeSetup* DrawRecorder::computeSetup(const std::shared_ptr<const Resolve::ResolvedDraw>& offer, std::uint64_t shape) {
+    if (shape == 0u) return nullptr;
+    auto& place = computeSetups[static_cast<std::size_t>((shape * 0x9e3779b97f4a7c15ull) >> 53u)];
+    if (place.shape != shape) {
+        auto setup = std::make_unique<ComputeSetup>();
+        if (!prepareCompute(offer, *setup)) return nullptr;
+        ++computeCounts.opened;
+        place = {shape, setup->usable, std::move(setup)};
     }
-    auto setup = std::make_unique<ComputeSetup>();
-    if (!prepareCompute(offer, *setup)) return nullptr;
-    ++computeCounts.opened;
-    place = std::move(setup);
-    return place->usable ? place.get() : nullptr;
+    return place.usable ? place.setup.get() : nullptr;
 }
 
 inline void DrawRecorder::openComputeRanges(Hand& hand, const Resolve::ResolvedDraw& dispatch) {
@@ -132,7 +127,7 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     for (std::uint32_t axis = 0; axis < 3u && !indirect; ++axis) {
         if (groups[axis] > context.limits.maxComputeWorkGroupCount[axis]) return Miss::Indirect;
     }
-    auto* const setup = computeSetup(offer);
+    auto* const setup = computeSetup(offer, source.pack->draws[source.index].computeShape);
     if (setup == nullptr) return Miss::Stages;
     auto& chain = setup->chain;
     if (chain.heap != Resolve::HeapDevice()) return Miss::Surfaces;
@@ -263,10 +258,9 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     return Miss::None;
 }
 
-inline bool DrawRecorder::readyDispatch(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer) {
+inline bool DrawRecorder::readyDispatch(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup* setup) {
     const auto& dispatch = *offer;
     auto* const table = Resolve::Surfaces();
-    auto* const setup = computeSetup(offer);
     if (context.recorder == nullptr || table == nullptr || setup == nullptr || (setup->vain >= DispatchReadyTries && (++setup->waits % DispatchReadyPause) != 0u)) return false;
     const auto& stage = dispatch.stages.front();
     recordingProgram = stage.program.codeAddress;

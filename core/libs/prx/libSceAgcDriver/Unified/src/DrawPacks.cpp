@@ -789,6 +789,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     entry.pushBytes = layout.pushBytes;
     entry.wordBytes = layout.wordBytes;
     entry.layout = layout.key;
+    entry.computeShape = computes ? DrawChain::ComputeShapeOf(draw) : 0u;
     entry.step = draw.operation.barrierEpoch;
     entry.spansEnd = spans;
     entry.readsEnd = reads;

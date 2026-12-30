@@ -35,14 +35,19 @@ void Driver::finishTrailingFlip(std::uint64_t serial) {
     if (trailingFlipCount.load(std::memory_order_acquire) == 0u) return;
     std::shared_ptr<FlipWork> work;
     {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(trailingMutex);
         const auto found = trailingFlips.find(serial);
         if (found == trailingFlips.end()) return;
         work = std::move(found->second);
         trailingFlips.erase(found);
         trailingFlipCount.fetch_sub(1u, std::memory_order_release);
     }
-    finishFlipWork(work, submitFlipWork(0u, SubmitCause::EndOfSubmission));
+    const auto workSerial = submitFlipWork(0u, SubmitCause::EndOfSubmission);
+    if (std::unique_lock isFree(mutex, std::try_to_lock); !isFree.owns_lock()) {
+        Unified::Releases::Queue([this, work = std::move(work), workSerial] { finishFlipWork(work, workSerial); });
+        return;
+    }
+    finishFlipWork(work, workSerial);
 }
 
 void Driver::completeRouted(std::uint64_t serial) {
@@ -86,6 +91,7 @@ bool Driver::enqueueRouted(Submission& submission) {
     bool holds = submission.holdsFlip;
     bool working = submission.flipWork != nullptr;
     if (working && submission.flipWork->trails) {
+        std::lock_guard lock(trailingMutex);
         trailingFlips.emplace(submission.serial, submission.flipWork);
         trailingFlipCount.fetch_add(1u, std::memory_order_release);
         working = false;

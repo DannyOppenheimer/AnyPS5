@@ -236,6 +236,19 @@ Miss SameShape(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw&
     return sameState(opener, next);
 }
 
+std::uint64_t ComputeShapeOf(const Resolve::ResolvedDraw& dispatch) {
+    if (dispatch.stages.empty()) return 0u;
+    const auto& stage = dispatch.stages.front();
+    if (stage.program.result == nullptr || stage.program.variant == nullptr) return 0u;
+    ShapeHash hash;
+    hash.Add(stage.program.result.get());
+    hash.Add(stage.program.variant.get());
+    hash.Add(stage.slots.size());
+    hash.Add(dispatch.layout.keys[0].size());
+    for (const auto part : dispatch.layout.keys[0]) hash.Add(static_cast<std::uint64_t>(part));
+    return hash.Value();
+}
+
 std::uint64_t ShapeOf(const Resolve::ResolvedDraw& draw) {
     if (!draw.complete || draw.state == nullptr || draw.stages.empty()) return 0u;
     ShapeHash hash;

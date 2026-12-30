@@ -196,6 +196,7 @@ struct Draw {
     std::uint32_t pushBytes = 0;
     std::uint32_t wordBytes = 0;
     std::uint64_t layout = 0;
+    std::uint64_t computeShape = 0;
     std::uint32_t step = 0;
     std::uint8_t vertexCount = 0;
     bool indexed = false;

@@ -179,7 +179,7 @@ inline void DrawRecorder::Detach(const Context& context) {
     crossPassTargetNext = 0;
     wordsRingCache = {};
     dropBase();
-    for (auto& setup : computeSetups) setup.reset();
+    for (auto& place : computeSetups) place = {};
     compute.chain = &compute.chains.front();
     compute.chainScope = {};
     clearChainRanges(compute);

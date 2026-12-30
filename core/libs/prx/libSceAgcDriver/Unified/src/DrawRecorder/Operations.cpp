@@ -425,17 +425,17 @@ inline bool DrawRecorder::RecordShortDispatch(const Context& context, const std:
     dispatchesAhead = ahead ? &ahead : nullptr;
     try {
         miss = recordShortDispatch(context, offer, groups, source, emitted);
-        if (!emitted && readySolves(miss) && readyDispatch(context, offer)) {
+        auto* const setup = !emitted && readySolves(miss) ? computeSetup(offer, source.pack->draws[source.index].computeShape) : nullptr;
+        if (setup != nullptr && readyDispatch(context, offer, setup)) {
             miss = recordShortDispatch(context, offer, groups, source, emitted);
             if (!emitted && (miss == Miss::Known || miss == Miss::Uploads) && RouteMemory::UploadsPendingNow()) {
                 recordUploads(*context.recorder);
                 compute.chainScope = {};
                 miss = recordShortDispatch(context, offer, groups, source, emitted);
             }
-            auto* const setup = computeSetup(offer);
             const bool vain = !emitted && miss != Miss::None;
             if (vain) ++computeCounts.readiedInVain;
-            if (setup != nullptr) setup->vain = vain ? setup->vain + 1u : 0u;
+            setup->vain = vain ? setup->vain + 1u : 0u;
         }
         if (emitted) {
             landWrites();
