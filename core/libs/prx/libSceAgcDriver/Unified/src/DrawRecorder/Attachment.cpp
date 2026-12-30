@@ -30,6 +30,7 @@ inline void DrawRecorder::Detach(const Context& context) {
     helperMerges.Drop();
     std::lock_guard lock(mutex);
     if (device != replaced && device != VK_NULL_HANDLE) return;
+    if (CommandEncoder::Enabled()) CommandEncoder::Drain();
     const bool destroyHandles = device == replaced && device != VK_NULL_HANDLE;
     const auto destroyLayout = destroyHandles ? context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout") : nullptr;
     const auto destroyPool = destroyHandles ? context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool") : nullptr;

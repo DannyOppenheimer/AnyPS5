@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -51,10 +52,71 @@ VKAPI_ATTR VkResult VKAPI_CALL makePool(VkDevice, const VkCommandPoolCreateInfo*
     return VK_SUCCESS;
 }
 
+struct Submit2Seen {
+    VkQueue queue = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkCommandBuffer command = VK_NULL_HANDLE;
+    std::uint64_t waitValue = 0;
+    std::uint64_t signalValue = 0;
+    std::thread::id thread;
+};
+
+std::vector<Submit2Seen> submits2;
+std::atomic<std::uint32_t> allocCalls{0};
+std::atomic<std::uint32_t> sparseCalls{0};
+std::atomic<std::uint32_t> fenceWaits{0};
+std::atomic<std::uint32_t> destroyCalls{0};
+std::atomic<bool> blockWork{false};
+std::atomic<bool> workEntered{false};
+
+VKAPI_ATTR VkResult VKAPI_CALL takeSubmit2(VkQueue queue, std::uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
+    for (std::uint32_t i = 0; i < count; ++i) {
+        Submit2Seen entry;
+        entry.queue = queue;
+        entry.fence = fence;
+        entry.thread = std::this_thread::get_id();
+        if (submits[i].commandBufferInfoCount != 0u) entry.command = submits[i].pCommandBufferInfos[0].commandBuffer;
+        if (submits[i].waitSemaphoreInfoCount != 0u) entry.waitValue = submits[i].pWaitSemaphoreInfos[0].value;
+        if (submits[i].signalSemaphoreInfoCount != 0u) entry.signalValue = submits[i].pSignalSemaphoreInfos[0].value;
+        submits2.push_back(entry);
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL takeAlloc(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* memory) {
+    allocCalls.fetch_add(1u, std::memory_order_acq_rel);
+    *memory = reinterpret_cast<VkDeviceMemory>(std::uintptr_t{0x99});
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL takeSparse(VkQueue, std::uint32_t, const VkBindSparseInfo*, VkFence) {
+    sparseCalls.fetch_add(1u, std::memory_order_acq_rel);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL takeWaitFences(VkDevice, std::uint32_t, const VkFence*, VkBool32, std::uint64_t) {
+    fenceWaits.fetch_add(1u, std::memory_order_acq_rel);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL takeDestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {
+    destroyCalls.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+void blockingWork(std::byte*) {
+    workEntered.store(true, std::memory_order_release);
+    while (blockWork.load(std::memory_order_acquire)) std::this_thread::yield();
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL deviceProc(VkDevice, const char* name) {
     if (std::strcmp(name, "vkCmdSetDepthBias2EXT") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeBias);
     if (std::strcmp(name, "vkCmdSetLineWidth") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeWidth);
     if (std::strcmp(name, "vkCreateCommandPool") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&makePool);
+    if (std::strcmp(name, "vkQueueSubmit2") == 0 || std::strcmp(name, "vkQueueSubmit2KHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeSubmit2);
+    if (std::strcmp(name, "vkAllocateMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeAlloc);
+    if (std::strcmp(name, "vkQueueBindSparse") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeSparse);
+    if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeWaitFences);
+    if (std::strcmp(name, "vkDestroyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeDestroyBuffer);
     return nullptr;
 }
 
@@ -129,6 +191,48 @@ int main() {
     setWidth(commands, 1.0f);
     setWidth(commands, 2.0f);
     Expect(says(CommandEncoder::Line(), "direct on the record thread 2 (most vkCmdSetLineWidth 2)"), "a command that stops the record thread is named");
+    {
+        const auto gfxQueue = reinterpret_cast<VkQueue>(std::uintptr_t{0x40});
+        const auto sparseQueue = reinterpret_cast<VkQueue>(std::uintptr_t{0x41});
+        const auto fence = reinterpret_cast<VkFence>(std::uintptr_t{0x50});
+        const auto sem = reinterpret_cast<VkSemaphore>(std::uintptr_t{0x60});
+        const auto buffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x70});
+        CommandEncoder::SetGraphicsQueue(gfxQueue);
+        const auto submit2Fn = reinterpret_cast<PFN_vkQueueSubmit2>(encoded(device, "vkQueueSubmit2"));
+        const auto allocFn = reinterpret_cast<PFN_vkAllocateMemory>(encoded(device, "vkAllocateMemory"));
+        const auto sparseFn = reinterpret_cast<PFN_vkQueueBindSparse>(encoded(device, "vkQueueBindSparse"));
+        const auto waitFencesFn = reinterpret_cast<PFN_vkWaitForFences>(encoded(device, "vkWaitForFences"));
+        const auto destroyBufFn = reinterpret_cast<PFN_vkDestroyBuffer>(encoded(device, "vkDestroyBuffer"));
+        VkSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, sem, 11u, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u};
+        VkCommandBufferSubmitInfo cmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, commands, 0u};
+        VkSemaphoreSubmitInfo signalInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, sem, 22u, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u};
+        VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0u, 1u, &waitInfo, 1u, &cmdInfo, 1u, &signalInfo};
+        Expect(submit2Fn(gfxQueue, 1u, &submit, fence) == VK_SUCCESS, "vkQueueSubmit2 succeeds");
+        Expect(waitFencesFn(device, 1u, &fence, VK_TRUE, 1000u) == VK_SUCCESS, "vkWaitForFences drains deferred vkQueueSubmit2");
+        Expect(submits2.size() == 1u && submits2[0].queue == gfxQueue && submits2[0].fence == fence && submits2[0].command == commands && submits2[0].waitValue == 11u && submits2[0].signalValue == 22u && submits2[0].thread != std::this_thread::get_id(), "vkQueueSubmit2 replays on encoder thread with all fields");
+        static_cast<void>(CommandEncoder::Line());
+        blockWork.store(true, std::memory_order_release);
+        workEntered.store(false, std::memory_order_release);
+        static_cast<void>(CommandEncoder::BeginWork(&blockingWork, 16u));
+        CommandEncoder::EndWork();
+        CommandEncoder::Flush();
+        while (!workEntered.load(std::memory_order_acquire)) std::this_thread::yield();
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        VkBindSparseInfo bindInfo{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+        std::thread other([&] {
+            Expect(allocFn(device, &allocInfo, nullptr, &mem) == VK_SUCCESS, "vkAllocateMemory runs without draining");
+            Expect(sparseFn(sparseQueue, 1u, &bindInfo, VK_NULL_HANDLE) == VK_SUCCESS, "dedicated sparse queue runs without draining");
+            Expect(waitFencesFn(device, 1u, &fence, VK_TRUE, 1000u) == VK_SUCCESS, "vkWaitForFences does not drain when no submit is queued");
+            destroyBufFn(device, buffer, nullptr);
+        });
+        other.join();
+        Expect(allocCalls.load() == 1u && sparseCalls.load() == 1u && destroyCalls.load() == 1u, "non-draining calls all executed while encoder was busy");
+        const auto summary = CommandEncoder::Line();
+        Expect(says(summary, "drains 0") && says(summary, "direct 1"), "cross-thread alloc, sparse bind, fence wait, and destroy never drained the encoder");
+        blockWork.store(false, std::memory_order_release);
+        CommandEncoder::Drain();
+    }
     if (failures == 0) std::puts("unified command encoder: all checks passed");
     return failures == 0 ? 0 : 1;
 }

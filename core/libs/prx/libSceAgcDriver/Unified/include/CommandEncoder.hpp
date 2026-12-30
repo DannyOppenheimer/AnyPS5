@@ -11,6 +11,7 @@ namespace AgcDriver::Unified::CommandEncoder {
 
 [[nodiscard]] bool Enabled();
 [[nodiscard]] PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, std::uint32_t queueFamily);
+void SetGraphicsQueue(VkQueue queue);
 void AttachThisThread();
 void BeginBatch();
 void EndBatch();
