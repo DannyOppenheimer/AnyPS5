@@ -202,6 +202,27 @@ private:
         bool shared = false;
     };
     [[nodiscard]] StagingRoom stagingRoom(std::size_t bytes);
+    struct RoomPool {
+        static constexpr std::size_t FewestIdle = 4;
+        static constexpr std::size_t Most = 128;
+        static constexpr std::uint32_t Supplies = 1024;
+
+        SrwMutex mutex;
+        std::vector<std::shared_ptr<Graphics::Buffer>> buffers;
+        std::size_t next = 0;
+        std::size_t asked = 0;
+        std::size_t idle = FewestIdle;
+        std::uint32_t supplies = 0;
+        bool unusable = false;
+    };
+    [[nodiscard]] UploadRoom openRoom();
+    void supplyRooms();
+    std::size_t recordFromRooms(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
+    RoomPool rooms;
+    std::vector<UploadRoom> takenRoomsScratch;
+    std::vector<FlatUpload> restUploadsScratch;
+    std::uint64_t roomUploads = 0;
+    std::uint64_t roomBytes = 0;
     std::uint32_t recordMasks(VkCommandBuffer commands, std::span<const MaskedUpload> masks, std::vector<std::shared_ptr<void>>& kept);
     std::shared_ptr<UploadScatter> scatter;
     bool scatterMade = false;

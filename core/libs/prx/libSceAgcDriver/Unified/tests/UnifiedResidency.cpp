@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #endif
 #include <cstdio>
+#include <deque>
 #include <stdexcept>
 #include <string_view>
 #include <cstring>
@@ -376,6 +377,114 @@ void testPagesWithoutAMirrorSettle() {
     Expect(collect() == 1u && !uploads.Take().empty() && collect() == 0u, "from then on its changes are uploaded");
     core.Unregister(last, 2 * PageBytes);
     core.SetStagedHashes(false);
+}
+
+void testLargeUploadsLieInRooms() {
+    constexpr std::uint64_t Pages = 2 * ChunkBytes / PageBytes;
+    GuestBlock guest;
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    std::vector<std::shared_ptr<std::vector<std::byte>>> memory;
+    std::size_t most = 3;
+    std::size_t opened = 0;
+    uploads.SetRooms([&]() -> UploadRoom {
+        auto idle = std::ranges::find_if(memory, [](const auto& room) { return room.use_count() == 1; });
+        if (idle == memory.end()) {
+            if (memory.size() == most) return {};
+            memory.push_back(std::make_shared<std::vector<std::byte>>(UploadRooms::RoomBytes));
+            idle = std::prev(memory.end());
+        }
+        ++opened;
+        return {(*idle)->data(), (*idle)->size(), static_cast<std::uint64_t>(idle - memory.begin()) + 1u, *idle};
+    });
+    Expect(residency.Add(guest.base, 2 * ChunkBytes) && uploads.Prepare(guest.base, 2 * ChunkBytes, 1), "the test buffer is resident");
+    std::mt19937 random(9);
+    std::vector<std::byte> mirror(2 * ChunkBytes);
+    struct Sent {
+        std::vector<FlatUpload> flat;
+        std::vector<UploadRoom> rooms;
+        std::vector<std::byte> image;
+    };
+    std::deque<Sent> sent;
+    std::vector<MaskedUpload> masks;
+    UploadByteSlab bytes;
+    UploadByteSlab maskBytes;
+    std::size_t inRooms = 0;
+    std::size_t outside = 0;
+    for (unsigned round = 0; round < 400; ++round) {
+        for (unsigned change = 0; change < 1u + random() % 6u; ++change) {
+            const auto whole = random() % 3u != 0u;
+            const auto first = whole ? random() % Pages * PageBytes : random() % (Pages * PageBytes - 64u);
+            const auto size = whole ? std::min<std::uint64_t>(1u + random() % 40u, Pages - first / PageBytes) * PageBytes : 1u + random() % 64u;
+            std::memset(guest.At(first), static_cast<int>(random() % 256u), size);
+            uploads.NoteDirty(std::array{DirtyRange{guest.base + first, size}});
+        }
+        most = 1u + random() % 6u;
+        if (random() % 3u != 0u) {
+            Sent batch;
+            uploads.TakeFlat(batch.flat, bytes, masks, maskBytes, &batch.rooms);
+            Expect(masks.empty(), "no page is masked without its old content");
+            std::uint64_t last = 0;
+            for (const auto& upload : batch.flat) {
+                const bool roomed = std::ranges::any_of(batch.rooms, [&](const UploadRoom& room) { return room.Holds(upload.data); });
+                ++(roomed ? inRooms : outside);
+                Expect(!roomed || upload.dataSize >= UploadRooms::Smallest, "small pieces stay in plain memory");
+                Expect(upload.order > last, "the order of the changes is kept");
+                last = upload.order;
+                std::memcpy(mirror.data() + (upload.guest - guest.base), upload.data, upload.dataSize);
+            }
+            batch.image.assign(guest.At(0), guest.At(0) + mirror.size());
+            Expect(mirror == batch.image, "a batch taken now holds the present content");
+            sent.push_back(std::move(batch));
+        }
+        while (sent.size() > random() % 4u) {
+            for (const auto& upload : sent.front().flat) {
+                if (std::ranges::none_of(sent.front().rooms, [&](const UploadRoom& room) { return room.Holds(upload.data); })) continue;
+                const auto at = upload.guest - guest.base;
+                const bool later = std::ranges::any_of(sent.front().flat, [&](const FlatUpload& other) { return other.order > upload.order && other.guest < upload.guest + upload.dataSize && upload.guest < other.guest + other.dataSize; });
+                Expect(later || std::memcmp(sent.front().image.data() + at, upload.data, upload.dataSize) == 0, "a room keeps its bytes until its batch is done");
+            }
+            sent.pop_front();
+        }
+    }
+    Expect(inRooms > 200u && outside > 200u && opened > 20u, "both kinds of memory were used");
+    uploads.SetRooms({});
+}
+
+void testRangesLargerThanARoomAreDivided() {
+    constexpr std::uint64_t Bytes = 4 * UploadRooms::RoomBytes;
+    std::vector<std::byte> storage(2 * Bytes + ChunkBytes);
+    auto base = (reinterpret_cast<std::uint64_t>(storage.data()) + ChunkBytes - 1u) & ~(ChunkBytes - 1u);
+    if (MirrorSegmentBase(base) != MirrorSegmentBase(base + Bytes - 1u)) base += Bytes;
+    for (std::size_t index = 0; index < Bytes; ++index) reinterpret_cast<std::byte*>(base)[index] = static_cast<std::byte>(index * 2654435761u >> 24u);
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    std::vector<std::shared_ptr<std::vector<std::byte>>> memory;
+    uploads.SetRooms([&]() -> UploadRoom {
+        memory.push_back(std::make_shared<std::vector<std::byte>>(UploadRooms::RoomBytes));
+        return {memory.back()->data(), memory.back()->size(), memory.size(), memory.back()};
+    });
+    Expect(residency.Add(base, Bytes) && uploads.Prepare(base, Bytes, 1), "the large range is resident");
+    static_cast<void>(uploads.Take());
+    const DirtyRange dirty{base + 100u, 2u * UploadRooms::RoomBytes + UploadRooms::RoomBytes / 2u + 77u};
+    uploads.NoteDirty(std::array{dirty});
+    std::vector<FlatUpload> flat;
+    std::vector<MaskedUpload> masks;
+    std::vector<UploadRoom> rooms;
+    UploadByteSlab bytes;
+    UploadByteSlab maskBytes;
+    uploads.TakeFlat(flat, bytes, masks, maskBytes, &rooms);
+    auto at = dirty.address;
+    for (const auto& upload : flat) {
+        Expect(upload.guest == at && upload.dataSize <= UploadRooms::RoomBytes && std::memcmp(upload.data, reinterpret_cast<const void*>(at), upload.dataSize) == 0, "each part continues the one before with its bytes");
+        Expect(upload.device - flat.front().device == at - dirty.address && upload.offset - flat.front().offset == at - dirty.address, "and goes to its place on the card");
+        Expect(std::ranges::any_of(rooms, [&](const UploadRoom& room) { return room.Holds(upload.data); }), "from memory the card reads");
+        at += upload.dataSize;
+        Expect(at == dirty.address + dirty.size || at % PageBytes == 0u, "the parts meet at pages");
+    }
+    Expect(flat.size() == 3u && at == dirty.address + dirty.size, "together they are the whole range");
 }
 
 struct UploadViews {
@@ -1370,6 +1479,8 @@ int main() {
     testReleaseKeepsPendingSlices();
     testBusyUploadReceipts();
     testPagesWithoutAMirrorSettle();
+    testLargeUploadsLieInRooms();
+    testRangesLargerThanARoomAreDivided();
     testGuardedDirtyUploadSkipsNewerGpuWrite();
     testRunsOfOnePageUploadLikeSingleRanges();
     testScatterDescribesEveryByte();

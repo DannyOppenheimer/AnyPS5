@@ -1819,6 +1819,15 @@ Optimisations have broken these before, so:
   Test: `agc_unified_residency` (`testPagesWithoutAMirrorSettle`, fails without the rule).
 
 
+- **I141. Uploads of a page and more are gathered in memory the card reads itself.** No picture fault behind it. The collection copied changed memory into memory of its own, and the record thread copied it once more into a staging buffer: 7 to 21 MB a frame through its own cache.
+  Rule: (a) `UploadRooms` are blocks of 1 MiB the processor writes through its cache and the card can read. The collection puts every piece of 4 KB and more there; the record thread only writes the copy command (`recordFromRooms`). Smaller pieces and masked pages still go through the staging buffer, because the scatter job wants them side by side.
+  (b) A block belongs to every batch that has pieces in it (`kept`) and to the collection while it still has room. It is used again when only the pool holds it. The bytes behind the last piece may be written while the card reads the pieces before them.
+  (c) Copies of one take may not overlap: their order inside one command buffer is not defined. So blocks are read directly only after `KeepNewest`; without the scatter job everything takes the old way.
+  (d) Only the record thread makes blocks (`supplyRooms`, as many idle ones as the last takes needed, at most 128). If none is idle, the piece goes the old way. Memory the processor reads through its cache is needed, since checksums are taken from the copy; without such memory there are no blocks.
+  Record thread, uploads: Stray 0.66 to 0.37 ms a frame, Astro Bot 1.50 to 0.84, 007 0.44 to 0.35. Together with I140, one run each: Stray's median 18.2 to 18.5 ms (before 18.6 to 18.7), Astro Bot 19.4 (before 19.5 to 19.9), 007 unchanged.
+  Counter: `[recode-residency]`, "of them without a copy". Tests: `agc_unified_residency` (`testLargeUploadsLieInRooms`, `testRangesLargerThanARoomAreDivided`), `agc_driver_unified_memory_copy`, the storms.
+
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

@@ -51,6 +51,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
         useGranules = granules;
     }
     uploads->SetAccessible(GuestMemory::Accessible);
+    uploads->SetRooms([this] { return openRoom(); });
     uploads->SetView([](std::uint64_t address, std::size_t bytes) { return static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(address, bytes)); });
     if (MirrorAddressing()) {
         constexpr auto tableBytes = Abi::MirrorTableWords * sizeof(std::uint32_t);
@@ -99,6 +100,13 @@ void ResidencyService::Detach() {
     activeStaging.reset();
     activeStagingOffset = 0;
     stagingPool.clear();
+    takenRoomsScratch.clear();
+    {
+        std::lock_guard roomLock(rooms.mutex);
+        rooms.buffers.clear();
+        rooms.next = 0;
+        rooms.unusable = false;
+    }
     scatter.reset();
     scatterMade = false;
     {

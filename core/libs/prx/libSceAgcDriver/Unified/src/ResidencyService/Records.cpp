@@ -48,6 +48,71 @@ std::shared_ptr<Graphics::Buffer> ResidencyService::staging(std::size_t bytes) {
     return created;
 }
 
+UploadRoom ResidencyService::openRoom() {
+    std::lock_guard lock(rooms.mutex);
+    ++rooms.asked;
+    for (std::size_t looked = 0; looked < rooms.buffers.size(); ++looked) {
+        rooms.next = (rooms.next + 1u) % rooms.buffers.size();
+        const auto& buffer = rooms.buffers[rooms.next];
+        if (buffer.use_count() != 1) continue;
+        return {buffer->Bytes().data(), buffer->Bytes().size(), reinterpret_cast<std::uint64_t>(buffer->Handle()), buffer};
+    }
+    return {};
+}
+
+void ResidencyService::supplyRooms() {
+    std::size_t missing = 0;
+    {
+        std::lock_guard lock(rooms.mutex);
+        if (rooms.unusable) return;
+        if (++rooms.supplies % RoomPool::Supplies == 0u) rooms.idle = std::max(RoomPool::FewestIdle, rooms.idle * 3u / 4u);
+        rooms.idle = std::max(rooms.idle, std::exchange(rooms.asked, 0u) + 1u);
+        const auto idle = static_cast<std::size_t>(std::ranges::count_if(rooms.buffers, [](const auto& buffer) { return buffer.use_count() == 1; }));
+        missing = std::min(rooms.idle - std::min(rooms.idle, idle), RoomPool::Most - std::min(RoomPool::Most, rooms.buffers.size()));
+    }
+    for (; missing != 0u; --missing) {
+        auto buffer = std::make_shared<Graphics::Buffer>(*context, UploadRooms::RoomBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        const bool usable = buffer->Mapped() && buffer->HostCached();
+        std::lock_guard lock(rooms.mutex);
+        rooms.unusable = !usable;
+        if (!usable) return;
+        rooms.buffers.push_back(std::move(buffer));
+    }
+}
+
+std::size_t ResidencyService::recordFromRooms(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
+    restUploadsScratch.clear();
+    copyRegionsScratch.clear();
+    const UploadRoom* room = nullptr;
+    std::uint64_t target = 0;
+    std::size_t recorded = 0;
+    const auto copy = [&] {
+        if (!copyRegionsScratch.empty()) cmdCopyBufferFn(commands, bufferOf(room->handle), bufferOf(target), static_cast<std::uint32_t>(copyRegionsScratch.size()), copyRegionsScratch.data());
+        copyRegionsScratch.clear();
+    };
+    for (const auto& upload : takenUploadsScratch) {
+        const auto* held = room;
+        if (held == nullptr || !held->Holds(upload.data)) {
+            const auto found = std::ranges::find_if(takenRoomsScratch, [&](const UploadRoom& other) { return other.Holds(upload.data); });
+            held = found != takenRoomsScratch.end() ? &*found : nullptr;
+        }
+        if (held == nullptr || upload.dataSize == 0u) {
+            restUploadsScratch.push_back(upload);
+            continue;
+        }
+        if (held != room || upload.handle != target) copy();
+        room = held;
+        target = upload.handle;
+        copyRegionsScratch.push_back(VkBufferCopy{static_cast<VkDeviceSize>(upload.data - held->bytes), upload.offset, upload.dataSize});
+        roomBytes += upload.dataSize;
+        ++recorded;
+    }
+    copy();
+    roomUploads += recorded;
+    for (auto& taken : takenRoomsScratch) kept.push_back(taken.keep);
+    return recorded;
+}
+
 void ResidencyService::refreshPendingLocked() {
     if (device && device->Blocked()) {
         bindBlocked.store(true, std::memory_order_release);
@@ -140,7 +205,8 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         return std::nullopt;
     }
     bindBlocked.store(false, std::memory_order_release);
-    uploads->TakeFlat(takenUploadsScratch, takenBytesScratch, takenMasksScratch, takenMaskBytesScratch);
+    uploads->TakeFlat(takenUploadsScratch, takenBytesScratch, takenMasksScratch, takenMaskBytesScratch, &takenRoomsScratch);
+    supplyRooms();
     struct InvalidateFailedRecord {
         const std::vector<FlatUpload>& items;
         const std::vector<MaskedUpload>& masks;
@@ -180,16 +246,19 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
     Graphics::RecordMemoryBarrier(*context, commands, ResidentStages, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
     if (cmdCopyBufferFn == nullptr) cmdCopyBufferFn = context->Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
     bool scattered = false;
+    const bool direct = scatters && !takenRoomsScratch.empty();
+    if (direct) static_cast<void>(recordFromRooms(commands, kept));
+    const std::span<const FlatUpload> rest = direct ? restUploadsScratch : takenUploadsScratch;
     if (scatters) scatter->Begin();
     std::uint32_t maskBlocks = 0;
     for (const auto& entry : masks) maskBlocks += UploadScatter::BlocksOf(entry);
     const auto maskBytes = maskBlocks * UploadScatter::MaskedBytes;
     std::span<const MaskedUpload> open = masks;
-    for (std::size_t chunkStart = 0; chunkStart < taken.size();) {
+    for (std::size_t chunkStart = 0; chunkStart < rest.size();) {
         std::size_t chunkEnd = chunkStart;
         std::size_t chunkBytes = 0;
-        while (chunkEnd < taken.size()) {
-            const auto nextSize = taken[chunkEnd].dataSize;
+        while (chunkEnd < rest.size()) {
+            const auto nextSize = rest[chunkEnd].dataSize;
             if (chunkEnd > chunkStart && chunkBytes + nextSize > StagingChunkBytes) break;
             chunkBytes += nextSize;
             ++chunkEnd;
@@ -198,9 +267,9 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         std::size_t gathered = 0;
         std::uint32_t blocks = 0;
         for (std::size_t idx = chunkStart; scatters && idx < chunkEnd; ++idx) {
-            if (!UploadScatter::Fits(taken[idx])) continue;
-            gathered += taken[idx].dataSize;
-            blocks += UploadScatter::BlocksOf(taken[idx]);
+            if (!UploadScatter::Fits(rest[idx])) continue;
+            gathered += rest[idx].dataSize;
+            blocks += UploadScatter::BlocksOf(rest[idx]);
         }
         const bool joined = !open.empty() && UploadScatter::Holds(gathered + maskBytes, blocks + maskBlocks);
         if (!joined && !UploadScatter::Holds(gathered, blocks)) {
@@ -232,7 +301,7 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
             copyRegionsScratch.clear();
         };
         for (std::size_t idx = chunkStart; idx < chunkEnd; ++idx) {
-            const auto& upload = taken[idx];
+            const auto& upload = rest[idx];
             if (upload.dataSize == 0u) continue;
             if (blocks != 0u && UploadScatter::Fits(upload)) {
                 CpuCacheProfile::CopyNonTemporal(bytes.data() + packed, upload.data, upload.dataSize);
@@ -273,6 +342,7 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         recorder->EndGpuTiming(timing, uploadBytes);
         recorder->MarkCovered(ResidentAccess);
     }
+    takenRoomsScratch.clear();
     recordedUploads += taken.size() + masks.size();
     recordedBytes += uploadBytes;
     return taken.size() + masks.size();

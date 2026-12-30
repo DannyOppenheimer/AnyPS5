@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Unified/include/MappedPages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PendingFilter.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
+#include "prx/libSceAgcDriver/Unified/include/UploadRooms.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -62,8 +63,15 @@ public:
     static constexpr std::size_t RetainedBytes = std::size_t{64} << 20u;
     static constexpr std::uint32_t RetainedClears = 1u << 16u;
 
+    struct Place {
+        std::size_t block = 0;
+        std::size_t used = 0;
+    };
+
     std::byte* Allocate(std::size_t bytes);
     void TruncateAfter(const std::byte* end);
+    [[nodiscard]] Place Here() const { return blocks.empty() ? Place{} : Place{current, blocks[current].used}; }
+    void ReturnTo(Place place);
     void Clear(std::size_t maxRetain = RetainedBytes);
     [[nodiscard]] std::size_t Held() const;
 
@@ -109,13 +117,14 @@ public:
     void TrackMapped(MappedPages& pages) { mapped = &pages; }
     void SetView(View next);
     void SetAccessible(Accessible next);
+    void SetRooms(UploadRooms::Open source);
     void NoteDirty(std::span<const DirtyRange> ranges);
     void NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ranges, std::uint64_t writtenSeq);
     bool Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     bool PrepareFilled(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     std::vector<PendingUpload> Take();
     void TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes);
-    void TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes, std::vector<MaskedUpload>& outMasks, UploadByteSlab& outMaskBytes);
+    void TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes, std::vector<MaskedUpload>& outMasks, UploadByteSlab& outMaskBytes, std::vector<UploadRoom>* outRooms = nullptr);
     static void Flatten(std::vector<FlatUpload>& uploads, std::vector<MaskedUpload>& masks);
     static void Settle(std::vector<FlatUpload>& uploads, std::vector<MaskedUpload>& masks);
     [[nodiscard]] bool Pending() const;
@@ -130,6 +139,7 @@ private:
     void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false);
     [[nodiscard]] bool snapshotRuns(std::span<const DirtyRange> runs);
     [[nodiscard]] std::span<const ResidentPiece> piecesOf(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] std::span<const ResidentPiece> inRoomSizes(std::span<const ResidentPiece> pieces);
     [[nodiscard]] bool maskRuns(std::span<const DirtyRange> runs);
     void announce(std::span<const DirtyRange> ranges);
     void clearFilterLocked();
@@ -155,6 +165,7 @@ private:
     static constexpr std::size_t FewestMasked = 4;
     std::vector<FlatUpload> pending;
     UploadByteSlab pendingBytes;
+    UploadRooms pendingRooms;
     std::uint64_t queued = 0;
     std::vector<MaskedUpload> masks;
     std::vector<std::uint64_t> maskPages;
@@ -167,6 +178,7 @@ private:
     UploadCounts counts;
     MappedPages* mapped = nullptr;
     std::vector<ResidentPiece> piecesScratch;
+    std::vector<ResidentPiece> partsScratch;
     std::uint64_t windowHandle = 0;
     std::uint64_t windowDevice = 0;
 };

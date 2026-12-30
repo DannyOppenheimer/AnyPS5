@@ -63,6 +63,12 @@ void UploadByteSlab::TruncateAfter(const std::byte* end) {
     }
 }
 
+void UploadByteSlab::ReturnTo(Place place) {
+    if (blocks.empty()) return;
+    for (; current > place.block; --current) blocks[current].used = 0;
+    blocks[current].used = place.used;
+}
+
 void UploadByteSlab::retain(std::size_t bytes) {
     std::size_t held = 0;
     std::erase_if(blocks, [&](const Block& block) {
@@ -142,6 +148,11 @@ void ResidentUploads::clearFilterLocked() {
 void ResidentUploads::SetAccessible(Accessible next) {
     std::lock_guard lock(mutex);
     accessible = next;
+}
+
+void ResidentUploads::SetRooms(UploadRooms::Open source) {
+    std::lock_guard lock(mutex);
+    pendingRooms.SetSource(std::move(source));
 }
 
 namespace {
@@ -262,15 +273,37 @@ std::span<const ResidentPiece> ResidentUploads::piecesOf(std::uint64_t address, 
     return piecesScratch;
 }
 
+std::span<const ResidentPiece> ResidentUploads::inRoomSizes(std::span<const ResidentPiece> pieces) {
+    if (std::ranges::all_of(pieces, [](const ResidentPiece& piece) { return piece.device.bytes <= UploadRooms::RoomBytes; })) return pieces;
+    partsScratch.clear();
+    for (auto piece : pieces) {
+        while (piece.device.bytes != 0u) {
+            const auto end = piece.device.bytes <= UploadRooms::RoomBytes ? piece.guest + piece.device.bytes : (piece.guest + UploadRooms::RoomBytes) & ~(PageBytes - 1u);
+            const auto bytes = end - piece.guest;
+            partsScratch.push_back({piece.guest, {piece.device.handle, piece.device.offset, piece.device.address, bytes}});
+            piece = {end, {piece.device.handle, piece.device.offset + bytes, piece.device.address + bytes, piece.device.bytes - bytes}};
+        }
+    }
+    return partsScratch;
+}
+
 void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry) {
     if (filter != nullptr) filter->Add(address, address + size);
     std::uint64_t covered = 0;
     std::uint64_t mirroredTo = address;
     bool failed = false;
+    const auto held = pendingBytes.Here();
+    const std::byte* heldTo = nullptr;
+    bool inRoom = false;
+    const auto allocate = [&](std::size_t bytes) {
+        auto* const room = pendingRooms.Allocate(bytes);
+        inRoom = room != nullptr;
+        return inRoom ? room : pendingBytes.Allocate(bytes);
+    };
     const auto unmirrored = [&](std::uint64_t until) {
         if (busy != nullptr && !full && !retry && mirroredTo < until) busy->SettleUnmirrored(mirroredTo, until - mirroredTo);
     };
-    for (const auto& piece : piecesOf(address, size)) {
+    for (const auto& piece : inRoomSizes(piecesOf(address, size))) {
         const auto cursor = piece.guest;
         unmirrored(cursor);
         mirroredTo = cursor + piece.device.bytes;
@@ -278,13 +311,14 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
         const auto len = static_cast<std::size_t>(stop - cursor);
         const bool whole = !committed || (accessible && accessible(reinterpret_cast<const void*>(cursor), len, false));
         auto base = cursor;
-        auto* dst = full || whole ? pendingBytes.Allocate(len) : nullptr;
+        auto* dst = full || whole ? allocate(len) : nullptr;
         auto run = cursor;
         const auto stage = [&](std::uint64_t first, std::uint64_t end) {
             if (first == end) return;
             const auto bytes = static_cast<std::size_t>(end - first);
             const auto offset = first - cursor;
             pending.push_back({piece.device.handle, piece.device.offset + offset, first, dst + (first - base), bytes, piece.device.address + offset, ++queued});
+            if (!inRoom) heldTo = dst + (first - base) + bytes;
             if (busy && full && !whole) busy->ForgetBusy(first, bytes);
             else if (busy) busy->StageBusy(first, {dst + (first - base), bytes});
             if (full) {
@@ -323,7 +357,7 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
         const auto read = [&](std::uint64_t first, std::uint64_t last) {
             if (!whole && !full) {
                 base = first;
-                dst = pendingBytes.Allocate(last - first);
+                dst = allocate(last - first);
             }
             if (!due.empty()) {
                 subtract(due, first, last);
@@ -366,7 +400,8 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
         }
     }
     if (pending.empty()) pendingBytes.Clear();
-    else pendingBytes.TruncateAfter(pending.back().data + pending.back().dataSize);
+    else if (heldTo != nullptr) pendingBytes.TruncateAfter(heldTo);
+    else pendingBytes.ReturnTo(held);
 }
 
 bool ResidentUploads::maskRuns(std::span<const DirtyRange> runs) {
@@ -650,6 +685,7 @@ std::vector<PendingUpload> ResidentUploads::Take() {
     }
     pending.clear();
     pendingBytes.Clear();
+    pendingRooms.Clear();
     maskBytes.Clear();
     maskHulls.clear();
     invalidateIntervalsLocked();
@@ -660,7 +696,14 @@ std::vector<PendingUpload> ResidentUploads::Take() {
 void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes) {
     std::vector<MaskedUpload> taken;
     UploadByteSlab bytes;
-    TakeFlat(outUploads, outBytes, taken, bytes);
+    std::vector<UploadRoom> rooms;
+    TakeFlat(outUploads, outBytes, taken, bytes, &rooms);
+    for (auto& upload : outUploads) {
+        if (std::ranges::none_of(rooms, [&](const UploadRoom& room) { return room.Holds(upload.data); })) continue;
+        auto* const kept = outBytes.Allocate(upload.dataSize);
+        std::memcpy(kept, upload.data, upload.dataSize);
+        upload.data = kept;
+    }
     for (auto& entry : taken) {
         auto* const kept = outBytes.Allocate(PageBytes);
         std::memcpy(kept, entry.data, PageBytes);
@@ -669,7 +712,7 @@ void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSl
     Flatten(outUploads, taken);
 }
 
-void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes, std::vector<MaskedUpload>& outMasks, UploadByteSlab& outMaskBytes) {
+void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes, std::vector<MaskedUpload>& outMasks, UploadByteSlab& outMaskBytes, std::vector<UploadRoom>* outRooms) {
     outUploads.clear();
     outBytes.Clear();
     outMasks.clear();
@@ -678,6 +721,7 @@ void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSl
     retryDue();
     outUploads.swap(pending);
     std::swap(outBytes, pendingBytes);
+    if (outRooms != nullptr) pendingRooms.Take(*outRooms);
     std::erase_if(masks, [](const MaskedUpload& entry) { return !entry.Any(); });
     outMasks.swap(masks);
     maskPages.clear();
