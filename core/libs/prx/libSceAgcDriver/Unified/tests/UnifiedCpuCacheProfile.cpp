@@ -28,6 +28,11 @@ std::vector<CpuTopology::CpuSet> makeTopology(std::uint32_t cores, std::uint32_t
     return sets;
 }
 
+std::vector<CpuTopology::CpuSet> withSystemIds(std::vector<CpuTopology::CpuSet> sets) {
+    for (auto& set : sets) set.id += 256u;
+    return sets;
+}
+
 bool testSmallQuadCoreNoAvx2() {
     ProbeInput input{};
     input.l1dBytes = 32768;
@@ -41,6 +46,12 @@ bool testSmallQuadCoreNoAvx2() {
 
     const auto profile = Derive(input, true);
     return expect(!profile.canPinStages, "4-core CPU should not pin stages") &&
+           expect(profile.tier == CpuTier::Compact, "4-core CPU is Compact tier") &&
+           expect(profile.builderWorkers == 2u, "4-core CPU uses 2 builder workers") &&
+           expect(profile.builderMostWatching == 0u, "4-core CPU disables builder spin-watching") &&
+           expect(profile.checkHelpers == 1u, "4-core CPU caps check helpers to 1") &&
+           expect(profile.fuseEncoderByDefault, "4-core CPU fuses encoder by default") &&
+           expect(profile.nonTemporalStaging, "4-core 6 MiB L3 enables non-temporal staging") &&
            expect(profile.ntCopyIsa == NtCopyIsa::Sse2, "4-core SSE2-only should pick SSE2") &&
            expect(profile.ntCopyThresholdBytes == (std::size_t{256} << 10u), "4-core NT threshold 256 KiB") &&
            expect(profile.planCacheBudgetBytes == (std::size_t{4} << 20u), "4-core plan budget clamped to 4 MiB") &&
@@ -61,6 +72,12 @@ bool testSingleCcdX3d() {
 
     const auto profile = Derive(input, true);
     return expect(profile.canPinStages, "8-core X3D should pin stages") &&
+           expect(profile.tier == CpuTier::HighL3, "8-core X3D is HighL3 tier") &&
+           expect(profile.pCoreCount == 8u, "8-core X3D has 8 P-cores") &&
+           expect(profile.builderWorkers == 4u, "8-core X3D uses 4 builder workers") &&
+           expect(profile.builderMostWatching == 2u, "8-core X3D allows 2 watching builders") &&
+           expect(!profile.fuseEncoderByDefault, "8-core X3D does not fuse encoder by default") &&
+           expect(!profile.nonTemporalStaging, "8-core 96 MiB X3D keeps cached staging") &&
            expect(profile.stageMasks[0] != 0 && profile.stageMasks[1] != 0 && profile.stageMasks[2] != 0, "X3D masks non-zero") &&
            expect((profile.stageMasks[0] & profile.stageMasks[1]) == 0 && (profile.stageMasks[1] & profile.stageMasks[2]) == 0 && (profile.stageMasks[0] & profile.stageMasks[2]) == 0, "X3D masks on distinct cores") &&
            expect((profile.stageMasks[0] & 0x3ull) == 0, "X3D avoids core 0") &&
@@ -86,9 +103,13 @@ bool testDualCcdAsymmetric() {
     input.domains = {{0, std::uint64_t{32} << 20u, 8}, {1, std::uint64_t{96} << 20u, 8}};
 
     const auto profile = Derive(input, true);
+    const std::uint64_t ccd0Mask = 0xffffull;
     const std::uint64_t ccd1Mask = std::uint64_t{0xffff} << 16u;
     return expect(profile.canPinStages, "16-core dual-CCD should pin") &&
-           expect((profile.stageMasks[0] & ccd1Mask) != 0 && (profile.stageMasks[1] & ccd1Mask) != 0 && (profile.stageMasks[2] & ccd1Mask) != 0, "dual-CCD pins inside larger 96 MiB L3 CCD");
+           expect(profile.tier == CpuTier::DualCcd, "16-core dual-CCD is DualCcd tier") &&
+           expect((profile.stageMasks[0] & ccd1Mask) != 0 && (profile.stageMasks[1] & ccd1Mask) != 0 && (profile.stageMasks[2] & ccd1Mask) != 0, "dual-CCD pins inside larger 96 MiB L3 CCD") &&
+           expect(profile.builderMask != 0u && (profile.builderMask & ~ccd1Mask) == 0u, "dual-CCD pins builders inside best CCD") &&
+           expect(profile.backgroundMask == ccd0Mask, "dual-CCD pins background threads onto secondary CCD");
 }
 
 bool testIntelHybrid() {
@@ -109,8 +130,36 @@ bool testIntelHybrid() {
 
     const auto profile = Derive(input, true);
     const std::uint64_t pCoreMask = 0xfffull;
-    return expect(profile.canPinStages, "Intel hybrid 6P+8E should pin") &&
-           expect((profile.stageMasks[0] & pCoreMask) != 0 && (profile.stageMasks[1] & pCoreMask) != 0 && (profile.stageMasks[2] & pCoreMask) != 0, "Intel hybrid pins only onto P-cores");
+    const std::uint64_t eCoreMask = std::uint64_t{0xff} << 12u;
+    if (!expect(profile.canPinStages, "Intel hybrid 6P+8E should pin") ||
+        !expect(profile.tier == CpuTier::Hybrid, "Intel hybrid 6P+8E is Hybrid tier") ||
+        !expect(profile.pCoreCount == 6u, "Intel hybrid 6P+8E counts 6 P-cores") ||
+        !expect(profile.builderWorkers == 3u, "Intel hybrid 6P+8E uses 3 builder workers") ||
+        !expect(profile.builderMostWatching == 0u, "Intel hybrid 6P+8E disables builder spin-watching") ||
+        !expect(profile.nonTemporalStaging, "Intel hybrid 30 MiB L3 enables non-temporal staging") ||
+        !expect((profile.stageMasks[0] & pCoreMask) != 0 && (profile.stageMasks[1] & pCoreMask) != 0 && (profile.stageMasks[2] & pCoreMask) != 0, "Intel hybrid pins only onto P-cores") ||
+        !expect(profile.builderMask != 0u && (profile.builderMask & ~pCoreMask) == 0u, "Intel hybrid pins builders strictly onto P-cores") ||
+        !expect(profile.backgroundMask == eCoreMask, "Intel hybrid pins background threads strictly onto E-cores") ||
+        !expect(!RecorderCore(profile, withSystemIds(input.cpuSets)).has_value(), "Intel hybrid 6P+8E must not reserve a P-core")) return false;
+
+    ProbeInput wide{};
+    wide.l1dBytes = 49152;
+    wide.l2Bytes = std::uint64_t{2} << 20u;
+    wide.l3Bytes = std::uint64_t{36} << 20u;
+    wide.physicalCores = 20;
+    wide.logicalCores = 28;
+    wide.smt = true;
+    wide.hybrid = true;
+    wide.isa = {true, true, true};
+    auto wideP = makeTopology(8, 2, 0, 1, 0, 0);
+    auto wideE = makeTopology(12, 1, 0, 0, 8, 16);
+    wide.cpuSets = std::move(wideP);
+    wide.cpuSets.insert(wide.cpuSets.end(), wideE.begin(), wideE.end());
+    wide.domains = {{0, wide.l3Bytes, 20}};
+    const auto wideProfile = Derive(wide, true);
+    return expect(wideProfile.pCoreCount == 8u, "Intel hybrid 8P+12E counts 8 P-cores") &&
+           expect(wideProfile.builderWorkers == 4u, "Intel hybrid 8P+12E uses 4 builder workers") &&
+           expect(RecorderCore(wideProfile, withSystemIds(wide.cpuSets)).has_value(), "Intel hybrid 8P+12E may reserve a P-core");
 }
 
 bool testDisabledFlag() {
@@ -138,11 +187,6 @@ Profile profileOf(std::uint32_t cores, std::uint32_t threadsPerCore, bool enable
     input.cpuSets = makeTopology(cores, threadsPerCore);
     input.domains = {{0, input.l3Bytes, cores}};
     return Derive(input, enabled);
-}
-
-std::vector<CpuTopology::CpuSet> withSystemIds(std::vector<CpuTopology::CpuSet> sets) {
-    for (auto& set : sets) set.id += 256u;
-    return sets;
 }
 
 bool testRecorderCore() {

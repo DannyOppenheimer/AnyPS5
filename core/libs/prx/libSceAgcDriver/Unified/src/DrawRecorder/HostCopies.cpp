@@ -93,6 +93,7 @@ void landInCompletion(const std::vector<KnownWrite>& writes) {
 
 void hostCopyLoop() {
     AgcDriver::DriverDetail::NameDriverThread("rc host copy");
+    CpuCacheProfile::PinBackgroundThread("rc host copy");
     onHostCopyThreadTls.Get() = 1u;
     StartHostCopySampler();
     auto& copies = hostCopies();

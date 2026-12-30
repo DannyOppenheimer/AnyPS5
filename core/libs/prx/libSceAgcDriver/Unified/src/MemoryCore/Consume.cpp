@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/HelperCrew.hpp"
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/Shared.hpp"
 
@@ -96,10 +97,11 @@ void MemoryCore::checkBusyEarly(EarlyChecks& early, bool onlyRead) {
         for (std::size_t part = 0; part < parts; ++part) check(part);
         return;
     }
-    static auto& crew = *new HelperCrew(std::min(3u, std::thread::hardware_concurrency() / 4u), [](std::size_t helper) {
+    static auto& crew = *new HelperCrew(CpuCacheProfile::Current().checkHelpers, [](std::size_t helper) {
         char name[16];
         std::snprintf(name, sizeof(name), "rc check %zu", helper);
         AgcDriver::DriverDetail::NameDriverThread(name);
+        CpuCacheProfile::PinBackgroundThread(name);
         HostStall::MarkGuestBlockingThread();
     });
     crew.Run(parts, check);

@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_DATARING_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_DATARING_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -48,7 +49,7 @@ private:
 inline std::optional<std::uint64_t> WriteRing(RingSpace& space, std::span<std::byte> ring, std::span<const std::byte> bytes, std::uint64_t serial, std::uint64_t completed) {
     if (ring.size() < space.Capacity()) return std::nullopt;
     const auto offset = space.Allocate(bytes.size(), serial, completed);
-    if (offset) std::memcpy(ring.data() + *offset, bytes.data(), bytes.size());
+    if (offset) CpuCacheProfile::CopyStaging(ring.data() + *offset, bytes.data(), bytes.size());
     return offset;
 }
 

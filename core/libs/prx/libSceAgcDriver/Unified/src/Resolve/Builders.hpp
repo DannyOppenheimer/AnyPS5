@@ -21,6 +21,7 @@ public:
                 char name[16];
                 std::snprintf(name, sizeof(name), "rc builder %zu", i);
                 AgcDriver::DriverDetail::NameDriverThread(name);
+                CpuCacheProfile::PinBuilderWorker(name);
                 HostStall::MarkGuestBlockingThread();
                 if (i == 0u) StartBuilderSampler();
                 worker();
@@ -66,9 +67,10 @@ private:
     }
 
     std::shared_ptr<BuiltDrawJob> take() {
+        const std::size_t maxWatching = CpuCacheProfile::Current().builderMostWatching;
         std::unique_lock lock(mutex);
         while (queue.empty()) {
-            if (watching < MostWatching && Waits::Enabled()) {
+            if (watching < maxWatching && Waits::Enabled()) {
                 ++watching;
                 lock.unlock();
                 const bool found = watch();

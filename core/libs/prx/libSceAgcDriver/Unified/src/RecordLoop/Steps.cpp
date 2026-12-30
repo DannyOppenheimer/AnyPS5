@@ -75,6 +75,7 @@ public:
 private:
     void run() {
         AgcDriver::DriverDetail::NameDriverThread("rc item reaper");
+        CpuCacheProfile::PinBackgroundThread("rc item reaper");
         std::vector<Item> local;
         for (;;) {
             {

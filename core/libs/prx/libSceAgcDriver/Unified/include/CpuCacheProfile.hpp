@@ -13,6 +13,7 @@ namespace AgcDriver::Unified::CpuCacheProfile {
 
 enum class NtCopyIsa : std::uint8_t { Memcpy, Sse2, Avx2 };
 enum class StageThread : std::uint8_t { Record = 0, Lane = 1, Encoder = 2, Count = 3 };
+enum class CpuTier : std::uint8_t { Compact = 0, Hybrid = 1, DualCcd = 2, HighL3 = 3 };
 
 struct IsaFlags {
     bool sse2 = false;
@@ -44,8 +45,17 @@ struct ProbeInput {
 struct Profile {
     ProbeInput hardware;
     bool enabled = true;
+    CpuTier tier = CpuTier::Compact;
+    std::uint32_t pCoreCount = 0;
+    std::uint32_t builderWorkers = 2;
+    std::uint32_t checkHelpers = 1;
+    std::size_t builderMostWatching = 0;
+    bool fuseEncoderByDefault = false;
+    bool nonTemporalStaging = false;
     bool canPinStages = false;
     std::array<std::uint64_t, 3> stageMasks{};
+    std::uint64_t builderMask = 0;
+    std::uint64_t backgroundMask = 0;
     std::size_t ntCopyThresholdBytes = std::size_t{256} << 10u;
     NtCopyIsa ntCopyIsa = NtCopyIsa::Memcpy;
     std::uint32_t prefetchDistance = 0;
@@ -57,8 +67,11 @@ struct Profile {
 [[nodiscard]] std::optional<CpuTopology::CoreReservation> RecorderCore(const Profile& profile, const std::vector<CpuTopology::CpuSet>& sets);
 std::uint64_t PinStageThread(StageThread role, const char* name);
 [[nodiscard]] bool RecordCoreReserved();
+void PinBuilderWorker(const char* name);
+void PinBackgroundThread(const char* name);
 void PinPipelineBuilder(const char* name);
 void CopyNonTemporal(void* dst, const void* src, std::size_t bytes);
+void CopyStaging(void* dst, const void* src, std::size_t bytes);
 void CopyNonTemporalWith(void* dst, const void* src, std::size_t bytes, NtCopyIsa isa, std::size_t thresholdBytes);
 [[nodiscard]] bool AllBytesEqual(const void* data, std::size_t bytes, std::uint8_t value) noexcept;
 [[nodiscard]] bool AnyBitSet64(const std::uint64_t* words, std::size_t count) noexcept;

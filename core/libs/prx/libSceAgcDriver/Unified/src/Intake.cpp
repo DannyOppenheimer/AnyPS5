@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/ConsumeTickets.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
@@ -83,6 +84,7 @@ void coverTicket(std::uint64_t ticket, bool beside) {
 ConsumeAhead& consumeHelper() {
     static auto& helper = *new ConsumeAhead([](std::uint64_t ticket) { coverTicket(ticket, true); }, [] {
         AgcDriver::DriverDetail::NameDriverThread("rc consume");
+        CpuCacheProfile::PinBackgroundThread("rc consume");
         HostStall::MarkGuestBlockingThread();
     });
     return helper;

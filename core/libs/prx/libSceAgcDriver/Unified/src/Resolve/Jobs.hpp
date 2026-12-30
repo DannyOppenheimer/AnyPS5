@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RESOLVE_JOBS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RESOLVE_JOBS_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/src/Resolve/Shared.hpp"
 
 namespace AgcDriver::Unified::Resolve {
@@ -154,7 +155,7 @@ constexpr std::size_t PendingLimit = 6144;
 
 std::size_t poolWorkers() {
     static const std::size_t workers = [] {
-        return static_cast<std::size_t>(std::clamp(std::thread::hardware_concurrency() / 2u, 4u, 8u));
+        return static_cast<std::size_t>(std::max<std::uint32_t>(CpuCacheProfile::Current().builderWorkers, 2u));
     }();
     return workers;
 }

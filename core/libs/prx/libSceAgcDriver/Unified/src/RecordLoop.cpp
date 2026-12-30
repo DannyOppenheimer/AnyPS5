@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/src/RecordLoop/Steps.cpp"
 #include "prx/libSceAgcDriver/Unified/src/RecordLoop/Items.cpp"
 #include "prx/libSceAgcDriver/Unified/src/RecordLoop/Row.hpp"

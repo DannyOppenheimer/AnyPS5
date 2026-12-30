@@ -39,6 +39,21 @@ const char* isaName(NtCopyIsa isa) {
     return "memcpy";
 }
 
+const char* tierName(CpuTier tier) {
+    switch (tier) {
+        case CpuTier::Compact: return "compact";
+        case CpuTier::Hybrid: return "hybrid";
+        case CpuTier::DualCcd: return "dual-ccd";
+        case CpuTier::HighL3: return "high-l3";
+    }
+    return "compact";
+}
+
+bool forceSmallL3Enabled() {
+    const char* value = std::getenv("APS5_RECODE_FORCE_SMALL_L3");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
 #if defined(__x86_64__) || defined(_M_X64)
 std::uint64_t xgetbv0() noexcept {
     std::uint32_t eax = 0;
@@ -410,6 +425,42 @@ Profile Derive(const ProbeInput& input, bool enabled) {
         profile.ntCopyThresholdBytes = std::max<std::size_t>(std::size_t{256} << 10u, static_cast<std::size_t>(input.l2Bytes / 2u));
     }
 
+    std::uint8_t highestEff = 0;
+    bool hasInDomain = false;
+    for (const auto& set : input.cpuSets) {
+        if (set.group == 0u && set.lastLevelCache == bestDomainId && !set.parked && set.logical < 64u) {
+            highestEff = hasInDomain ? std::max(highestEff, set.efficiencyClass) : set.efficiencyClass;
+            hasInDomain = true;
+        }
+    }
+    if (hasInDomain) {
+        std::vector<std::uint8_t> seenPCores;
+        for (const auto& set : input.cpuSets) {
+            if (set.group != 0u || set.lastLevelCache != bestDomainId || set.efficiencyClass != highestEff || set.parked || set.logical >= 64u) continue;
+            if (std::find(seenPCores.begin(), seenPCores.end(), set.core) == seenPCores.end()) seenPCores.push_back(set.core);
+        }
+        profile.pCoreCount = static_cast<std::uint32_t>(seenPCores.size());
+    } else {
+        profile.pCoreCount = input.physicalCores;
+    }
+
+    if (input.hybrid) profile.tier = CpuTier::Hybrid;
+    else if (input.l3Domains > 1u) profile.tier = CpuTier::DualCcd;
+    else if (profile.pCoreCount >= ReserveCoreMinimum && largestL3 > (std::uint64_t{32} << 20u)) profile.tier = CpuTier::HighL3;
+    else profile.tier = CpuTier::Compact;
+
+    if (profile.tier == CpuTier::Compact && profile.pCoreCount <= 6u) {
+        profile.builderWorkers = 2u;
+    } else if (profile.tier == CpuTier::Hybrid || profile.tier == CpuTier::DualCcd) {
+        profile.builderWorkers = std::clamp<std::uint32_t>(profile.pCoreCount > 3u ? profile.pCoreCount - 3u : 2u, 2u, 4u);
+    } else {
+        profile.builderWorkers = std::clamp<std::uint32_t>(profile.pCoreCount > 4u ? profile.pCoreCount - 4u : 3u, 3u, 4u);
+    }
+    profile.builderMostWatching = profile.pCoreCount >= ReserveCoreMinimum ? std::size_t{2} : std::size_t{0};
+    profile.checkHelpers = profile.pCoreCount <= 6u ? 1u : std::clamp<std::uint32_t>(input.logicalCores / 4u, 1u, 3u);
+    profile.fuseEncoderByDefault = profile.pCoreCount <= 6u && !input.hybrid;
+    profile.nonTemporalStaging = enabled && largestL3 <= (std::uint64_t{32} << 20u);
+
     if (!enabled) {
         profile.canPinStages = false;
         profile.ntCopyIsa = NtCopyIsa::Memcpy;
@@ -424,14 +475,6 @@ Profile Derive(const ProbeInput& input, bool enabled) {
     profile.prefetchDistance = input.isa.prefetchT0 ? 2u : 0u;
 
     if (input.physicalCores >= 6u && !input.cpuSets.empty()) {
-        std::uint8_t highestEff = 0;
-        bool hasInDomain = false;
-        for (const auto& set : input.cpuSets) {
-            if (set.group == 0u && set.lastLevelCache == bestDomainId && !set.parked && set.logical < 64u) {
-                highestEff = hasInDomain ? std::max(highestEff, set.efficiencyClass) : set.efficiencyClass;
-                hasInDomain = true;
-            }
-        }
         if (hasInDomain) {
             const auto coreParked = [&](std::uint8_t core) {
                 for (const auto& other : input.cpuSets) {
@@ -457,6 +500,29 @@ Profile Derive(const ProbeInput& input, bool enabled) {
                 profile.stageMasks[1] = std::uint64_t{1} << choices[1].logical;
                 profile.stageMasks[2] = std::uint64_t{1} << choices[2].logical;
             }
+            if (profile.tier == CpuTier::Hybrid || profile.tier == CpuTier::DualCcd) {
+                std::uint64_t domainP = 0u;
+                std::uint64_t domainNonStageP = 0u;
+                const std::uint64_t stageAll = profile.stageMasks[0] | profile.stageMasks[1] | profile.stageMasks[2];
+                for (const auto& set : input.cpuSets) {
+                    if (set.group != 0u || set.logical >= 64u || coreParked(set.core)) continue;
+                    const auto bit = std::uint64_t{1} << set.logical;
+                    if (set.lastLevelCache == bestDomainId && set.efficiencyClass == highestEff) {
+                        domainP |= bit;
+                        bool isStageCore = false;
+                        for (const auto& other : input.cpuSets) {
+                            if (other.group == 0u && other.core == set.core && other.logical < 64u && ((stageAll >> other.logical) & 1ull) != 0ull) {
+                                isStageCore = true;
+                                break;
+                            }
+                        }
+                        if (!isStageCore) domainNonStageP |= bit;
+                    } else if ((profile.tier == CpuTier::Hybrid && set.efficiencyClass < highestEff) || (profile.tier == CpuTier::DualCcd && set.lastLevelCache != bestDomainId)) {
+                        profile.backgroundMask |= bit;
+                    }
+                }
+                profile.builderMask = std::popcount(domainNonStageP) >= 2 ? domainNonStageP : domainP;
+            }
         }
     }
 
@@ -465,25 +531,40 @@ Profile Derive(const ProbeInput& input, bool enabled) {
 
 const Profile& Current() {
     static const Profile profile = [] {
-        const auto derived = Derive(probeHost(), true);
+        auto input = probeHost();
+        const bool smallL3 = forceSmallL3Enabled();
+        if (smallL3) {
+            constexpr std::uint64_t ForcedL3 = std::uint64_t{16} << 20u;
+            input.l3Bytes = std::min(input.l3Bytes, ForcedL3);
+            for (auto& dom : input.domains) dom.bytes = std::min(dom.bytes, ForcedL3);
+        }
+        const auto derived = Derive(input, true);
         std::fprintf(stderr,
-            "[recode-cpu-cache] opt=%d l1d=%lluKiB l2=%lluKiB l3=%lluMiB(%u domains) line=%uB phys=%u log=%u smt=%d hybrid=%d nt=%s@%zuKiB pin=%d masks=0x%llx/0x%llx/0x%llx prefetch=%u planBudget=%zuMiB\n",
+            "[recode-cpu-cache] opt=%d tier=%s l1d=%lluKiB l2=%lluKiB l3=%lluMiB(%u domains%s) line=%uB phys=%u p=%u log=%u smt=%d hybrid=%d builders=%u watch=%zu nt=%s@%zuKiB(stage=%d) pin=%d masks=0x%llx/0x%llx/0x%llx bld=0x%llx bg=0x%llx prefetch=%u planBudget=%zuMiB\n",
             derived.enabled ? 1 : 0,
+            tierName(derived.tier),
             static_cast<unsigned long long>(derived.hardware.l1dBytes >> 10u),
             static_cast<unsigned long long>(derived.hardware.l2Bytes >> 10u),
             static_cast<unsigned long long>(derived.hardware.l3Bytes >> 20u),
             derived.hardware.l3Domains,
+            smallL3 ? ",forced" : "",
             derived.hardware.cacheLineBytes,
             derived.hardware.physicalCores,
+            derived.pCoreCount,
             derived.hardware.logicalCores,
             derived.hardware.smt ? 1 : 0,
             derived.hardware.hybrid ? 1 : 0,
+            derived.builderWorkers,
+            derived.builderMostWatching,
             isaName(derived.ntCopyIsa),
             derived.ntCopyThresholdBytes >> 10u,
+            derived.nonTemporalStaging ? 1 : 0,
             derived.canPinStages ? 1 : 0,
             static_cast<unsigned long long>(derived.stageMasks[0]),
             static_cast<unsigned long long>(derived.stageMasks[1]),
             static_cast<unsigned long long>(derived.stageMasks[2]),
+            static_cast<unsigned long long>(derived.builderMask),
+            static_cast<unsigned long long>(derived.backgroundMask),
             derived.prefetchDistance,
             derived.planCacheBudgetBytes >> 20u);
         return derived;
@@ -493,7 +574,7 @@ const Profile& Current() {
 
 std::optional<CpuTopology::CoreReservation> RecorderCore(const Profile& profile, const std::vector<CpuTopology::CpuSet>& sets) {
     const auto mask = profile.stageMasks[static_cast<std::size_t>(StageThread::Record)];
-    if (!profile.canPinStages || !std::has_single_bit(mask) || profile.hardware.physicalCores < ReserveCoreMinimum) return std::nullopt;
+    if (!profile.canPinStages || !std::has_single_bit(mask) || profile.pCoreCount < ReserveCoreMinimum) return std::nullopt;
     return CpuTopology::ChooseReservedCore(sets, {}, static_cast<unsigned>(std::countr_zero(mask)));
 }
 
@@ -563,7 +644,26 @@ std::uint64_t PinStageThread(StageThread role, const char* name) {
     return applied;
 }
 
-void PinPipelineBuilder(const char* name) {
+void PinBuilderWorker(const char* name) {
+    const auto& profile = Current();
+    if (!profile.enabled || profile.builderMask == 0u) return;
+    auto mask = profile.builderMask & CpuTopology::Get().process;
+    if (const auto free = CpuTopology::UnreservedMask().load(std::memory_order_acquire)) mask &= free;
+    if (mask != 0u) CpuTopology::PinTraced(name, nullptr, mask);
+}
+
+void PinBackgroundThread(const char* name) {
+    const auto& profile = Current();
+    if (!profile.enabled) return;
+    if (profile.backgroundMask != 0u) {
+        auto mask = profile.backgroundMask & CpuTopology::Get().process;
+        if (const auto free = CpuTopology::UnreservedMask().load(std::memory_order_acquire)) mask &= free;
+        if (const auto requested = CpuTopology::MaskFromEnvironment("APS5_HELPER_AFFINITY_MASK")) mask &= requested;
+        if (mask != 0u) {
+            CpuTopology::PinTraced(name, nullptr, mask);
+            return;
+        }
+    }
 #ifdef __linux__
     const auto pinned = pinnedStages.load(std::memory_order_acquire);
     if (!pinned) return;
@@ -575,7 +675,6 @@ void PinPipelineBuilder(const char* name) {
         if (CPU_ISSET(cpu, &inherited) && ((pinned >> cpu) & 1u)) inheritedStage = true;
     }
     if (!inheritedStage) return;
-    const auto& profile = Current();
     const auto& masks = profile.stageMasks;
     const auto stages = masks[0] | masks[1] | masks[2];
     auto allowed = CpuTopology::Get().process & ~stages;
@@ -591,6 +690,10 @@ void PinPipelineBuilder(const char* name) {
 #else
     static_cast<void>(name);
 #endif
+}
+
+void PinPipelineBuilder(const char* name) {
+    PinBackgroundThread(name);
 }
 
 void CopyNonTemporalWith(void* dst, const void* src, std::size_t bytes, NtCopyIsa isa, std::size_t thresholdBytes) {
@@ -612,6 +715,16 @@ void CopyNonTemporalWith(void* dst, const void* src, std::size_t bytes, NtCopyIs
 void CopyNonTemporal(void* dst, const void* src, std::size_t bytes) {
     if (bytes == 0u) return;
     const auto& profile = Current();
+    CopyNonTemporalWith(dst, src, bytes, profile.ntCopyIsa, profile.ntCopyThresholdBytes);
+}
+
+void CopyStaging(void* dst, const void* src, std::size_t bytes) {
+    if (bytes == 0u) return;
+    const auto& profile = Current();
+    if (profile.nonTemporalStaging && bytes >= 256u) {
+        CopyNonTemporalWith(dst, src, bytes, profile.ntCopyIsa, 256u);
+        return;
+    }
     CopyNonTemporalWith(dst, src, bytes, profile.ntCopyIsa, profile.ntCopyThresholdBytes);
 }
 
