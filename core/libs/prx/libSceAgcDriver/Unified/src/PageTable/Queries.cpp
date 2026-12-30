@@ -200,6 +200,9 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                         bool maskedAny = false;
                         bool laterAny = false;
                         for (auto word = firstWord; word <= lastWord; ++word) {
+                            auto mask = ~std::uint64_t{0};
+                            if (word == firstWord) mask &= ~std::uint64_t{0} << (slot % 64u);
+                            if (word == lastWord) mask &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
                             std::uint64_t bits = 0u;
                             std::uint64_t written = 0u;
                             if (opening) bits |= region.opening[word].load(std::memory_order_acquire);
@@ -209,10 +212,8 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                                 auto dirtyBits = region.listed[word].load(std::memory_order_acquire);
                                 if (hasSkip) {
                                     const auto checkedBits = region.busyChecked[word].load(std::memory_order_acquire);
-                                    if (auto answered = dirtyBits & checkedBits; answered != 0u) {
+                                    if (const auto answered = dirtyBits & checkedBits & mask; answered != 0u) {
                                         maskedAny = true;
-                                        if (word == firstWord) answered &= ~std::uint64_t{0} << (slot % 64u);
-                                        if (word == lastWord) answered &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
                                         if (sleeps) noteRead(region, word, answered);
                                     }
                                     dirtyBits &= ~checkedBits;
@@ -220,9 +221,6 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                                 written |= dirtyBits;
                             }
                             if (watched) bits |= region.watched[word].load(std::memory_order_acquire);
-                            auto mask = ~std::uint64_t{0};
-                            if (word == firstWord) mask &= ~std::uint64_t{0} << (slot % 64u);
-                            if (word == lastWord) mask &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
                             written &= mask;
                             if ((bits & mask) != 0u || anyWrittenBefore(region, word, written, busyFloor)) {
                                 regionDirty = true;
