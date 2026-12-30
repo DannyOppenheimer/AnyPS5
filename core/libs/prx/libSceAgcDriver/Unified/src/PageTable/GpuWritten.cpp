@@ -59,6 +59,24 @@ bool PageTable::TakeWriteProof(std::uint64_t address) {
     return (word.load(std::memory_order_acquire) & bit) != 0u && (word.fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u;
 }
 
+bool PageTable::OpenedAsNeighbour(std::uint64_t address) const {
+    const auto page = firstPage(address);
+    const auto* region = tracked(page);
+    if (region == nullptr) return false;
+    const auto slot = slotOf(page);
+    const auto holds = [&](const auto& bits) { return (bits[slot / 64u].load(std::memory_order_acquire) >> (slot % 64u) & 1u) != 0u; };
+    return holds(region->opening) || holds(region->unproven);
+}
+
+void PageTable::NoteWrittenNeighbour(std::uint64_t address) {
+    const auto page = firstPage(address);
+    auto* region = tracked(page);
+    if (region == nullptr) return;
+    AwaitOpenings(address, 1u);
+    const auto slot = slotOf(page);
+    region->unproven[slot / 64u].fetch_and(~(std::uint64_t{1} << (slot % 64u)), std::memory_order_acq_rel);
+}
+
 void PageTable::NoteChanged(std::span<const std::uint64_t> addresses) {
     if (addresses.empty()) return;
     std::lock_guard lock(mutex);

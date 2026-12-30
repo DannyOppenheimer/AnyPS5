@@ -195,7 +195,7 @@ void MemoryCore::FinishHostWrite(std::uint64_t address, std::uint64_t size) {
     for (auto page = firstPage; page < end && !reopens; page += PageBytes) {
         const auto state = pages.StateOf(page);
         tracked = tracked || state == PageState::CpuClean || state == PageState::CpuDirty;
-        reopens = state == PageState::CpuClean || (state == PageState::CpuDirty && isSharedPage(page));
+        reopens = state == PageState::CpuClean || (state == PageState::CpuDirty && (isSharedPage(page) || pages.OpenedAsNeighbour(page)));
     }
     if (!tracked) return;
     if (reopens) {
@@ -208,6 +208,7 @@ void MemoryCore::FinishHostWrite(std::uint64_t address, std::uint64_t size) {
             const auto last = std::min(page + PageBytes, end) - page;
             if (state == PageState::CpuClean) static_cast<void>(pages.HandleWrite(page, changes));
             else pages.NoteWriteProof(page);
+            pages.NoteWrittenNeighbour(page);
             if (!isSharedPage(page)) continue;
             if (state == PageState::CpuClean) keepSharedPreImage(page);
             noteStoredIn(landedInShared[page], static_cast<std::size_t>(first), static_cast<std::size_t>(last));

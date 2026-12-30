@@ -16,6 +16,7 @@
 #include <windows.h>
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "ViewedGuestBlock.hpp"
 #elif defined(__linux__)
 #include "prx/libSceAgc/Patch/include/QueueEndOfPipeAction.hpp"
 #include "prx/libSceAgc/Patch/include/WaitRegMem.hpp"
@@ -453,6 +454,96 @@ void testHostWriteLandingAfterAConsume(bool shared) {
     }
 }
 
+void testALandingBetweenTheCopyAndTheHash() {
+    auto& core = MemoryCore::Get();
+    const auto base = reserve(16);
+    core.Register(base, 16 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    const auto target = base + 8 * PageBytes;
+    core.NoteHostWriteBegin(target, 2 * PageBytes);
+    if (!core.TryPrepareHostWrite(target, 2 * PageBytes)) core.PrepareHostWrite(target, 2 * PageBytes);
+    MemoryCore::DeferredConsumeWork deferred;
+    Expect(consumedPage(core.ConsumeDirty(&deferred), target), "a consume inside the host write copies its pages");
+    landWithoutAFault(target, 2);
+    landWithoutAFault(target + PageBytes, 2);
+    core.FinishConsume(deferred);
+    void* handler = AddVectoredExceptionHandler(1, routeToGuestArena);
+    *reinterpret_cast<volatile std::uint8_t*>(base + 5 * PageBytes) = 1;
+    *reinterpret_cast<volatile std::uint8_t*>(base + 6 * PageBytes) = 1;
+    RemoveVectoredExceptionHandler(handler);
+    Expect(core.Pages().StateOf(target) == PageState::CpuDirty, "writes beside the host write open its pages again");
+    core.FinishHostWrite(target, 2 * PageBytes);
+    const auto next = core.ConsumeDirty();
+    Expect(consumedPage(next, target) && consumedPage(next, target + PageBytes), "bytes that landed between the copy and the hash reach the next consume");
+    core.Unregister(base, 16 * PageBytes);
+    release(base);
+}
+
+void pauseFor(std::uint32_t turns) {
+    for (std::uint32_t turn = 0; turn < turns; ++turn) YieldProcessor();
+}
+
+void testEveryLandingReachesTheCard() {
+    constexpr std::uint64_t Chunks = 8;
+    constexpr std::uint64_t ChunkPages = 16;
+    constexpr std::uint64_t Loaded = 3;
+    constexpr std::uint32_t Rounds = 4000;
+    constexpr std::uint64_t Bytes = Chunks * ChunkPages * PageBytes;
+    auto& core = MemoryCore::Get();
+    auto* const block = ViewedGuestBlock::Allocate(Bytes);
+    Expect(block != nullptr, "a block with a second view");
+    if (block == nullptr) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(block);
+    core.Register(base, Bytes);
+    std::vector<std::uint8_t> card(Bytes);
+    void* handler = AddVectoredExceptionHandler(1, routeToGuestArena);
+    std::atomic<bool> stops{false};
+    std::atomic<std::uint64_t> collections{0};
+    std::thread consumer([&] {
+        while (!stops.load()) {
+            MemoryCore::DeferredConsumeWork deferred;
+            for (const auto& range : core.ConsumeDirty(&deferred)) std::memcpy(card.data() + (range.address - base), reinterpret_cast<const void*>(range.address), range.size);
+            pauseFor(1000u);
+            core.FinishConsume(deferred);
+            core.BumpConsumeEpoch();
+            collections.fetch_add(1);
+        }
+    });
+    std::thread neighbour([&] {
+        for (std::uint32_t state = 0x9e3779b9u; !stops.load(); pauseFor(100u)) {
+            state ^= state << 13u;
+            state ^= state >> 17u;
+            state ^= state << 5u;
+            const auto page = base + (state % Chunks * ChunkPages + (state >> 8u) % 7u) * PageBytes;
+            *reinterpret_cast<volatile std::uint32_t*>(page) = state;
+            *reinterpret_cast<volatile std::uint32_t*>(page + PageBytes) = state;
+        }
+    });
+    std::uint32_t lost = 0;
+    for (std::uint32_t round = 1; round <= Rounds; ++round) {
+        const auto target = base + (round % Chunks * ChunkPages + 8u) * PageBytes;
+        const auto value = static_cast<std::uint8_t>(round % 251u + 1u);
+        core.NoteHostWriteBegin(target, Loaded * PageBytes);
+        if (!core.TryPrepareHostWrite(target, Loaded * PageBytes)) core.PrepareHostWrite(target, Loaded * PageBytes);
+        for (std::uint64_t page = 0; page < Loaded; ++page) {
+            pauseFor(round * 37u % 4000u);
+            std::memset(ViewedGuestBlock::Resolve(target + page * PageBytes, PageBytes), value, PageBytes);
+        }
+        core.FinishHostWrite(target, Loaded * PageBytes);
+        const auto seen = collections.load();
+        while (collections.load() < seen + 2u) std::this_thread::yield();
+        const auto* const held = card.data() + (target - base);
+        if (!std::all_of(held, held + Loaded * PageBytes, [&](std::uint8_t byte) { return byte == value; })) ++lost;
+    }
+    stops.store(true);
+    consumer.join();
+    neighbour.join();
+    RemoveVectoredExceptionHandler(handler);
+    core.Unregister(base, Bytes);
+    if (lost != 0u) std::fprintf(stderr, "%u of %u host writes did not reach the card\n", lost, Rounds);
+    Expect(lost == 0u, "every host write reaches the card, whatever is written and collected beside it");
+}
+
 void testPartialLandingInASharedPage() {
     auto& core = MemoryCore::Get();
     const auto base = reserve(4);
@@ -704,6 +795,8 @@ int main() {
     testHostWriteLandingAfterAConsume(false);
     testHostWriteLandingAfterAConsume(true);
     testPartialLandingInASharedPage();
+    testALandingBetweenTheCopyAndTheHash();
+    testEveryLandingReachesTheCard();
     benchmarkHostWrites();
     core.Uninstall();
 #elif defined(__linux__)

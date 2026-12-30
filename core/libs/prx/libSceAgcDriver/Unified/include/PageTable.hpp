@@ -248,6 +248,8 @@ public:
     [[nodiscard]] bool OpenSharedIn(std::uint64_t address, std::uint64_t size) const;
     void NoteWriteProof(std::uint64_t address);
     [[nodiscard]] bool TakeWriteProof(std::uint64_t address);
+    [[nodiscard]] bool OpenedAsNeighbour(std::uint64_t address) const;
+    void NoteWrittenNeighbour(std::uint64_t address);
     void NoteChanged(std::span<const std::uint64_t> addresses);
     void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool MirrorAhead(std::uint64_t address) const;
