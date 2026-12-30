@@ -254,6 +254,32 @@ void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> byt
     }
 }
 
+void MemoryCore::SettleUnmirrored(std::uint64_t address, std::uint64_t size) {
+    if (!stagedHashesActive.load(std::memory_order_acquire) || busyHashCount.load(std::memory_order_acquire) == 0u) return;
+    std::array<std::pair<std::uint64_t, std::uint64_t>, 16> seen{};
+    std::size_t count = 0;
+    const auto store = [&] {
+        std::lock_guard lock(busyMutex);
+        for (const auto& [page, hash] : std::span(seen).first(stagedHashes ? count : 0u)) {
+            if (auto* const held = busyHashes.Find(page); held != nullptr) held->Set(hash);
+        }
+        count = 0;
+    };
+    std::uint64_t okBegin = 0;
+    std::uint64_t okEnd = 0;
+    const bool probesFirst = probesBeforeGuardedHash();
+    const ProbeReadGuard probeGuard;
+    for (auto page = (address + PageBytes - 1u) / PageBytes; page < (address + size) / PageBytes; ++page) {
+        const auto bit = page % (BusyFilterWords * 64u);
+        if ((busyFilter[bit / 64u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit % 64u))) == 0u) continue;
+        std::uint64_t hash = 0;
+        if ((probesFirst && !pageReadableCached(page * PageBytes, okBegin, okEnd)) || !tryPageHash(page, hash, nullptr, true)) continue;
+        seen[count++] = {page, hash};
+        if (count == seen.size()) store();
+    }
+    if (count != 0u) store();
+}
+
 bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash, std::shared_lock<SrwMutex>* busySharedLock) {
     const bool hadShared = busySharedLock != nullptr && busySharedLock->owns_lock();
     const auto unchanged = [&] {

@@ -269,6 +269,7 @@ public:
     void Uninstall();
     void SetStagedHashes(bool enabled);
     void StageBusy(std::uint64_t address, std::span<const std::byte> bytes);
+    void SettleUnmirrored(std::uint64_t address, std::uint64_t size);
     void ForgetBusy(std::uint64_t address, std::uint64_t size);
     void Register(std::uint64_t address, std::uint64_t size);
     void Reserve(std::uint64_t address, std::uint64_t size);

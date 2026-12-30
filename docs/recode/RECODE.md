@@ -1811,6 +1811,14 @@ Optimisations have broken these before, so:
   Tests: `agc_unified_page_table` (`testPagesWokenOftenStayAwakeLonger`, `testEachHalfWithItsFirstSleeperIsNoticed`), `agc_unified_gpu_owned` (`testSharedPagesStayOpenAndExact` with sleeping pages: 15,000 random sequences of 1,500 steps, every word after every step).
 
 
+- **I140. An open page the card has no copy of is settled as well.** No picture fault behind it. An open page counts as unchanged when its checksum equals that of the bytes last sent to the card. Pages the card has no copy of (constants that are only ever copied, memory whose mirror was given back) never sent any, so they had no checksum and looked changed at
+  every collection: 535 of 1,740 changed pages a frame in Stray, 830 to 1,980 of 5,300 in Astro Bot. Each was taken, reported to the change log, and the builders compared again whatever they had read there.
+  Rule: (a) After such a page was reported once, the checksum of its present content is kept (`MemoryCore::SettleUnmirrored`, called by `ResidentUploads::snapshot` for every whole page no piece of the mirror covers). A page only part of which was sent still has none.
+  (b) This happens under the lock of the uploads, like the first upload of a page that gets its copy (`Prepare`). Otherwise an older checksum could replace that of the bytes just sent.
+  Found while pages were left open after their first write: with 8 quiet frames 59,000 pages a frame looked changed and Stray took 35 ms.
+  Test: `agc_unified_residency` (`testPagesWithoutAMirrorSettle`, fails without the rule).
+
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

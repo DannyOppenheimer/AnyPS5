@@ -265,9 +265,15 @@ std::span<const ResidentPiece> ResidentUploads::piecesOf(std::uint64_t address, 
 void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry) {
     if (filter != nullptr) filter->Add(address, address + size);
     std::uint64_t covered = 0;
+    std::uint64_t mirroredTo = address;
     bool failed = false;
+    const auto unmirrored = [&](std::uint64_t until) {
+        if (busy != nullptr && !full && !retry && mirroredTo < until) busy->SettleUnmirrored(mirroredTo, until - mirroredTo);
+    };
     for (const auto& piece : piecesOf(address, size)) {
         const auto cursor = piece.guest;
+        unmirrored(cursor);
+        mirroredTo = cursor + piece.device.bytes;
         const auto stop = cursor + piece.device.bytes;
         const auto len = static_cast<std::size_t>(stop - cursor);
         const bool whole = !committed || (accessible && accessible(reinterpret_cast<const void*>(cursor), len, false));
@@ -348,6 +354,7 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
         }
         append(stop);
     }
+    unmirrored(address + size);
     counts.skippedBytes += size - covered;
     if (failed && !retry && !pending.empty()) {
         removeDeferred(pending, deferred);

@@ -335,6 +335,49 @@ void testBusyUploadReceipts() {
     trackStaging(*core, uploads, false);
 }
 
+void testPagesWithoutAMirrorSettle() {
+    GuestBlock guest;
+    const auto base = guest.base;
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    auto& core = MemoryCore::Get();
+    core.SetStagedHashes(true);
+    uploads.TrackBusy(core);
+    Expect(residency.Add(base, 2 * ChunkBytes), "the test buffer is mapped");
+    Expect(uploads.Prepare(base + ChunkBytes, PageBytes, 1), "only the memory behind it is on the card");
+    static_cast<void>(uploads.Take());
+    const auto last = base + ChunkBytes - PageBytes;
+    core.Register(last, 2 * PageBytes);
+    const auto collect = [&] {
+        core.AdvanceFrame();
+        core.BumpConsumeEpoch();
+        const auto ranges = core.ConsumeDirty();
+        uploads.NoteDirty(ranges);
+        std::uint64_t pages = 0;
+        for (const auto& range : ranges) pages += range.size / PageBytes;
+        return pages;
+    };
+    static_cast<void>(collect());
+    for (unsigned frame = 1; frame <= PageTable::BusyAfterWrites; ++frame) {
+        for (const auto page : {last, last + PageBytes}) core.PrepareHostWrite(page, 1);
+        *guest.At(ChunkBytes - PageBytes) = *guest.At(ChunkBytes) = static_cast<std::byte>(frame);
+        Expect(collect() == 2u, "both pages are reported after a write");
+    }
+    Expect(core.Pages().HasBusyIn(last, PageBytes) && core.Pages().HasBusyIn(last + PageBytes, PageBytes), "both stay open");
+    Expect(collect() == 0u, "neither is reported again without a write, also the one without a copy on the card");
+    *guest.At(ChunkBytes - 1) = std::byte{0x5a};
+    Expect(collect() == 1u && collect() == 0u, "a write to the page without a copy is reported once");
+    static_cast<void>(uploads.Take());
+    Expect(uploads.Prepare(last, PageBytes, 2), "the page gets its copy");
+    const auto taken = uploads.Take();
+    Expect(std::ranges::any_of(taken, [&](const PendingUpload& part) { return part.guest <= last && last + PageBytes <= part.guest + part.bytes.size() && std::memcmp(part.bytes.data() + (last - part.guest), guest.At(ChunkBytes - PageBytes), PageBytes) == 0; }), "with its present content");
+    *guest.At(ChunkBytes - 1) = std::byte{0x5b};
+    Expect(collect() == 1u && !uploads.Take().empty() && collect() == 0u, "from then on its changes are uploaded");
+    core.Unregister(last, 2 * PageBytes);
+    core.SetStagedHashes(false);
+}
+
 struct UploadViews {
     GuestBlock original;
     GuestBlock replacement;
@@ -1326,6 +1369,7 @@ int main() {
     testRejectedRemovePreservesSharedHolder();
     testReleaseKeepsPendingSlices();
     testBusyUploadReceipts();
+    testPagesWithoutAMirrorSettle();
     testGuardedDirtyUploadSkipsNewerGpuWrite();
     testRunsOfOnePageUploadLikeSingleRanges();
     testScatterDescribesEveryByte();
