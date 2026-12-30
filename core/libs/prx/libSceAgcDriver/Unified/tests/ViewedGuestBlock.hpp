@@ -47,7 +47,7 @@ inline std::uint8_t* Allocate(std::size_t bytes) {
     const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, static_cast<DWORD>(span >> 32u), static_cast<DWORD>(span), nullptr);
     if (section == nullptr) return nullptr;
     auto* view = static_cast<std::uint8_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, span));
-    auto* block = view == nullptr ? nullptr : static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(span, Alignment));
+    auto* block = view == nullptr ? nullptr : static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(span + Alignment, Alignment));
     if (block == nullptr) {
         if (view != nullptr) UnmapViewOfFile(view);
         CloseHandle(section);

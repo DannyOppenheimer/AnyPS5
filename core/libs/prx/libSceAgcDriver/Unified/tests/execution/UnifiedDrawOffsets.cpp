@@ -59,6 +59,9 @@ constexpr std::size_t LabelOffset = 0x3000;
 constexpr std::uint32_t SlotRecords = 64;
 constexpr std::uint32_t Instances = 4;
 constexpr std::uint32_t OutputSlots = SlotRecords * Instances;
+constexpr std::uint32_t MappedTailRecords = 16;
+constexpr std::size_t TailSlotsOffset = BlockBytes - MappedTailRecords * 4u;
+constexpr std::uint32_t TargetPixels = 64u * 4u;
 constexpr std::uint32_t Unwritten = 0xdeadbeefu;
 constexpr std::uint32_t UserDataBase = 0x8c;
 constexpr std::uint32_t BaseVertexWord = 8;
@@ -84,6 +87,24 @@ alignas(256) constexpr std::array<std::uint32_t, 30> FetchVertexCode{
     0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 30> FetchPositionCode{
+    0x7e020280u, 0x7e040280u,
+    0xd70f7d05u, 0x00020a10u,
+    0xd70f7d08u, 0x00021011u,
+    0xf4080506u, 0xfa000000u,
+    0xf4080606u, 0xfa000010u,
+    0x02060b08u,
+    0xbf8cc07fu,
+    0xe0002000u, 0x80050a03u,
+    0xe0002000u, 0x80060b03u,
+    0xbf8c3f70u,
+    0x36001481u, 0x36021482u, 0x7e000d00u, 0x7e020d01u,
+    0x100000f6u, 0x100202f4u, 0x060000f3u, 0x060202f3u,
+    0x7e200280u, 0x7e2202f2u,
+    0xf80008cfu, 0x11100100u,
+    0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 7> PixelCode{0x7e0002f2u, 0x7e0202f2u, 0x7e0402f2u, 0x7e0602f2u, 0xf800080fu, 0x03020100u, 0xbf810000u};
 
 struct FetchHeader {
@@ -94,9 +115,9 @@ struct FetchHeader {
 };
 
 alignas(8) FetchHeader FetchVertexHeader{};
+alignas(8) FetchHeader FetchPositionHeader{};
 
-void RegisterFetchVertex() {
-    auto& header = FetchVertexHeader;
+void RegisterFetch(FetchHeader& header, const std::array<std::uint32_t, 30>& code) {
     header.direct.fill(ShaderRegs::AGC_ILLEGAL_DIRECT_OFFSET);
     header.direct[static_cast<std::size_t>(ShaderRegs::AgcDirectResourceType::PtrVertexBufferTable)] = 4;
     header.direct[static_cast<std::size_t>(ShaderRegs::AgcDirectResourceType::PtrVertexAttribDescTable)] = 6;
@@ -111,8 +132,8 @@ void RegisterFetchVertex() {
     header.shader.file_header = 0x34333231u;
     header.shader.version = 0x18u;
     header.shader.header_size = sizeof(FetchHeader);
-    header.shader.shader_size = static_cast<std::uint32_t>(sizeof(FetchVertexCode));
-    header.shader.code = FetchVertexCode.data();
+    header.shader.shader_size = static_cast<std::uint32_t>(sizeof(code));
+    header.shader.code = code.data();
     header.shader.type = 2;
     header.shader.user_data = &header.userData;
     header.shader.input_semantics = header.semantics.data();
@@ -189,20 +210,49 @@ struct Case {
 
 class Scene {
 public:
-    Scene() {
+    explicit Scene(std::size_t vertexSlots = VertexSlotsOffset) {
         for (std::uint32_t record = 0; record < SlotRecords; ++record) {
             const std::uint32_t instance = record * SlotRecords;
-            std::memcpy(inputs.Bytes(VertexSlotsOffset + record * 4u), &record, 4);
+            if (vertexSlots + (record + 1u) * 4u <= BlockBytes) std::memcpy(inputs.Bytes(vertexSlots + record * 4u), &record, 4);
             std::memcpy(inputs.Bytes(InstanceSlotsOffset + record * 4u), &instance, 4);
         }
         const std::array<std::uint32_t, 2> attributes{0u, 1u | (1u << 26u)};
         std::memcpy(inputs.Bytes(FetchAttribTableOffset), attributes.data(), sizeof(attributes));
-        const auto vertex = SlotDescriptor(inputs.At(VertexSlotsOffset));
+        const auto vertex = SlotDescriptor(inputs.At(vertexSlots));
         const auto instance = SlotDescriptor(inputs.At(InstanceSlotsOffset));
         std::memcpy(inputs.Bytes(FetchBufferTableOffset), vertex.data(), sizeof(vertex));
         std::memcpy(inputs.Bytes(FetchBufferTableOffset + 16u), instance.data(), sizeof(instance));
         const std::array<std::uint32_t, 3> indices{0u, 1u, 2u};
         std::memcpy(inputs.Bytes(IndexOffset), indices.data(), sizeof(indices));
+    }
+
+    const void* InputEnd() const { return inputs.Bytes(BlockBytes); }
+
+    void CoverAfter(const Scene& opener, std::uint32_t round) {
+        for (std::uint32_t record = 0; record < MappedTailRecords; ++record) {
+            const std::uint32_t value = record + round * MappedTailRecords;
+            std::memcpy(inputs.Bytes(TailSlotsOffset + record * 4u), &value, 4);
+        }
+        std::vector<std::uint32_t> commands;
+        opener.state(commands, target, FetchPositionCode.data(), target);
+        for (std::uint32_t draw = 0; draw < MappedTailRecords / 4u; ++draw) {
+            if (draw == 1u) tables(commands);
+            offsets(commands, {draw * 4u, 0u});
+            Append(commands, 0x2d, {3, 2});
+        }
+        const auto before = Loop::Counts();
+        const Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "draw offsets: the covering submission failed");
+        AgcDriverWaitIdle_nid_postfix();
+        Require(Loop::WaitCaughtUp(std::chrono::seconds(20)), "draw offsets: the recorder did not catch up");
+        const auto counts = Loop::Counts();
+        Require(counts.draws - before.draws == MappedTailRecords / 4u && counts.refused == before.refused, "draw offsets: a covering draw was not recorded");
+    }
+
+    std::size_t CoveredPixels() const {
+        std::vector<std::uint32_t> pixels(BlockBytes / 4u);
+        AgcDriver::GuestMemory::Read(target.At(0), std::as_writable_bytes(std::span(pixels)), 4);
+        return static_cast<std::size_t>(std::ranges::count(pixels, 0xffffffffu));
     }
 
     std::string Run(const Case& test) {
@@ -215,7 +265,7 @@ public:
         for (std::uint32_t word = 0; word < OutputSlots * 4u; ++word) std::memcpy(output.Bytes(word * 4u), &Unwritten, 4);
 
         std::vector<std::uint32_t> commands;
-        state(commands, output);
+        state(commands, output, FetchVertexCode.data(), target);
         std::uint64_t issued = 0;
         if (direct) {
             for (const auto& draw : test.draws) {
@@ -299,10 +349,10 @@ public:
     }
 
 private:
-    void state(std::vector<std::uint32_t>& commands, const GuestBlock& output) const {
-        const auto color = target.At(0);
+    void state(std::vector<std::uint32_t>& commands, const GuestBlock& output, const std::uint32_t* vertexCode, const GuestBlock& drawn) const {
+        const auto color = drawn.At(0);
         const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
-        const auto vertex = reinterpret_cast<std::uintptr_t>(FetchVertexCode.data());
+        const auto vertex = reinterpret_cast<std::uintptr_t>(vertexCode);
         const float scale = 32.0f;
         const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
             {0x2d5, 0x2000},
@@ -333,12 +383,17 @@ private:
         Append(commands, 0x76, {0xc9, static_cast<std::uint32_t>(static_cast<std::uint64_t>(vertex) >> 40u)});
         Append(commands, 0x76, {0x8b, 10u << 1u});
         const auto stored = OutputDescriptor(output.At(0));
-        const auto buffers = inputs.At(FetchBufferTableOffset);
-        const auto attributes = inputs.At(FetchAttribTableOffset);
-        const std::array<std::uint32_t, 8> user{stored[0], stored[1], stored[2], stored[3], static_cast<std::uint32_t>(buffers), static_cast<std::uint32_t>(buffers >> 32u), static_cast<std::uint32_t>(attributes), static_cast<std::uint32_t>(attributes >> 32u)};
-        for (std::uint32_t word = 0; word < user.size(); ++word) Append(commands, 0x76, {UserDataBase + word, user[word]});
+        for (std::uint32_t word = 0; word < stored.size(); ++word) Append(commands, 0x76, {UserDataBase + word, stored[word]});
+        tables(commands);
         Append(commands, 0x76, {0x008, static_cast<std::uint32_t>(pixel >> 8u), static_cast<std::uint32_t>(static_cast<std::uint64_t>(pixel) >> 40u)});
         Append(commands, 0x76, {0x00b, 0u});
+    }
+
+    void tables(std::vector<std::uint32_t>& commands) const {
+        const auto buffers = inputs.At(FetchBufferTableOffset);
+        const auto attributes = inputs.At(FetchAttribTableOffset);
+        const std::array<std::uint32_t, 4> user{static_cast<std::uint32_t>(buffers), static_cast<std::uint32_t>(buffers >> 32u), static_cast<std::uint32_t>(attributes), static_cast<std::uint32_t>(attributes >> 32u)};
+        for (std::uint32_t word = 0; word < user.size(); ++word) Append(commands, 0x76, {UserDataBase + 4u + word, user[word]});
     }
 
     static void offsets(std::vector<std::uint32_t>& commands, Offsets values) {
@@ -371,9 +426,26 @@ private:
 
 }
 
+void WriteBackTargets(AgcDriver::VulkanDevice& device) {
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        device.SubmitRecorded(true);
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    device.WaitIdle();
+    {
+        std::lock_guard record(Loop::RecordMutex());
+        const auto& context = device.graphicsContextRef();
+        Require(context.recorder != nullptr, "draw offsets: the device has no recorder");
+        AgcDriver::Unified::Record::DeviceReplaced(context, *context.recorder);
+    }
+    device.WaitIdle();
+}
+
 int main() {
     try {
-        RegisterFetchVertex();
+        RegisterFetch(FetchVertexHeader, FetchVertexCode);
+        RegisterFetch(FetchPositionHeader, FetchPositionCode);
         RegisterPixel();
         Scene scene;
         std::array cases{
@@ -396,6 +468,15 @@ int main() {
                 failed += failure.empty() ? 0u : 1u;
             }
         }
+        Scene unmappedTail(TailSlotsOffset);
+        Require(!AgcDriver::GuestMemory::Accessible(unmappedTail.InputEnd(), 4u, false), "draw offsets: the memory behind the vertex records is mapped");
+        for (std::uint32_t round = 0; round < 4u; ++round) unmappedTail.CoverAfter(scene, round);
+        const auto device = AgcDriver::Unified::Resolve::AttachedDevice();
+        Require(device != nullptr, "draw offsets: no attached device");
+        WriteBackTargets(*device);
+        const auto covered = unmappedTail.CoveredPixels();
+        std::printf("draws whose vertex records end in unmapped memory: %zu of %u pixels covered\n", covered, TargetPixels);
+        if (covered != TargetPixels) ++failed;
         AgcDriverShutdown_nid_postfix();
         if (failed != 0u) return 1;
         std::puts("unified draw offset tests passed");
