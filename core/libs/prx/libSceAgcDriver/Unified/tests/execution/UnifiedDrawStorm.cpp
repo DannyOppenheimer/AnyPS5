@@ -60,6 +60,9 @@ constexpr std::uint32_t Rounds = Passes * Submissions;
 constexpr std::size_t TargetStride = 0x10000;
 constexpr std::size_t PassStride = 0x50000;
 constexpr std::size_t IndicesOffset = 0x10000;
+constexpr std::size_t TableOffset = 0x18000;
+constexpr std::uint32_t TableRecords = 64;
+constexpr std::uint32_t RecordBytes = 32;
 constexpr std::size_t TexturesOffset = 0x20000;
 constexpr std::size_t TextureStride = 0x1000;
 constexpr std::size_t TextureRow = 0x100;
@@ -157,9 +160,11 @@ void WriteBackTargets(AgcDriver::VulkanDevice& device) {
 }
 
 [[nodiscard]] bool isTextured(std::uint32_t program) { return program % 2u == 1u; }
+[[nodiscard]] bool picksTexture(std::uint32_t program) { return program % 4u == 3u; }
 [[nodiscard]] float factorOf(std::uint32_t program) { return static_cast<float>(1u + program) * (program % 4u < 2u ? 1.0f : -1.0f); }
 [[nodiscard]] std::uint32_t programOf(std::uint32_t draw, std::uint32_t round) { return (draw * 7u + round * 13u + (draw / Columns) * round) % Programs; }
 [[nodiscard]] std::uint32_t textureOf(std::uint32_t draw, std::uint32_t round) { return (draw + round) % Textures; }
+[[nodiscard]] std::uint32_t recordOf(std::uint32_t texture, std::uint32_t round) { return (texture * 5u + round * 11u) % Textures; }
 [[nodiscard]] float texelOf(std::uint32_t texture, std::uint32_t round) { return static_cast<float>(1u << ((texture + round) % 5u)); }
 [[nodiscard]] float valueOf(std::uint32_t draw, std::uint32_t round) { return static_cast<float>(1u + draw + 300u * round); }
 [[nodiscard]] float scaleOf(std::uint32_t draw, std::uint32_t round) { return (draw + round) % 5u == 0u ? 2.0f : 1.0f; }
@@ -175,7 +180,8 @@ void WriteBackTargets(AgcDriver::VulkanDevice& device) {
 void MakePrograms() {
     for (std::uint32_t program = 0; program < Programs; ++program) {
         std::vector<std::uint32_t> code{0xf4080100u, 0xfa000000u};
-        if (isTextured(program)) code.insert(code.end(), {0xf40c0200u, 0xfa000020u});
+        if (picksTexture(program)) code.insert(code.end(), {0xf4080400u, 0xfa000040u, 0x8f148505u, 0xf42c0208u, 0x28000000u});
+        else if (isTextured(program)) code.insert(code.end(), {0xf40c0200u, 0xfa000020u});
         code.push_back(0xbf8cc07fu);
         if (isTextured(program)) code.insert(code.end(), {0x7e040280u, 0x7e060280u, 0xf0001108u, 0x00020402u, 0xbf8c3f70u});
         code.insert(code.end(), {0x7e000204u, 0x7e020205u});
@@ -207,19 +213,28 @@ private:
     std::uint8_t* block = nullptr;
 };
 
+[[nodiscard]] std::array<std::uint32_t, 8> imageOf(std::uint64_t texels) {
+    return {static_cast<std::uint32_t>(texels >> 8u), static_cast<std::uint32_t>((texels >> 40u) & 0xffu) | (22u << 20u) | (3u << 30u), 3u << 14u, 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
+}
+
 void Fill(const GuestBlock& block, std::uint32_t round) {
     const auto data = dataOf(round);
+    const auto table = block.Address(data + TableOffset);
+    const std::array<std::uint32_t, 4> heap{static_cast<std::uint32_t>(table), (static_cast<std::uint32_t>(table >> 32u) & 0xffffu) | (RecordBytes << 16u), TableRecords, 0x31016facu};
     for (std::uint32_t texture = 0; texture < Textures; ++texture) {
         const std::array<float, 4> texels{texelOf(texture, round), 7.0f, 7.0f, 7.0f};
         for (std::uint32_t row = 0; row < 4u; ++row) std::memcpy(block.Data(data + TexturesOffset + texture * TextureStride + row * TextureRow), texels.data(), sizeof(texels));
+        const auto image = imageOf(block.Address(data + TexturesOffset + texture * TextureStride));
+        std::memcpy(block.Data(data + TableOffset + recordOf(texture, round) * RecordBytes), image.data(), sizeof(image));
     }
     for (std::uint32_t draw = 0; draw < Draws; ++draw) {
         auto* const constants = block.Data(data + draw * ConstantsStride);
-        const std::array<float, 4> words{valueOf(draw, round), 0.0f, 0.0f, 0.0f};
+        const std::array<float, 4> words{valueOf(draw, round), std::bit_cast<float>(recordOf(textureOf(draw, round), round)), 0.0f, 0.0f};
         std::memcpy(constants, words.data(), sizeof(words));
         const auto texels = block.Address(data + TexturesOffset + textureOf(draw, round) * TextureStride);
-        const std::array<std::uint32_t, 8> image{static_cast<std::uint32_t>(texels >> 8u), static_cast<std::uint32_t>((texels >> 40u) & 0xffu) | (22u << 20u) | (3u << 30u), 3u << 14u, 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
+        const auto image = imageOf(texels);
         std::memcpy(constants + 0x20, image.data(), sizeof(image));
+        std::memcpy(constants + 0x40, heap.data(), sizeof(heap));
         const std::array<std::uint16_t, 6> indices = draw % 2u == 0u ? std::array<std::uint16_t, 6>{0, 1, 2, 3, 4, 5} : std::array<std::uint16_t, 6>{4, 5, 3, 1, 2, 0};
         std::memcpy(block.Data(data + IndicesOffset + draw * IndexStride), indices.data(), sizeof(indices));
     }
@@ -321,7 +336,7 @@ void Submit(const GuestBlock& block, std::uint32_t submission, std::uint32_t sta
             const auto draw = (row / Cell) * Columns + column / Cell;
             const auto value = drawn[row * Width + column];
             if (value == expected(draw, round)) continue;
-            if (wrong++ < 64u && column % Cell == 0u && row % Cell == 0u) std::printf("lap %u, round %u: draw %u (program %u, texture %u, %s) holds %f, not %f; the factor is %f\n", lap, round, draw, programOf(draw, round), textureOf(draw, round), isIndexed(draw, round) ? "indexed" : "plain", static_cast<double>(value), static_cast<double>(expected(draw, round)), static_cast<double>(value / expected(draw, round) * factorOf(programOf(draw, round))));
+            if (wrong++ < 64u && column % Cell == 0u && row % Cell == 0u) std::printf("lap %u, round %u: draw %u (program %u, texture %u, %s) holds %f, not %f; the factor is %f\n", lap, round, draw, programOf(draw, round), textureOf(draw, round), picksTexture(programOf(draw, round)) ? "picked" : isIndexed(draw, round) ? "indexed" : "plain", static_cast<double>(value), static_cast<double>(expected(draw, round)), static_cast<double>(value / expected(draw, round) * factorOf(programOf(draw, round))));
         }
     }
     return wrong;
@@ -341,9 +356,9 @@ private:
         while (!stops.load(std::memory_order_relaxed)) {
             seed = seed * 1664525u + 1013904223u;
             const auto data = DataOffset + (seed >> 8u) % (Sets * Passes) * PassStride;
-            const auto what = (seed >> 16u) % 8u;
+            const auto what = (seed >> 16u) % 9u;
             const auto draw = (seed >> 20u) % Draws;
-            auto* const at = what < 5u ? block.Data(data + draw * ConstantsStride + 0xc0u) : what < 7u ? block.Data(data + IndicesOffset + draw * IndexStride + 12u) : block.Data(data + TexturesOffset + draw % Textures * TextureStride + draw % 4u * TextureRow + 0x40u);
+            auto* const at = what == 8u ? block.Data(data + TableOffset + (Textures + draw % (TableRecords - Textures)) * RecordBytes) : what < 5u ? block.Data(data + draw * ConstantsStride + 0xc0u) : what < 7u ? block.Data(data + IndicesOffset + draw * IndexStride + 12u) : block.Data(data + TexturesOffset + draw % Textures * TextureStride + draw % 4u * TextureRow + 0x40u);
             *reinterpret_cast<volatile std::uint32_t*>(at) = seed;
             for (int spin = 0; spin < 40; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
         }
@@ -390,10 +405,11 @@ int main() {
         const auto report = Record::RecordLine();
         if (std::getenv("AGC_STORM_REPORT") != nullptr) std::fprintf(stderr, "%s\n", report.c_str());
         const auto followed = Record::FollowedDraws();
+        const auto picked = AgcDriver::Unified::Resolve::PickedTableCount();
         const auto counts = Loop::Counts();
         AgcDriverShutdown_nid_postfix();
-        std::printf("%u laps, %llu draws, %llu refused, %llu in a block behind another, %zu wrong pixels\n", laps, static_cast<unsigned long long>(counts.draws), static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(followed), wrong);
-        if (wrong != 0u || (std::getenv("AGC_EXPECTS_BLOCKS") != nullptr && followed < counts.draws / 2u)) return 1;
+        std::printf("%u laps, %llu draws, %llu refused, %llu in a block behind another, %zu maps of picked pictures, %zu wrong pixels\n", laps, static_cast<unsigned long long>(counts.draws), static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(followed), picked, wrong);
+        if (wrong != 0u || picked == 0u || (std::getenv("AGC_EXPECTS_BLOCKS") != nullptr && followed < counts.draws / 2u)) return 1;
         std::puts("unified draw storm tests passed");
         return 0;
     } catch (const std::exception& error) {

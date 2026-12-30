@@ -94,6 +94,14 @@ ReadStatus readGuestWord(void* context, std::uint64_t address, std::uint64_t lea
     return keep();
 }
 
+ReadStatus readGuestEntry(void* context, std::uint64_t address, std::span<std::uint32_t, EntryWords> words) {
+    if (TableUpdates::Read(address, words.size_bytes(), std::as_writable_bytes(words)) == TableUpdates::Cover::All) return ReadStatus::Ok;
+    for (std::size_t word = 0; word < words.size(); ++word) {
+        if (const auto status = readGuestWord(context, address + word * sizeof(std::uint32_t), 0u, words[word]); status != ReadStatus::Ok) return status;
+    }
+    return ReadStatus::Ok;
+}
+
 }
 
 std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& plan, std::uint32_t userWords, const char*& refusal, bool gpuTables) {
@@ -126,9 +134,7 @@ std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompil
     auto graph = GraphFromPlan(*plan, userWords, refusal, gpuTables);
     std::shared_ptr<const Shape> shape;
     if (refusal == nullptr) {
-        auto built = std::const_pointer_cast<Shape>(Classify(std::move(graph), refusal));
-        if (built != nullptr && !built->graph.tableEvalSources.empty()) built->plan = plan;
-        shape = std::move(built);
+        shape = Classify(std::move(graph), refusal);
     }
     slot = {plan, userWords, gpuTables, allBranches, shape, refusal};
     return shape;
@@ -138,16 +144,13 @@ const char* Ineligible(const ShaderRecompiler::ResourceSnapshot& snapshot) {
     if (!snapshot.srtPoison.empty()) return "poisoned SRT reads";
     if (snapshot.nullRootReads != 0u) return "null SRT roots";
     if (!snapshot.tables.nested.empty()) return "nested image tables";
-    if (!snapshot.tables.tables.empty() || !snapshot.tables.ranges.empty()) {
-        return "image tables";
-    }
     if (snapshot.uniformFill.kind != ShaderRecompiler::UniformFillKind::None) return "uniform fill";
     if (snapshot.userData.size() > MaxUserWords) return "user data past 64 words";
     return nullptr;
 }
 
 Reader GuestReader(void* pageCache) {
-    return {&readGuestWord, pageCache};
+    return {&readGuestWord, pageCache, &readGuestEntry};
 }
 
 std::uint64_t StageKey::Hash() const {

@@ -99,6 +99,29 @@ inline void Resolver::prepareTables(ProgramSet& programs) {
     }
 }
 
+inline Tables::PickedTable Resolver::pickedTable(void* resolver, const StageProgram& program, const ReadLists::ReadList& list, std::span<const ReadLists::PickedEntry> entries) {
+    auto& self = *static_cast<Resolver*>(resolver);
+    const auto variant = program.variant->artifact.variantId;
+    if (variant == 0u) return {};
+    const auto shader = (list.pickKey ^ variant) * 0x9e3779b97f4a7c15ull;
+    const auto frame = Plans::Frame();
+    if (auto known = self.pickedTables.Find(shader, entries, frame); known.map != nullptr) return known;
+    const auto& info = program.variant->info.info;
+    const auto& snapshot = program.capture->snapshot;
+    const auto found = self.resolutions.FindPrepared(info, snapshot, variant, [&] { return ShaderRecompiler::ResourceMaterializer::ResolveImageTablesShared(info, snapshot, variant); }, Tables::PrepareTables);
+    if (found.tables == nullptr) return {};
+    std::string reason;
+    std::vector<Heap::ImageUse> uses;
+    std::lock_guard lock(self.mutex);
+    if (self.mirror == nullptr) return {};
+    const auto placeholders = self.refill->Counts().placeholders;
+    Tables::PickedTable made{self.mirror->Build(found.tables, reason, &uses, found.prepared.get()), nullptr};
+    if (made.map == nullptr || self.refill->Counts().placeholders != placeholders || !made.map->owners.empty() || !self.mirror->Stays(*found.tables)) return {};
+    made.uses = std::make_shared<const std::vector<Heap::ImageUse>>(std::move(uses));
+    self.pickedTables.Keep(shader, entries, made, frame);
+    return made;
+}
+
 inline bool Resolver::stageRequests(const StageProgram& stage, const ProgramSet& programs, std::vector<Heap::SlotRequest>& requests, std::string& reason) {
     requests.clear();
     if (stage.result->directHeap) {

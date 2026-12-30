@@ -339,7 +339,6 @@ void testServedCapture(const Fixture& served, const Fixture& cpu) {
     Expect(cpu.capture->snapshot.tables.tables.size() == 1u, "capture: the CPU stage lost its table snapshot");
     Expect(ShaderRecompiler::ResourceMaterializer::BindlessServesTables(served.capture->plan->info, served.capture->plan->stage), "capture: the served plan's tables are not all bindless");
     Expect(ReadLists::Ineligible(served.capture->snapshot) == nullptr, "capture: the served snapshot is ineligible for a read list");
-    Expect(ReadLists::Ineligible(cpu.capture->snapshot) != nullptr, "capture: a table read on the CPU got a read list");
 }
 
 struct CountedReads {
@@ -361,7 +360,7 @@ void testReadListEligibility(const Fixture& served, const Fixture& cpu) {
     const char* refusal = nullptr;
     const auto userWords = static_cast<std::uint32_t>(served.capture->snapshot.userData.size());
     const auto refused = ReadLists::ShapeFor(served.capture->plan, userWords, refusal, false);
-    Expect(refused == nullptr && refusal != nullptr && std::string_view(refusal) == "image or sampler tables", std::string("read list: without the device table the shape was not refused for tables: ") + (refusal != nullptr ? refusal : "accepted"));
+    Expect(refused == nullptr && refusal != nullptr && std::string_view(refusal) == "whole image tables", std::string("read list: without the device table the shape was not refused for tables: ") + (refusal != nullptr ? refusal : "accepted"));
     refusal = nullptr;
     const auto shape = ReadLists::ShapeFor(served.capture->plan, userWords, refusal, true);
     Expect(shape != nullptr, std::string("read list: the served stage's shape was refused: ") + (refusal != nullptr ? refusal : "?"));

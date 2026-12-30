@@ -1740,6 +1740,18 @@ Optimisations have broken these before, so:
   address cannot come back with another program while its setup is held. A setup without its opener breaks this.
   Record thread, 007 cabin, by samples: finding a setup 0.30 to 0.07 ms a frame, the report 0.28 to 0, the arguments 0.19 to 0.08. Fetching the draw state into the cache two draws early was tried with it and gave nothing.
 
+- **I133. A draw that picks its pictures from a table by constants is replayed like any other.** No picture fault behind it. 007's materials name their pictures by an index into one table of 18,960 entries, and the recompiler makes a column of one entry for
+  each such index (`TableColumn::selected`). Read lists refused every image table, so 1,310 draws a frame in the cabin were captured and resolved in full on the builders, 43 us each.
+  Rule: (a) A read list follows the words that pick an entry (the buffer descriptor of the table and the offset) without making them keys, works out the place for every draw (`runPickSteps`, `placeEntry`) and reads the 32 bytes again (`RunState::picked`).
+  What the entry holds is never a key: with resources in the heap the compiled result does not depend on it.
+  (b) A list is learned only if it makes the same column as the full capture, word for word (`learnPicks`). An offset outside the table, an entry cut off by its end and every other kind of column go the full way.
+  (c) The entry is read at the draw's place in the stream (`TableUpdates::Read`), as in the full capture, and its memory belongs to the draw's reads.
+  (d) The map of such a table is found by what it shows: shader, samplers, place and words of every entry (`PickedTables`). Only a map that cannot change any more is kept (`TableMirror::Stays`: the recorder binds every picture, none is written, no owner and no
+  placeholder in it), for 120 frames after its last use.
+  (e) The words come from an evaluation tape made in our own code (`SourceNodes`). A change in the files of the recompiler would throw away the compiled shaders of every game.
+  Tests: `agc_unified_read_list` (`testPickedEntriesMatchTheCapture`: 4,000 random changes against the full capture), `agc_unified_replay` (`testPickedEntryReplays`, `testPickedTablesAreFoundByContent`), `agc_driver_unified_draw_storm` (a quarter of the draws picks).
+  007 cabin, one run each: builders 119.5 to 87.9 ms of processor time a frame, all threads 271 to 233, frame 22.5 to 21.3 ms.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PickedTables.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include <algorithm>
 #include <array>
@@ -53,6 +54,7 @@ enum class Check : std::uint8_t {
     Threw,
     TargetBits,
     TargetMemory,
+    Tables,
     Count,
 };
 
@@ -236,6 +238,7 @@ using ProgramLookup = std::shared_ptr<const DriverDetail::ShaderSnapshot> (*)(co
 using BufferUseFunction = void (*)(const std::shared_ptr<const ShaderRecompiler::CompiledVariant>& variant, const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& plan, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo);
 
 using ImageSpanFunction = std::optional<Heap::Span> (*)(const std::array<std::uint32_t, 8>& words);
+using PickedTableFunction = Tables::PickedTable (*)(void* context, const StageProgram& program, const ReadLists::ReadList& list, std::span<const ReadLists::PickedEntry> entries);
 
 struct StageInputs {
     std::uint64_t address = 0;
@@ -279,6 +282,8 @@ struct Live {
     ProgramLookup lookup = nullptr;
     BufferUseFunction bufferUses = nullptr;
     ImageSpanFunction imageSpan = nullptr;
+    PickedTableFunction pickedTable = nullptr;
+    void* tables = nullptr;
     ReadLists::Reader reader;
     ReadLists::GuestPageCache* cache = nullptr;
     DrawInputs* inputs = nullptr;

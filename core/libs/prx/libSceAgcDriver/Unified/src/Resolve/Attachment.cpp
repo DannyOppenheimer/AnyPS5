@@ -21,6 +21,7 @@ inline void Resolver::Attach(const std::shared_ptr<VulkanDevice>& device) {
         std::fprintf(stderr, "[recode-resolve] device replaced: image records dropped, they refill from guest memory\n");
     }
     Plans::Clear();
+    pickedTables.Clear();
     attached = device;
     attachedShared.store(device, std::memory_order_release);
     attachedDevice.store(device.get(), std::memory_order_release);

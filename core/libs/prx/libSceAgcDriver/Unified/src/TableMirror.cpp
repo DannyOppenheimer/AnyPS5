@@ -680,6 +680,11 @@ std::shared_ptr<const Mirror> TableMirror::Build(const std::shared_ptr<const Sha
     return mirror;
 }
 
+bool TableMirror::Stays(const ShaderRecompiler::ResolvedImageTables& tables) const {
+    const auto found = cache.find(&tables);
+    return found != cache.end() && found->second.complete && found->second.spans.empty();
+}
+
 std::shared_ptr<Mirror> TableMirror::makeMirror(const Cached& entry, std::span<const std::uint32_t> map, const Mirror* previous, PreparedTables* prepared, const std::vector<std::uint32_t>* touched) {
     auto mirror = std::make_shared<Mirror>();
     mirror->id = nextId++;

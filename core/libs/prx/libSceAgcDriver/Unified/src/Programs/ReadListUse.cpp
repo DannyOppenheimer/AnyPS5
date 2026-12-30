@@ -76,7 +76,7 @@ void takeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& st
     ReadLists::AppendReads(list, state, decodeReads);
 }
 
-std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageKey& key, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, std::span<const ShaderRecompiler::MemoryRegion> memory, const StageProgram& stage, std::uint64_t capturedSerial) {
+std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageKey& key, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, std::span<const ShaderRecompiler::MemoryRegion> memory, const StageProgram& stage) {
     const auto refuse = [&](const char* reason, bool compiled) -> std::shared_ptr<const ReadLists::ReadList> {
         if (compiled) ReadLists::NoteCompileRefused(reason);
         else ReadLists::NoteIneligible(reason);
@@ -89,7 +89,7 @@ std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageK
     const bool gpuTables = stage.variant != nullptr && capture->snapshot.tables.tables.empty() && GpuImages::Served(stage.result.get(), stage.variant->info);
     const auto shape = ReadLists::ShapeFor(capture->plan, static_cast<std::uint32_t>(capture->snapshot.userData.size()), refusal, gpuTables);
     if (shape == nullptr) return refuse(refusal, false);
-    auto list = ReadLists::Compile(shape, capture->snapshot.userData, memory, &capture->snapshot, refusal, capturedSerial);
+    auto list = ReadLists::Compile(shape, capture->snapshot.userData, memory, &capture->snapshot, refusal);
     if (list == nullptr) return refuse(refusal, true);
     list->variant = stage.variant;
     list->capture = capture;

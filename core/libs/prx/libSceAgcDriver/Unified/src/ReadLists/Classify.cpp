@@ -47,7 +47,7 @@ bool guardsDecide(const ReadGraph& graph) {
 
 class Classifier {
 public:
-    explicit Classifier(const ReadGraph& graph) : graph(graph), genericSeen(graph.nodes.size(), 0u), readSeen(graph.nodes.size(), 0u), leafOfNode(graph.nodes.size(), NoLeaf), uses(graph.userWords) {}
+    explicit Classifier(const ReadGraph& graph) : graph(graph), genericSeen(graph.nodes.size(), 0u), readSeen(graph.nodes.size(), 0u), followSeen(graph.nodes.size(), 0u), leafOfNode(graph.nodes.size(), NoLeaf), uses(graph.userWords) {}
 
     bool Run() {
         if (graph.userWords > MaxUserWords) return refuse("user data past 64 words");
@@ -56,6 +56,10 @@ public:
             if (output.node >= graph.nodes.size()) return refuse("output outside the graph");
             if (output.role == Role::Guard) continue;
             const auto& node = graph.nodes[output.node];
+            if (output.role == Role::TableHeap || output.role == Role::TableOffset) {
+                follow(output.node, 0);
+                continue;
+            }
             if (!isLeaf(node.op)) {
                 generic(output.node, 0);
                 continue;
@@ -77,6 +81,7 @@ public:
     const ReadGraph& graph;
     std::vector<std::uint8_t> genericSeen;
     std::vector<std::uint8_t> readSeen;
+    std::vector<std::uint8_t> followSeen;
     std::vector<std::uint16_t> leafOfNode;
     std::vector<LeafUse> uses;
     std::vector<ShapeRead> reads;
@@ -135,11 +140,12 @@ private:
                 }
                 break;
             case Role::Sampler:
-            case Role::Guard:
-            case Role::TableSource: use.key = true; break;
-            case Role::Flat: break;
+            case Role::Guard: use.key = true; break;
+            case Role::Flat:
+            case Role::TableHeap:
+            case Role::TableOffset: break;
         }
-        if (output.role != Role::Sampler && output.role != Role::Guard && output.role != Role::TableSource && (output.role != Role::Image || ImageKeyBits(output.dword, resizes(output.index)) != ~std::uint32_t{0})) patches.push_back({output.role, output.index, output.dword, leaf, position});
+        if (output.role != Role::Sampler && output.role != Role::Guard && (output.role != Role::Image || ImageKeyBits(output.dword, resizes(output.index)) != ~std::uint32_t{0})) patches.push_back({output.role, output.index, output.dword, leaf, position});
     }
 
     [[nodiscard]] bool resizes(std::uint32_t image) const { return image < graph.resizable.size() && graph.resizable[image] != 0u; }
@@ -179,6 +185,24 @@ private:
             default:
                 for (std::uint8_t argument = 0; argument < node.argumentCount && argument < node.arguments.size(); ++argument) generic(node.arguments[argument], depth + 1u);
                 return;
+        }
+    }
+
+    void follow(std::uint32_t index, std::uint32_t depth) {
+        if (refusal != nullptr) return;
+        if (index >= graph.nodes.size() || depth > MaxDepth) {
+            refuse("a table entry picked outside the graph");
+            return;
+        }
+        if (followSeen[index] != 0u) return;
+        followSeen[index] = 1u;
+        const auto& node = graph.nodes[index];
+        if (node.op == NodeOp::Fail || node.op == NodeOp::Opaque) {
+            refuse("a table entry picked by an unknown operation");
+        } else if (isLeaf(node.op)) {
+            if (const auto leaf = leafFor(index, depth + 1u); leaf != NoLeaf) uses[leaf].used = true;
+        } else {
+            for (std::uint8_t argument = 0; argument < node.argumentCount && argument < node.arguments.size(); ++argument) follow(node.arguments[argument], depth + 1u);
         }
     }
 
@@ -258,6 +282,57 @@ private:
         uses.emplace_back();
         reads.push_back(shape);
     }
+};
+
+}
+
+namespace {
+
+class PickLayout {
+public:
+    explicit PickLayout(Shape& shape) : shape(shape), stepOf(shape.graph.nodes.size(), NoLeaf) {}
+
+    bool Run() {
+        for (const auto& pick : shape.graph.picks) {
+            PickPlaces places;
+            for (std::size_t word = 0; word < places.heap.size(); ++word) {
+                if (!place(pick.heap[word], places.heap[word])) return false;
+            }
+            if (!place(pick.selection, places.selection)) return false;
+            places.leads = std::ranges::none_of(shape.graph.picks.begin(), shape.graph.picks.begin() + static_cast<std::ptrdiff_t>(shape.picks.size()), [&](const TablePick& earlier) { return earlier.source == pick.source; });
+            shape.picks.push_back(places);
+        }
+        return true;
+    }
+
+private:
+    bool place(std::uint32_t index, std::uint16_t& step) {
+        if (stepOf[index] != NoLeaf) {
+            step = stepOf[index];
+            return true;
+        }
+        PickStep made{shape.graph.nodes[index], NoLeaf};
+        if (made.node.op == NodeOp::UserData) {
+            made.leaf = static_cast<std::uint16_t>(made.node.immediate);
+        } else if (isRead(made.node.op)) {
+            made.leaf = shape.leafOfNode[index];
+            if (made.leaf == NoLeaf) return false;
+        } else {
+            for (std::uint8_t argument = 0; argument < made.node.argumentCount && argument < made.node.arguments.size(); ++argument) {
+                std::uint16_t of = 0;
+                if (!place(made.node.arguments[argument], of)) return false;
+                made.node.arguments[argument] = of;
+            }
+        }
+        if (shape.pickSteps.size() == MaxPickSteps) return false;
+        step = static_cast<std::uint16_t>(shape.pickSteps.size());
+        stepOf[index] = step;
+        shape.pickSteps.push_back(made);
+        return true;
+    }
+
+    Shape& shape;
+    std::vector<std::uint16_t> stepOf;
 };
 
 }
@@ -366,6 +441,10 @@ std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal) {
             shape->keyMasks[leaf] = 0u;
         }
         if (leaf < shape->graph.userWords && shape->kinds[leaf] != LeafKind::Pass) shape->userChecks.push_back(static_cast<std::uint16_t>(leaf));
+    }
+    if (!PickLayout(*shape).Run()) {
+        refusal = "a table entry picked in more than 256 steps";
+        return nullptr;
     }
     const auto& nodes = shape->graph.nodes;
     std::vector<std::uint32_t> pending;

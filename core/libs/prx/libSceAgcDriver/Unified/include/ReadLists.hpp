@@ -95,7 +95,7 @@ struct GraphNode {
     std::uint64_t immediate = 0;
 };
 
-enum class Role : std::uint8_t { Buffer, KnownBuffer, KnownPointer, Image, Sampler, Flat, Guard, TableSource };
+enum class Role : std::uint8_t { Buffer, KnownBuffer, KnownPointer, Image, Sampler, Flat, Guard, TableHeap, TableOffset };
 
 struct GraphOutput {
     Role role = Role::Buffer;
@@ -112,6 +112,17 @@ struct GraphBlock {
     std::vector<std::uint32_t> gates;
 };
 
+struct TablePick {
+    std::uint32_t table = 0;
+    std::uint32_t source = 0;
+    std::uint32_t addend = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t foldedAddend = 0;
+    std::uint32_t foldedCarry = 0;
+    std::array<std::uint32_t, 4> heap{};
+    std::uint32_t selection = 0;
+};
+
 struct ReadGraph {
     std::vector<GraphNode> nodes;
     std::vector<GraphOutput> outputs;
@@ -122,7 +133,7 @@ struct ReadGraph {
     std::uint32_t flatGates = 0;
     std::vector<std::vector<std::uint32_t>> requiredBlocks;
     std::vector<std::uint32_t> imageSources;
-    std::vector<std::uint32_t> tableEvalSources;
+    std::vector<TablePick> picks;
     std::vector<std::uint8_t> resizable;
     bool allBranches = false;
 };
@@ -155,6 +166,20 @@ struct Patch {
     std::uint32_t output = 0;
 };
 
+inline constexpr std::size_t EntryWords = 8;
+inline constexpr std::size_t MaxPickSteps = 256;
+
+struct PickStep {
+    GraphNode node;
+    std::uint16_t leaf = NoLeaf;
+};
+
+struct PickPlaces {
+    std::array<std::uint16_t, 4> heap{};
+    std::uint16_t selection = 0;
+    bool leads = false;
+};
+
 struct Shape {
     ReadGraph graph;
     std::vector<ShapeRead> reads;
@@ -164,7 +189,8 @@ struct Shape {
     std::vector<Patch> patches;
     std::vector<std::uint16_t> userChecks;
     std::vector<std::uint8_t> guardLeaves;
-    std::shared_ptr<const ShaderRecompiler::IrResourcePlan> plan;
+    std::vector<PickStep> pickSteps;
+    std::vector<PickPlaces> picks;
 };
 
 [[nodiscard]] std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal);
@@ -198,19 +224,13 @@ struct AtomicClockStamp {
     void Store(std::uint64_t next) const noexcept { value.store(next, std::memory_order_relaxed); }
 };
 
-struct LearnedTableSource {
-    std::uint32_t source = 0;
-    std::uint32_t dwordCount = 0;
-    std::array<std::uint32_t, 8> dwords{};
-};
+struct PickedEntry {
+    std::uint64_t base = 0;
+    std::uint64_t address = 0;
+    std::array<std::uint32_t, EntryWords> words{};
 
-struct TableValidation {
-    std::uint64_t shaderBase = 0;
-    std::uint64_t tableHash = 0;
-    std::uint64_t userDataHash = 0;
-    std::vector<LearnedTableSource> learnedSources;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    mutable std::atomic<std::uint64_t> validSerial{0};
+    [[nodiscard]] bool Active() const { return address != 0u; }
+    bool operator==(const PickedEntry&) const = default;
 };
 
 struct ReadList {
@@ -227,19 +247,21 @@ struct ReadList {
     std::shared_ptr<const ShaderRecompiler::ResultTemplate> templateShape;
     ShaderRecompiler::TemplateWords words;
     std::vector<std::array<std::uint32_t, 8>> targetMerges;
-    std::shared_ptr<const TableValidation> tableValidation;
+    std::vector<PickedEntry> picked;
+    std::uint64_t pickKey = 0;
     std::uint64_t allocationsGeneration = 0;
     bool registeredImages = false;
     mutable AtomicClockStamp used{};
 };
 
-[[nodiscard]] std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, const ShaderRecompiler::ResourceSnapshot* snapshot, const char*& refusal, std::uint64_t capturedSerial = 0u);
+[[nodiscard]] std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, const ShaderRecompiler::ResourceSnapshot* snapshot, const char*& refusal);
 
 enum class ReadStatus : std::uint8_t { Ok, GpuOwned, Unreadable };
 
 struct Reader {
     ReadStatus (*read)(void* context, std::uint64_t address, std::uint64_t learnedAddress, std::uint32_t& value) = nullptr;
     void* context = nullptr;
+    ReadStatus (*entry)(void* context, std::uint64_t address, std::span<std::uint32_t, EntryWords> words) = nullptr;
 };
 
 enum class Outcome : std::uint8_t { Hit, KeyChanged, ImageMoved, GpuOwned, Unreadable, Unsafe, ShortUserData, Count };
@@ -247,7 +269,7 @@ enum class Outcome : std::uint8_t { Hit, KeyChanged, ImageMoved, GpuOwned, Unrea
 struct RunState {
     std::array<std::uint32_t, MaxLeaves> values{};
     std::array<std::uint64_t, MaxReads> addresses{};
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> extraReads;
+    std::vector<PickedEntry> picked;
     bool changed = false;
     bool guardChanged = false;
     bool imageMoved = false;

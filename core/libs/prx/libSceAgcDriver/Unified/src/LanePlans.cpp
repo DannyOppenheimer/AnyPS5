@@ -758,6 +758,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         std::vector<ReadLists::RunState> runStates;
         std::vector<StageProgram> programs;
         std::array<std::vector<Heap::ImageUse>, MaxStages> movedImageUses{};
+        std::array<std::shared_ptr<const std::vector<Heap::ImageUse>>, MaxStages> pickedUses{};
         std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
         std::vector<std::uint32_t> pattern;
         ClearedStates clearedStates;
@@ -893,6 +894,8 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     std::size_t tableUseCount = 0;
     auto& movedImageUses = scratch.movedImageUses;
     for (std::size_t i = 0; i < movedImageUses.size(); ++i) movedImageUses[i].clear();
+    auto& pickedUses = scratch.pickedUses;
+    for (auto& uses : pickedUses) uses.reset();
     out.stages.reserve(stageCount);
     for (std::size_t index = 0; index < stageCount; ++index) {
         const auto& stage = plan.stages[index];
@@ -947,8 +950,17 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
                 movedImageUses[index][useIdx].memory.address = curBase;
             }
         }
-        ResolvedStage resolved{std::move(program), stage.slots, stage.tableMap, std::move(owners), std::move(deferred), std::move(knownMemo)};
-        if (resolved.tableMap != nullptr) {
+        auto tableMap = stage.tableMap;
+        if (const auto& picked = runStates[index].picked; !picked.empty()) {
+            if (live.pickedTable == nullptr) return Miss::Unplanned;
+            auto found = live.pickedTable(live.tables, program, *stage.program.readList, picked);
+            if (found.map == nullptr || found.uses == nullptr) return fail(Check::Tables);
+            tableMap = std::move(found.map);
+            tableUseCount += found.uses->size();
+            pickedUses[index] = std::move(found.uses);
+        }
+        ResolvedStage resolved{std::move(program), stage.slots, std::move(tableMap), std::move(owners), std::move(deferred), std::move(knownMemo)};
+        if (stage.tableMap != nullptr) {
             if (auto* table = GpuImages::Installed(); table != nullptr && resolved.program.variant != nullptr && resolved.program.capture != nullptr) {
                 table->Register(GpuImages::UsesOf(resolved.program.variant->info, resolved.program.capture->snapshot));
             }
@@ -967,8 +979,8 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         if (!plan.dispatch) {
             for (auto idx = out.targetBegin; idx < out.targetEnd; ++idx) held.emplace_back(out.uses[idx].address, out.uses[idx].address + out.uses[idx].size);
         }
-        for (const auto& stage : plan.stages) {
-            for (const auto& use : stage.learn.tableUses) {
+        for (std::size_t index = 0; index < stageCount; ++index) {
+            for (const auto& use : pickedUses[index] != nullptr ? *pickedUses[index] : plan.stages[index].learn.tableUses) {
                 const auto useBegin = use.memory.address;
                 const auto useEnd = useBegin + use.memory.bytes;
                 bool overlapsHeld = false;

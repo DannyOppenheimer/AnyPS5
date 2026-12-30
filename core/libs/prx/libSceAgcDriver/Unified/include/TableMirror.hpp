@@ -153,6 +153,7 @@ public:
     void SetDeferredStable(bool stable) { deferredStable = stable; }
 
     [[nodiscard]] std::shared_ptr<const Mirror> Build(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::string& reason, std::vector<Heap::ImageUse>* uses = nullptr, PreparedTables* prepared = nullptr);
+    [[nodiscard]] bool Stays(const ShaderRecompiler::ResolvedImageTables& tables) const;
     [[nodiscard]] MirrorCounts Counts() const { return counts; }
     [[nodiscard]] std::size_t Size() const { return cache.size(); }
     [[nodiscard]] std::size_t Expired() const;

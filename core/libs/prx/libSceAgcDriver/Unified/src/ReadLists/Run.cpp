@@ -2,6 +2,35 @@
 
 namespace AgcDriver::Unified::ReadLists {
 
+namespace {
+
+Outcome runPicks(const ReadList& list, const Reader& reader, RunState& state, bool& moved) {
+    const auto& shape = *list.shape;
+    std::array<std::uint64_t, MaxPickSteps> results;
+    if (!runPickSteps(shape, state.values, results)) return Outcome::Unsafe;
+    state.picked.resize(list.picked.size());
+    for (std::size_t index = 0; index < list.picked.size(); ++index) {
+        const auto& learned = list.picked[index];
+        auto& entry = state.picked[index];
+        if (!learned.Active()) {
+            entry = learned;
+            continue;
+        }
+        if (!placeEntry(shape.graph.picks[index], shape.picks[index], results, entry)) return Outcome::KeyChanged;
+        auto status = ReadStatus::Ok;
+        if (reader.entry != nullptr) {
+            status = reader.entry(reader.context, entry.address, entry.words);
+        } else {
+            for (std::size_t word = 0; word < EntryWords && status == ReadStatus::Ok; ++word) status = reader.read(reader.context, entry.address + word * sizeof(std::uint32_t), 0u, entry.words[word]);
+        }
+        if (status != ReadStatus::Ok) return status == ReadStatus::GpuOwned ? Outcome::GpuOwned : Outcome::Unreadable;
+        moved = moved || !(entry == learned);
+    }
+    return Outcome::Hit;
+}
+
+}
+
 Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const Reader& reader, RunState& state, bool allowImageMove) {
     const auto& shape = *list.shape;
     const auto users = list.userWords;
@@ -11,7 +40,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
     const auto* kinds = shape.kinds.data();
     const auto* masks = keyMasksOf(list).data();
     bool changed = false;
-    state.extraReads.clear();
+    state.picked.clear();
     state.guardChanged = false;
     state.imageMoved = false;
     const auto miss = [&](std::uint16_t leaf, Outcome outcome) {
@@ -75,68 +104,8 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
             if (const auto outcome = check(leaf, value); outcome != Outcome::Hit) return miss(leaf, outcome);
         }
     }
-    if (list.tableValidation != nullptr) {
-        const auto& tv = *list.tableValidation;
-        auto& core = MemoryCore::Get();
-        const auto& written = core.Written();
-        const auto& pages = core.Pages();
-        const auto& events = Events::Shared();
-        const auto latestSerial = events.Serial();
-        const auto nowSerial = events.SettledSerial();
-        const auto prevSerial = tv.validSerial.load(std::memory_order_acquire);
-        const bool anyWritten = !written.Empty();
-        for (const auto& [addr, bytes] : tv.ranges) {
-            if (bytes == 0u) continue;
-            if (TableUpdates::Tracks(addr, bytes)) return Outcome::GpuOwned;
-            if (anyWritten && written.Any(addr, bytes)) return Outcome::GpuOwned;
-            if (latestSerial != prevSerial && events.ChangedSince(addr, bytes, prevSerial)) return Outcome::KeyChanged;
-            if (!pages.QuietIn(addr, bytes)) return Outcome::KeyChanged;
-        }
-        if (!tv.learnedSources.empty()) {
-            std::uint64_t uHash = 0xcbf29ce484222325ull;
-            uHash = mixHash(uHash, userData.size());
-            for (const auto w : userData) uHash = mixHash(uHash, w);
-            if (uHash != tv.userDataHash) {
-                if (shape.plan == nullptr) return Outcome::Unsafe;
-                struct RunReadContext {
-                    const Reader* reader = nullptr;
-                    std::vector<std::pair<std::uint64_t, std::uint64_t>>* extraReads = nullptr;
-                    ReadStatus status = ReadStatus::Ok;
-                } readCtx{&reader, &state.extraReads, ReadStatus::Ok};
-                const auto readFn = [](void* raw, std::uint64_t address, std::uint32_t* outWord) -> bool {
-                    auto& ctx = *static_cast<RunReadContext*>(raw);
-                    const auto st = ctx.reader->read(ctx.reader->context, address, 0u, *outWord);
-                    if (st != ReadStatus::Ok) {
-                        ctx.status = st;
-                        return false;
-                    }
-                    ctx.extraReads->emplace_back(address, sizeof(std::uint32_t));
-                    return true;
-                };
-                ShaderRecompiler::SrtRuntime runtime;
-                runtime.userData = userData;
-                runtime.shaderBase = tv.shaderBase;
-                runtime.readMemory = readFn;
-                runtime.readSpecializationMemory = readFn;
-                runtime.userContext = &readCtx;
-                for (const auto& learnedSrc : tv.learnedSources) {
-                    ShaderRecompiler::DescriptorValue val;
-                    try {
-                        ShaderRecompiler::SrtWalker{}.EvaluateDescriptorSource(*shape.plan, learnedSrc.source, runtime, val);
-                    } catch (const std::exception&) {
-                        if (readCtx.status == ReadStatus::GpuOwned) return Outcome::GpuOwned;
-                        return Outcome::Unreadable;
-                    }
-                    if (readCtx.status == ReadStatus::GpuOwned) return Outcome::GpuOwned;
-                    if (readCtx.status != ReadStatus::Ok) return Outcome::Unreadable;
-                    if (val.dwordCount != learnedSrc.dwordCount) return Outcome::KeyChanged;
-                    for (std::uint32_t d = 0; d < learnedSrc.dwordCount && d < 8u; ++d) {
-                        if (val.dwords[d] != learnedSrc.dwords[d]) return Outcome::KeyChanged;
-                    }
-                }
-            }
-        }
-        if (nowSerial != prevSerial) tv.validSerial.store(nowSerial, std::memory_order_release);
+    if (!list.picked.empty()) {
+        if (const auto outcome = runPicks(list, reader, state, changed); outcome != Outcome::Hit) return outcome;
     }
     state.changed = changed;
     return Outcome::Hit;
@@ -150,9 +119,9 @@ std::shared_ptr<ReadList> CloneWithState(const ReadList& list, const RunState& s
     }
     copy->capture = std::move(capture);
     copy->words = words;
+    copy->picked = state.picked;
     if (copy->shape != nullptr) {
-        const auto tableHash = copy->tableValidation != nullptr ? copy->tableValidation->tableHash : 0u;
-        copy->signature = computeSignature(*copy, true, tableHash);
+        copy->signature = computeSignature(*copy, true);
     }
     return copy;
 }
@@ -167,6 +136,18 @@ void Apply(const ReadList& list, const RunState& state, ShaderRecompiler::Resour
             continue;
         }
         if (auto* descriptor = outputValue(snapshot, patch); descriptor != nullptr) descriptor->dwords[patch.dword] = value;
+    }
+    if (state.picked.empty()) return;
+    auto& tables = snapshot.tables;
+    tables.ranges.clear();
+    for (std::size_t index = 0; index < state.picked.size(); ++index) {
+        const auto& entry = state.picked[index];
+        if (!entry.Active()) continue;
+        if (list.shape->picks[index].leads) tables.ranges.emplace_back(entry.address, sizeof(entry.words));
+        if (entry == list.picked[index]) continue;
+        auto& column = tables.tables.at(list.shape->graph.picks[index].table);
+        column.base = entry.base;
+        column.words = ShaderRecompiler::SharedValues<ShaderRecompiler::DescriptorValue>({entryValue(entry)});
     }
 }
 
@@ -184,9 +165,8 @@ void AppendReads(const ReadList& list, const RunState& state, std::vector<std::p
         if (list.reads[index].mode >= ReadMode::BufferOutside) continue;
         appendSpan(state.addresses[index], sizeof(std::uint32_t));
     }
-    for (const auto& [address, bytes] : state.extraReads) appendSpan(address, bytes);
-    if (list.tableValidation != nullptr) {
-        for (const auto& [address, bytes] : list.tableValidation->ranges) appendSpan(address, bytes);
+    for (const auto& entry : state.picked) {
+        if (entry.Active()) appendSpan(entry.address, sizeof(entry.words));
     }
 }
 

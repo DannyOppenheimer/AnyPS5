@@ -8,6 +8,8 @@
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "Optimization/ShaderStageInputInfo.hpp"
+#include "ImageTableAbi.hpp"
 #include "Optimization/SrtWalker.hpp"
 #include "Optimization/SrtWalker/SrtTape.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -20,6 +22,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -46,7 +49,7 @@ const std::vector<std::uint32_t>& keyMasksOf(const ReadList& list) {
     return list.keyMasks.empty() ? list.shape->keyMasks : list.keyMasks;
 }
 
-std::uint64_t computeSignature(const ReadList& list, bool includeImageAddresses, std::uint64_t tableHash = 0u) {
+std::uint64_t computeSignature(const ReadList& list, bool includeImageAddresses) {
     const auto& shape = *list.shape;
     const auto& learned = list.learned;
     const auto& masks = keyMasksOf(list);
@@ -58,7 +61,6 @@ std::uint64_t computeSignature(const ReadList& list, bool includeImageAddresses,
         signature = mixHash(signature, (static_cast<std::uint64_t>(leaf) << 40u) | (static_cast<std::uint64_t>(kind) << 33u) | ((learned[leaf] & ~mask) == 0u ? (std::uint64_t{1} << 32u) : 0u) | (learned[leaf] & mask));
         if (includeImageAddresses && kind == LeafKind::Image) signature = mixHash(signature, learned[leaf]);
     }
-    if (tableHash != 0u) signature = mixHash(signature, tableHash);
     return signature;
 }
 

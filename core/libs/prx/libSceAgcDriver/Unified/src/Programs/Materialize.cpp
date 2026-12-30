@@ -470,7 +470,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         for (const auto& merge : request.context.pixel->targetMerges) stage.targetMerges.push_back(merge.descriptor);
     }
     if (readMode != ReadLists::Mode::Off) {
-        stage.readList = learnReadList(readKey, capture, out.memory, stage, capturedSerial);
+        stage.readList = learnReadList(readKey, capture, out.memory, stage);
     }
     if (!canMemo) {
         captureMemoTable().skipCanMemo.fetch_add(1, std::memory_order_relaxed);

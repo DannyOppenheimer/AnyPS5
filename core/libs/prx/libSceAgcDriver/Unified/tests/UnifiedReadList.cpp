@@ -13,6 +13,7 @@
 #include <exception>
 #include <memory>
 #include <new>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -524,6 +525,7 @@ std::string DifferenceOf(const ShaderRecompiler::ResourceSnapshot& left, const S
     if (left.samplers != right.samplers) return "samplers";
     if (left.flattenedSrt != right.flattenedSrt) return "flattened table";
     if (left.userData != right.userData) return "user data";
+    if (!(left.tables == right.tables)) return "image tables";
     return {};
 }
 
@@ -901,6 +903,129 @@ void testGuardedEquivalenceWithCapture() {
     }
 }
 
+struct PickedMemory : OneSideOfFourGib {
+    std::array<Page, 2> keys;
+    std::array<Page, 3> tables;
+    Page output;
+};
+
+void testPickedEntriesMatchTheCapture() {
+    constexpr std::uint32_t Records = 96;
+    constexpr std::uint32_t RecordBytes = 32;
+    constexpr int Rounds = 4000;
+    const std::vector<std::uint32_t> code{
+        0xf4200442u, 0xfa000000u, 0xf42004c2u, 0xfa000004u, 0x9393ff13u, 0x00080008u, 0x8f128511u, 0x8f148513u, 0xf42c0800u, 0x24000000u, 0xf42c0a00u, 0x28000000u,
+        0x360200bfu, 0x7e040280u, 0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, 0x7e0e02f2u, 0xf0000108u, 0x00080401u, 0xf0000108u, 0x000a0c01u, 0xbf8c0000u, 0x06081904u,
+        0xf0201108u, 0x00020401u, 0xbf810000u,
+    };
+    auto memory = std::make_unique<PickedMemory>();
+    std::mt19937 random(20261230u);
+    const auto below = [&](std::uint32_t limit) { return static_cast<std::uint32_t>(random() % limit); };
+    const auto fillRecord = [&](Page& table, std::uint32_t record) {
+        auto* const words = table.words.data() + record * (RecordBytes / sizeof(std::uint32_t));
+        const std::array<std::uint32_t, 8> texture{0x100000u + below(4096u), (below(2u) != 0u ? 56u : 77u) << 20u | 3u << 30u, 15u | 63u << 14u, 0xfacu | 9u << 28u, 0u, 0u, 0u, 0u};
+        std::ranges::copy(texture, words);
+    };
+    for (auto& table : memory->tables) {
+        for (std::uint32_t record = 0; record < Records; ++record) fillRecord(table, record);
+    }
+    std::uint32_t table = 0;
+    std::uint32_t keys = 0;
+    std::uint32_t records = Records;
+    std::array<std::uint32_t, 16> userData{};
+    const auto place = [&] {
+        const std::array<std::uint32_t, 4> tableWords{Low(&memory->tables[table]), (High(&memory->tables[table]) & 0xffffu) | RecordBytes << 16u, records, 0x31016facu};
+        const std::array<std::uint32_t, 4> keyWords{Low(&memory->keys[keys]), (High(&memory->keys[keys]) & 0xffffu) | 4u << 16u, 64u, 0x31016facu};
+        const auto output = Address(&memory->output);
+        const std::array<std::uint32_t, 8> outputWords{static_cast<std::uint32_t>(output >> 8u), static_cast<std::uint32_t>((output >> 40u) & 0xffu) | 56u << 20u | 3u << 30u, 3u << 14u, 0xfacu | 9u << 28u, 0u, 0u, 0u, 0u};
+        std::ranges::copy(tableWords, userData.begin());
+        std::ranges::copy(keyWords, userData.begin() + 4);
+        std::ranges::copy(outputWords, userData.begin() + 8);
+    };
+    const auto keyOf = [&](std::uint32_t which) { return which == 0u ? memory->keys[keys].words[0] : (memory->keys[keys].words[1] >> 8u) & 0xffu; };
+    const auto setKey = [&](std::uint32_t which, std::uint32_t record) { memory->keys[keys].words[which] = which == 0u ? record : (record & 0xffu) << 8u | below(256u) | below(4096u) << 16u; };
+    place();
+    const std::array<ShaderRecompiler::MemoryRegion, 1> codeRegion{{{Address(code.data()), std::as_bytes(std::span(code))}}};
+    const std::array<std::uint32_t, 4> capabilities{29u, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
+    const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader = {ShaderRecompiler::ShaderStage::Compute, Address(code.data()), code, 0, {}};
+    request.context.waveSize = 32;
+    request.context.userDataBaseRegister = 0;
+    request.context.userData = userData;
+    request.context.compute = ShaderRecompiler::ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+    request.context.memory = codeRegion;
+    request.target.vulkanVersion = 0x00401000u;
+    request.target.spirvVersion = 0x00010300u;
+    request.target.subgroupSize = 32;
+    request.target.supportedCapabilities = capabilities;
+    request.target.supportedExtensions = extensions;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+    request.target.fragmentShaderBarycentricEnabled = false;
+    request.target.directResources = true;
+    request.layout.pushConstantSizeBytes = 128;
+    request.useCache = false;
+    const auto capture = [&] {
+        ShaderRecompiler::SrtRuntime runtime{};
+        runtime.userData = userData;
+        runtime.readMemory = &HostRead;
+        runtime.readSpecializationMemory = &HostRead;
+        return ShaderRecompiler::CaptureResources(request, runtime);
+    };
+    std::shared_ptr<const ShaderRecompiler::ResourceCapture> learned;
+    try {
+        learned = capture();
+    } catch (const std::exception& error) {
+        Expect(false, std::string("picked entries: capture threw: ") + error.what());
+        return;
+    }
+    Expect(learned->snapshot.tables.tables.size() == 2u && Ineligible(learned->snapshot) == nullptr, "picked entries: the program reads two entries of a table");
+    const char* refusal = nullptr;
+    const auto shape = ShapeFor(learned->plan, static_cast<std::uint32_t>(learned->snapshot.userData.size()), refusal);
+    Expect(shape != nullptr && shape->picks.size() == 2u, std::string("picked entries: shape refused: ") + (refusal != nullptr ? refusal : "no picks"));
+    if (shape == nullptr) return;
+    const std::array<ShaderRecompiler::MemoryRegion, 2> regions{Region(memory->keys[0]), Region(memory->tables[0])};
+    const auto list = Compile(shape, learned->snapshot.userData, regions, &learned->snapshot, refusal);
+    Expect(list != nullptr, std::string("picked entries: compile refused: ") + (refusal != nullptr ? refusal : "?"));
+    if (list == nullptr) return;
+    int hits = 0;
+    int moves = 0;
+    int outside = 0;
+    for (int round = 0; round < Rounds && failures == 0; ++round) {
+        switch (below(6u)) {
+            case 0: setKey(below(2u), below(Records)); break;
+            case 1: setKey(below(2u), below(8u) == 0u ? Records + below(100u) : below(Records)); break;
+            case 2: fillRecord(memory->tables[table], keyOf(below(2u)) % Records); break;
+            case 3: table = below(3u); break;
+            case 4: keys = below(2u); break;
+            default: records = below(2u) != 0u ? Records : 1u + below(Records); break;
+        }
+        place();
+        RunState state;
+        const auto outcome = RunGuest(*list, userData, state);
+        const auto full = capture();
+        const auto inside = keyOf(0u) < records && keyOf(1u) < records;
+        ExpectOutcome(outcome, inside ? Outcome::Hit : Outcome::KeyChanged, "picked entries, round " + std::to_string(round));
+        if (outcome != Outcome::Hit) {
+            ++outside;
+            continue;
+        }
+        ++hits;
+        auto patched = learned->snapshot;
+        Apply(*list, state, patched);
+        const auto difference = DifferenceOf(patched, full->snapshot);
+        Expect(difference.empty(), "picked entries, round " + std::to_string(round) + ": the list differs from the full capture in " + difference);
+        const bool moved = !DifferenceOf(learned->snapshot, full->snapshot).empty();
+        moves += moved ? 1 : 0;
+        Expect(moved == state.changed, "picked entries, round " + std::to_string(round) + ": the change flag disagrees with the full capture");
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
+        AppendReads(*list, state, reads);
+        for (const auto& entry : state.picked) Expect(std::ranges::any_of(reads, [&](const auto& read) { return read.first <= entry.address && entry.address + RecordBytes <= read.first + read.second; }), "picked entries: the entry's memory is among the reads");
+    }
+    Expect(hits > Rounds / 3 && moves > Rounds / 4 && outside > 50, "picked entries: the rounds cover hits, changes and keys outside the table");
+    std::printf("picked entries: %d hits (%d changed), %d outside the table\n", hits, moves, outside);
+}
+
 void benchmarkGuarded() {
     auto layout = std::make_unique<BranchLayout>();
     FillBranch(*layout, 5u);
@@ -1001,6 +1126,7 @@ int main() {
     testAllBranchesGuards();
     testGuardedEquivalenceWithCapture();
     testImageMoveCloning();
+    testPickedEntriesMatchTheCapture();
     benchmark();
     benchmarkGuarded();
     if (failures != 0) {

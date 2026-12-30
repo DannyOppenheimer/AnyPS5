@@ -141,6 +141,7 @@ void NoteMemoryCollected(std::uint64_t ticket);
 [[nodiscard]] std::string TakeRefusal();
 [[nodiscard]] const Heap::VulkanHeapDevice* HeapDevice();
 [[nodiscard]] std::shared_ptr<VulkanDevice> AttachedDevice();
+[[nodiscard]] std::size_t PickedTableCount();
 struct SurfaceAccess {
     std::unique_lock<Mutex> hold;
     Images::SurfaceTable* table = nullptr;

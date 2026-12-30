@@ -62,12 +62,115 @@ NodeOp opOf(ShaderRecompiler::Detail::SrtTape::Op op) {
     }
 }
 
+GraphNode graphNode(const ShaderRecompiler::Detail::SrtTape::Node& from) {
+    GraphNode to;
+    to.op = opOf(from.op);
+    to.loaded = from.loaded;
+    to.component = from.component;
+    to.argumentCount = from.argumentCount;
+    to.baseWord = from.baseWord;
+    to.baseOffset = from.baseOffset;
+    to.baseMask = from.baseMask;
+    to.arguments = from.arguments;
+    to.immediate = from.immediate;
+    return to;
+}
+
+class SourceNodes {
+public:
+    SourceNodes(const ShaderRecompiler::IrResourcePlan& from, std::vector<std::uint32_t> sources, ReadGraph& graph) : graph(graph) {
+        plan.stage = from.stage;
+        plan.userDataBase = from.userDataBase;
+        plan.userDataCount = from.userDataCount;
+        plan.memoryInfo = from.memoryInfo;
+        plan.descriptorSources = from.descriptorSources;
+        plan.materializationSources = std::move(sources);
+        plan.srtReads = from.srtReads;
+        plan.cleanFlatSlots = from.cleanFlatSlots;
+        plan.compact = from.compact;
+        plan.srtPlanComplete = from.srtPlanComplete;
+        tape = ShaderRecompiler::Detail::SrtTape::For(plan);
+        if (tape == nullptr) return;
+        placed.assign(tape->NodeList().size(), NoNode);
+        for (std::size_t index = 0; index < graph.nodes.size(); ++index) known.try_emplace(keyOf(graph.nodes[index]), static_cast<std::uint32_t>(index));
+    }
+
+    std::uint32_t Of(std::uint32_t source, std::uint32_t dword) {
+        if (tape == nullptr || source >= tape->SourceDwords().size()) return NoNode;
+        const auto index = tape->SourceDwords()[source][dword];
+        return index < placed.size() ? place(index) : NoNode;
+    }
+
+private:
+    using Key = std::array<std::uint64_t, 7>;
+
+    static Key keyOf(const GraphNode& node) {
+        const auto pair = [](std::uint32_t low, std::uint32_t high) { return low | (static_cast<std::uint64_t>(high) << 32u); };
+        return {static_cast<std::uint64_t>(node.op) | (node.loaded ? 0x100u : 0u) | (static_cast<std::uint64_t>(node.component) << 16u) | (static_cast<std::uint64_t>(node.argumentCount) << 24u) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(node.baseWord)) << 32u),
+                pair(node.baseOffset, node.baseMask), node.immediate, pair(node.arguments[0], node.arguments[1]), pair(node.arguments[2], node.arguments[3]), pair(node.arguments[4], node.arguments[5]), 0u};
+    }
+
+    std::uint32_t place(std::uint32_t index) {
+        if (placed[index] != NoNode) return placed[index];
+        auto node = graphNode(tape->NodeList()[index]);
+        for (std::uint8_t argument = 0; argument < node.argumentCount && argument < node.arguments.size(); ++argument) node.arguments[argument] = place(node.arguments[argument]);
+        const auto [at, isNew] = known.try_emplace(keyOf(node), static_cast<std::uint32_t>(graph.nodes.size()));
+        if (isNew) graph.nodes.push_back(node);
+        placed[index] = at->second;
+        return at->second;
+    }
+
+    ReadGraph& graph;
+    ShaderRecompiler::IrResourcePlan plan;
+    const ShaderRecompiler::Detail::SrtTape* tape = nullptr;
+    std::vector<std::uint32_t> placed;
+    std::map<Key, std::uint32_t> known;
+};
+
 bool resizesFreely(const ShaderRecompiler::ShaderInfo& info, std::uint32_t index) {
     constexpr auto SingleLevel = ShaderRecompiler::EmulatedCompare::RequiresSingleLevel | ShaderRecompiler::EmulatedCompare::ConvertedSampleRequiresSingleLevel;
     const auto& image = info.images[index];
     if (image.table != ShaderRecompiler::NoTable || image.resourceClass != ShaderRecompiler::ImageResourceClass::Sampled || image.dimension != ShaderRecompiler::RdnaImageDimension::Dim2D) return false;
     if (image.written || image.atomic || image.atomic64 || image.depthCompare || image.volumeGather || image.r128 || image.targetMerge || (image.emulatedCompare & SingleLevel) != 0u) return false;
     return std::ranges::none_of(info.sampledPairs, [&](const auto& pair) { return pair.image == index && (pair.sampler >= info.samplers.size() || (info.samplers[pair.sampler].uses & ShaderRecompiler::SamplerUseGatherLod) != 0u); });
+}
+
+const char* pickTables(const ShaderRecompiler::IrResourcePlan& plan, ReadGraph& graph) {
+    if (std::ranges::any_of(plan.info.samplers, [](const auto& sampler) { return sampler.table != ShaderRecompiler::NoTable; })) return "sampler tables";
+    std::vector<std::uint32_t> sources;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> origins;
+    for (const auto& image : plan.info.images) {
+        if (image.table == ShaderRecompiler::NoTable) continue;
+        if (image.source >= plan.descriptorSources.size() || !plan.descriptorSources[image.source].tableColumn.has_value()) return "an image table without its column";
+        const auto& column = *plan.descriptorSources[image.source].tableColumn;
+        if (!column.selected || column.sampler || column.address || column.buffer || column.indirect || column.dynamic || column.dwordCount != EntryWords) return "whole image tables";
+        if (image.dimension == ShaderRecompiler::RdnaImageDimension::Dim1DArray) return "array rows in an image table";
+        if (const auto known = std::ranges::find(graph.picks, image.table, &TablePick::table); known != graph.picks.end()) {
+            if (known->source != image.source) return "an image table with two sources";
+            continue;
+        }
+        const auto plain = [&](std::uint32_t source, std::uint32_t dwords) { return source < plan.descriptorSources.size() && plan.descriptorSources[source].dwordCount == dwords && !plan.descriptorSources[source].tableColumn.has_value(); };
+        if (!plain(column.heapSource, 4u) || !plain(column.selection, 1u)) return "an image table inside another";
+        graph.picks.push_back({image.table, image.source, column.addend, column.offset, column.foldedAddend, column.foldedCarry, {}, NoNode});
+        origins.emplace_back(column.heapSource, column.selection);
+        sources.insert(sources.end(), {column.heapSource, column.selection});
+    }
+    if (!std::ranges::all_of(graph.picks, [&](const TablePick& pick) { return pick.table < graph.picks.size(); })) return "an image table without an image";
+    std::ranges::sort(sources);
+    sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+    SourceNodes nodes(plan, std::move(sources), graph);
+    for (std::uint32_t index = 0; index < graph.picks.size(); ++index) {
+        auto& pick = graph.picks[index];
+        const auto gate = plan.controlFlow.empty() ? NoGate : pick.source;
+        for (std::uint32_t dword = 0; dword < pick.heap.size(); ++dword) {
+            pick.heap[dword] = nodes.Of(origins[index].first, dword);
+            graph.outputs.push_back({Role::TableHeap, index, dword, pick.heap[dword], gate, NoGate});
+        }
+        pick.selection = nodes.Of(origins[index].second, 0u);
+        graph.outputs.push_back({Role::TableOffset, index, 0u, pick.selection, gate, NoGate});
+        if (pick.selection == NoNode || std::ranges::find(pick.heap, NoNode) != pick.heap.end()) return "a table entry without a tape node";
+    }
+    return nullptr;
 }
 
 }
@@ -90,11 +193,7 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
     }
     const auto& info = plan.info;
     const bool tables = std::ranges::any_of(info.images, [](const auto& image) { return image.table != ShaderRecompiler::NoTable; }) || std::ranges::any_of(info.samplers, [](const auto& sampler) { return sampler.table != ShaderRecompiler::NoTable; });
-    std::vector<std::uint32_t> tableSources;
-    if (tables && (!gpuTables || !ShaderRecompiler::ResourceMaterializer::BindlessServesTables(info, plan.stage))) {
-        refusal = "image or sampler tables";
-        return graph;
-    }
+    const bool picks = tables && (!gpuTables || !ShaderRecompiler::ResourceMaterializer::BindlessServesTables(info, plan.stage));
     const auto* tape = ShaderRecompiler::Detail::SrtTape::For(plan);
     if (tape == nullptr) {
         refusal = "no SRT tape";
@@ -102,20 +201,8 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
     }
     using Tape = ShaderRecompiler::Detail::SrtTape;
     const auto& nodes = tape->NodeList();
-    graph.nodes.resize(nodes.size());
-    for (std::size_t index = 0; index < nodes.size(); ++index) {
-        const auto& from = nodes[index];
-        auto& to = graph.nodes[index];
-        to.op = opOf(from.op);
-        to.loaded = from.loaded;
-        to.component = from.component;
-        to.argumentCount = from.argumentCount;
-        to.baseWord = from.baseWord;
-        to.baseOffset = from.baseOffset;
-        to.baseMask = from.baseMask;
-        to.arguments = from.arguments;
-        to.immediate = from.immediate;
-    }
+    graph.nodes.reserve(nodes.size());
+    for (const auto& node : nodes) graph.nodes.push_back(graphNode(node));
     std::vector<std::uint32_t> directImages;
     std::vector<std::uint32_t> directSamplers;
     for (std::uint32_t image = 0; image < info.images.size(); ++image) {
@@ -181,19 +268,11 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
             graph.outputs.push_back(output);
         }
     }
-    for (const auto tableSrc : tableSources) {
-        const auto& source = plan.descriptorSources[tableSrc];
-        bool inTape = tableSrc < sourceDwords.size() && source.dwordCount > 0u && source.dwordCount <= 8u;
-        for (std::uint32_t dword = 0; inTape && dword < source.dwordCount; ++dword) {
-            const auto node = sourceDwords[tableSrc][dword];
-            if (node == Tape::NoNode || node >= nodes.size()) inTape = false;
-        }
-        if (inTape) {
-            for (std::uint32_t dword = 0; dword < source.dwordCount; ++dword) {
-                graph.outputs.push_back({Role::TableSource, tableSrc, dword, sourceDwords[tableSrc][dword], guarded ? tableSrc : NoGate, NoGate});
-            }
-        } else {
-            graph.tableEvalSources.push_back(tableSrc);
+    if (picks) {
+        refusal = pickTables(plan, graph);
+        if (refusal != nullptr) {
+            graph.nodes.clear();
+            return graph;
         }
     }
     const auto& flatRoots = tape->FlatRoots();

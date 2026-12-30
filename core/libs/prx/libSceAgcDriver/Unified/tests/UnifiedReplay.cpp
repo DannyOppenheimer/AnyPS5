@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Ranges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
@@ -161,7 +162,11 @@ void BufferUses(const std::shared_ptr<const ShaderRecompiler::CompiledVariant>&,
     if (knownMemo != nullptr) knownMemo->clear();
 }
 
-ReadLists::ReadGraph ChaseGraph() {
+constexpr std::uint32_t PickedHeapAt = 0x100;
+constexpr std::uint32_t PickedKeyAt = 0x110;
+constexpr std::uint32_t PickedRecordBytes = 32;
+
+ReadLists::ReadGraph ChaseGraph(bool picks = false) {
     Graph graph(8);
     const auto pointerLow = graph.Based(0, graph.User(1), 0);
     const auto pointerHigh = graph.Based(0, graph.User(1), 4);
@@ -172,6 +177,19 @@ ReadLists::ReadGraph ChaseGraph() {
     graph.Output(ReadLists::Role::Sampler, 0, 0, graph.User(2));
     graph.Output(ReadLists::Role::Flat, 0, 0, graph.User(4));
     graph.Output(ReadLists::Role::Flat, 1, 0, graph.Read(nextLow, nextHigh, 0x80));
+    if (!picks) return graph.graph;
+    ReadLists::TablePick pick;
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+        pick.heap[dword] = graph.Read(nextLow, nextHigh, PickedHeapAt + dword * 4);
+        graph.Output(ReadLists::Role::TableHeap, 0, dword, pick.heap[dword]);
+    }
+    ReadLists::GraphNode scaled;
+    scaled.op = ReadLists::NodeOp::Shl32;
+    scaled.argumentCount = 2;
+    scaled.arguments = {graph.Read(nextLow, nextHigh, PickedKeyAt), graph.Const(5), 0u, 0u};
+    pick.selection = graph.Add(scaled);
+    graph.Output(ReadLists::Role::TableOffset, 0, 0, pick.selection);
+    graph.graph.picks.push_back(pick);
     return graph.graph;
 }
 
@@ -204,6 +222,8 @@ struct Scene {
     std::shared_ptr<ReadLists::ReadList> list;
     std::shared_ptr<Plans::Plan> plan;
     Plans::ImageSpanFunction imageSpan = nullptr;
+    Plans::PickedTableFunction pickedTable = nullptr;
+    Page table;
 
     void Point(Page& table, std::uint32_t index, const Page& to) {
         table.words[index] = Low(&to);
@@ -223,6 +243,8 @@ struct Scene {
         live.lookup = &LookupProgram;
         live.bufferUses = &BufferUses;
         live.imageSpan = imageSpan;
+        live.pickedTable = pickedTable;
+        live.tables = this;
         live.reader = ReadLists::GuestReader(&cache);
         live.cache = &cache;
         live.now = {Events::Shared().Serial(), Events::Images().Serial()};
@@ -239,7 +261,13 @@ std::optional<Heap::Span> ImageSpan(const std::array<std::uint32_t, 8>& words) {
     return Heap::Span{((static_cast<std::uint64_t>(words[1] & 0xffu) << 32u) | words[0]) << 8u, std::uint64_t{width} * height * 4u};
 }
 
-std::unique_ptr<Scene> MakeScene(bool resizable = false) {
+std::array<std::uint32_t, 8> PickedImage(std::uint32_t record) {
+    auto words = PlainImage;
+    words[0] += record << 8u;
+    return words;
+}
+
+std::unique_ptr<Scene> MakeScene(bool resizable = false, bool picks = false) {
     auto scene = std::make_unique<Scene>();
     auto& s = *scene;
     s.userData = {Low(&s.first), High(&s.first), 0x1234u, 0x5555u, 0xabcdu, 0, 0, 0};
@@ -252,13 +280,16 @@ std::unique_ptr<Scene> MakeScene(bool resizable = false) {
     for (std::uint32_t word = 0; word < 8u; ++word) s.third.words[16u + word] = 0x1000u * (word + 1u);
     if (resizable) std::ranges::copy(PlainImage, s.third.words.begin() + 16);
     s.third.words[32] = 0x7777u;
+    for (std::uint32_t record = 0; record < 64u; ++record) std::ranges::copy(PickedImage(record), s.table.words.begin() + record * 8u);
+    const std::array<std::uint32_t, 5> picked{Low(&s.table), (High(&s.table) & 0xffffu) | PickedRecordBytes << 16u, 64u, 0x31016facu, 3u};
+    std::ranges::copy(picked, s.third.words.begin() + PickedHeapAt / 4u);
     s.Load();
     s.patch = {{PatchFrom(PatchSource::Context, 0x318u), 0x1000u}, {PatchFrom(PatchSource::Shader, 0x240u), s.userData[0]}, {PatchFrom(PatchSource::Shader, 0x241u), s.userData[1]}, {PatchFrom(PatchSource::UserConfig, 0x24bu), 0x10u}, {PatchFrom(PatchSource::Context, 0x390u), 0x1u}};
     s.operation.kind = OpKind::Dispatch;
     s.operation.dispatch = {128u, 1u, 1u, 0x20u, false, 0u};
     s.operation.structure.key = Key;
     s.operation.structure.patchCount = static_cast<std::uint32_t>(s.patch.size());
-    const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(s.first), Region(s.second), Region(s.third)};
+    const std::array<ShaderRecompiler::MemoryRegion, 4> memory{Region(s.first), Region(s.second), Region(s.third), Region(s.table)};
     const char* refusal = nullptr;
     auto graph = ChaseGraph();
     if (resizable) graph.resizable = {1u};
@@ -284,6 +315,28 @@ std::unique_ptr<Scene> MakeScene(bool resizable = false) {
         capture->snapshot.samplers[0].dwordCount = 4;
     }
     ReadLists::Apply(*s.list, state, capture->snapshot);
+    if (picks) {
+        ShaderRecompiler::DescriptorValue value;
+        value.dwordCount = 8u;
+        value.availableDwordMask = 0xffu;
+        value.dwords = PickedImage(3u);
+        auto& column = capture->snapshot.tables.tables.emplace_back();
+        column.base = Address(&s.table) + 3u * PickedRecordBytes;
+        column.size = PickedRecordBytes;
+        column.records = 1u;
+        column.keys = 1u;
+        column.codes = ShaderRecompiler::SharedValues<std::uint32_t>({0u});
+        column.words = ShaderRecompiler::SharedValues<ShaderRecompiler::DescriptorValue>({value});
+        capture->snapshot.tables.ranges = {{column.base, PickedRecordBytes}};
+        auto pickedGraph = ChaseGraph(true);
+        pickedGraph.resizable = {1u};
+        const auto pickedShape = ReadLists::Classify(std::move(pickedGraph), refusal);
+        Expect(pickedShape != nullptr, std::string("scene: classify refused a picked entry: ") + (refusal != nullptr ? refusal : "?"));
+        if (pickedShape == nullptr) return nullptr;
+        s.list = ReadLists::Compile(pickedShape, s.userData, memory, &capture->snapshot, refusal);
+        Expect(s.list != nullptr && s.list->picked.size() == 1u, std::string("scene: compile refused a picked entry: ") + (refusal != nullptr ? refusal : "?"));
+        if (s.list == nullptr) return nullptr;
+    }
     const auto result = BufferResult();
     const auto shapeOfResult = BufferTemplate(result);
     s.list->capture = capture;
@@ -439,6 +492,98 @@ void testResizedImage() {
     sameLevels[3] = PlainImage[3];
     show(s, sameLevels);
     ExpectMiss(replay(s, out, check), Plans::Miss::None, "resized: a new size with the same levels replays");
+}
+
+struct PickedAnswers {
+    std::vector<std::pair<ReadLists::PickedEntry, Tables::PickedTable>> made;
+    bool refuses = false;
+};
+
+PickedAnswers& pickedAnswers() {
+    static PickedAnswers answers;
+    return answers;
+}
+
+Tables::PickedTable AnswerPicked(void*, const StageProgram& program, const ReadLists::ReadList&, std::span<const ReadLists::PickedEntry> entries) {
+    auto& answers = pickedAnswers();
+    if (answers.refuses || entries.size() != 1u) return {};
+    const auto& column = program.capture->snapshot.tables.tables.at(0);
+    Expect(column.base == entries[0].base && column.words.size() == 1u && column.words[0].dwords == entries[0].words, "picked: the capture shows the picked entry when its map is asked for");
+    for (const auto& [entry, table] : answers.made) {
+        if (entry == entries[0]) return table;
+    }
+    const auto span = *ImageSpan(entries[0].words);
+    const Tables::PickedTable table{std::make_shared<const Tables::Mirror>(), std::make_shared<const std::vector<Heap::ImageUse>>(std::vector<Heap::ImageUse>{{span, false}})};
+    answers.made.emplace_back(entries[0], table);
+    return table;
+}
+
+void testPickedEntryReplays() {
+    auto scene = MakeScene(true, true);
+    if (scene == nullptr) return;
+    auto& s = *scene;
+    s.imageSpan = &ImageSpan;
+    auto& answers = pickedAnswers();
+    answers = {};
+    ResolvedDraw out;
+    auto check = Plans::Check::Count;
+    const auto replay = [&] {
+        out = {};
+        check = Plans::Check::Count;
+        s.cache.Restart();
+        return Plans::Replay(*s.plan, s.Live(), out, check);
+    };
+    ExpectMiss(replay(), Plans::Miss::Unplanned, "picked: without a way to find its map the draw is built");
+    s.pickedTable = &AnswerPicked;
+    const auto shows = [&](std::uint32_t record, const char* step) {
+        ExpectMiss(replay(), Plans::Miss::None, std::string("picked: ") + step);
+        if (out.stages.size() != 1u) return;
+        const auto& words = PickedImage(record);
+        const auto span = *ImageSpan(words);
+        const auto address = Address(&s.table) + record * PickedRecordBytes;
+        const auto& column = out.stages[0].program.capture->snapshot.tables.tables.at(0);
+        Expect(out.stages[0].tableMap != nullptr && out.stages[0].tableMap == answers.made.back().second.map, std::string("picked: the map of the entry is used, ") + step);
+        Expect(Uses(out, span.address, span.bytes), std::string("picked: the picture's memory is used, ") + step);
+        Expect(column.base == address && column.words[0].dwords == words && out.stages[0].program.capture->snapshot.tables.ranges == std::vector<std::pair<std::uint64_t, std::uint64_t>>{{address, PickedRecordBytes}}, std::string("picked: the capture holds the entry, ") + step);
+        Expect(std::ranges::any_of(out.decodeReads, [&](const auto& read) { return read.first <= address && address + PickedRecordBytes <= read.first + read.second; }), std::string("picked: the entry is read, ") + step);
+    };
+    shows(3u, "the learned entry");
+    s.third.words[PickedKeyAt / 4u] = 9u;
+    shows(9u, "another key");
+    s.table.words[9u * 8u] = PickedImage(41u)[0];
+    ExpectMiss(replay(), Plans::Miss::None, "picked: a new picture under the same key replays");
+    Expect(answers.made.size() == 3u && Uses(out, ImageSpan(PickedImage(41u))->address, ImageSpan(PickedImage(41u))->bytes), "picked: the new picture has a map of its own");
+    s.third.words[PickedKeyAt / 4u] = 64u;
+    ExpectMiss(replay(), Plans::Miss::KeyChanged, "picked: a key outside the table is built");
+    s.third.words[PickedKeyAt / 4u] = 3u;
+    answers.refuses = true;
+    ExpectMiss(replay(), Plans::Miss::Check, "picked: a table without a lasting map is built");
+    Expect(check == Plans::Check::Tables, "picked: that is the table check");
+}
+
+void testPickedTablesAreFoundByContent() {
+    Tables::PickedTables tables;
+    const auto entry = [](std::uint32_t record) { return ReadLists::PickedEntry{0x3f00000000ull + record * PickedRecordBytes, 0x3f00000000ull + record * PickedRecordBytes, PickedImage(record)}; };
+    const auto made = [] { return Tables::PickedTable{std::make_shared<const Tables::Mirror>(), std::make_shared<const std::vector<Heap::ImageUse>>()}; };
+    const std::array<ReadLists::PickedEntry, 2> both{entry(1u), entry(2u)};
+    const std::array<ReadLists::PickedEntry, 2> turned{entry(2u), entry(1u)};
+    const auto first = made();
+    const auto second = made();
+    Expect(tables.Find(7u, both, 1u).map == nullptr, "picked tables: nothing is known at first");
+    tables.Keep(7u, both, first, 1u);
+    tables.Keep(8u, both, second, 1u);
+    Expect(tables.Find(7u, both, 2u).map == first.map && tables.Find(8u, both, 2u).map == second.map, "picked tables: another shader has a map of its own");
+    Expect(tables.Find(7u, turned, 2u).map == nullptr, "picked tables: the order of the entries counts");
+    auto changed = both;
+    changed[1].words[3] ^= 1u;
+    Expect(tables.Find(7u, changed, 2u).map == nullptr, "picked tables: one other bit is another picture");
+    tables.Keep(7u, both, made(), 3u);
+    Expect(tables.Find(7u, both, 3u).map == first.map && tables.Size() == 2u, "picked tables: the first map stays");
+    std::uint64_t frame = 4u;
+    for (; frame < 4u + Tables::PickedTables::IdleFrames + Tables::PickedTables::Shards; ++frame) static_cast<void>(tables.Find(7u, both, frame));
+    Expect(tables.Size() == 1u && tables.Find(7u, both, frame).map == first.map, "picked tables: a map nobody asked for is dropped, one in use stays");
+    tables.Clear();
+    Expect(tables.Size() == 0u, "picked tables: a new device starts empty");
 }
 
 void testFillerBufferSpan() {
@@ -1806,6 +1951,8 @@ int main() {
     testFillerBufferSpan();
     testLearnThenHit();
     testResizedImage();
+    testPickedEntryReplays();
+    testPickedTablesAreFoundByContent();
     testKeyChanges();
     testGpuWritten();
     testSharedInputs();

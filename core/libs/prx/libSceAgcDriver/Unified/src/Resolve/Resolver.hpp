@@ -42,6 +42,7 @@ public:
     void poolDispatch(const Operation& operation, const ResolveInput& state);
     static bool replayDispatch(void* resolver, BuiltDrawJob& job);
     void NoteMemoryCollected(std::uint64_t ticket) { builderPool.NoteMemoryCollected(ticket); }
+    [[nodiscard]] std::size_t PickedTableCount() const { return pickedTables.Size(); }
     std::shared_ptr<EarlyDispatch> earlyDispatch(const Operation& operation, const ResolveInput& state);
     PlanAttempt attemptDispatch(const Operation& operation, const ResolveInput& state, EarlyDispatch* early);
     bool EarlyHolds(const Loop::Item& item);
@@ -152,6 +153,7 @@ private:
     static void prepareAnalysis(const StageProgram& stage);
     [[nodiscard]] static bool readsTableMap(const StageProgram& stage);
     void prepareTables(ProgramSet& programs);
+    [[nodiscard]] static Tables::PickedTable pickedTable(void* resolver, const StageProgram& program, const ReadLists::ReadList& list, std::span<const ReadLists::PickedEntry> entries);
     [[nodiscard]] static bool stageRequests(const StageProgram& stage, const ProgramSet& programs, std::vector<Heap::SlotRequest>& requests, std::string& reason);
     [[nodiscard]] static std::vector<std::pair<std::uint32_t, const char*>> noteSamplers(const StageProgram& stage, std::span<const Heap::SlotRequest> requests);
     [[nodiscard]] bool fillSlots(Finishing& work, ResolvedStage& resolved, std::uint64_t& placeholders, std::string& reason);
@@ -241,6 +243,7 @@ private:
     std::unique_ptr<Tables::TableMirror> mirror;
     static std::size_t tableMemoBudgetBytes();
     Tables::TableResolutions resolutions{tableMemoBudgetBytes(), true, Tables::ResolutionIdleFinds};
+    Tables::PickedTables pickedTables;
     Rectangles rectangles;
     std::atomic<std::uint64_t> attachments{0};
     SrwMutex finishersMutex;

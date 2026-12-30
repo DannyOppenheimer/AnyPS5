@@ -52,6 +52,10 @@ void Consume(const Operation& operation, const DecodeState& state) {
     consumeInput(operation, viewOf(state, operation));
 }
 
+std::size_t PickedTableCount() {
+    return shared().PickedTableCount();
+}
+
 void NoteMemoryCollected(std::uint64_t ticket) {
     shared().NoteMemoryCollected(ticket);
 }

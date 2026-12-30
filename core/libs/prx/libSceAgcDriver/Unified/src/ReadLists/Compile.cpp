@@ -4,30 +4,6 @@ namespace AgcDriver::Unified::ReadLists {
 
 namespace {
 
-void coalesceRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
-    if (ranges.empty()) return;
-    std::ranges::sort(ranges);
-    std::size_t out = 0;
-    for (const auto& [begin, bytes] : ranges) {
-        if (bytes == 0u) continue;
-        if (out != 0u && begin <= ranges[out - 1u].first + ranges[out - 1u].second) {
-            const auto end = std::max(ranges[out - 1u].first + ranges[out - 1u].second, begin + bytes);
-            ranges[out - 1u].second = end - ranges[out - 1u].first;
-        } else {
-            ranges[out++] = {begin, bytes};
-        }
-    }
-    ranges.resize(out);
-}
-
-float float32(std::uint64_t bits) {
-    return std::bit_cast<float>(static_cast<std::uint32_t>(bits));
-}
-
-std::uint64_t float32Bits(float value) {
-    return std::bit_cast<std::uint32_t>(value);
-}
-
 class Evaluator {
 public:
     using ReadHook = bool (*)(void* context, std::uint32_t node, std::uint64_t& value);
@@ -116,98 +92,7 @@ private:
         for (std::uint8_t index = 0; index < node.argumentCount && index < operand.size(); ++index) {
             if (!Value(node.arguments[index], operand[index], depth + 1u)) return false;
         }
-        const auto a = operand[0];
-        const auto b = operand[1];
-        const auto c = operand[2];
-        const auto d = operand[3];
-        switch (node.op) {
-            case NodeOp::ConvertF32U32: result = float32Bits(static_cast<float>(static_cast<std::uint32_t>(a))); return true;
-            case NodeOp::ConvertU32F32: {
-                const auto value = float32(a);
-                if (!std::isfinite(value) || value < 0.0f || static_cast<double>(value) > 4294967295.0) return false;
-                result = static_cast<std::uint32_t>(value);
-                return true;
-            }
-            case NodeOp::FMul32: result = float32Bits(float32(a) * float32(b)); return true;
-            case NodeOp::FTrunc32: result = float32Bits(std::trunc(float32(a))); return true;
-            case NodeOp::FIsNan32: result = std::isnan(float32(a)) ? 1u : 0u; return true;
-            case NodeOp::FOrdLessEqual32: result = float32(a) <= float32(b) ? 1u : 0u; return true;
-            case NodeOp::FOrdGreaterEqual32: result = float32(a) >= float32(b) ? 1u : 0u; return true;
-            case NodeOp::FUnordLessEqual32: result = !(float32(a) > float32(b)) ? 1u : 0u; return true;
-            case NodeOp::FUnordGreaterEqual32: result = !(float32(a) < float32(b)) ? 1u : 0u; return true;
-            case NodeOp::SMin32: result = static_cast<std::uint32_t>(std::min(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
-            case NodeOp::UMin32: result = std::min(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
-            case NodeOp::SMax32: result = static_cast<std::uint32_t>(std::max(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
-            case NodeOp::UMax32: result = std::max(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
-            case NodeOp::Sar32: result = static_cast<std::uint32_t>(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) >> (b & 31u)); return true;
-            case NodeOp::Sar64: result = static_cast<std::uint64_t>(std::bit_cast<std::int64_t>(a) >> (b & 63u)); return true;
-            case NodeOp::SExtract: {
-                const auto offset = static_cast<std::uint32_t>(b);
-                const auto width = static_cast<std::uint32_t>(c);
-                if (offset > 32u || width > 32u - offset) return false;
-                if (width == 0u) {
-                    result = 0;
-                    return true;
-                }
-                const auto mask = width == 32u ? 0xffffffffu : (std::uint32_t{1} << width) - 1u;
-                auto bits = (static_cast<std::uint32_t>(a) >> offset) & mask;
-                if (width < 32u && (bits & (std::uint32_t{1} << (width - 1u))) != 0u) bits |= ~mask;
-                result = bits;
-                return true;
-            }
-            case NodeOp::Insert: {
-                const auto offset = static_cast<std::uint32_t>(c);
-                const auto width = static_cast<std::uint32_t>(d);
-                if (offset > 32u || width > 32u - offset) return false;
-                if (width == 0u) {
-                    result = static_cast<std::uint32_t>(a);
-                    return true;
-                }
-                const auto mask = width == 32u ? 0xffffffffu : ((std::uint32_t{1} << width) - 1u) << offset;
-                result = (static_cast<std::uint32_t>(a) & ~mask) | ((static_cast<std::uint32_t>(b) << offset) & mask);
-                return true;
-            }
-            case NodeOp::IEqual32: result = static_cast<std::uint32_t>(a) == static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
-            case NodeOp::INotEqual32: result = static_cast<std::uint32_t>(a) != static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
-            case NodeOp::SLess32: result = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) < std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)) ? 1u : 0u; return true;
-            case NodeOp::LogicalXor: result = (a != 0u) != (b != 0u) ? 1u : 0u; return true;
-            case NodeOp::LogicalNot: result = a == 0u ? 1u : 0u; return true;
-            default: break;
-        }
-        switch (node.op) {
-            case NodeOp::And32: result = static_cast<std::uint32_t>(a & b); return true;
-            case NodeOp::And64: result = a & b; return true;
-            case NodeOp::Or32: result = static_cast<std::uint32_t>(a | b); return true;
-            case NodeOp::Xor32: result = static_cast<std::uint32_t>(a ^ b); return true;
-            case NodeOp::Not32: result = ~static_cast<std::uint32_t>(a); return true;
-            case NodeOp::IAdd32: result = static_cast<std::uint32_t>(a + b); return true;
-            case NodeOp::IAdd64: result = a + b; return true;
-            case NodeOp::ISub32: result = static_cast<std::uint32_t>(a - b); return true;
-            case NodeOp::ISub64: result = a - b; return true;
-            case NodeOp::IMul32: result = static_cast<std::uint32_t>(a * b); return true;
-            case NodeOp::IMul64: result = a * b; return true;
-            case NodeOp::Shl32: result = static_cast<std::uint32_t>(a) << (b & 31u); return true;
-            case NodeOp::Shl64: result = a << (b & 63u); return true;
-            case NodeOp::Shr32: result = static_cast<std::uint32_t>(a) >> (b & 31u); return true;
-            case NodeOp::Shr64: result = a >> (b & 63u); return true;
-            case NodeOp::ExtractHalf: result = static_cast<std::uint32_t>(a >> (node.component * 32u)); return true;
-            case NodeOp::AddCarry: {
-                const auto sum = static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) + static_cast<std::uint32_t>(b);
-                result = node.component == 0u ? static_cast<std::uint32_t>(sum) : static_cast<std::uint32_t>(sum >> 32u);
-                return true;
-            }
-            case NodeOp::ConstructU64: result = static_cast<std::uint32_t>(a) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(b)) << 32u); return true;
-            case NodeOp::UExtract: {
-                const auto offset = static_cast<std::uint32_t>(b);
-                const auto width = static_cast<std::uint32_t>(c);
-                if (offset > 32u || width > 32u - offset) return false;
-                const auto mask = width == 32u ? 0xffffffffu : width == 0u ? 0u : (std::uint32_t{1} << width) - 1u;
-                result = width == 0u ? 0u : (static_cast<std::uint32_t>(a) >> offset) & mask;
-                return true;
-            }
-            case NodeOp::Select: result = a != 0u ? b : c; return true;
-            default: return false;
-        }
+        return combine(node, operand, result);
     }
 
     const ReadGraph& graph;
@@ -237,7 +122,8 @@ bool outputZero(const ShaderRecompiler::ResourceSnapshot& snapshot, const GraphO
         case Role::Sampler: return zero(snapshot.samplers);
         case Role::Flat: return output.index < snapshot.flattenedSrt.size() && snapshot.flattenedSrt[output.index] == 0u;
         case Role::Guard:
-        case Role::TableSource: return true;
+        case Role::TableHeap:
+        case Role::TableOffset: return true;
     }
     return true;
 }
@@ -432,7 +318,42 @@ const char* walkBlocks(const ReadGraph& graph, Learner& learner, std::vector<std
 
 }
 
-std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, const ShaderRecompiler::ResourceSnapshot* snapshot, const char*& refusal, std::uint64_t capturedSerial) {
+namespace {
+
+const char* learnPicks(ReadList& list, std::span<const std::uint8_t> active, std::span<const ShaderRecompiler::MemoryRegion> memory, const ShaderRecompiler::ResourceSnapshot& snapshot) {
+    const auto& picks = list.shape->graph.picks;
+    const auto& tables = snapshot.tables.tables;
+    if (tables.size() != picks.size() || !snapshot.tables.nested.empty()) return "image tables out of step";
+    if (picks.empty()) return nullptr;
+    std::array<std::uint64_t, MaxPickSteps> results;
+    if (!runPickSteps(*list.shape, list.learned, results)) return "a table entry the list cannot evaluate";
+    list.picked.resize(picks.size());
+    for (std::size_t index = 0; index < picks.size(); ++index) {
+        const auto& pick = picks[index];
+        const auto& column = tables[pick.table];
+        auto& entry = list.picked[index];
+        if (pick.source < active.size() && active[pick.source] == 0u) {
+            if (column.fault != (ShaderRecompiler::ImageTableAbi::PoisonFlag | static_cast<std::uint32_t>(ShaderRecompiler::ImageTableAbi::PoisonReason::Inactive))) return "an unused table entry the capture read";
+            continue;
+        }
+        if (!placeEntry(pick, list.shape->picks[index], results, entry)) return "a table entry outside its table";
+        for (std::size_t word = 0; word < EntryWords; ++word) {
+            if (!learnedWord(memory, entry.address + word * sizeof(std::uint32_t), entry.words[word])) return "a table entry the capture did not read";
+        }
+        const bool plain = column.fault == 0u && column.records == 1u && column.keys == 1u && !column.outside && !column.nested && !column.pointerKeyed && column.pointers.empty() && column.readRanges.empty() && column.resourceViews.empty() && column.addresses.empty();
+        if (!plain || column.base != entry.base || column.codes.size() != 1u || column.codes[0] != 0u || column.words.size() != 1u || !(column.words[0] == entryValue(entry))) return "a table entry the list does not reproduce";
+    }
+    std::uint64_t key = 0xcbf29ce484222325ull;
+    for (const auto& sampler : snapshot.samplers) {
+        for (const auto word : sampler.dwords) key = mixHash(key, word);
+    }
+    list.pickKey = key;
+    return nullptr;
+}
+
+}
+
+std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, const ShaderRecompiler::ResourceSnapshot* snapshot, const char*& refusal) {
     refusal = nullptr;
     if (shape == nullptr) {
         refusal = "no shape";
@@ -517,100 +438,20 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
             }
         }
         for (const auto& output : graph.outputs) {
-            if (guarded && output.role != Role::Guard && output.role != Role::TableSource && !outputActive(output) && !outputZero(*snapshot, output)) {
+            if (guarded && output.role != Role::Guard && !outputActive(output) && !outputZero(*snapshot, output)) {
                 refusal = "a guarded output the capture evaluated";
                 return nullptr;
             }
         }
-        if (!snapshot->tables.tables.empty()) {
-            auto tv = std::make_shared<TableValidation>();
-            tv->shaderBase = snapshot->tables.shader;
-            tv->validSerial.store(capturedSerial != 0u ? capturedSerial : Events::Shared().SettledSerial(), std::memory_order_release);
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(snapshot->tables.ranges.begin(), snapshot->tables.ranges.end());
-            std::uint64_t tableHash = 0xcbf29ce484222325ull;
-            for (const auto& col : snapshot->tables.tables) {
-                tableHash = mixHash(tableHash, col.base);
-                tableHash = mixHash(tableHash, col.size);
-                tableHash = mixHash(tableHash, (static_cast<std::uint64_t>(col.records) << 32u) | col.keys);
-                tableHash = mixHash(tableHash, col.codes.Hash());
-                tableHash = mixHash(tableHash, col.words.Hash());
-                const auto colRanges = col.readRanges.Span();
-                ranges.insert(ranges.end(), colRanges.begin(), colRanges.end());
-                for (const auto& rv : col.resourceViews) {
-                    if (!rv.identities.empty()) list->registeredImages = true;
-                }
-            }
-            if (!graph.tableEvalSources.empty()) {
-                if (shape->plan == nullptr) {
-                    refusal = "table sources without a plan";
-                    return nullptr;
-                }
-                struct CompileReadContext {
-                    std::span<const ShaderRecompiler::MemoryRegion> memory;
-                    std::vector<std::pair<std::uint64_t, std::uint64_t>>* ranges = nullptr;
-                    bool failed = false;
-                } readCtx{memory, &ranges, false};
-                const auto readFn = [](void* raw, std::uint64_t address, std::uint32_t* outWord) -> bool {
-                    auto& ctx = *static_cast<CompileReadContext*>(raw);
-                    if (!learnedWord(ctx.memory, address, *outWord)) {
-                        ctx.failed = true;
-                        return false;
-                    }
-                    ctx.ranges->emplace_back(address, sizeof(std::uint32_t));
-                    return true;
-                };
-                ShaderRecompiler::SrtRuntime runtime;
-                runtime.userData = userData;
-                runtime.shaderBase = tv->shaderBase;
-                runtime.readMemory = readFn;
-                runtime.readSpecializationMemory = readFn;
-                runtime.userContext = &readCtx;
-                tv->learnedSources.reserve(graph.tableEvalSources.size());
-                for (const auto src : graph.tableEvalSources) {
-                    ShaderRecompiler::DescriptorValue val;
-                    try {
-                        ShaderRecompiler::SrtWalker{}.EvaluateDescriptorSource(*shape->plan, src, runtime, val);
-                    } catch (const std::exception&) {
-                        refusal = "table source evaluation failed";
-                        return nullptr;
-                    }
-                    if (readCtx.failed) {
-                        refusal = "table source read missed capture";
-                        return nullptr;
-                    }
-                    LearnedTableSource learnedSrc{src, val.dwordCount, val.dwords};
-                    tableHash = mixHash(tableHash, (static_cast<std::uint64_t>(src) << 32u) | val.dwordCount);
-                    for (std::uint32_t d = 0; d < val.dwordCount && d < 8u; ++d) tableHash = mixHash(tableHash, val.dwords[d]);
-                    tv->learnedSources.push_back(learnedSrc);
-                }
-            }
-            coalesceRanges(ranges);
-            auto& core = MemoryCore::Get();
-            const auto& written = core.Written();
-            const auto& pages = core.Pages();
-            const bool anyWritten = !written.Empty();
-            for (const auto& [addr, bytes] : ranges) {
-                if (bytes == 0u) continue;
-                if (anyWritten && written.Any(addr, bytes)) {
-                    refusal = "table memory has pending GPU writes";
-                    return nullptr;
-                }
-                if (!pages.QuietIn(addr, bytes)) {
-                    refusal = "table memory is not quiet";
-                    return nullptr;
-                }
-            }
-            std::uint64_t uHash = 0xcbf29ce484222325ull;
-            uHash = mixHash(uHash, userData.size());
-            for (const auto w : userData) uHash = mixHash(uHash, w);
-            tv->userDataHash = uHash;
-            tv->ranges = std::move(ranges);
-            tv->tableHash = tableHash;
-            list->tableValidation = std::move(tv);
+        if (const auto* why = learnPicks(*list, active, memory, *snapshot); why != nullptr) {
+            refusal = why;
+            return nullptr;
         }
+    } else if (!graph.picks.empty()) {
+        refusal = "a table entry without a capture";
+        return nullptr;
     }
-    const auto tableHash = list->tableValidation != nullptr ? list->tableValidation->tableHash : 0u;
-    list->signature = computeSignature(*list, true, tableHash);
+    list->signature = computeSignature(*list, true);
     return list;
 }
 

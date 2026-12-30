@@ -40,6 +40,8 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                 live.lookup = &Resolver::lookupProgram;
                 live.bufferUses = &Resolver::bufferUses;
                 live.imageSpan = &Resolver::decodedSpanCached;
+                live.pickedTable = &Resolver::pickedTable;
+                live.tables = this;
                 live.reader = ReadLists::GuestReader(&cache);
                 live.cache = &cache;
                 live.allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -222,7 +224,9 @@ inline void Resolver::learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw) {
         if (!learned.plannable) return refuse(learned.refusal != nullptr ? learned.refusal : "stage not plannable");
         if (resolved.program.readList == nullptr) return refuse("stage without a read list");
         const bool servedTable = resolved.tableMap != nullptr && resolved.tableMap == servedTableMap();
-        if (resolved.tableMap != nullptr && !servedTable) return refuse("image tables");
+        const bool picksEntries = !resolved.program.readList->picked.empty();
+        if (resolved.tableMap != nullptr && !servedTable && !picksEntries) return refuse("image tables");
+        if (picksEntries && (resolved.tableMap == nullptr || std::ranges::any_of(learned.tableUses, &Heap::ImageUse::write))) return refuse("written table entries");
         if (!resolved.program.targetMerges.empty()) return refuse("target merges");
         if (resolved.program.capture == nullptr || resolved.program.variant == nullptr || resolved.program.result == nullptr) return refuse("stage without its program");
         if (resolved.program.stage != (job.dispatch ? ShaderRecompiler::ShaderStage::Compute : job.Programs().decode.programs[index].binary.stage) || resolved.program.codeAddress != sources[index].address) return refuse("stage order");
@@ -269,7 +273,8 @@ inline void Resolver::learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw) {
                 deferredUseIndex.clear();
             }
         }
-        plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, resolved.tableMap, allDirectImagesDeferred, std::move(deferredImageIndex), std::move(deferredUseIndex)});
+        plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, servedTable ? resolved.tableMap : nullptr, allDirectImagesDeferred, std::move(deferredImageIndex), std::move(deferredUseIndex)});
+        if (picksEntries) plan->stages.back().learn.tableUses.clear();
     }
     plan->layout = draw.layout;
     Plans::Choose(*plan);
