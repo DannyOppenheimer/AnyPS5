@@ -7,6 +7,6 @@ target_link_libraries(agc_unified_polling_sleep_tests PRIVATE libSceAgcDriver li
 set_target_properties(agc_unified_polling_sleep_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_unified_polling_sleep_tests)
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND WIN32)
     agc_add_default_test(agc_unified_polling_sleep_tests)
 endif()

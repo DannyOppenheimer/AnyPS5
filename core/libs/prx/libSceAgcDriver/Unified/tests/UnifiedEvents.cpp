@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -126,10 +127,14 @@ void testConcurrentWritersAndReaders() {
     const auto stamp = log.Serial();
     std::atomic<bool> stop{false};
     std::atomic<std::uint64_t> answers{0};
+    std::atomic<std::uint64_t> noted{0};
+    const auto patience = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     std::vector<std::thread> writers;
     for (int writer = 0; writer < 4; ++writer) {
         writers.emplace_back([&, writer] {
-            for (int round = 0; round < 20000; ++round) log.Note(Base + static_cast<std::uint64_t>(writer) * BucketBytes, 0x100, static_cast<std::uintptr_t>(writer + 1));
+            std::uint64_t round = 0;
+            for (; round < 20000u || (answers.load() == 0u && std::chrono::steady_clock::now() < patience); ++round) log.Note(Base + static_cast<std::uint64_t>(writer) * BucketBytes, 0x100, static_cast<std::uintptr_t>(writer + 1));
+            noted.fetch_add(round);
         });
     }
     std::thread reader([&] {
@@ -141,7 +146,7 @@ void testConcurrentWritersAndReaders() {
     for (auto& writer : writers) writer.join();
     stop.store(true);
     reader.join();
-    Expect(log.Serial() == stamp + 80000, "every note takes one serial");
+    Expect(log.Serial() == stamp + noted.load(), "every note takes one serial");
     Expect(log.ChangedSince(Base, BucketBytes * 4, stamp), "all writes are visible after the writers finish");
     Expect(answers.load() > 0, "a reader runs beside the writers without blocking");
     Expect(!log.ChangedSince(Base, BucketBytes * 4, log.Serial()), "a stamp after the last write sees no change");
