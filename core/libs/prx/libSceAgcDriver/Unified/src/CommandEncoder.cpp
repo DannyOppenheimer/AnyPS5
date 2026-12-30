@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MultiEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
@@ -107,6 +108,7 @@ struct Stats {
     std::atomic<std::uint64_t> foreignBegins{0};
     std::atomic<std::uint64_t> submitsDeferred{0};
     std::atomic<std::uint64_t> destroysDirect{0};
+    std::atomic<std::uint64_t> fusedCommands{0};
     alignas(64) std::atomic<std::uint64_t> replayNanoseconds{0};
 };
 
@@ -149,6 +151,26 @@ alignas(64) constinit std::atomic<std::uint32_t> ownerThread{0};
 alignas(64) constinit std::atomic<VkQueue> graphicsQueue{VK_NULL_HANDLE};
 alignas(64) constinit std::atomic<std::uint64_t> submitsQueued{0};
 alignas(64) constinit std::atomic<std::uint64_t> submitsReplayed{0};
+alignas(64) constinit std::atomic<bool> activeFused{false};
+alignas(64) constinit std::atomic<std::uint64_t> batchReplayNs{0};
+
+MultiEncoder::AdaptivePolicy& policy() {
+    static auto* value = new MultiEncoder::AdaptivePolicy();
+    return *value;
+}
+
+struct InlineWorkSlot {
+    Work work = nullptr;
+    std::vector<std::byte> payload;
+};
+
+InlineWorkSlot& inlineWork() {
+    thread_local InlineWorkSlot slot;
+    return slot;
+}
+
+thread_local TickClock::time_point fusedBatchStart{};
+thread_local bool fusedBatchTiming = false;
 
 PFN_vkGetDeviceProcAddr innerProc = nullptr;
 std::atomic<std::uint32_t> installs{0};
@@ -159,6 +181,10 @@ DrawCalls directCalls;
 
 bool onOwner() {
     return CurrentThreadIdFast() == ownerThread.load(std::memory_order_relaxed);
+}
+
+bool fusedInline() {
+    return onOwner() && activeFused.load(std::memory_order_relaxed);
 }
 
 #define APS5_ENCODER_COMMANDS(VALUE, CUSTOM, LOCKED, UNLOCKED, DESTROY) \
@@ -259,7 +285,9 @@ void runRecords(std::uint64_t until) {
         }
         queue.tailCv.notify_all();
     }
-    stats().replayNanoseconds.fetch_add(static_cast<std::uint64_t>((TickClock::now() - started).count()), std::memory_order_relaxed);
+    const auto elapsedNs = static_cast<std::uint64_t>((TickClock::now() - started).count());
+    stats().replayNanoseconds.fetch_add(elapsedNs, std::memory_order_relaxed);
+    batchReplayNs.fetch_add(elapsedNs, std::memory_order_relaxed);
 }
 
 void notifyEncoder(Ring& queue) {
@@ -277,16 +305,20 @@ void publishHead(Ring& queue) {
 
 void sleepEncoder(Ring& queue) {
     const auto tail = queue.tail.load(std::memory_order_relaxed);
-    const auto spinUntil = Waits::Now() + 80000;
-    for (;;) {
-        for (int round = 0; round < 16; ++round) {
-            if (queue.head.load(std::memory_order_acquire) != tail) {
-                Waits::NoteSpinHit(Waits::Kind::Encoder);
-                return;
+    if (MultiEncoder::ShouldSpin(CpuCacheProfile::Current())) {
+        const auto spinUntil = Waits::Now() + 80000;
+        for (;;) {
+            for (int round = 0; round < 16; ++round) {
+                if (queue.head.load(std::memory_order_acquire) != tail) {
+                    Waits::NoteSpinHit(Waits::Kind::Encoder);
+                    return;
+                }
+                Waits::Pause();
             }
-            Waits::Pause();
+            if (Waits::Now() >= spinUntil) break;
         }
-        if (Waits::Now() >= spinUntil) break;
+    } else if (queue.head.load(std::memory_order_acquire) != tail) {
+        return;
     }
     const auto sleptAt = Waits::Now();
     {
@@ -388,6 +420,12 @@ void commit() {
     if (queue.batchDepth == 0u || queue.pendingHead - queue.head.load(std::memory_order_relaxed) + queue.weight >= PublishBytes) publishHead(queue);
 }
 
+template<std::uint32_t Kind, typename Pfn, typename... A>
+auto callFused(A... args) {
+    countOwn(stats().fusedCommands, 1u);
+    return real<Pfn>(Kind)(args...);
+}
+
 template<typename Pfn>
 struct ValueCommand;
 
@@ -398,6 +436,10 @@ struct ValueCommand<void (VKAPI_PTR*)(A...)> {
 
     template<std::uint32_t Kind>
     static void VKAPI_CALL thunk(A... args) {
+        if (fusedInline()) {
+            callFused<Kind, Pfn>(args...);
+            return;
+        }
         if (!onOwner()) {
             stats().otherThread.fetch_add(1, std::memory_order_relaxed);
             Drain();
@@ -454,6 +496,17 @@ void failDeferred(const char* call, VkResult result) {
 
 VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer commands, const VkCommandBufferBeginInfo* info) {
     const bool own = onOwner();
+    if (own) {
+        if (!activeFused.load(std::memory_order_relaxed) && policy().Fused()) {
+            Drain();
+            activeFused.store(true, std::memory_order_release);
+        }
+        if (activeFused.load(std::memory_order_relaxed)) {
+            fusedBatchStart = TickClock::now();
+            fusedBatchTiming = true;
+            return callFused<K_vkBeginCommandBuffer, PFN_vkBeginCommandBuffer>(commands, info);
+        }
+    }
     if (own && info != nullptr && info->pNext == nullptr && info->pInheritanceInfo == nullptr) {
         Out out{reserve(32u, K_vkBeginCommandBuffer)};
         out.value(commands);
@@ -479,6 +532,7 @@ void replayBeginCommandBuffer(const std::byte* at) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL resetCommandBuffer(VkCommandBuffer commands, VkCommandBufferResetFlags flags) {
+    if (fusedInline()) return callFused<K_vkResetCommandBuffer, PFN_vkResetCommandBuffer>(commands, flags);
     if (onOwner()) {
         Out out{reserve(32u, K_vkResetCommandBuffer)};
         out.value(commands);
@@ -501,6 +555,7 @@ void replayResetCommandBuffer(const std::byte* at) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL endCommandBuffer(VkCommandBuffer commands) {
+    if (fusedInline()) return callFused<K_vkEndCommandBuffer, PFN_vkEndCommandBuffer>(commands);
     if (!onOwner()) {
         countDirect(K_vkEndCommandBuffer);
         Drain();
@@ -531,10 +586,27 @@ bool deferrableSubmits(std::uint32_t count, const VkSubmitInfo* submits) {
     return true;
 }
 
+void finishFusedSubmit() {
+    if (fusedBatchTiming) {
+        const auto elapsed = static_cast<std::uint64_t>((TickClock::now() - fusedBatchStart).count());
+        fusedBatchTiming = false;
+        policy().ObserveBatch(elapsed);
+    }
+    if (!policy().Fused()) {
+        activeFused.store(false, std::memory_order_release);
+        startEncoder();
+    }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
     if (queue != VK_NULL_HANDLE) {
         VkQueue expected = VK_NULL_HANDLE;
         graphicsQueue.compare_exchange_strong(expected, queue, std::memory_order_acq_rel, std::memory_order_relaxed);
+    }
+    if (fusedInline()) {
+        const auto result = callFused<K_vkQueueSubmit, PFN_vkQueueSubmit>(queue, count, submits, fence);
+        finishFusedSubmit();
+        return result;
     }
     if (!onOwner() || !deferrableSubmits(count, submits)) {
         countDirect(K_vkQueueSubmit);
@@ -619,6 +691,8 @@ void replayQueueSubmit(const std::byte* at) {
     }
     const auto result = real<PFN_vkQueueSubmit>(K_vkQueueSubmit)(queue, count, submits.data(), fence);
     submitsReplayed.fetch_add(1u, std::memory_order_release);
+    const auto observed = batchReplayNs.exchange(0u, std::memory_order_relaxed);
+    if (observed != 0u) policy().ObserveBatch(observed);
     if (result != VK_SUCCESS) failDeferred("vkQueueSubmit", result);
 }
 
@@ -645,6 +719,11 @@ VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, std::uint32_t count, 
     if (queue != VK_NULL_HANDLE) {
         VkQueue expected = VK_NULL_HANDLE;
         graphicsQueue.compare_exchange_strong(expected, queue, std::memory_order_acq_rel, std::memory_order_relaxed);
+    }
+    if (fusedInline()) {
+        const auto result = callFused<Kind, PFN_vkQueueSubmit2>(queue, count, submits, fence);
+        finishFusedSubmit();
+        return result;
     }
     if (!onOwner() || !deferrableSubmits2(count, submits)) {
         countDirect(Kind);
@@ -708,6 +787,8 @@ void replayQueueSubmit2(const std::byte* at) {
     }
     const auto result = real<PFN_vkQueueSubmit2>(Kind)(queue, count, submits.data(), fence);
     submitsReplayed.fetch_add(1u, std::memory_order_release);
+    const auto observed = batchReplayNs.exchange(0u, std::memory_order_relaxed);
+    if (observed != 0u) policy().ObserveBatch(observed);
     if (result != VK_SUCCESS) failDeferred("vkQueueSubmit2", result);
 }
 
@@ -745,6 +826,7 @@ VKAPI_ATTR VkResult VKAPI_CALL waitSemaphores(VkDevice device, const VkSemaphore
 }
 
 VKAPI_ATTR void VKAPI_CALL bindDescriptorSets(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipelineLayout layout, std::uint32_t first, std::uint32_t count, const VkDescriptorSet* sets, std::uint32_t dynamicCount, const std::uint32_t* dynamicOffsets) {
+    if (fusedInline()) return callFused<K_vkCmdBindDescriptorSets, PFN_vkCmdBindDescriptorSets>(commands, point, layout, first, count, sets, dynamicCount, dynamicOffsets);
     const auto payload = align16(sizeof(commands)) + align16(sizeof(point)) + align16(sizeof(layout)) + 3u * align16(sizeof(std::uint32_t)) + arrayBytes<VkDescriptorSet>(count) + arrayBytes<std::uint32_t>(dynamicCount);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdBindDescriptorSets, PFN_vkCmdBindDescriptorSets>(commands, point, layout, first, count, sets, dynamicCount, dynamicOffsets);
     Out out{reserve(payload, K_vkCmdBindDescriptorSets)};
@@ -773,6 +855,7 @@ void replayBindDescriptorSets(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL pushDescriptorSet(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipelineLayout layout, std::uint32_t set, std::uint32_t writeCount, const VkWriteDescriptorSet* writes) {
+    if (fusedInline()) return callFused<K_vkCmdPushDescriptorSetKHR, PFN_vkCmdPushDescriptorSetKHR>(commands, point, layout, set, writeCount, writes);
     constexpr std::uint32_t MaxWrites = 16u;
     if (!onOwner() || writeCount > MaxWrites || (writeCount != 0u && writes == nullptr)) {
         return direct<K_vkCmdPushDescriptorSetKHR, PFN_vkCmdPushDescriptorSetKHR>(commands, point, layout, set, writeCount, writes);
@@ -834,6 +917,7 @@ void replayPushDescriptorSet(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL pushConstants(VkCommandBuffer commands, VkPipelineLayout layout, VkShaderStageFlags stages, std::uint32_t offset, std::uint32_t size, const void* values) {
+    if (fusedInline()) return callFused<K_vkCmdPushConstants, PFN_vkCmdPushConstants>(commands, layout, stages, offset, size, values);
     const auto payload = align16(sizeof(commands)) + align16(sizeof(layout)) + 3u * 16u + arrayBytes<std::byte>(size);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdPushConstants, PFN_vkCmdPushConstants>(commands, layout, stages, offset, size, values);
     Out out{reserve(payload, K_vkCmdPushConstants)};
@@ -858,6 +942,7 @@ void replayPushConstants(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL bindVertexBuffers(VkCommandBuffer commands, std::uint32_t first, std::uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
+    if (fusedInline()) return callFused<K_vkCmdBindVertexBuffers, PFN_vkCmdBindVertexBuffers>(commands, first, count, buffers, offsets);
     const auto payload = 16u * 3u + arrayBytes<VkBuffer>(count) + arrayBytes<VkDeviceSize>(count);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdBindVertexBuffers, PFN_vkCmdBindVertexBuffers>(commands, first, count, buffers, offsets);
     Out out{reserve(payload, K_vkCmdBindVertexBuffers)};
@@ -880,6 +965,7 @@ void replayBindVertexBuffers(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL setDepthBias2(VkCommandBuffer commands, const VkDepthBiasInfoEXT* info) {
+    if (fusedInline()) return callFused<K_vkCmdSetDepthBias2EXT, PFN_vkCmdSetDepthBias2EXT>(commands, info);
     const auto* shape = static_cast<const VkDepthBiasRepresentationInfoEXT*>(info->pNext);
     const bool known = shape == nullptr || (shape->sType == VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT && shape->pNext == nullptr);
     if (!onOwner() || !known) return direct<K_vkCmdSetDepthBias2EXT, PFN_vkCmdSetDepthBias2EXT>(commands, info);
@@ -912,6 +998,7 @@ void replaySetDepthBias2(const std::byte* at) {
 template<std::uint32_t Kind, typename Pfn, typename T>
 struct FirstCountArray {
     static void VKAPI_CALL thunk(VkCommandBuffer commands, std::uint32_t first, std::uint32_t count, const T* items) {
+        if (fusedInline()) return callFused<Kind, Pfn>(commands, first, count, items);
         const auto payload = 16u * 3u + arrayBytes<T>(count);
         if (!onOwner() || !fitsInRing(payload)) return direct<Kind, Pfn>(commands, first, count, items);
         Out out{reserve(payload, Kind)};
@@ -934,6 +1021,7 @@ struct FirstCountArray {
 template<std::uint32_t Kind, typename Pfn, typename T>
 struct CountArray {
     static void VKAPI_CALL thunk(VkCommandBuffer commands, std::uint32_t count, const T* items) {
+        if (fusedInline()) return callFused<Kind, Pfn>(commands, count, items);
         const auto payload = 16u * 2u + arrayBytes<T>(count);
         if (!onOwner() || !fitsInRing(payload)) return direct<Kind, Pfn>(commands, count, items);
         Out out{reserve(payload, Kind)};
@@ -960,6 +1048,7 @@ bool chainFree(const T* items, std::uint32_t count) {
 }
 
 VKAPI_ATTR void VKAPI_CALL pipelineBarrier(VkCommandBuffer commands, VkPipelineStageFlags source, VkPipelineStageFlags destination, VkDependencyFlags dependency, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
+    if (fusedInline()) return callFused<K_vkCmdPipelineBarrier, PFN_vkCmdPipelineBarrier>(commands, source, destination, dependency, memoryCount, memory, bufferCount, buffers, imageCount, images);
     const auto payload = 16u * 7u + arrayBytes<VkMemoryBarrier>(memoryCount) + arrayBytes<VkBufferMemoryBarrier>(bufferCount) + arrayBytes<VkImageMemoryBarrier>(imageCount);
     if (!onOwner() || !fitsInRing(payload) || !chainFree(memory, memoryCount) || !chainFree(buffers, bufferCount) || !chainFree(images, imageCount)) return direct<K_vkCmdPipelineBarrier, PFN_vkCmdPipelineBarrier>(commands, source, destination, dependency, memoryCount, memory, bufferCount, buffers, imageCount, images);
     Out out{reserve(payload, K_vkCmdPipelineBarrier)};
@@ -994,6 +1083,7 @@ void replayPipelineBarrier(const std::byte* at) {
 template<std::uint32_t Kind>
 struct PipelineBarrier2 {
     static void VKAPI_CALL thunk(VkCommandBuffer commands, const VkDependencyInfo* info) {
+        if (fusedInline()) return callFused<Kind, PFN_vkCmdPipelineBarrier2>(commands, info);
         if (info == nullptr) return direct<Kind, PFN_vkCmdPipelineBarrier2>(commands, info);
         const auto payload = 16u * 5u + arrayBytes<VkMemoryBarrier2>(info->memoryBarrierCount) + arrayBytes<VkBufferMemoryBarrier2>(info->bufferMemoryBarrierCount) + arrayBytes<VkImageMemoryBarrier2>(info->imageMemoryBarrierCount);
         if (!onOwner() || !fitsInRing(payload) || info->pNext != nullptr || !chainFree(info->pMemoryBarriers, info->memoryBarrierCount) || !chainFree(info->pBufferMemoryBarriers, info->bufferMemoryBarrierCount) || !chainFree(info->pImageMemoryBarriers, info->imageMemoryBarrierCount)) {
@@ -1026,6 +1116,7 @@ struct PipelineBarrier2 {
 };
 
 VKAPI_ATTR void VKAPI_CALL copyBuffer(VkCommandBuffer commands, VkBuffer source, VkBuffer destination, std::uint32_t count, const VkBufferCopy* regions) {
+    if (fusedInline()) return callFused<K_vkCmdCopyBuffer, PFN_vkCmdCopyBuffer>(commands, source, destination, count, regions);
     const auto payload = 16u * 4u + arrayBytes<VkBufferCopy>(count);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdCopyBuffer, PFN_vkCmdCopyBuffer>(commands, source, destination, count, regions);
     Out out{reserve(payload, K_vkCmdCopyBuffer)};
@@ -1048,6 +1139,7 @@ void replayCopyBuffer(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL copyImage(VkCommandBuffer commands, VkImage source, VkImageLayout sourceLayout, VkImage destination, VkImageLayout destinationLayout, std::uint32_t count, const VkImageCopy* regions) {
+    if (fusedInline()) return callFused<K_vkCmdCopyImage, PFN_vkCmdCopyImage>(commands, source, sourceLayout, destination, destinationLayout, count, regions);
     const auto payload = 16u * 6u + arrayBytes<VkImageCopy>(count);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdCopyImage, PFN_vkCmdCopyImage>(commands, source, sourceLayout, destination, destinationLayout, count, regions);
     Out out{reserve(payload, K_vkCmdCopyImage)};
@@ -1074,6 +1166,7 @@ void replayCopyImage(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL copyBufferToImage(VkCommandBuffer commands, VkBuffer source, VkImage destination, VkImageLayout layout, std::uint32_t count, const VkBufferImageCopy* regions) {
+    if (fusedInline()) return callFused<K_vkCmdCopyBufferToImage, PFN_vkCmdCopyBufferToImage>(commands, source, destination, layout, count, regions);
     const auto payload = 16u * 5u + arrayBytes<VkBufferImageCopy>(count);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdCopyBufferToImage, PFN_vkCmdCopyBufferToImage>(commands, source, destination, layout, count, regions);
     Out out{reserve(payload, K_vkCmdCopyBufferToImage)};
@@ -1098,6 +1191,7 @@ void replayCopyBufferToImage(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL copyImageToBuffer(VkCommandBuffer commands, VkImage source, VkImageLayout layout, VkBuffer destination, std::uint32_t count, const VkBufferImageCopy* regions) {
+    if (fusedInline()) return callFused<K_vkCmdCopyImageToBuffer, PFN_vkCmdCopyImageToBuffer>(commands, source, layout, destination, count, regions);
     const auto payload = 16u * 5u + arrayBytes<VkBufferImageCopy>(count);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdCopyImageToBuffer, PFN_vkCmdCopyImageToBuffer>(commands, source, layout, destination, count, regions);
     Out out{reserve(payload, K_vkCmdCopyImageToBuffer)};
@@ -1122,6 +1216,7 @@ void replayCopyImageToBuffer(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL blitImage(VkCommandBuffer commands, VkImage source, VkImageLayout sourceLayout, VkImage destination, VkImageLayout destinationLayout, std::uint32_t count, const VkImageBlit* regions, VkFilter filter) {
+    if (fusedInline()) return callFused<K_vkCmdBlitImage, PFN_vkCmdBlitImage>(commands, source, sourceLayout, destination, destinationLayout, count, regions, filter);
     const auto payload = 16u * 7u + arrayBytes<VkImageBlit>(count);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdBlitImage, PFN_vkCmdBlitImage>(commands, source, sourceLayout, destination, destinationLayout, count, regions, filter);
     Out out{reserve(payload, K_vkCmdBlitImage)};
@@ -1150,6 +1245,7 @@ void replayBlitImage(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL resolveImage(VkCommandBuffer commands, VkImage source, VkImageLayout sourceLayout, VkImage destination, VkImageLayout destinationLayout, std::uint32_t count, const VkImageResolve* regions) {
+    if (fusedInline()) return callFused<K_vkCmdResolveImage, PFN_vkCmdResolveImage>(commands, source, sourceLayout, destination, destinationLayout, count, regions);
     const auto payload = 16u * 6u + arrayBytes<VkImageResolve>(count);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdResolveImage, PFN_vkCmdResolveImage>(commands, source, sourceLayout, destination, destinationLayout, count, regions);
     Out out{reserve(payload, K_vkCmdResolveImage)};
@@ -1176,6 +1272,7 @@ void replayResolveImage(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL updateBuffer(VkCommandBuffer commands, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, const void* data) {
+    if (fusedInline()) return callFused<K_vkCmdUpdateBuffer, PFN_vkCmdUpdateBuffer>(commands, buffer, offset, size, data);
     if (!onOwner() || size > 65536u) return direct<K_vkCmdUpdateBuffer, PFN_vkCmdUpdateBuffer>(commands, buffer, offset, size, data);
     const auto bytes = static_cast<std::uint32_t>(size);
     Out out{reserve(16u * 4u + arrayBytes<std::byte>(bytes), K_vkCmdUpdateBuffer)};
@@ -1198,6 +1295,7 @@ void replayUpdateBuffer(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL clearColorImage(VkCommandBuffer commands, VkImage image, VkImageLayout layout, const VkClearColorValue* color, std::uint32_t count, const VkImageSubresourceRange* ranges) {
+    if (fusedInline()) return callFused<K_vkCmdClearColorImage, PFN_vkCmdClearColorImage>(commands, image, layout, color, count, ranges);
     const auto payload = 16u * 4u + align16(sizeof(VkClearColorValue)) + arrayBytes<VkImageSubresourceRange>(count);
     if (!onOwner() || color == nullptr || !fitsInRing(payload)) return direct<K_vkCmdClearColorImage, PFN_vkCmdClearColorImage>(commands, image, layout, color, count, ranges);
     Out out{reserve(payload, K_vkCmdClearColorImage)};
@@ -1222,6 +1320,7 @@ void replayClearColorImage(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL clearDepthStencilImage(VkCommandBuffer commands, VkImage image, VkImageLayout layout, const VkClearDepthStencilValue* value, std::uint32_t count, const VkImageSubresourceRange* ranges) {
+    if (fusedInline()) return callFused<K_vkCmdClearDepthStencilImage, PFN_vkCmdClearDepthStencilImage>(commands, image, layout, value, count, ranges);
     const auto payload = 16u * 4u + align16(sizeof(VkClearDepthStencilValue)) + arrayBytes<VkImageSubresourceRange>(count);
     if (!onOwner() || value == nullptr || !fitsInRing(payload)) return direct<K_vkCmdClearDepthStencilImage, PFN_vkCmdClearDepthStencilImage>(commands, image, layout, value, count, ranges);
     Out out{reserve(payload, K_vkCmdClearDepthStencilImage)};
@@ -1246,6 +1345,7 @@ void replayClearDepthStencilImage(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL clearAttachments(VkCommandBuffer commands, std::uint32_t count, const VkClearAttachment* attachments, std::uint32_t rectCount, const VkClearRect* rects) {
+    if (fusedInline()) return callFused<K_vkCmdClearAttachments, PFN_vkCmdClearAttachments>(commands, count, attachments, rectCount, rects);
     const auto payload = 16u * 3u + arrayBytes<VkClearAttachment>(count) + arrayBytes<VkClearRect>(rectCount);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdClearAttachments, PFN_vkCmdClearAttachments>(commands, count, attachments, rectCount, rects);
     Out out{reserve(payload, K_vkCmdClearAttachments)};
@@ -1268,6 +1368,7 @@ void replayClearAttachments(const std::byte* at) {
 }
 
 VKAPI_ATTR void VKAPI_CALL beginRenderPass(VkCommandBuffer commands, const VkRenderPassBeginInfo* info, VkSubpassContents contents) {
+    if (fusedInline()) return callFused<K_vkCmdBeginRenderPass, PFN_vkCmdBeginRenderPass>(commands, info, contents);
     if (!onOwner() || info == nullptr || info->pNext != nullptr) return direct<K_vkCmdBeginRenderPass, PFN_vkCmdBeginRenderPass>(commands, info, contents);
     const auto payload = 16u * 2u + align16(sizeof(VkRenderPassBeginInfo)) + arrayBytes<VkClearValue>(info->clearValueCount);
     if (!fitsInRing(payload)) return direct<K_vkCmdBeginRenderPass, PFN_vkCmdBeginRenderPass>(commands, info, contents);
@@ -1297,6 +1398,7 @@ struct BeginRendering {
         return info->pStencilAttachment == nullptr || info->pStencilAttachment->pNext == nullptr;
     }
     static void VKAPI_CALL thunk(VkCommandBuffer commands, const VkRenderingInfo* info) {
+        if (fusedInline()) return callFused<Kind, PFN_vkCmdBeginRendering>(commands, info);
         if (!onOwner() || !plain(info)) return direct<Kind, PFN_vkCmdBeginRendering>(commands, info);
         const std::uint32_t depth = info->pDepthAttachment != nullptr ? 1u : 0u;
         const std::uint32_t stencil = info->pStencilAttachment != nullptr ? 1u : 0u;
@@ -1324,6 +1426,17 @@ struct BeginRendering {
         real<PFN_vkCmdBeginRendering>(Kind)(commands, &info);
     }
 };
+
+VKAPI_ATTR void VKAPI_CALL setCheckpointNV(VkCommandBuffer commands, const void* marker) {
+    if (fusedInline()) {
+        if (CheckpointKindOf(marker) == CheckpointKind::none) {
+            const auto token = static_cast<FaultToken>(reinterpret_cast<std::uintptr_t>(marker));
+            if (token != 0u) Graphics::NoteRecordedCheckpoint(commands, token);
+        }
+        return callFused<K_vkCmdSetCheckpointNV, PFN_vkCmdSetCheckpointNV>(commands, marker);
+    }
+    ValueCommand<PFN_vkCmdSetCheckpointNV>::template thunk<K_vkCmdSetCheckpointNV>(commands, marker);
+}
 
 void replaySetCheckpointNV(const std::byte* at) {
     In in{at};
@@ -1395,6 +1508,11 @@ struct DestroyCall<void (VKAPI_PTR*)(A...)> {
 
     template<std::uint32_t Kind>
     static void VKAPI_CALL thunk(A... args) {
+        if (fusedInline()) {
+            countOwn(stats().destroysDirect, 1u);
+            real<Pfn>(Kind)(args...);
+            return;
+        }
         if (!onOwner()) {
             stats().otherThread.fetch_add(1, std::memory_order_relaxed);
             if (drainDestroys()) {
@@ -1476,7 +1594,7 @@ PFN_vkVoidFunction customThunk(std::uint32_t kind) {
     case K_vkWaitForFences: return reinterpret_cast<PFN_vkVoidFunction>(&waitForFences);
     case K_vkWaitSemaphores: return reinterpret_cast<PFN_vkVoidFunction>(&waitSemaphores<K_vkWaitSemaphores>);
     case K_vkWaitSemaphoresKHR: return reinterpret_cast<PFN_vkVoidFunction>(&waitSemaphores<K_vkWaitSemaphoresKHR>);
-    case K_vkCmdSetCheckpointNV: replays[kind] = &replaySetCheckpointNV; return reinterpret_cast<PFN_vkVoidFunction>(&ValueCommand<PFN_vkCmdSetCheckpointNV>::template thunk<K_vkCmdSetCheckpointNV>);
+    case K_vkCmdSetCheckpointNV: replays[kind] = &replaySetCheckpointNV; return reinterpret_cast<PFN_vkVoidFunction>(&setCheckpointNV);
     case K_vkDestroyDevice: return reinterpret_cast<PFN_vkVoidFunction>(&destroyDevice);
     default: return nullptr;
     }
@@ -1566,6 +1684,9 @@ PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, 
     graphicsQueue.store(VK_NULL_HANDLE, std::memory_order_release);
     submitsQueued.store(0u, std::memory_order_release);
     submitsReplayed.store(0u, std::memory_order_release);
+    batchReplayNs.store(0u, std::memory_order_release);
+    policy().Reset(CpuCacheProfile::Current(), MultiEncoder::Configured());
+    activeFused.store(false, std::memory_order_release);
     if (device != encoderDevice) privatePool = VK_NULL_HANDLE;
     encoderDevice = device;
     if (privateBuffers == nullptr) privateBuffers = new std::unordered_set<VkCommandBuffer>();
@@ -1595,18 +1716,50 @@ void SetGraphicsQueue(VkQueue queue) {
 
 void AttachThisThread() {
     ownerThread.store(CurrentThreadIdFast(), std::memory_order_relaxed);
-    startEncoder();
+    const bool startFused = policy().Fused();
+    activeFused.store(startFused, std::memory_order_release);
+    if (!startFused) startEncoder();
 }
 
 bool OnRecordThread() {
     return onOwner();
 }
 
+bool IsFused() {
+    return activeFused.load(std::memory_order_acquire);
+}
+
+std::uint32_t ActiveWorkers() {
+    return policy().Workers();
+}
+
+void SetModeForTest(const char* modeText) {
+    Drain();
+    policy().Reset(CpuCacheProfile::Current(), MultiEncoder::ParseConfig(modeText));
+    const bool startFused = policy().Fused();
+    activeFused.store(startFused, std::memory_order_release);
+    if (!startFused) startEncoder();
+}
+
 std::byte* BeginWork(Work work, std::size_t bytes) {
+    if (fusedInline()) {
+        auto& slot = inlineWork();
+        slot.work = work;
+        slot.payload.resize(bytes);
+        return slot.payload.data();
+    }
     return reserve(bytes, WorkKind, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(work)));
 }
 
 void EndWork(std::size_t weight) {
+    auto& slot = inlineWork();
+    if (slot.work != nullptr) {
+        const auto fn = slot.work;
+        slot.work = nullptr;
+        countOwn(stats().fusedCommands, 1u);
+        fn(slot.payload.data());
+        return;
+    }
     ring().weight += weight;
     commit();
 }
@@ -1675,12 +1828,13 @@ std::string Line() {
         most = kind;
         times = count;
     }
-    char text[640];
-    std::snprintf(text, sizeof(text), "[recode-encoder] deferred %llu (%.1f MiB), direct on the record thread %llu (most %s %llu), from other threads %llu, drains %llu (%llu waits, %.1f ms), replay %.1f ms, begins on shared-pool buffers %llu, destroys queued %llu (direct %llu), submits queued %llu",
+    char text[768];
+    std::snprintf(text, sizeof(text), "[recode-encoder] deferred %llu (%.1f MiB), direct on the record thread %llu (most %s %llu), from other threads %llu, drains %llu (%llu waits, %.1f ms), replay %.1f ms, begins on shared-pool buffers %llu, destroys queued %llu (direct %llu), submits queued %llu, multi-encoder %s (%u workers, fused %llu, ewma %.1f ms)",
         static_cast<unsigned long long>(value.deferred.exchange(0)), static_cast<double>(value.bytes.exchange(0)) / 1048576.0,
         static_cast<unsigned long long>(value.ownerDirect.exchange(0)), times != 0u ? kindNames[most] : "none", static_cast<unsigned long long>(times), static_cast<unsigned long long>(value.otherThread.exchange(0)),
         static_cast<unsigned long long>(value.drains.exchange(0)), static_cast<unsigned long long>(value.drainWaits.exchange(0)),
-        static_cast<double>(value.drainNanoseconds.exchange(0)) / 1e6, static_cast<double>(value.replayNanoseconds.exchange(0)) / 1e6, static_cast<unsigned long long>(value.foreignBegins.exchange(0)), static_cast<unsigned long long>(value.destroys.exchange(0)), static_cast<unsigned long long>(value.destroysDirect.exchange(0)), static_cast<unsigned long long>(value.submitsDeferred.exchange(0)));
+        static_cast<double>(value.drainNanoseconds.exchange(0)) / 1e6, static_cast<double>(value.replayNanoseconds.exchange(0)) / 1e6, static_cast<unsigned long long>(value.foreignBegins.exchange(0)), static_cast<unsigned long long>(value.destroys.exchange(0)), static_cast<unsigned long long>(value.destroysDirect.exchange(0)), static_cast<unsigned long long>(value.submitsDeferred.exchange(0)),
+        MultiEncoder::ModeName(policy().ActiveMode()), policy().Workers(), static_cast<unsigned long long>(value.fusedCommands.exchange(0)), static_cast<double>(policy().EwmaNs()) / 1e6);
     return text;
 }
 

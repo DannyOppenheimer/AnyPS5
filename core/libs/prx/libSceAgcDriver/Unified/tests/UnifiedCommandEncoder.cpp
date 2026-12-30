@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MultiEncoder.hpp"
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -165,6 +167,143 @@ void takeWork(std::byte* payload) {
     noted.push_back(note);
 }
 
+std::atomic<std::uint64_t> chunkPoolSeq{0x100u};
+std::atomic<std::uint64_t> chunkCmdSeq{0x1000u};
+std::atomic<std::uint32_t> chunkPoolResets{0u};
+std::atomic<std::uint32_t> chunkPoolDestroys{0u};
+std::atomic<std::uint32_t> chunkAllocs{0u};
+
+VKAPI_ATTR VkResult VKAPI_CALL makeChunkPool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* pool) {
+    *pool = reinterpret_cast<VkCommandPool>(static_cast<std::uintptr_t>(chunkPoolSeq.fetch_add(1u, std::memory_order_relaxed)));
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroyChunkPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*) {
+    chunkPoolDestroys.fetch_add(1u, std::memory_order_relaxed);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL resetChunkPool(VkDevice, VkCommandPool, VkCommandPoolResetFlags) {
+    chunkPoolResets.fetch_add(1u, std::memory_order_relaxed);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL allocChunkBuffers(VkDevice, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* out) {
+    chunkAllocs.fetch_add(info->commandBufferCount, std::memory_order_relaxed);
+    for (std::uint32_t i = 0; i < info->commandBufferCount; ++i) {
+        out[i] = reinterpret_cast<VkCommandBuffer>(static_cast<std::uintptr_t>(chunkCmdSeq.fetch_add(1u, std::memory_order_relaxed)));
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL beginChunkBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) {
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL endChunkBuffer(VkCommandBuffer) {
+    return VK_SUCCESS;
+}
+
+void testAdaptivePolicyAndChunkPool() {
+    {
+        Expect(MultiEncoder::ParseConfig(nullptr).mode == MultiEncoder::Mode::Auto, "unset config is auto");
+        Expect(MultiEncoder::ParseConfig("0").mode == MultiEncoder::Mode::Off, "0 disables multi-encoder");
+        Expect(MultiEncoder::ParseConfig("off").mode == MultiEncoder::Mode::Off, "off disables multi-encoder");
+        Expect(MultiEncoder::ParseConfig("fuse").mode == MultiEncoder::Mode::Fuse, "fuse forces fused mode");
+        const auto clamped = MultiEncoder::ParseConfig("99");
+        Expect(clamped.mode == MultiEncoder::Mode::Fixed && clamped.fixedWorkers == MultiEncoder::MaxWorkers, "fixed worker count clamps to max");
+    }
+    {
+        CpuCacheProfile::Profile compact{};
+        compact.tier = CpuCacheProfile::CpuTier::Compact;
+        compact.pCoreCount = 6u;
+        compact.fuseEncoderByDefault = true;
+        Expect(!MultiEncoder::ShouldSpin(compact), "compact 6C skips 80 us encoder spin");
+        MultiEncoder::AdaptivePolicy p(compact, MultiEncoder::ParseConfig("auto"));
+        Expect(p.Fused() && p.Workers() == 0u, "compact tier starts fused");
+        for (int i = 0; i < 16; ++i) p.ObserveBatch(5'000'000ull);
+        Expect(p.Fused(), "compact stays fused under 12 ms");
+        for (int i = 0; i < 32; ++i) p.ObserveBatch(15'000'000ull);
+        Expect(p.Workers() == 1u && !p.Fused(), "compact splits to 1 worker when encode >= 12 ms");
+        for (int i = 0; i < 48; ++i) p.ObserveBatch(4'000'000ull);
+        Expect(p.Fused() && p.Workers() == 0u, "compact returns to fused under 8 ms");
+    }
+    {
+        CpuCacheProfile::Profile hybrid{};
+        hybrid.tier = CpuCacheProfile::CpuTier::Hybrid;
+        hybrid.pCoreCount = 6u;
+        hybrid.fuseEncoderByDefault = false;
+        Expect(!MultiEncoder::ShouldSpin(hybrid), "6P hybrid skips 80 us encoder spin");
+        Expect(MultiEncoder::MaxWorkersFor(hybrid) == 1u, "6P hybrid caps encoder workers at 1");
+    }
+    {
+        CpuCacheProfile::Profile highL3{};
+        highL3.tier = CpuCacheProfile::CpuTier::HighL3;
+        highL3.pCoreCount = 8u;
+        highL3.fuseEncoderByDefault = false;
+        Expect(MultiEncoder::ShouldSpin(highL3), "8C high-L3 keeps encoder spin");
+        MultiEncoder::AdaptivePolicy p(highL3, MultiEncoder::ParseConfig("auto"));
+        Expect(p.Workers() == 1u && !p.Fused(), "8C starts at 1 worker");
+        for (int i = 0; i < 32; ++i) p.ObserveBatch(14'000'000ull);
+        Expect(p.Workers() == 2u, "8C scales to 2 workers above 12 ms");
+        for (int i = 0; i < 48; ++i) p.ObserveBatch(25'000'000ull);
+        Expect(p.Workers() == 3u, "8C scales to 3 workers above 20 ms");
+        for (int i = 0; i < 48; ++i) p.ObserveBatch(12'000'000ull);
+        Expect(p.Workers() == 2u, "8C steps down to 2 workers below 15 ms");
+        for (int i = 0; i < 64; ++i) p.ObserveBatch(4'000'000ull);
+        Expect(p.Workers() == 1u, "8C steps back to 1 worker below 8 ms");
+    }
+    {
+        MultiEncoder::ChunkFunctions funcs{
+            &makeChunkPool,
+            &destroyChunkPool,
+            &resetChunkPool,
+            &allocChunkBuffers,
+            &beginChunkBuffer,
+            &endChunkBuffer,
+        };
+        MultiEncoder::ParallelChunkPool pool;
+        const auto mockDevice = reinterpret_cast<VkDevice>(std::uintptr_t{0x21});
+        Expect(pool.Init(mockDevice, 0u, funcs, 3u) && pool.WorkerCount() == 3u, "parallel chunk pool initializes 3 workers");
+
+        std::array<std::atomic<std::uint32_t>, 9> recordedBy{};
+        std::array<VkCommandBuffer, 9> recordedCmd{};
+        std::vector<MultiEncoder::ChunkJob> jobs(9u);
+        for (std::uint32_t i = 0; i < 9u; ++i) {
+            jobs[i].record = [&, i](VkCommandBuffer cmd, std::uint32_t workerIdx) {
+                recordedBy[i].store(workerIdx + 1u, std::memory_order_release);
+                recordedCmd[i] = cmd;
+            };
+        }
+        std::vector<VkCommandBufferSubmitInfo> submitInfos;
+        const auto results = pool.RecordChunks(jobs, 3u, submitInfos);
+        Expect(results.size() == 3u && submitInfos.size() == 3u, "3 workers produce 3 ordered submit infos");
+        std::set<VkCommandPool> uniquePools;
+        std::set<VkCommandBuffer> uniqueCmds;
+        std::set<std::thread::id> uniqueThreads;
+        for (std::uint32_t w = 0; w < 3u; ++w) {
+            Expect(results[w].status == VK_SUCCESS, "chunk worker succeeded");
+            Expect(submitInfos[w].commandBuffer == results[w].commandBuffer, "submit info preserves worker chunk order");
+            uniquePools.insert(results[w].pool);
+            uniqueCmds.insert(results[w].commandBuffer);
+            uniqueThreads.insert(results[w].threadId);
+        }
+        Expect(uniquePools.size() == 3u && uniqueCmds.size() == 3u && uniqueThreads.size() == 3u, "each chunk worker uses its own pool, command buffer, and thread");
+        bool allPartitioned = true;
+        for (std::uint32_t i = 0; i < 9u; ++i) {
+            const auto expectedWorker = i / 3u;
+            if (recordedBy[i].load(std::memory_order_acquire) != expectedWorker + 1u || recordedCmd[i] != results[expectedWorker].commandBuffer) allPartitioned = false;
+        }
+        Expect(allPartitioned, "all 9 chunk jobs partitioned contiguously in exact submission order");
+
+        const auto allocsBefore = chunkAllocs.load(std::memory_order_relaxed);
+        Expect(pool.ResetGeneration() == VK_SUCCESS && chunkPoolResets.load(std::memory_order_relaxed) == 3u, "generation reset resets all 3 private pools");
+        const auto reused = pool.RecordChunks(jobs, 3u, submitInfos);
+        Expect(reused.size() == 3u && chunkAllocs.load(std::memory_order_relaxed) == allocsBefore, "second generation recycles worker command buffers without reallocation");
+        pool.Shutdown();
+        Expect(chunkPoolDestroys.load(std::memory_order_relaxed) == 3u, "shutdown destroys all 3 private pools");
+    }
+}
+
 bool says(const std::string& line, const char* text) {
     return line.find(text) != std::string::npos;
 }
@@ -180,6 +319,7 @@ int main() {
     }
     const auto encoded = CommandEncoder::Install(device, &deviceProc, 0u);
     CommandEncoder::AttachThisThread();
+    CommandEncoder::SetModeForTest("1");
     static_cast<void>(CommandEncoder::Line());
     const auto setBias = reinterpret_cast<PFN_vkCmdSetDepthBias2EXT>(encoded(device, "vkCmdSetDepthBias2EXT"));
     {
@@ -276,6 +416,22 @@ int main() {
         Expect(pushesSeen.size() == 1u && pushesSeen[0].commands == commands && pushesSeen[0].layout == layout && pushesSeen[0].binding == 61u && pushesSeen[0].buffer == buffer && pushesSeen[0].offset == 128u && pushesSeen[0].range == 4096u && pushesSeen[0].thread != std::this_thread::get_id(), "vkCmdPushDescriptorSetKHR defers and replays on encoder thread");
         Expect(says(CommandEncoder::Line(), "direct on the record thread 0 (most none 0)"), "vkCmdPushDescriptorSetKHR does not drain the record thread");
     }
+    {
+        CommandEncoder::SetModeForTest("fuse");
+        Expect(CommandEncoder::IsFused() && CommandEncoder::ActiveWorkers() == 0u, "fuse mode runs with 0 encoder workers");
+        seen.clear();
+        noted.clear();
+        const VkDepthBiasInfoEXT info{VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, nullptr, 2.5f, 0.0f, 1.0f};
+        setBias(commands, &info);
+        const std::uint32_t tag = 42u;
+        std::memcpy(CommandEncoder::BeginWork(&takeWork, sizeof(tag)), &tag, sizeof(tag));
+        CommandEncoder::EndWork(64u);
+        Expect(seen.size() == 1u && seen[0].thread == std::this_thread::get_id() && seen[0].constant == 2.5f, "fused mode executes vkCmd inline on record thread");
+        Expect(noted.size() == 1u && noted[0].value == 42u && noted[0].thread == std::this_thread::get_id(), "fused mode executes BeginWork/EndWork inline on record thread");
+        Expect(says(CommandEncoder::Line(), "multi-encoder fuse (0 workers, fused 2"), "encoder line reports fused command stats");
+        CommandEncoder::SetModeForTest("auto");
+    }
+    testAdaptivePolicyAndChunkPool();
     if (failures == 0) std::puts("unified command encoder: all checks passed");
     return failures == 0 ? 0 : 1;
 }

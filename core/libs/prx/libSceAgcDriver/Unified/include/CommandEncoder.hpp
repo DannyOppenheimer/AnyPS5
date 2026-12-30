@@ -30,6 +30,9 @@ struct DrawCalls {
 };
 
 [[nodiscard]] bool OnRecordThread();
+[[nodiscard]] bool IsFused();
+[[nodiscard]] std::uint32_t ActiveWorkers();
+void SetModeForTest(const char* modeText);
 [[nodiscard]] std::byte* BeginWork(Work work, std::size_t bytes);
 void EndWork(std::size_t weight = 0u);
 [[nodiscard]] const DrawCalls& DirectCalls();
