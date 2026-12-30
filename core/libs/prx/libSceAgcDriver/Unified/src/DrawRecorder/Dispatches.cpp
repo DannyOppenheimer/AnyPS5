@@ -443,7 +443,7 @@ inline bool DrawRecorder::recordBound(const Context& context, const Resolve::Res
             RouteMemory::AwaitPublishesOver(touchRangesScratch);
         }
     }
-    if (RouteMemory::UploadsPendingNow()) {
+    if (RouteMemory::UploadsAnnounced()) {
         const bool needUpload = !recorder->RunOpen() || computeNeedsFullFlush() || (dispatchUsesGpuImages && dispatchGpuTable == nullptr) || [&] {
             collectTouches();
             std::function<bool(std::uint64_t, std::uint64_t)> gpuExtra;

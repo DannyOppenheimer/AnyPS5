@@ -1525,6 +1525,52 @@ void testPendingFilterFollowsUploads() {
     Expect(!filter.MayOverlap(base, base + guest.size()), "taking copies empties the filter too");
 }
 
+struct Announced {
+    PendingFilter filter;
+    std::uint32_t reads = 0;
+    std::uint32_t silentReads = 0;
+};
+
+Announced& announced() {
+    static Announced state;
+    return state;
+}
+
+void testUploadsAreAnnouncedBeforeAnyoneCanPassThem() {
+    GuestBlock guest;
+    const auto base = guest.base;
+    FakeDevice device;
+    Residency residency(device, 0);
+    residency.Add(base, ChunkBytes);
+    ResidentUploads uploads(residency);
+    auto& state = announced();
+    uploads.TrackPending(state.filter);
+    uploads.SetView([](std::uint64_t address, std::size_t bytes) {
+        auto& seen = announced();
+        ++seen.reads;
+        if (!seen.filter.Any() || !seen.filter.MayOverlap(address, address + bytes)) ++seen.silentReads;
+        return reinterpret_cast<const std::byte*>(address);
+    });
+    const std::array<DirtyRange, 1> unbound{{{base, PageBytes}}};
+    uploads.NoteDirtyUnlessWrittenAfter(unbound, 0u);
+    Expect(!state.filter.Any() && !uploads.Pending(), "a collected change of memory the card doesn't have leaves nothing announced");
+    uploads.NoteDirty(unbound);
+    Expect(!state.filter.Any() && !uploads.Pending(), "nor does a store of the driver there");
+    Expect(uploads.Prepare(base, ChunkBytes, 1) && state.reads != 0u && state.filter.Any() && uploads.Pending(), "memory made resident is announced");
+    static_cast<void>(uploads.Take());
+    Expect(!state.filter.Any(), "taken uploads aren't announced any more");
+    const auto fullReads = std::exchange(state.reads, 0u);
+    const std::array<DirtyRange, 6> dirty{{{base + 8, 4}, {base + 64, 4}, {base + 128, 4}, {base + 256, 4}, {base + 512, 4}, {base + 3 * PageBytes, PageBytes}}};
+    uploads.NoteDirtyUnlessWrittenAfter(dirty, 0u);
+    uploads.NoteDirty(dirty);
+    Expect(state.filter.Any() && uploads.Pending(), "changes of resident memory are announced");
+    Expect(fullReads != 0u && state.reads != 0u && state.silentReads == 0u, "the bytes of an upload are read only after it is announced");
+    Expect(uploads.Prepare(base, ChunkBytes, 2), "nothing new becomes resident");
+    Expect(state.filter.Any(), "an announcement stays while its uploads wait");
+    static_cast<void>(uploads.Take());
+    Expect(!state.filter.Any(), "the announcement goes with the uploads");
+}
+
 void testPendingFilterKeepsARangeWhileOthersCome() {
     PendingFilter filter;
     constexpr std::uint64_t Kept = 0x200000000ull;
@@ -1548,6 +1594,7 @@ int main() {
     testMappedPagesKnowPartsOfAChunk();
     testPendingFilterNeverMissesAnOverlap();
     testPendingFilterFollowsUploads();
+    testUploadsAreAnnouncedBeforeAnyoneCanPassThem();
     testPendingFilterKeepsARangeWhileOthersCome();
     testUploadBytesStayWhereTheyWereWritten();
     testUnrelatedAllocationDoesNotDeferUpload();

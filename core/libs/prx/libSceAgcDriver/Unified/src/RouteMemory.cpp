@@ -780,16 +780,18 @@ bool UploadsPendingNow() {
     return ServesOwned() && ResidencyService::Get().Pending();
 }
 
+bool UploadsAnnounced() {
+    return ServesOwned() && ResidencyService::Get().Announced();
+}
+
 bool UploadsPending() {
-    if (!ServesOwned()) return false;
     AwaitPublishes();
-    return ResidencyService::Get().Pending();
+    return UploadsAnnounced();
 }
 
 bool UploadsPendingBeside(GuestRanges ranges) {
-    if (!ServesOwned()) return false;
     AwaitPublishesOver(ranges);
-    return ResidencyService::Get().Pending();
+    return UploadsAnnounced();
 }
 
 bool UploadsPendingNowOverlappingRanges(GuestRanges ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) {

@@ -180,7 +180,7 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     bool argumentsChecked = false;
     std::string reason;
     if (indirect && !placeDispatchArguments(context, recorder, dispatch.operation.dispatch.indirectAddress, serial, completed, arguments, argumentOffset, argumentDevice, RefusedIndirectDispatchGroups, argumentsChecked, reason)) return Miss::Indirect;
-    if (RouteMemory::UploadsPendingNow()) {
+    if (RouteMemory::UploadsAnnounced()) {
         auto& touched = touchRangesScratch;
         touched.assign(computeWrites.begin(), computeWrites.end());
         for (auto at = packed->writtenBegin; at < packed->writtenEnd; ++at) touched.emplace_back(source.pack->written[at].address, source.pack->written[at].address + source.pack->written[at].bytes);

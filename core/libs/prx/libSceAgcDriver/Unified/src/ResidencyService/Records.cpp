@@ -127,15 +127,19 @@ bool ResidencyService::Pending() const {
     return attached.load(std::memory_order_acquire) && pendingWork.load(std::memory_order_acquire);
 }
 
+bool ResidencyService::Announced() const {
+    return attached.load(std::memory_order_acquire) && (pendingFilter.Any() || bindsQueued.load(std::memory_order_acquire));
+}
+
 bool ResidencyService::PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const {
-    if (!Pending()) return false;
+    if (!Announced()) return false;
     std::shared_lock lock(mutex);
     if (device != nullptr && device->Queued()) return true;
     return uploads != nullptr && uploads->PendingOverlaps(overlaps);
 }
 
 bool ResidencyService::PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) const {
-    if (!Pending()) return false;
+    if (!Announced()) return false;
     if (!extra && !bindsQueued.load(std::memory_order_acquire) && !pendingFilter.MayOverlap(ranges)) return false;
     std::shared_lock lock(mutex);
     if (device != nullptr && device->Queued()) return true;

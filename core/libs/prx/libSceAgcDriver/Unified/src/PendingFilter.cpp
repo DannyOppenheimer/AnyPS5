@@ -26,6 +26,7 @@ bool anyWord(std::uint64_t begin, std::uint64_t end, const Visit& visit) {
 }
 
 void PendingFilter::Add(std::uint64_t begin, std::uint64_t end) {
+    if (end > begin && !any.load(std::memory_order_relaxed)) any.store(true, std::memory_order_release);
     static_cast<void>(anyWord(begin, end, [&](std::size_t word, std::uint64_t mask) {
         const auto held = words[word].load(std::memory_order_relaxed);
         if ((held & mask) == mask) return false;
@@ -41,6 +42,7 @@ void PendingFilter::Clear() {
             words[group * 64u + static_cast<std::size_t>(std::countr_zero(left))].store(0u, std::memory_order_release);
         }
     }
+    any.store(false, std::memory_order_release);
 }
 
 bool PendingFilter::MayOverlap(std::uint64_t begin, std::uint64_t end) const {

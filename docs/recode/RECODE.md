@@ -504,7 +504,7 @@ Optimisations have broken these before, so:
   (r) "Is an upload pending over my memory?" is answered without a lock when the answer is no (`PendingFilter`, one bit per
   16 KiB). Another thread holds that lock while it copies pages, and the recorder stood still behind it
   2.8 % of its time. The bits of a range are set as soon as the upload lock is held, before anything is copied, and are only cleared
-  when all pending uploads are taken; a set bit asks under the lock as before. Whoever adds a way to queue an upload has to add it to
+  when no upload waits (I149); a set bit asks under the lock as before. Whoever adds a way to queue an upload has to add it to
   the filter first. In-run switch in Astro Bot: 0.40 ms a frame less (error 0.09).
   (s) The first draw with an image table opens its setup on the short path as well (`directTables`). The
   table is bound first, by the same code as on the normal path. The normal path still records the draw if that ended the pass, made or
@@ -1879,6 +1879,12 @@ Optimisations have broken these before, so:
   (e) Pages of both sides are collected every time, as before. Leaving them brought 0.35 ms a frame in Stray only as long as nobody was told; under this rule it cost 0.24 (error 0.05), 0.5 on the record thread: too many ask about them.
   Stray, switched every 32 frames in one run: +0.06 ms a frame (error 0.06), record thread -0.06 (error 0.07). Kept because it is exact (user, 30 Dec).
   Tests: `agc_unified_page_table` (`testOpenPagesLeftForTheFrame`, `testAWatchedPageIsNeverLeft`), `agc_unified_gpu_owned` (`testSharedPagesStayOpenAndExact`: after every collection the card has all pages that are not marked).
+- **I149. An upload is announced before the notes of card writes are read, and an operation that must not pass one asks for the announcement.** Symptom: a result of the card is gone, the memory is as the game left it. Only the first write of the card into a page is at risk; later uploads of such a page carry nothing but the words the game changed. Seen in `agc_driver_unified_dispatch_storm`, once in about 1,700 laps; no picture fault is tied to it. The gap came with the short path of dispatches (`361cf3f524`, 28 Dec).
+  Cause: a collection looked for newer writes of the card, copied the page, and only after that raised the flag "uploads wait" (`pendingWork`). A dispatch that noted its write and asked for the flag within these 3 us saw nothing and went ahead. The next one recorded the old page over its result. Waiting for running collections (I18) didn't help here: a block of dispatches waits once for all of its memory, long before the last of them is recorded.
+  Rule: (a) The announcement is the filter of I28 (r). Under the upload lock it is set first, then comes a full barrier, and only then are the notes (`GpuWritten`) read, the bytes copied and the memory shown as mapped. Whoever writes on the card notes first and asks afterwards (`UploadsAnnounced`, `UploadsPendingNowOverlappingRanges`). One of the two always sees the other.
+  (b) `UploadsPendingNow` means "uploads are ready to be recorded". It is for the start of a row or a pass, which takes along what is there, never for the question whether an operation may go ahead.
+  (c) A call that leaves nothing waiting takes the announcement back (`clearFilterLocked`). Otherwise changed memory the card doesn't have would keep draws with unnamed reads off the short path.
+  Tests: `agc_driver_unified_first_writes` (1,536 pages a lap written for the first time, while the game writes beside and a collection takes the same page; 424 of 847,872 writes lost before, none after), `agc_unified_residency` (`testUploadsAreAnnouncedBeforeAnyoneCanPassThem`), `agc_driver_unified_dispatch_storm*`.
 
 **Checking a change against these rules**
 

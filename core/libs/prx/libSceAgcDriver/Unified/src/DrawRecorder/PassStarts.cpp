@@ -196,7 +196,7 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
             recorder->FlushStores();
             RouteMemory::AwaitPublishes();
         }
-        if ((miss == DrawChain::Miss::Uploads || miss == DrawChain::Miss::UnnamedReads) && RouteMemory::UploadsPendingNow()) recordUploads(*recorder);
+        if ((miss == DrawChain::Miss::Uploads || miss == DrawChain::Miss::UnnamedReads) && RouteMemory::UploadsAnnounced()) recordUploads(*recorder);
         if (recorder->RenderPassOpen() && recorder->RenderPassGeneration() == generation && suitsOpenPass(context, *recorder, state)) return opensBase(*recorder, offer);
         wish = recorder->RenderPassOpen() ? PassWish::Targets : PassWish::Closed;
     }

@@ -956,7 +956,7 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
         }
     }
     noteChainStep(recorder, "constants and arguments");
-    const bool pendingUploads = RouteMemory::UploadsPendingNow();
+    const bool pendingUploads = RouteMemory::UploadsAnnounced();
     const bool flushUploads = pendingUploads && (!recorder->RenderPassOpen() || drawNeedsFullFlush() || pendingOverlap());
     if (flushUploads) {
         main.chain->later = true;

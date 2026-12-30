@@ -90,6 +90,7 @@ bool PublishesInFlight();
 void AwaitPublishes();
 void AwaitPublishesOver(GuestRanges ranges);
 bool UploadsPendingNow();
+[[nodiscard]] bool UploadsAnnounced();
 bool UploadsPendingNowOverlappingRanges(GuestRanges ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra = {}, std::uint64_t* probes = nullptr);
 void ConsumeNow();
 void ConsumeInSlices();

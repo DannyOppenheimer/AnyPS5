@@ -139,6 +139,7 @@ void ResidentUploads::announce(std::span<const DirtyRange> ranges) {
         filter->Add(runs.front().address, runs.back().address + runs.back().size);
         at += runs.size();
     }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 void ResidentUploads::clearFilterLocked() {
@@ -501,6 +502,7 @@ void ResidentUploads::NoteDirty(std::span<const DirtyRange> ranges) {
             if (range.size != 0) snapshot(range.address, range.size, false);
         }
     }
+    clearFilterLocked();
 }
 
 void ResidentUploads::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ranges, std::uint64_t writtenSeq) {
@@ -537,6 +539,7 @@ void ResidentUploads::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ra
         }
         if (cursor < stop) snapshot(cursor, stop - cursor, false);
     }
+    clearFilterLocked();
 }
 
 bool ResidentUploads::Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame) {
@@ -547,6 +550,7 @@ bool ResidentUploads::Prepare(std::uint64_t address, std::uint64_t size, std::ui
     for (const auto& piece : pieces) {
         for (const auto& span : residency.MakeResident(piece.address, piece.size, frame)) snapshot(span.address, span.size, true);
     }
+    clearFilterLocked();
     return residency.Translate(address, size).has_value();
 }
 

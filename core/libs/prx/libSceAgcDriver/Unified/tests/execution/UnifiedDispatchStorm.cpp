@@ -1,35 +1,20 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
-#include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
-#include "prx/libc/include/GuestAllocations.hpp"
-#include "../ViewedGuestBlock.hpp"
-#include "prx/libSceAgcDriver/tests/execution/VulkanTestDevice.hpp"
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <cstddef>
-#include <cstdint>
+#include "UnifiedComputeJobs.hpp"
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <initializer_list>
 #include <iostream>
 #include <memory>
-#include <span>
 #include <stdexcept>
-#include <string>
-#include <thread>
-#include <vector>
 
 #if defined(ANYPS5_UNIFIED)
 
 namespace {
 
-using AgcDriver::Graphics::Require;
+using namespace ComputeJobs;
 namespace Loop = AgcDriver::Unified::Loop;
 namespace Record = AgcDriver::Unified::Record;
 
@@ -55,20 +40,7 @@ enum class Kind : std::uint32_t { Buffers, Stores, Loads, Count };
 alignas(256) std::array<std::array<std::uint32_t, 64>, Programs * static_cast<std::uint32_t>(Kind::Count)> Codes{};
 alignas(64) std::atomic<std::uint32_t> Finished{0};
 
-struct Header {
-    Shader shader{};
-    ShaderUserData userData{};
-    std::array<ShaderRegister, 4> registers{};
-};
 std::array<Header, Codes.size()> Headers{};
-
-std::uint32_t Low(std::uint64_t address) { return static_cast<std::uint32_t>(address); }
-std::uint32_t High(std::uint64_t address) { return static_cast<std::uint32_t>(address >> 32u); }
-
-void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::initializer_list<std::uint32_t> payload) {
-    commands.push_back(0xc0000000u | (static_cast<std::uint32_t>(payload.size() - 1) << 16u) | (opcode << 8u));
-    commands.insert(commands.end(), payload);
-}
 
 [[nodiscard]] std::uint32_t mixOf(std::uint32_t program) { return 0x01000193u * (program + 1u); }
 [[nodiscard]] bool readsPointer(std::uint32_t program) { return program % 2u == 0u; }
@@ -92,38 +64,9 @@ void MakePrograms() {
         if (kind == Kind::Stores) code.insert(code.end(), {0xf0201108u, 0x00010204u, 0xbf810000u});
         else code.insert(code.end(), {0xe0701000u, kind == Kind::Loads ? 0x80020201u : 0x80010201u, 0xbf810000u});
         std::ranges::copy(code, Codes[index].begin());
-        auto& header = Headers[index];
-        header.shader.file_header = 0x34333231u;
-        header.shader.version = 0x18u;
-        header.shader.header_size = sizeof(Header);
-        header.shader.shader_size = static_cast<std::uint32_t>(code.size() * sizeof(std::uint32_t));
-        header.shader.code = Codes[index].data();
-        header.shader.type = 0;
-        header.shader.user_data = &header.userData;
-        AgcDriverRegisterShader_nid_postfix(&header.shader);
+        RegisterProgram(Headers[index], code, Codes[index].data());
     }
 }
-
-class GuestBlock {
-public:
-    GuestBlock() {
-#if defined(_WIN32) || defined(__linux__)
-        block = ViewedGuestBlock::Allocate(BlockBytes);
-#endif
-        Require(block != nullptr, "dispatch storm: cannot allocate a guest block");
-        std::memset(block, 0, BlockBytes);
-        GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
-    }
-    ~GuestBlock() { GuestAllocations::Mutation().Remove(block); }
-    GuestBlock(const GuestBlock&) = delete;
-    GuestBlock& operator=(const GuestBlock&) = delete;
-
-    [[nodiscard]] std::uint8_t* Data(std::size_t offset = 0) const { return block + offset; }
-    [[nodiscard]] std::uint64_t Address(std::size_t offset = 0) const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block + offset)); }
-
-private:
-    std::uint8_t* block = nullptr;
-};
 
 [[nodiscard]] std::size_t setOf(std::uint32_t submission) { return submission % Sets * SetStride; }
 [[nodiscard]] std::size_t resultOf(std::uint32_t submission) { return (Sets + submission % (Submissions - Sets)) * SetStride; }
@@ -162,8 +105,6 @@ void Fill(const GuestBlock& block, std::uint32_t submission, const Values& value
     for (std::uint32_t place = 0; place < 8u; ++place) std::memcpy(block.Data(set + ArgumentsOffset + place * sizeof(groups)), groups.data(), sizeof(groups));
 }
 
-[[nodiscard]] std::array<std::uint32_t, 4> descriptorOf(std::uint64_t address, std::uint32_t bytes) { return {Low(address), High(address) & 0xffffu, bytes, 0x31016facu}; }
-
 [[nodiscard]] std::array<std::uint32_t, 8> imageOf(std::uint64_t address) {
     constexpr std::uint32_t Format32Uint = 20;
     constexpr std::uint32_t RenderTargetTileMode = 0x1b;
@@ -171,16 +112,15 @@ void Fill(const GuestBlock& block, std::uint32_t submission, const Values& value
     return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Uint << 20u) | (((Words - 1u) & 3u) << 30u), (Words - 1u) >> 2u, 0xfacu | (RenderTargetTileMode << 20u) | (Type2D << 28u), 0u, 0u, 0u, 0u};
 }
 
-void AppendDispatch(std::vector<std::uint32_t>& commands, const GuestBlock& block, std::uint32_t submission, std::uint32_t chain, std::uint32_t step) {
+void AppendJob(std::vector<std::uint32_t>& commands, const GuestBlock& block, std::uint32_t submission, std::uint32_t chain, std::uint32_t step) {
     const auto set = setOf(submission);
     const auto program = programOf(chain, step, submission);
     const auto kind = kindOf(chain, step);
-    const auto code = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Codes[codeOf(program, kind)].data()));
     const auto constants = block.Address(set + (readsWritten(chain, step, submission) ? bufferAt((chain + 1u) % Chains, step - 1u) : constantsAt(chain, step)));
     std::array<std::uint32_t, 16> user{};
     const auto image = imageOf(block.Address(set + imageAt(chain)));
-    const auto input = descriptorOf(block.Address(set + bufferAt(chain, step)), Words * 4u);
-    const auto output = descriptorOf(step + 1u == Steps ? block.Address(resultOf(submission) + bufferAt(chain, 0)) : block.Address(set + bufferAt(chain, step + 1u)), Words * 4u);
+    const auto input = DescriptorOf(block.Address(set + bufferAt(chain, step)), Words * 4u);
+    const auto output = DescriptorOf(step + 1u == Steps ? block.Address(resultOf(submission) + bufferAt(chain, 0)) : block.Address(set + bufferAt(chain, step + 1u)), Words * 4u);
     if (kind == Kind::Loads) std::ranges::copy(image, user.begin());
     else std::ranges::copy(input, user.begin());
     if (kind == Kind::Stores) std::ranges::copy(image, user.begin() + 4);
@@ -190,42 +130,26 @@ void AppendDispatch(std::vector<std::uint32_t>& commands, const GuestBlock& bloc
         user[place] = Low(constants);
         user[place + 1u] = High(constants);
     } else {
-        std::ranges::copy(descriptorOf(constants, 16u), user.begin() + place);
+        std::ranges::copy(DescriptorOf(constants, 16u), user.begin() + place);
     }
-    Append(commands, 0x76, {0x20c, static_cast<std::uint32_t>(code >> 8u)});
-    Append(commands, 0x76, {0x20d, static_cast<std::uint32_t>(code >> 40u) & 0xffu});
-    Append(commands, 0x76, {0x207, Threads});
-    Append(commands, 0x76, {0x213, 16u << 1u});
-    for (std::uint32_t word = 0; word < user.size(); ++word) Append(commands, 0x76, {0x240 + word, user[word]});
+    AppendProgram(commands, AddressOf(Codes[codeOf(program, kind)].data()), Threads, user);
     if (isIndirect(chain, step)) Append(commands, 0x16, {chain % 8u * 16u, 0x41u});
-    else Append(commands, 0x15, {1u, 1u, 1u, 0x41u});
+    else AppendDispatch(commands);
 }
 
-void AwaitFinished(std::uint32_t submission) {
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (Finished.load(std::memory_order_acquire) < submission) {
-        Require(std::chrono::steady_clock::now() < until, "submission " + std::to_string(submission) + " did not finish");
-        std::this_thread::yield();
-    }
-}
-
-void Submit(const GuestBlock& block, std::uint32_t submission, std::uint32_t stamp, const Values& values, std::vector<std::uint32_t>& commands) {
+void SubmitJobs(const GuestBlock& block, std::uint32_t submission, std::uint32_t stamp, const Values& values, std::vector<std::uint32_t>& commands) {
     commands.clear();
     Fill(block, submission, values);
-    Append(commands, 0x76, {0x208, 1u});
-    Append(commands, 0x76, {0x209, 1u});
+    AppendFlatGroups(commands);
     const auto arguments = block.Address(setOf(submission) + ArgumentsOffset);
     Append(commands, 0x11, {1u, Low(arguments), High(arguments)});
     commands[commands.size() - 4u] |= 2u;
     for (std::uint32_t step = 0; step < Steps; ++step) {
-        for (std::uint32_t chain = 0; chain < Chains; ++chain) AppendDispatch(commands, block, submission, chain, step);
-        if (breaksStep(step)) Append(commands, 0x58, {0x02007fc0u, 0u, 0u, 0u, 0u, 10u, 0x200u});
+        for (std::uint32_t chain = 0; chain < Chains; ++chain) AppendJob(commands, block, submission, chain, step);
+        if (breaksStep(step)) AppendBarrier(commands);
         else Append(commands, 0x46, {0x407u});
     }
-    const auto label = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&Finished));
-    Append(commands, 0x49, {0x06200504u, 0x20000000u, Low(label), High(label), stamp, 0u, 0u});
-    const Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
-    Require(sceAgcDriverSubmitDcb(&packet) == 0, "the submission failed");
+    Submit(commands, Finished, stamp);
 }
 
 [[nodiscard]] std::size_t Check(const GuestBlock& block, std::uint32_t lap, std::uint32_t submission) {
@@ -280,15 +204,15 @@ int main() {
         std::size_t wrong = 0;
         const auto laps = lapCount();
         for (std::uint32_t lap = 0; lap < laps && wrong == 0u; ++lap) {
-            const GuestBlock block;
+            const GuestBlock block(BlockBytes);
             {
                 std::unique_ptr<Writer> writer;
                 if (std::getenv("AGC_STORM_QUIET") == nullptr) writer = std::make_unique<Writer>(block);
                 for (std::uint32_t submission = 0; submission < Submissions - Sets; ++submission) {
-                    if (stamp >= Sets) AwaitFinished(stamp - Sets + 1u);
-                    Submit(block, submission, ++stamp, *work(lap, submission), commands[submission]);
+                    if (stamp >= Sets) AwaitFinished(Finished, stamp - Sets + 1u);
+                    SubmitJobs(block, submission, ++stamp, *work(lap, submission), commands[submission]);
                 }
-                AwaitFinished(stamp);
+                AwaitFinished(Finished, stamp);
             }
             for (std::uint32_t submission = 0; submission < Submissions - Sets; ++submission) wrong += Check(block, lap, submission);
         }

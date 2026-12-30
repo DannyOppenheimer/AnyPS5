@@ -386,7 +386,7 @@ inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& cont
     }
     if (const auto miss = consumeChain(hand, recorder); miss != Miss::None) return miss;
     if (RouteMemory::PublishesInFlight()) RouteMemory::AwaitPublishesOver(hand.chainPairs);
-    if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(hand.chainPairs)) return Miss::Uploads;
+    if (RouteMemory::UploadsPendingNowOverlappingRanges(hand.chainPairs)) return Miss::Uploads;
     if (queuedStoresTouch(recorder, hand.chainPairs)) return Miss::Stores;
     for (const auto& wanted : hand.chainWanted) {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{wanted.first, wanted.bytes}}};
@@ -455,7 +455,7 @@ inline DrawChain::Miss DrawRecorder::mapChainKnown(Hand& hand, const Graphics::R
     if (!chainClean(known.address, known.bytes) && !pages.NoDirtyIn(span, KnownMergePageLimit) && pages.NoGpuOwnedIn(known.address, known.bytes) && !gpuPending(known.address, known.bytes) && !recorder.PendingWriteOverlaps(known.address, static_cast<std::size_t>(known.bytes))) {
         static_cast<void>(RouteMemory::ConsumeIn(span, nullptr, MemoryCore::Get().BusyCheckFloor()));
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{known.address, known.address + known.bytes}}};
-        if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(range)) return Miss::Uploads;
+        if (RouteMemory::UploadsPendingNowOverlappingRanges(range)) return Miss::Uploads;
     }
     if (pages.SleepingIn(known.address, known.bytes)) return Miss::KnownCopy;
     known.device = mapped;

@@ -832,7 +832,7 @@ inline DrawChain::Miss DrawRecorder::verifyDirect(Hand& hand, Graphics::Recorder
     using DrawChain::Miss;
     if (hand.chainImages.empty()) return Miss::None;
     if (RouteMemory::PublishesInFlight()) RouteMemory::AwaitPublishesOver(hand.chainImages);
-    if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(hand.chainImages)) return Miss::Uploads;
+    if (RouteMemory::UploadsPendingNowOverlappingRanges(hand.chainImages)) return Miss::Uploads;
     if (queuedStoresTouch(recorder, hand.chainImages)) return Miss::Stores;
     hand.chainPairs.insert(hand.chainPairs.end(), hand.chainImages.begin(), hand.chainImages.end());
     return Miss::None;
@@ -878,7 +878,7 @@ inline DrawChain::Miss DrawRecorder::verifyUnnamed(Hand& hand, Graphics::Recorde
     if (hand.chain->pageTable != VK_NULL_HANDLE || hand.chain->picksImages) {
         if (recorder.HasQueuedKeyStores() || recorder.HasQueuedStores()) return Miss::UnnamedReads;
         if (!RouteMemory::PublishesSettled() && !RouteMemory::PublishesCovered()) return Miss::UnnamedReads;
-        if (RouteMemory::UploadsPendingNow()) return Miss::UnnamedReads;
+        if (RouteMemory::UploadsAnnounced()) return Miss::UnnamedReads;
     }
     ++chainCounts.unnamed;
     return Miss::None;

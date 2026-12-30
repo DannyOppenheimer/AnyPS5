@@ -69,7 +69,7 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::holdBlock(Hand& hand, c
     refreshTapeDepth();
     if (!reads.empty() && !RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, reads, {}) && readsUnsaved(reads)) return BlockStop::Records;
     if (RouteMemory::PublishesInFlight()) RouteMemory::AwaitPublishesOver(ranges);
-    if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(ranges)) return BlockStop::Uploads;
+    if (RouteMemory::UploadsPendingNowOverlappingRanges(ranges)) return BlockStop::Uploads;
     if (queuedStoresTouch(recorder, ranges)) return BlockStop::Stores;
     return std::nullopt;
 }
