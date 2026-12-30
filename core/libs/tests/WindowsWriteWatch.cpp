@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -1361,6 +1363,47 @@ void CheckCoreCapsShared() {
     Require(Mappings::Get().CoreCapped(page(0), Bytes) == 0, "opened pages kept a core cap");
 }
 
+void CheckCoreCapsSideBySide() {
+    constexpr int Threads = 4;
+    constexpr int Rounds = 6000;
+    constexpr std::size_t Contested = 6;
+    Region region;
+    const auto page = [&](std::size_t index) { return reinterpret_cast<std::uintptr_t>(region.first) + index * Small; };
+    std::atomic<int> refused{0};
+    std::atomic<int> apart{0};
+    std::barrier turn(Threads + 1);
+    std::vector<std::thread> threads;
+    for (int thread = 0; thread < Threads; ++thread) {
+        threads.emplace_back([&, thread] {
+            std::mt19937 random(20261230u + static_cast<unsigned>(thread));
+            for (int round = 0; round < Rounds; ++round) {
+                turn.arrive_and_wait();
+                for (int change = 0; change < 3; ++change) {
+                    const auto first = random() % Contested;
+                    const auto count = 1u + random() % 3u;
+                    bool held = false;
+                    if (!Mappings::Get().TrackProtect(page(first), count * Small, random() % 2u == 0u ? Mappings::CapNone : Mappings::CapReadOnly, &held)) ++refused;
+                }
+                turn.arrive_and_wait();
+            }
+        });
+    }
+    for (int round = 0; round < Rounds; ++round) {
+        turn.arrive_and_wait();
+        turn.arrive_and_wait();
+        for (std::size_t index = 0; index < Contested + 2; ++index) {
+            const bool capped = Mappings::Get().CoreCapped(page(index), 1) != 0;
+            if (region.Protection(index) != (capped ? PAGE_READONLY : PAGE_READWRITE)) ++apart;
+        }
+    }
+    for (auto& thread : threads) thread.join();
+    Require(refused == 0, "a cap was refused while others changed side by side");
+    if (apart != 0) std::cerr << apart << " pages\n";
+    Require(apart == 0, "a page is protected otherwise than its cap says after changes side by side");
+    bool held = false;
+    Require(Mappings::Get().TrackProtect(page(0), Bytes, Mappings::CapNone, &held) && Mappings::Get().CoreCapped(page(0), Bytes) == 0, "the region did not open after changes side by side");
+}
+
 void CheckCoreCapsPrivate() {
     auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(memory != nullptr, "cannot allocate private core test memory");
@@ -1830,6 +1873,7 @@ int main(int argc, char** argv) {
         CheckKnownZeroShared();
         CheckKnownZeroFirstReads();
         CheckCoreCapsShared();
+        CheckCoreCapsSideBySide();
         CheckCoreCapsPrivate();
         CheckArmedPrivateBlocks();
         CheckStoreWhileArming();

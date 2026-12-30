@@ -1904,6 +1904,14 @@ Optimisations have broken these before, so:
   (c) Where the card did write before, a target of another shape still starts cleared.
   Measured: 007's cutscene and Astro Bot's flight clear as many new targets as before (365,000 and 131,000 in a run, 349,000 and 129,000 before), and their pictures are right. Where the card has written before, nothing changes.
   Test: `agc_driver_unified_sample_location_grid`, unchanged; it had failed since 27 Dec.
+- **I153. Pages open and close side by side, but never two changes of the same 64 KiB at once.** No picture fault behind it. Every opening after a write of the game and every closing of a collection went through the one lock of `WindowsMappings`, and Windows' own call ran under it. In 007 an opening took 8.6 us, 1.4 of them Windows; in Stray 3.8 and 1.1.
+  Rule: (a) `TrackProtect` takes the lock shared. Whatever changes the mappings themselves takes it alone, as before; so no view goes away under a protection call.
+  (b) `BlockHold` locks the 64 KiB blocks of the range, in ascending order. Without it an opening and a closing of the same page could pass each other: the caps say "open", Windows has the page closed, the next opening is skipped as needless, and the game faults on that page for ever.
+  (c) The caps live in a bit table (`PageCaps`), two bits a page, changed by atomic operations. Blocks beside each other share a word, so a cap is never written by storing the whole word.
+  (d) `CoreWatchReset` gives its "no" under the shared lock. It was asked 11,000 to 14,000 times a second for memory that can't be watched, each time alone.
+  (e) Writes the driver or the kernel library reports (`BeginHostWrite`) still take the lock alone. A long hold of the shared lock keeps them waiting, so nothing but the protection call belongs under it.
+  Measured: an opening takes 2.0 instead of 3.8 us in Stray and 3.1 instead of 8.6 in 007. In 007, switched every 8 frames inside two runs, a frame is 0.23 ms shorter (error 0.08) and the record thread works 0.34 ms less (error 0.08). In Stray 0.07 ms (error 0.05), not clear: the waits were not on its critical path. The switch test ran before (c) and (d) were in.
+  Tests: `windows_write_watch` (`CheckCoreCapsSideBySide`: four threads open and close the same six pages; without the block locks about 480 of 48,000 looks find a page protected otherwise than its cap says), `agc_unified_page_caps` (the bit table against a plain list, and neighbours side by side).
 
 **Checking a change against these rules**
 

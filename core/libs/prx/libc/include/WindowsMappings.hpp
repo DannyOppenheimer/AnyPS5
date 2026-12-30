@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBC_INCLUDE_WINDOWSMAPPINGS_HPP
 
 #ifdef _WIN32
+#include "prx/libc/include/PageCaps.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 #include <map>
 #include <memory>
 #include <unordered_map>
@@ -217,7 +219,7 @@ public:
                 }
                 forgetClean(base, base + runBytes);
                 remember(freshRanges, base, base + runBytes);
-                if (protection != PAGE_READWRITE || coreCapAnyIn(base, base + runBytes)) protectCapped(base, runBytes, protection, "protect resident guest pages");
+                if (protection != PAGE_READWRITE || coreCaps.AnyIn(base, base + runBytes)) protectCapped(base, runBytes, protection, "protect resident guest pages");
                 done += runBytes;
                 continue;
             }
@@ -402,7 +404,7 @@ public:
         invalidate(*view.page, written);
         protectSubpages(base, written, view.protection, "resume shared memory write", view.viewBytes);
         view.armed &= static_cast<std::uint8_t>(~written);
-        const auto capValue = coreCapAt(address & ~(subpageBytes - 1));
+        const auto capValue = coreCaps.At(address);
         if (capValue == CapNone || writable(capped(view.protection, capValue))) return true;
         thread_local std::uintptr_t cappedAgain = 0;
         thread_local std::uint32_t cappedRetries = 0;
@@ -433,20 +435,21 @@ public:
     }
 
     bool TrackProtect(std::uintptr_t address, std::size_t bytes, std::uint8_t cap, bool* held) {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
+        const BlockHold blocks(protectBlocks, address, bytes);
         return trackProtectLocked(address, bytes, cap, held);
     }
 
     bool CoreWatchReset(std::uintptr_t address, std::size_t bytes) {
         if (bytes == 0) return true;
-        std::lock_guard lock(mutex);
         const auto start = address & ~(subpageBytes - 1);
         const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
-        for (auto cursor = start; cursor < end;) {
-            const auto spanEnd = coreWatchSpanEnd(cursor);
-            if (spanEnd <= cursor) return false;
-            cursor = std::min(end, spanEnd);
+        {
+            std::shared_lock lock(mutex);
+            if (!coreWatchable(start, end)) return false;
         }
+        std::lock_guard lock(mutex);
+        if (!coreWatchable(start, end)) return false;
         for (auto cursor = start; cursor < end;) {
             const auto base = cursor & ~(pageBytes - 1);
             const auto found = views.find(base);
@@ -462,7 +465,7 @@ public:
             }
             cursor = stop;
         }
-        if (anyZero(start, end) && coreCapAnyIn(start, end)) {
+        if (anyZero(start, end) && coreCaps.AnyIn(start, end)) {
             bool held = false;
             if (!trackProtectLocked(address, bytes, CapReadOnly, &held)) return false;
         }
@@ -503,7 +506,7 @@ public:
         std::lock_guard lock(mutex);
         const auto begin = address & ~(subpageBytes - 1);
         const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
-        return coreCapCount(begin, end);
+        return coreCaps.Count(begin, end);
     }
 
     bool ResidentSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
@@ -1408,6 +1411,14 @@ private:
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
+        void lock_shared() {
+            if (pthread) fallback.lock();
+            else AcquireSRWLockShared(&native);
+        }
+        void unlock_shared() {
+            if (pthread) fallback.unlock();
+            else ReleaseSRWLockShared(&native);
+        }
         void Replace() noexcept { replaced = true; }
         std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
         bool HeldByThisThread() const noexcept { return owner.load(std::memory_order_relaxed) == GetCurrentThreadId(); }
@@ -1419,6 +1430,41 @@ private:
         std::atomic<DWORD> owner{0};
         bool replaced = false;
         bool pthread;
+    };
+
+    static constexpr std::size_t protectBlockBytes = 0x10000;
+    static constexpr std::size_t protectBlockCount = 256;
+    struct ProtectBlock {
+        SRWLOCK native = SRWLOCK_INIT;
+        std::array<std::byte, 64 - sizeof(SRWLOCK)> apart{};
+    };
+    using ProtectBlocks = std::array<ProtectBlock, protectBlockCount>;
+
+    class BlockHold {
+    public:
+        BlockHold(ProtectBlocks& blocks, std::uintptr_t address, std::size_t bytes) : blocks(blocks) {
+            if (bytes == 0) return;
+            const auto begin = address / protectBlockBytes;
+            const auto count = std::min<std::uintptr_t>((address + bytes - 1) / protectBlockBytes - begin + 1, protectBlockCount);
+            const auto start = static_cast<std::size_t>(begin % protectBlockCount);
+            const auto stop = start + static_cast<std::size_t>(count);
+            runs[0] = {0, stop > protectBlockCount ? stop - protectBlockCount : 0};
+            runs[1] = {start, std::min(stop, protectBlockCount)};
+            for (const auto& [from, to] : runs) {
+                for (auto at = from; at < to; ++at) AcquireSRWLockExclusive(&blocks[at].native);
+            }
+        }
+        ~BlockHold() {
+            for (const auto& [from, to] : runs) {
+                for (auto at = from; at < to; ++at) ReleaseSRWLockExclusive(&blocks[at].native);
+            }
+        }
+        BlockHold(const BlockHold&) = delete;
+        BlockHold& operator=(const BlockHold&) = delete;
+
+    private:
+        ProtectBlocks& blocks;
+        std::array<std::pair<std::size_t, std::size_t>, 2> runs{};
     };
 
     static constexpr std::uintptr_t plainAddressLimit = std::uintptr_t{1} << 47;
@@ -1828,6 +1874,15 @@ private:
         return privateAllocationEnd(at);
     }
 
+    bool coreWatchable(std::uintptr_t start, std::uintptr_t end) {
+        for (auto cursor = start; cursor < end;) {
+            const auto spanEnd = coreWatchSpanEnd(cursor);
+            if (spanEnd <= cursor) return false;
+            cursor = std::min(end, spanEnd);
+        }
+        return true;
+    }
+
     std::uintptr_t coreWatchSpanEnd(std::uintptr_t at) {
         const auto run = residentRuns.upper_bound(at);
         if (run != residentRuns.begin() && std::prev(run)->second.end > at) {
@@ -1877,8 +1932,8 @@ private:
     bool trackProtectLocked(std::uintptr_t address, std::size_t bytes, std::uint8_t cap, bool* held) {
         const auto start = address & ~(subpageBytes - 1);
         const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
-        const bool hadCap = cap == CapNone ? coreCapAnyIn(start, end) : true;
-        setCoreCap(start, end, cap);
+        const bool hadCap = cap != CapNone || coreCaps.AnyIn(start, end);
+        coreCaps.Set(start, end, cap);
         bool done = true;
         bool kept = false;
         std::uintptr_t openFrom = 0;
@@ -2675,25 +2730,10 @@ private:
 
     void protectCapped(std::uintptr_t start, std::size_t bytes, DWORD protection, const char* operation) {
         const auto end = start + bytes;
-        auto cap = coreCaps.upper_bound(start & ~(subpageBytes - 1));
-        if (cap != coreCaps.begin() && std::prev(cap)->second.end > start) --cap;
         DWORD previous;
-        if (cap == coreCaps.end() || cap->first >= end) {
-            if (!VirtualProtect(reinterpret_cast<void*>(start), bytes, protection, &previous)) fail(operation);
-            return;
-        }
         for (auto cursor = start; cursor < end;) {
-            while (cap != coreCaps.end() && cap->second.end <= cursor) ++cap;
-            auto stop = end;
-            auto applied = protection;
-            if (cap != coreCaps.end() && cap->first <= cursor) {
-                stop = std::min(end, cap->second.end);
-                applied = capped(protection, cap->second.cap);
-                if (stop >= cap->second.end) ++cap;
-            } else if (cap != coreCaps.end()) {
-                stop = std::min(end, cap->first);
-            }
-            if (!VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, applied, &previous)) fail(operation);
+            const auto stop = coreCaps.RunEnd(cursor, end);
+            if (!VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, capped(protection, coreCaps.At(cursor)), &previous)) fail(operation);
             cursor = stop;
         }
     }
@@ -2910,81 +2950,8 @@ private:
     std::deque<ZeroBits> zeroBitsStorage;
     std::atomic<std::uint64_t> zeroMarks{0};
     std::map<std::uintptr_t, View> views;
-    struct CoreCapRun {
-        std::uintptr_t end = 0;
-        std::uint8_t cap = 0;
-    };
-
-    std::uint8_t coreCapAt(std::uintptr_t page) const {
-        auto it = coreCaps.upper_bound(page);
-        if (it == coreCaps.begin()) return CapNone;
-        --it;
-        return page < it->second.end ? it->second.cap : CapNone;
-    }
-
-    bool coreCapAnyIn(std::uintptr_t begin, std::uintptr_t end) const {
-        if (begin >= end) return false;
-        auto it = coreCaps.upper_bound(begin);
-        if (it != coreCaps.begin() && std::prev(it)->second.end > begin) return true;
-        return it != coreCaps.end() && it->first < end;
-    }
-
-    std::size_t coreCapCount(std::uintptr_t begin, std::uintptr_t end) const {
-        if (begin >= end) return 0;
-        std::size_t count = 0;
-        auto it = coreCaps.upper_bound(begin);
-        if (it != coreCaps.begin() && std::prev(it)->second.end > begin) --it;
-        for (; it != coreCaps.end() && it->first < end; ++it) {
-            const auto lo = std::max(begin, it->first);
-            const auto hi = std::min(end, it->second.end);
-            if (hi > lo) count += (hi - lo) / subpageBytes;
-        }
-        return count;
-    }
-
-    void setCoreCap(std::uintptr_t start, std::uintptr_t end, std::uint8_t cap) {
-        if (start >= end) return;
-        std::uintptr_t tailStart = 0;
-        CoreCapRun tailRun{};
-        auto it = coreCaps.upper_bound(start);
-        if (it != coreCaps.begin()) {
-            auto prev = std::prev(it);
-            if (prev->second.end > start) {
-                if (prev->second.cap == cap && cap != CapNone && prev->second.end >= end) return;
-                if (prev->second.end > end) {
-                    tailStart = end;
-                    tailRun = prev->second;
-                }
-                if (prev->first == start) coreCaps.erase(prev);
-                else prev->second.end = start;
-            }
-        }
-        while (it != coreCaps.end() && it->first < end) {
-            if (it->second.end > end) {
-                tailStart = end;
-                tailRun = it->second;
-            }
-            it = coreCaps.erase(it);
-        }
-        if (tailStart != 0) coreCaps.emplace(tailStart, tailRun);
-        if (cap == CapNone) return;
-        auto inserted = coreCaps.emplace(start, CoreCapRun{end, cap}).first;
-        if (inserted != coreCaps.begin()) {
-            auto prev = std::prev(inserted);
-            if (prev->second.end == inserted->first && prev->second.cap == cap) {
-                prev->second.end = inserted->second.end;
-                coreCaps.erase(inserted);
-                inserted = prev;
-            }
-        }
-        auto next = std::next(inserted);
-        if (next != coreCaps.end() && inserted->second.end == next->first && next->second.cap == cap) {
-            inserted->second.end = next->second.end;
-            coreCaps.erase(next);
-        }
-    }
-
-    std::map<std::uintptr_t, CoreCapRun> coreCaps;
+    PageCaps coreCaps;
+    ProtectBlocks protectBlocks{};
 
     using Views = std::map<std::uintptr_t, View>;
 
