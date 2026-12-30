@@ -2,6 +2,23 @@
 
 namespace AgcDriver::Unified {
 
+bool MemoryCore::TakeCompared(std::uint64_t address, std::span<std::byte> read) {
+    if (read.empty() || !isSharedPage(address & ~(PageBytes - 1u))) return false;
+    auto& compared = comparedPages();
+    if (!compared.HoldsAt({compares.load(std::memory_order_acquire), viewWriteSeq.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix()})) return false;
+    const auto end = address + read.size();
+    for (auto at = address; at < end;) {
+        const auto page = at & ~(PageBytes - 1u);
+        const auto last = std::min(end, page + PageBytes);
+        const auto* const held = compared.Find(page);
+        if (held == nullptr) return false;
+        std::memcpy(read.data() + (at - address), held + (at - page), static_cast<std::size_t>(last - at));
+        at = last;
+    }
+    comparedReads.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 std::uint64_t MemoryCore::UploadReadStamp(std::uint64_t address, std::uint64_t size) const {
     const auto stamp = pages.DirtyMutationEpoch();
     if (pages.OpenSharedIn(address, size)) return 0u;
@@ -9,7 +26,7 @@ std::uint64_t MemoryCore::UploadReadStamp(std::uint64_t address, std::uint64_t s
     return cleaningsStarted.load(std::memory_order_seq_cst) == finished ? stamp : 0u;
 }
 
-void MemoryCore::SettleUploadRead(std::uint64_t address, std::span<std::byte> read, std::uint64_t stamp) {
+void MemoryCore::settleRead(std::uint64_t address, std::span<std::byte> read, std::uint64_t stamp, StoredBytes stored) {
     if (read.empty() || (stamp != 0u && stamp == pages.DirtyMutationEpoch())) return;
     const auto end = address + read.size();
     for (auto page = address & ~(PageBytes - 1u); page < end; page += PageBytes) {
@@ -17,11 +34,11 @@ void MemoryCore::SettleUploadRead(std::uint64_t address, std::span<std::byte> re
         const auto first = std::max(address, page);
         const auto last = std::min(end, page + PageBytes);
         MemoryCoreHold lock(mutex);
-        readCompared(page, first, read.subspan(static_cast<std::size_t>(first - address), static_cast<std::size_t>(last - first)));
+        readCompared(page, first, read.subspan(static_cast<std::size_t>(first - address), static_cast<std::size_t>(last - first)), stored);
     }
 }
 
-void MemoryCore::readCompared(std::uint64_t page, std::uint64_t address, std::span<std::byte> read) {
+void MemoryCore::readCompared(std::uint64_t page, std::uint64_t address, std::span<std::byte> read, StoredBytes storedFrom) {
     for (;;) {
         pages.AwaitOpenings(page, PageBytes);
         const auto state = pages.StateOf(page);
@@ -37,11 +54,11 @@ void MemoryCore::readCompared(std::uint64_t page, std::uint64_t address, std::sp
     const auto& images = sharedImages();
     const auto found = images.find(page);
     if (found == images.end()) return;
-    comparedReads.fetch_add(1, std::memory_order_relaxed);
+    lockedReads.fetch_add(1, std::memory_order_relaxed);
     const auto first = static_cast<std::size_t>(address - page);
     const auto last = first + read.size();
     std::vector<std::pair<std::size_t, std::size_t>> landed;
-    if (const auto stored = landedInShared.find(page); stored != landedInShared.end()) {
+    if (const auto stored = landedInShared.find(page); storedFrom == StoredBytes::FromMemory && stored != landedInShared.end()) {
         landed = stored->second;
         std::ranges::sort(landed);
     }

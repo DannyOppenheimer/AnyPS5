@@ -393,6 +393,24 @@ void testUploadsOfASharedPageMatchItsCompare() {
     uploads.NoteDirty(changed);
     draw();
     Expect(card[8] == std::byte{92}, "a result that landed after the compare is read from memory");
+    static_cast<void>(collect());
+    std::atomic<int> step{0};
+    write(100u);
+    std::thread first([&] {
+        const auto older = collect();
+        step.store(1);
+        step.notify_all();
+        step.wait(1);
+        uploads.NoteDirty(older);
+    });
+    step.wait(0);
+    write(101u);
+    uploads.NoteDirty(collect());
+    step.store(2);
+    step.notify_all();
+    first.join();
+    draw();
+    Expect(card[8] == std::byte{101}, "a collection that hands over late does not bring back what a later one has replaced");
     core.Unregister(base, PageBytes);
 }
 

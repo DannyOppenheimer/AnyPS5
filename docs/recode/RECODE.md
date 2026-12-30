@@ -1858,7 +1858,14 @@ Optimisations have broken these before, so:
   (b) Bytes that were stored beside since the last comparison come from memory; the next one sends them in any case.
   (c) A page looks closed between the change of its state and the change of its protection, but can still be written. Whoever closes pages therefore holds a `CleaningScope`, and the check before the read counts a scope under way like an open page.
   (d) Pages only the game writes need none of this, they are sent whole whenever they were open. Pages that stay open keep the hash of the bytes that were sent (`StageBusy`).
-  Tests: `agc_unified_residency` (`testUploadsOfASharedPageMatchItsCompare`, a fixed order of events), `agc_unified_gpu_owned` (`testResultsLandBesideOpeningPages` with values that come back).
+  (e) The comparison keeps the pages it read (`ComparedPages`, one set per thread), and the upload takes its bytes from there (`TakeCompared`), without a lock and without reading again. They hold as long as no other comparison ran, nothing was written through a view or stored beside, and no memory was mapped anew; otherwise (a) applies.
+  Tests: `agc_unified_residency` (`testUploadsOfASharedPageMatchItsCompare`, a fixed order of events, also with two collections that hand over in the wrong order), `agc_unified_gpu_owned` (`testResultsLandBesideOpeningPages` with values that come back).
+- **I146. The old contents a landing compares with are what the card had, not what is in memory.** Found by reading, confirmed in Stray on 30 Dec: in four minutes 11 landings would have overwritten 4,458 bytes the game had just written, zeros with the card's old 0xffffffff. Every driver before has the gap.
+  Where a job's range covers a page only in part, or the page stays open, the recorder notes the old contents and the landing writes only what differs from them. They were read from memory while recording. What the game had written there since the last collection was not on the card yet: its older value then looked like a result and went over the game's.
+  Rule: (a) `mirrorKnownWrite` takes the old contents with `SettleCardRead`, for an open page from its old copy.
+  (b) Unlike an upload (I145 b) it takes bytes that were stored beside from the copy as well: the card does not have them yet.
+  (c) A byte that is unlike the result but whose old content equals it belongs to the game: it stays and is sent to the card (`landDiffThrough`, foreign bytes).
+  Test: `agc_unified_gpu_owned` (`testALandingKeepsWhatTheGameWroteSinceTheCompare`).
 
 **Checking a change against these rules**
 

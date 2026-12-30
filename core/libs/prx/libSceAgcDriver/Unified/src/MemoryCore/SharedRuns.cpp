@@ -95,9 +95,18 @@ static std::size_t sharedRunUnit() {
     return unit;
 }
 
+static ComparedPages& comparedPages() {
+    static FastTls<ComparedPages> pages;
+    return pages.Get();
+}
+
 std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges, bool useView) {
     auto& images = sharedPreImages;
     if (!anySharedPage() && images.empty()) return ranges;
+    auto& compared = comparedPages();
+    const auto viewWrites = viewWriteSeq.load(std::memory_order_seq_cst);
+    const bool quiet = viewWriteActive.load(std::memory_order_seq_cst) == 0u;
+    compared.Begin({compares.fetch_add(1, std::memory_order_acq_rel) + 1u, quiet ? viewWrites : ~std::uint64_t{0}, GuestAllocations::GuestAllocationsGeneration_nid_postfix()});
     auto* currentHost = useView ? host.load(std::memory_order_acquire) : nullptr;
     std::vector<DirtyRange> narrowed;
     narrowed.reserve(ranges.size());
@@ -120,16 +129,16 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
             }
             const bool proven = pages.TakeWriteProof(page);
             const auto found = images.find(page);
-            static FastTls<std::array<std::byte, PageBytes>> pageCopyTls;
-            auto& pageCopy = pageCopyTls.Get();
+            auto& pageCopy = compared.Slot();
             const auto* src = useView ? (currentHost != nullptr ? currentHost->View(page, PageBytes) : nullptr) : reinterpret_cast<const std::byte*>(page);
             const bool readable = src != nullptr && (useView || copiesWithoutProbe(page)) && tryCopyGuest(reinterpret_cast<std::uintptr_t>(src), pageCopy.data(), PageBytes);
             const auto landed = landedInShared.find(page);
             if (found == images.end() || !readable) {
                 emit(at, stop - at);
                 if (landed != landedInShared.end()) landedInShared.erase(landed);
-                if (found == images.end() && readable && pages.StateOf(page) == PageState::CpuDirty) {
-                    images[page].assign(pageCopy.data(), pageCopy.data() + PageBytes);
+                if (found == images.end() && readable) {
+                    if (pages.StateOf(page) == PageState::CpuDirty) images[page].assign(pageCopy.data(), pageCopy.data() + PageBytes);
+                    compared.Keep(page);
                 }
                 at = stop;
                 continue;
@@ -214,6 +223,7 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
             } else {
                 images.erase(found);
             }
+            if (whole) compared.Keep(page);
             at = stop;
         }
     }
@@ -263,6 +273,7 @@ void MemoryCore::NoteStoredBeside(std::span<const std::pair<std::uint64_t, std::
             if (!isTracked(page)) continue;
             if (!lock) {
                 lock.emplace(mutex);
+                compares.fetch_add(1, std::memory_order_acq_rel);
                 if (!isTracked(page)) continue;
             }
             if (ranges == nullptr || held != page) {
@@ -373,7 +384,7 @@ void MemoryCore::TrackGpuShared(std::uint64_t address, std::uint64_t size) {
 }
 
 MemoryCore::SharedFaultCounts MemoryCore::SharedFaults() const {
-    return {sharedFaults.load(std::memory_order_relaxed), sharedPageCount.load(std::memory_order_relaxed), comparedReads.load(std::memory_order_relaxed)};
+    return {sharedFaults.load(std::memory_order_relaxed), sharedPageCount.load(std::memory_order_relaxed), comparedReads.load(std::memory_order_relaxed), lockedReads.load(std::memory_order_relaxed)};
 }
 
 void MemoryCore::closePages(std::span<const ProtectionChange> changes) {

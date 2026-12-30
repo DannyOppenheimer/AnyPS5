@@ -231,7 +231,11 @@ inline std::uint64_t DrawRecorder::mirrorKnownWrite(std::uint64_t address, std::
         std::shared_ptr<const std::vector<std::byte>> before;
         const auto* view = Mirror::PatientView(range.address, static_cast<std::size_t>(range.size));
         if (view != nullptr && range.size <= DrawInputs::KnownBufferLimitBytes) {
-            before = std::make_shared<const std::vector<std::byte>>(view, view + range.size);
+            auto& core = MemoryCore::Get();
+            const auto stamp = core.UploadReadStamp(range.address, range.size);
+            auto held = std::make_shared<std::vector<std::byte>>(view, view + range.size);
+            core.SettleCardRead(range.address, *held, stamp);
+            before = std::move(held);
             totals.edgeSnapshotBytes += range.size;
         }
         knownWrites.push_back({serial, range.address, range.size, std::move(before), hadEarlierWrite});

@@ -1236,15 +1236,22 @@ void testResultsLandBesideOpeningPages(bool returns) {
     });
     std::uint64_t foreign = 0;
     std::vector<std::uint32_t> read;
+    std::mt19937 choose(5u);
+    std::uint64_t taken = 0;
     const auto collect = [&] {
         core.AdvanceFrame();
         static_cast<void>(core.BumpCheckEpoch());
         for (const auto& range : core.ConsumeDirty()) {
             const auto first = static_cast<std::size_t>((range.address - fake.base) / sizeof(std::uint32_t));
             read.resize(static_cast<std::size_t>(range.size) / sizeof(std::uint32_t));
-            const auto stamp = core.UploadReadStamp(range.address, range.size);
-            for (std::size_t index = 0; index < read.size(); ++index) read[index] = wordAt(first + index);
-            core.SettleUploadRead(range.address, std::as_writable_bytes(std::span(read)), stamp);
+            const auto bytes = std::as_writable_bytes(std::span(read));
+            if (choose() % 2u == 0u && core.TakeCompared(range.address, bytes)) {
+                ++taken;
+            } else {
+                const auto stamp = core.UploadReadStamp(range.address, range.size);
+                for (std::size_t index = 0; index < read.size(); ++index) read[index] = wordAt(first + index);
+                core.SettleUploadRead(range.address, bytes, stamp);
+            }
             for (std::size_t index = 0; index < read.size(); ++index) {
                 if ((first + index) % PageWords >= CardFrom) ++foreign;
                 else card[first + index] = read[index];
@@ -1266,6 +1273,7 @@ void testResultsLandBesideOpeningPages(bool returns) {
     bool same = true;
     for (std::size_t word = 0; word < card.size(); ++word) same = same && (word % PageWords >= CardFrom || card[word] == wordAt(word));
     Expect(enough(), "results landed and pages opened all the time");
+    Expect(taken > Frames / 8u, "uploads took the bytes that were compared");
     if (foreign != 0u) std::fprintf(stderr, "%llu words of the card came back in %u frames, %llu pages opened, %llu results landed\n", static_cast<unsigned long long>(foreign), frames, static_cast<unsigned long long>(opened()), static_cast<unsigned long long>(landings.load()));
     Expect(foreign == 0u, "a landed result is never taken for a change of the game");
     Expect(same, "every write of the game reaches the card");
@@ -1359,6 +1367,34 @@ void testAWriteDuringACollectionHidesNoEarlierOne() {
     shared.core.FinishHostWrite(shared.fake.base + host, PageBytes);
     ranges = shared.CollectWhile([] {});
     Expect(shared.Holds(ranges, host) && shared.Holds(ranges, host + 0x40) && shared.Holds(ranges, host + PageBytes - 4u), "a page written by the host while it was closed is sent whole, whoever opened it");
+}
+
+void testALandingKeepsWhatTheGameWroteSinceTheCompare() {
+    SharedPagesFixture shared(256);
+    Expect(shared.Ready(), "a section is mapped twice");
+    if (!shared.Ready()) return;
+    constexpr std::size_t Bytes = 0x80;
+    const auto page = shared.Unshared();
+    const auto address = shared.fake.base + page;
+    const auto wordAt = [&](std::size_t offset) { return *reinterpret_cast<volatile std::uint32_t*>(shared.memory.guest + page + offset); };
+    shared.Share(page);
+    for (std::uint32_t round = 0; round < 3u * PageTable::BusyAfterWrites; ++round) {
+        const auto value = 10u + round * 4u;
+        shared.Write(page + 0x40, value);
+        static_cast<void>(shared.CollectWhile([] {}));
+        std::vector<std::byte> after(shared.memory.alias + page, shared.memory.alias + page + Bytes);
+        shared.Write(page + 0x40, value + 1u);
+        const auto stamp = shared.core.UploadReadStamp(address, Bytes);
+        std::vector<std::byte> before(shared.memory.alias + page, shared.memory.alias + page + Bytes);
+        shared.core.SettleCardRead(address, before, stamp);
+        const auto result = value + 2u;
+        std::memcpy(after.data() + 0x60, &result, sizeof(result));
+        const auto uploads = shared.fake.uploads.load();
+        shared.core.LandDiff(address, before, after, 100u + round);
+        Expect(wordAt(0x60) == result, "a result of the card lands");
+        Expect(wordAt(0x40) == value + 1u, "what the game wrote after the last comparison stays, the card never had it");
+        Expect(shared.fake.uploads.load() > uploads, "and is sent to the card");
+    }
 }
 
 std::atomic<int> resolverCalls{0};
@@ -1993,6 +2029,7 @@ int main() {
     testResultsLandBesideOpeningPages(false);
     testResultsLandBesideOpeningPages(true);
     testAWriteDuringACollectionHidesNoEarlierOne();
+    testALandingKeepsWhatTheGameWroteSinceTheCompare();
     testAViewLookupWaitsOutABusyResolver();
     testAWriteOverTwoMappingsIsSplitAtTheirBoundary();
 #endif

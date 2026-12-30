@@ -241,6 +241,7 @@ bool allocationsUnchanged(std::uint64_t address, std::size_t bytes, std::uint64_
 
 bool ResidentUploads::copy(std::byte* destination, std::uint64_t address, std::size_t bytes) const {
     GuestMemory::GuardRead(address, bytes);
+    if (busy != nullptr && busy->TakeCompared(address, {destination, bytes})) return true;
     const auto resolve = [&] { return view ? view(address, bytes) : reinterpret_cast<const std::byte*>(address); };
     constexpr int MaxAttempts = 4;
     for (int attempt = 0; attempt < MaxAttempts; ++attempt) {

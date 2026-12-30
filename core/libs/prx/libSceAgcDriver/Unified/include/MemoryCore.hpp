@@ -270,8 +270,10 @@ public:
     void Uninstall();
     void SetStagedHashes(bool enabled);
     void StageBusy(std::uint64_t address, std::span<const std::byte> bytes);
+    [[nodiscard]] bool TakeCompared(std::uint64_t address, std::span<std::byte> read);
     [[nodiscard]] std::uint64_t UploadReadStamp(std::uint64_t address, std::uint64_t size) const;
-    void SettleUploadRead(std::uint64_t address, std::span<std::byte> read, std::uint64_t stamp);
+    void SettleUploadRead(std::uint64_t address, std::span<std::byte> read, std::uint64_t stamp) { settleRead(address, read, stamp, StoredBytes::FromMemory); }
+    void SettleCardRead(std::uint64_t address, std::span<std::byte> read, std::uint64_t stamp) { settleRead(address, read, stamp, StoredBytes::FromCopy); }
     void SettleUnmirrored(std::uint64_t address, std::uint64_t size);
     void ForgetBusy(std::uint64_t address, std::uint64_t size);
     void Register(std::uint64_t address, std::uint64_t size);
@@ -381,6 +383,7 @@ public:
         std::uint64_t faults = 0;
         std::uint64_t pages = 0;
         std::uint64_t comparedReads = 0;
+        std::uint64_t lockedReads = 0;
     };
     [[nodiscard]] SharedFaultCounts SharedFaults() const;
     void NoteMirrorAhead(std::uint64_t address, std::uint64_t size);
@@ -602,6 +605,8 @@ private:
     };
     std::atomic<std::uint64_t> sharedFaults{0};
     std::atomic<std::uint64_t> comparedReads{0};
+    std::atomic<std::uint64_t> lockedReads{0};
+    std::atomic<std::uint64_t> compares{0};
     std::atomic<std::uint64_t> sharedPageCount{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(FastHostWrite::Count)> fastHostWrites{};
     using PageImages = std::unordered_map<std::uint64_t, std::vector<std::byte>>;
@@ -611,7 +616,9 @@ private:
         std::vector<std::byte> bytes;
     };
     void keepOpenedImage(std::uint64_t page);
-    void readCompared(std::uint64_t page, std::uint64_t address, std::span<std::byte> read);
+    enum class StoredBytes : std::uint8_t { FromMemory, FromCopy };
+    void settleRead(std::uint64_t address, std::span<std::byte> read, std::uint64_t stamp, StoredBytes stored);
+    void readCompared(std::uint64_t page, std::uint64_t address, std::span<std::byte> read, StoredBytes storedFrom);
     [[nodiscard]] PageImages& sharedImages();
     void closePages(std::span<const ProtectionChange> changes);
     PageImages sharedPreImages;
