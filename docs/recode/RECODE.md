@@ -1912,6 +1912,15 @@ Optimisations have broken these before, so:
   (e) Writes the driver or the kernel library reports (`BeginHostWrite`) still take the lock alone. A long hold of the shared lock keeps them waiting, so nothing but the protection call belongs under it.
   Measured: an opening takes 2.0 instead of 3.8 us in Stray and 3.1 instead of 8.6 in 007. In 007, switched every 8 frames inside two runs, a frame is 0.23 ms shorter (error 0.08) and the record thread works 0.34 ms less (error 0.08). In Stray 0.07 ms (error 0.05), not clear: the waits were not on its critical path. The switch test ran before (c) and (d) were in.
   Tests: `windows_write_watch` (`CheckCoreCapsSideBySide`: four threads open and close the same six pages; without the block locks about 480 of 48,000 looks find a page protected otherwise than its cap says), `agc_unified_page_caps` (the bit table against a plain list, and neighbours side by side).
+- **I154. The builder looks for sleeping memory, and a counter says whether its answer still holds.** No picture fault behind it. Before every operation that reads through addresses, the recorder went through all named ranges (100 on average in 007) and searched the captured words and the constants for pointers into sleeping memory (I68). It hardly ever found any: 495 searches a frame, 0.8 ms, of which 0.02 woke something.
+  Rule: (a) `PageTable::SleepChanges` counts every page that falls asleep and every half region collections begin to leave alone, after the mark is set. `SleepGeneration` is not enough for this: it counts only the first sleeper of a half, and a named range is asked page by page.
+  (b) `WakeAhead` reads the counter first, then looks, wakes what it finds, and keeps the number in the record (`AwakeAnswer`). If a later page falls asleep, the number differs and the recorder looks itself. What wakes up in between does no harm.
+  (c) The builder gives no answer if the lock of the collection is taken, if a pointer leads near sleeping memory, or if a read can't be copied. Keeping such memory awake for good (I68 (g)) stays with the recorder, so the same halves are kept awake as before.
+  (d) Reads the card still has results for may change until the recorder gets there. Up to four of them are handed over (`Left`), and the recorder looks into just those.
+  (e) A record that is copied or filled again starts without an answer. An answer of another operation would hide its sleepers.
+  (f) Only plans the recorder has asked about are searched (`Plan::sleepersAsked`). Searching for all 3,000 draws of a frame cost the builders 4 ms.
+  Switched inside one run: 007 0.20 ms a frame less (error 0.05, four runs), record thread 0.21 less; Stray's record thread 0.33 and 0.45 less, its frame unchanged. One answer in 16 was compared with the recorder's own search: 260,000 in both games, none differed.
+  Counter: `[recode-draw-chain]`, "looked for sleeping memory". Tests: `agc_unified_draw_chain` (`testPointersIntoSleepingMemory`: a pointer at every place of a read, a second sleeper in the same half, copies and records filled again).
 
 **Checking a change against these rules**
 

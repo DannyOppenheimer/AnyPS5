@@ -108,6 +108,7 @@ inline bool Resolver::replayDispatch(void* resolver, BuiltDrawJob& job) {
     job.Item().resolved = std::move(attempt.resolved);
     job.Item().pack = std::move(attempt.packed.pack);
     job.Item().packDraw = attempt.packed.index;
+    Record::WakeOnBuilder(*job.Item().resolved);
     Record::AnswerOnBuilder(job.Item().pack, job.Item().packDraw, job.Op().submission);
     job.passthrough = true;
     job.replayed = true;

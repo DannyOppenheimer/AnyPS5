@@ -11,6 +11,8 @@
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Touches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -89,6 +91,32 @@ private:
     mutable std::atomic<std::uint8_t> held{0u};
 };
 
+class AwakeAnswer {
+public:
+    using Reads = std::span<const std::pair<std::uint64_t, std::uint64_t>>;
+    static constexpr std::size_t MostLeft = 4;
+
+    AwakeAnswer() = default;
+    AwakeAnswer(const AwakeAnswer&) noexcept {}
+    AwakeAnswer& operator=(const AwakeAnswer&) noexcept {
+        changes.store(0u, std::memory_order_relaxed);
+        return *this;
+    }
+
+    void Keep(std::uint64_t at, Reads reads) const noexcept {
+        count = std::min(reads.size(), MostLeft);
+        std::copy_n(reads.begin(), count, left.begin());
+        changes.store(at, std::memory_order_release);
+    }
+    [[nodiscard]] bool HoldsAt(std::uint64_t now) const noexcept { return changes.load(std::memory_order_acquire) == now; }
+    [[nodiscard]] Reads Left() const noexcept { return {left.data(), count}; }
+
+private:
+    mutable std::atomic<std::uint64_t> changes{0u};
+    mutable std::array<std::pair<std::uint64_t, std::uint64_t>, MostLeft> left{};
+    mutable std::size_t count = 0;
+};
+
 struct DrawOffsets {
     std::uint32_t firstUserSgpr = 0;
     std::uint32_t userDataBase = 0;
@@ -121,6 +149,8 @@ struct ResolvedDraw {
     DrawOffsets offsets;
     RecordAhead::PipelineSlot aheadPipeline;
     KeptAnswer nonTargetWrite;
+    AwakeAnswer awake;
+    std::atomic<bool>* sleepersAsked = nullptr;
     ReadPages readPages;
     Touches::List touches;
 

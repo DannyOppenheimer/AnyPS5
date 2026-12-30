@@ -4,41 +4,14 @@ namespace AgcDriver::Unified::Record {
 
 namespace {
 
-constexpr std::uint64_t SleepScanBytes = 64ull << 10u;
-
 inline bool DrawRecorder::readsUnknownAddresses(const Resolve::ResolvedDraw& operation) {
-    if (std::ranges::none_of(operation.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; })) return false;
-    return std::ranges::any_of(operation.stages, [this](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); });
-}
-
-inline void DrawRecorder::sleepingAt(const PageTable& pages, std::span<const std::byte> bytes) {
-    for (std::size_t offset = 0; offset + 8u <= bytes.size(); offset += 4u) {
-        std::uint64_t value = 0;
-        std::memcpy(&value, bytes.data() + offset, sizeof(value));
-        const auto address = value & 0xffffffffffffull;
-        const auto base = pages.UnseenHalf(address);
-        if (base == 0u || std::ranges::find(describedStarts, address) != describedStarts.end()) continue;
-        if (std::ranges::find(sleepingHalves, base) == sleepingHalves.end()) sleepingHalves.push_back(base);
-    }
+    return Sleepers::ReadsThroughAddresses(operation) && std::ranges::any_of(operation.stages, [this](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); });
 }
 
 inline void DrawRecorder::wakePointed(PageTable& pages, const Resolve::ResolvedDraw& operation) {
-    sleepingHalves.clear();
-    describedStarts.clear();
-    for (const auto& stage : operation.stages) {
-        for (const auto& known : stage.knownBuffers) {
-            if (!known.pointer && known.address != 0u) describedStarts.push_back(known.address);
-        }
-    }
-    if (!operation.stages.empty()) {
-        for (const auto& attribute : operation.stages.front().program.vertexAttributes) describedStarts.push_back(DrawInputs::VertexAddress(attribute));
-    }
-    for (const auto& stage : operation.stages) {
-        if (stage.program.capture == nullptr) continue;
-        sleepingAt(pages, std::as_bytes(std::span(stage.program.capture->snapshot.userData)));
-        sleepingAt(pages, std::as_bytes(std::span(stage.program.capture->snapshot.flattenedSrt)));
-    }
-    auto budget = SleepScanBytes;
+    sleeperSearch.Begin(operation);
+    sleeperSearch.InWords(pages);
+    auto budget = Sleepers::MostScannedBytes;
     const auto submission = operation.operation.submission;
     const auto stamp = Events::Shared().SettledSerial();
     const auto generation = pages.SleepGeneration();
@@ -52,11 +25,11 @@ inline void DrawRecorder::wakePointed(PageTable& pages, const Resolve::ResolvedD
         }
         if (!rangeReadableCached(address, bytes) || !pages.NoGpuOwnedIn(address, bytes)) continue;
         budget -= bytes;
-        const auto before = sleepingHalves.size();
-        sleepingAt(pages, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)));
-        if (sleepingHalves.size() == before) memo = {address, bytes, stamp, generation, submission};
+        const auto before = sleeperSearch.Halves().size();
+        sleeperSearch.In(pages, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)));
+        if (sleeperSearch.Halves().size() == before) memo = {address, bytes, stamp, generation, submission};
     }
-    for (const auto base : sleepingHalves) {
+    for (const auto base : sleeperSearch.Halves()) {
         pages.KeepAwake(base);
         sleepingSpans.emplace_back(base, HalfRegionBytes);
     }
@@ -79,9 +52,25 @@ inline bool DrawRecorder::copiedIfChanged(const Resolve::ResolvedDraw& operation
     return pages.NoGpuOwnedIn(use.address, use.size) && !pages.GpuWrittenIn(use.address, use.size);
 }
 
+inline bool DrawRecorder::pointedFromLeft(const PageTable& pages, const Resolve::ResolvedDraw& operation) {
+    const auto left = operation.awake.Left();
+    if (left.empty()) return false;
+    sleeperSearch.Begin(operation);
+    for (const auto& [address, size] : left) {
+        if (rangeReadableCached(address, size) && pages.NoGpuOwnedIn(address, size)) sleeperSearch.In(pages, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(size)));
+    }
+    return !sleeperSearch.Halves().empty();
+}
+
 inline bool DrawRecorder::wakeFor(const Resolve::ResolvedDraw& operation) {
     auto& pages = MemoryCore::Get().Pages();
     if (!pages.AnyUnseen()) return false;
+    if (operation.awake.HoldsAt(pages.SleepChanges()) && !pointedFromLeft(pages, operation)) {
+        ++chainCounts.knownAwake;
+        return false;
+    }
+    ++chainCounts.lookedForSleepers;
+    if (operation.sleepersAsked != nullptr) operation.sleepersAsked->store(true, std::memory_order_relaxed);
     sleepingSpans.clear();
     for (const auto& use : operation.uses) {
         if (use.size != 0u && pages.SleepingIn(use.address, use.size) && !copiedIfChanged(operation, use)) sleepingSpans.emplace_back(use.address, use.size);

@@ -55,7 +55,10 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                     auto failed = Plans::Check::Count;
                     const auto result = Plans::Replay(*plan, live, out, failed);
                     if (result == Plans::Miss::None) {
-                        if (RecordPlans::Enabled()) out.lanePlan = plan;
+                        if (RecordPlans::Enabled()) {
+                            out.lanePlan = plan;
+                            out.sleepersAsked = &plan->sleepersAsked;
+                        }
                         if (!dispatch || DrawPacks::TakesDispatch(out)) DrawChain::CollectReadPages(out);
                         if (packs != nullptr) attempt.packed = DrawPacks::Add(out, *packs);
                         else if (dispatch) attempt.packed = DrawPacks::AddDispatch(out);

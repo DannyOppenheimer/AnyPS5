@@ -259,6 +259,8 @@ struct Counts {
     std::uint64_t storesPassed = 0;
     std::uint64_t storesStopped = 0;
     std::uint64_t checkedDraws = 0;
+    std::uint64_t knownAwake = 0;
+    std::uint64_t lookedForSleepers = 0;
     std::uint64_t checkedRanges = 0;
     std::uint64_t readsNamed = 0;
     std::uint64_t readsAsked = 0;

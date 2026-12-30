@@ -123,6 +123,7 @@ protected:
 };
 inline constexpr std::size_t MostRunDraws = 64;
 void PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission);
+void WakeOnBuilder(const Resolve::ResolvedDraw& work);
 void AnswerOnBuilder(const std::shared_ptr<const DrawPacks::Pack>& pack, std::uint32_t draw, std::uint64_t submission);
 [[nodiscard]] std::uint64_t FollowedDraws();
 [[nodiscard]] std::uint64_t StoresPassed();

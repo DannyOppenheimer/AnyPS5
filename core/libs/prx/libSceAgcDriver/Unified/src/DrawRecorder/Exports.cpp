@@ -153,6 +153,10 @@ void PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submissio
     if (const auto device = IsDraw(work.operation.kind) ? Resolve::AttachedDevice() : nullptr; device != nullptr) static_cast<void>(shared().FindPipelineAhead(device->graphicsContextRef(), work));
 }
 
+void WakeOnBuilder(const Resolve::ResolvedDraw& work) {
+    if (RecordAhead::OnBuilders() && (work.sleepersAsked == nullptr || work.sleepersAsked->load(std::memory_order_relaxed))) DrawRecorder::WakeAhead(work);
+}
+
 void AnswerOnBuilder(const std::shared_ptr<const DrawPacks::Pack>& pack, std::uint32_t draw, std::uint64_t submission) {
     if (pack == nullptr) return;
     const MemoryCore::RecordingSubmission recording(submission);

@@ -104,6 +104,8 @@ void ResolvedDraw::Renew(const Operation& next, std::size_t stageCount) {
     offsets = {};
     aheadPipeline.Clear();
     nonTargetWrite = {};
+    awake = {};
+    sleepersAsked = nullptr;
     readPages.decode.clear();
     readPages.others.clear();
     readPages.writes = false;
@@ -120,6 +122,7 @@ void ResolvedDraw::LetGo() {
         stage.program.preparedTables.reset();
     }
     state.reset();
+    sleepersAsked = nullptr;
     lanePlan.reset();
     aheadPipeline.Clear();
 }

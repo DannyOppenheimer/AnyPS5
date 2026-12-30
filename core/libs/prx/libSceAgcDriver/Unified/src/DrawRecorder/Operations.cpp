@@ -148,16 +148,31 @@ inline void DrawRecorder::collectLargeReads(std::span<const std::pair<std::uint6
     }
 }
 
-inline void DrawRecorder::wakeAhead(const Resolve::ResolvedDraw& work) {
-    const auto& pages = MemoryCore::Get().Pages();
-    if (!pages.AnySleeping()) return;
-    static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> sleepersTls;
-    auto& sleepers = sleepersTls.Get();
-    sleepers.clear();
-    for (const auto& use : work.uses) {
-        if (use.size != 0u && pages.SleepingIn(use.address, use.size) && !copiedIfChanged(work, use)) sleepers.emplace_back(use.address, use.size);
+inline void DrawRecorder::WakeAhead(const Resolve::ResolvedDraw& work) {
+    struct Scratch {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> sleepers;
+        Sleepers::PointerSearch search;
+        Sleepers::Reads left;
+    };
+    static FastTls<Scratch> scratchTls;
+    auto& [sleepers, search, left] = scratchTls.Get();
+    left.clear();
+    auto& core = MemoryCore::Get();
+    const auto& pages = core.Pages();
+    const auto changes = pages.SleepChanges();
+    if (pages.AnyUnseen()) {
+        sleepers.clear();
+        for (const auto& use : work.uses) {
+            if (use.size != 0u && pages.SleepingIn(use.address, use.size) && !copiedIfChanged(work, use)) sleepers.emplace_back(use.address, use.size);
+        }
+        const PageTable::WakesAhead ahead;
+        if (!sleepers.empty() && !RouteMemory::TryConsumeIn(sleepers)) return;
+        if (Sleepers::ReadsThroughAddresses(work)) {
+            if (work.sleepersAsked != nullptr && !work.sleepersAsked->load(std::memory_order_relaxed)) return;
+            if (!Sleepers::PointsToNone(pages, core.Written(), work, search, left)) return;
+        }
     }
-    if (!sleepers.empty()) static_cast<void>(RouteMemory::TryConsumeIn(sleepers));
+    work.awake.Keep(changes, left);
 }
 
 inline void DrawRecorder::ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission) {
@@ -170,8 +185,8 @@ inline void DrawRecorder::ConsumeReadsAhead(const Resolve::ResolvedDraw& work, s
     static FastTls<Scratch> scratchTls;
     auto& scratch = scratchTls.Get();
     const bool readsPageTable = std::ranges::any_of(work.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
+    WakeAhead(work);
     const PageTable::WakesAhead ahead;
-    wakeAhead(work);
     collectLargeReads(readsPageTable ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(work.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, work.stages, scratch.reads);
     if (scratch.reads.empty()) return;
     DrawChain::SortReads(scratch.reads, readsPageTable ? work.decodeReads.size() : 0u);

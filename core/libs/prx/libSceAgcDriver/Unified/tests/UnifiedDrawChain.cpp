@@ -2,7 +2,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawChain.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
+#include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Sleepers.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -464,6 +466,86 @@ void testReadPages() {
     Expect(small && once, "the lists hold whole pages once, in pieces a page lookup can answer");
 }
 
+void testPointersIntoSleepingMemory() {
+    constexpr std::uint64_t Asleep = Base;
+    constexpr std::uint64_t Awake = Base + HalfRegionBytes;
+    PageTable pages;
+    std::vector<ProtectionChange> changes;
+    const PageTable::WriteCheck changed = [](std::uint64_t, bool) { return true; };
+    pages.SetSleeping(true, {.restlessFrames = 512, .wokenFrames = 64, .worthwhilePages = 0, .afterWrites = 3});
+    static_cast<void>(pages.Register(Asleep, 2u * PageBytes));
+    static_cast<void>(pages.Register(Awake, PageBytes));
+    static_cast<void>(pages.ConsumeDirty(changes, changed));
+    const auto frames = [&](std::initializer_list<std::uint64_t> addresses) {
+        for (std::uint32_t frame = 0; frame < PageTable::UnreadFrames * 3u; ++frame) {
+            pages.AdvanceFrame();
+            for (const auto address : addresses) {
+                changes.clear();
+                if (pages.StateOf(address) == PageState::CpuClean) static_cast<void>(pages.HandleWrite(address, changes));
+            }
+            changes.clear();
+            static_cast<void>(pages.ConsumeDirty(changes, changed));
+        }
+    };
+    const auto first = pages.SleepChanges();
+    frames({Asleep});
+    const auto second = pages.SleepChanges();
+    Expect(pages.SleepingIn(Asleep, PageBytes) && second != first, "a page that falls asleep is counted");
+    frames({Asleep, Asleep + PageBytes});
+    Expect(pages.SleepingIn(Asleep + PageBytes, PageBytes) && pages.SleepChanges() != second, "a second page of the same 2 MiB is counted as well");
+    const auto settled = pages.SleepChanges();
+    pages.AdvanceFrame();
+    Expect(pages.SleepChanges() == settled, "nothing is counted while nothing falls asleep");
+    GpuWritten written;
+    Sleepers::PointerSearch search;
+    Sleepers::Reads left;
+    const auto none = [&](const Resolve::ResolvedDraw& draw) { return Sleepers::PointsToNone(pages, written, draw, search, left); };
+    const auto drawWith = [](std::uint64_t pointer) {
+        Resolve::ResolvedDraw draw;
+        draw.stages.resize(1u);
+        const auto capture = std::make_shared<ShaderRecompiler::ResourceCapture>();
+        capture->snapshot.userData = {7u, static_cast<std::uint32_t>(pointer), static_cast<std::uint32_t>(pointer >> 32u), 9u};
+        draw.stages.front().program.capture = capture;
+        return draw;
+    };
+    Expect(none(drawWith(Awake + 0x1234u)), "a pointer to memory that is awake finds nothing");
+    Expect(!none(drawWith(Asleep + 0x81234u)), "a pointer beside sleeping memory is found");
+    auto described = drawWith(Asleep + 0x81230u);
+    described.stages.front().knownBuffers.resize(1u);
+    described.stages.front().knownBuffers.front().address = Asleep + 0x81230u;
+    described.stages.front().knownBuffers.front().bytes = 64u;
+    Expect(none(described), "the start of a buffer with a known size does not count as a pointer");
+    std::vector<std::uint32_t> memory(700u, 3u);
+    const auto store = [&](std::size_t word, std::uint64_t pointer) {
+        memory[word] = static_cast<std::uint32_t>(pointer);
+        memory[word + 1u] = static_cast<std::uint32_t>(pointer >> 32u);
+    };
+    auto reads = drawWith(Awake);
+    reads.decodeReads.emplace_back(reinterpret_cast<std::uint64_t>(memory.data()), memory.size() * sizeof(memory.front()));
+    bool everyPlace = none(reads);
+    for (std::size_t word = 0; word + 1u < memory.size(); ++word) {
+        store(word, Asleep + 0x4000u);
+        everyPlace = everyPlace && !none(reads);
+        memory[word] = memory[word + 1u] = 3u;
+    }
+    Expect(everyPlace, "a pointer in memory the operation reads is found at every place");
+    Expect(left.empty(), "nothing is left to the recorder while the card has no results");
+    written.Note(reads.decodeReads.front().first, 16u, 1u);
+    Expect(none(reads) && left == Sleepers::Reads{reads.decodeReads.front()}, "memory the card still has results for is left to the recorder");
+    auto many = reads;
+    many.decodeReads.resize(Resolve::AwakeAnswer::MostLeft + 1u, many.decodeReads.front());
+    Expect(!none(many), "many such reads leave the whole operation to the recorder");
+    written.Discard(reads.decodeReads.front().first, 16u);
+    reads.decodeReads.front().second = Sleepers::MostScannedBytes + 1u;
+    Expect(!none(reads), "more memory than the search looks at is left to the recorder");
+    const Sleepers::Reads handed{{Asleep, 16u}, {Awake, 32u}};
+    reads.awake.Keep(settled, handed);
+    const auto copy = reads;
+    Expect(reads.awake.HoldsAt(settled) && std::ranges::equal(reads.awake.Left(), handed) && !copy.awake.HoldsAt(settled), "a copy of a record starts without the builder's answer");
+    reads.Renew({}, 1u);
+    Expect(!reads.awake.HoldsAt(settled) && reads.sleepersAsked == nullptr, "a record that is filled again starts without the builder's answer");
+}
+
 void testUpcomingDrawsAreNamed() {
     Loop::RecordQueue queue;
     constexpr std::uint64_t Count = 40;
@@ -571,6 +653,7 @@ int main() {
     testPageIndex();
     testSortedReads();
     testReadPages();
+    testPointersIntoSleepingMemory();
     testUpcomingDrawsAreNamed();
     testTouchedLines();
     testModeAndLine();

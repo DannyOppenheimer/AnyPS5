@@ -203,6 +203,7 @@ struct Plan {
     RecordAhead::PipelineSlot pipeline;
     mutable std::atomic<std::uint64_t> used{0};
     mutable std::atomic<std::uint64_t> lastAccess{0};
+    mutable std::atomic<bool> sleepersAsked{false};
 };
 
 struct PlanGroup {

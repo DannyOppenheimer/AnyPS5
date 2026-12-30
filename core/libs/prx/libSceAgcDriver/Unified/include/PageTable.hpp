@@ -209,6 +209,7 @@ public:
     [[nodiscard]] bool LeftIn(std::uint64_t address, std::uint64_t size) const noexcept;
     void ForgetLeft();
     [[nodiscard]] std::uint64_t SleepGeneration() const noexcept { return sleepGeneration.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint64_t SleepChanges() const noexcept { return sleepChanges.load(std::memory_order_acquire); }
     [[nodiscard]] bool AskedAsleep(std::uint64_t address, std::uint64_t size) const noexcept;
     void AppendSleeping(std::uint64_t address, std::uint64_t size, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
     void KeepAwake(std::uint64_t address);
@@ -613,6 +614,7 @@ private:
     std::function<void(std::uint64_t)> wakeNote;
     std::atomic<std::uint64_t> sleepingPages{0};
     std::atomic<std::uint64_t> sleepGeneration{0};
+    std::atomic<std::uint64_t> sleepChanges{1};
     SleepFilter sleepFilter;
     SleepFilter leavingFilter;
     std::atomic<std::uint32_t> leavingHalfCount{0};

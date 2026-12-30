@@ -110,6 +110,7 @@ bool PageTable::mayLeave(Region& region, std::size_t slot) {
     leavingFilter.Mark((region.regionIndex * RegionPages + slot) * PageBytes);
     leavingHalfCount.fetch_add(1u, std::memory_order_acq_rel);
     sleepGeneration.fetch_add(1u, std::memory_order_acq_rel);
+    sleepChanges.fetch_add(1u, std::memory_order_acq_rel);
     return false;
 }
 
@@ -192,6 +193,7 @@ void PageTable::putToSleep(std::vector<std::uint64_t>& found) {
         if (firstOfHalf) sleepGeneration.fetch_add(1u, std::memory_order_acq_rel);
         sleepingPages.fetch_add(1u, std::memory_order_acq_rel);
         ++counts.fellAsleep;
+        sleepChanges.fetch_add(1u, std::memory_order_acq_rel);
         return true;
     });
     counts.leftAsleep += sleepingPages.load(std::memory_order_relaxed);

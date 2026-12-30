@@ -32,6 +32,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
             auto early = earlyDispatch(operation, state);
             auto attempt = attemptDispatch(operation, state, early.get());
             if (attempt.resolved != nullptr) {
+                Record::WakeOnBuilder(*attempt.resolved);
                 Record::AnswerOnBuilder(attempt.packed.pack, attempt.packed.index, operation.submission);
                 pushReplayed(operation, state, std::move(attempt.resolved), true, std::move(early), std::move(attempt.packed));
                 return;

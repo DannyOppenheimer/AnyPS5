@@ -85,6 +85,8 @@ inline void Resolver::finishJob(void* resolver, BuiltDrawJob& job) {
             if (item.parameters) item.offsetRefusal = ApplyDrawOffsets(*draw, *item.parameters);
             Record::PrepareOnBuilder(*draw, job.Op().submission);
             if (item.parameters && item.offsetRefusal == nullptr) item.follows = DrawPacks::NoteCall({item.pack, item.packDraw}, draw, *item.parameters);
+        } else {
+            Record::WakeOnBuilder(*draw);
         }
     }
     Record::AnswerOnBuilder(item.pack, item.packDraw, job.Op().submission);

@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_DRAWRECORDER_RECORDER_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_DRAWRECORDER_RECORDER_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/Sleepers.hpp"
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/Pipelines.hpp"
 
 namespace AgcDriver::Unified::Record {
@@ -74,7 +75,7 @@ public:
     template<typename TVisit>
     static void forEachStageKnownBuffer(const Resolve::ResolvedStage& stage, TVisit&& visit);
     static void collectLargeReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::span<const Resolve::ResolvedStage> stages, std::vector<std::pair<std::uint64_t, std::uint64_t>>& out);
-    static void wakeAhead(const Resolve::ResolvedDraw& work);
+    static void WakeAhead(const Resolve::ResolvedDraw& work);
     static void ConsumeReadsAhead(const Resolve::ResolvedDraw& work, std::uint64_t submission);
     bool FindPipelineAhead(const Context& context, const Resolve::ResolvedDraw& draw);
     bool findPipeline(const Context& context, const Resolve::ResolvedDraw& draw);
@@ -403,7 +404,6 @@ private:
     bool queuePipeline(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::vector<std::uint64_t> key, std::string& reason);
     void buildPipelines();
     bool readsUnknownAddresses(const Resolve::ResolvedDraw& operation);
-    void sleepingAt(const PageTable& pages, std::span<const std::byte> bytes);
 
     struct Hand;
 
@@ -411,6 +411,7 @@ private:
 
     void wakePointed(PageTable& pages, const Resolve::ResolvedDraw& operation);
     [[nodiscard]] static bool copiedIfChanged(const Resolve::ResolvedDraw& operation, const GuestUse& use);
+    [[nodiscard]] bool pointedFromLeft(const PageTable& pages, const Resolve::ResolvedDraw& operation);
     bool wakeFor(const Resolve::ResolvedDraw& operation);
 
     void guardStream(const Resolve::ResolvedDraw& operation) {
@@ -1448,8 +1449,7 @@ private:
         std::uint64_t submission = 0;
     };
     std::array<StreamScan, 512> sleepScans{};
-    std::vector<std::uint64_t> sleepingHalves;
-    std::vector<std::uint64_t> describedStarts;
+    Sleepers::PointerSearch sleeperSearch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> sleepingSpans;
     struct VertexInputAttrKey {
         std::uint32_t location = 0;
