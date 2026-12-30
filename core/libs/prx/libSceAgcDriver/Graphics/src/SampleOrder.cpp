@@ -5,6 +5,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#endif
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderDepth_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderDepthSingle_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderR16_spv.h"
@@ -558,7 +561,11 @@ private:
                 }
             }
             if (next < ring.pools.size()) {
+#if ANYPS5_UNIFIED
+                Check(Unified::CommandEncoder::ResetCompletedDescriptorPool(context.device, ring.pools[next], 0, context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool")), "vkResetDescriptorPool sample order");
+#else
                 Check(context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool")(context.device, ring.pools[next], 0), "vkResetDescriptorPool sample order");
+#endif
             } else {
                 VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
                 info.maxSets = setsPerPool;

@@ -101,7 +101,7 @@ private:
     void dispatch(VulkanDevice& device, const Item& item);
     void storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream = false, std::unique_lock<RecordMutexType>* heldLock = nullptr);
     static std::optional<Pm4::MemoryCopy> memoryCopyOf(std::span<const std::uint32_t> words);
-    void submitSoon(Graphics::Recorder& recorder);
+    void submitSoon(Graphics::Recorder& recorder, bool urgent = false);
     void sendCounters();
     static void writeCopy(std::uint64_t destination, std::span<const std::byte> bytes);
     static bool imagesBeside(VulkanDevice& device, const Pm4::MemoryCopy& copy);

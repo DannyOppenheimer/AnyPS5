@@ -96,6 +96,12 @@ struct AtomicStamps {
         shared.store(value.shared, std::memory_order_release);
         images.store(value.images, std::memory_order_release);
     }
+    void Advance(Heap::Stamps value) noexcept {
+        auto cur = shared.load(std::memory_order_relaxed);
+        while (value.shared > cur && !shared.compare_exchange_weak(cur, value.shared, std::memory_order_release, std::memory_order_relaxed)) {}
+        auto curImg = images.load(std::memory_order_relaxed);
+        while (value.images > curImg && !images.compare_exchange_weak(curImg, value.images, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
 };
 
 struct StageLearn {

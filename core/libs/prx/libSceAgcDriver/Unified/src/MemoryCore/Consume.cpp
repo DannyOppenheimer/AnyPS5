@@ -45,6 +45,17 @@ std::string dirtyRegionReport() {
     return line;
 }
 
+HelperCrew& checkCrew() {
+    static auto& crew = *new HelperCrew(CpuCacheProfile::Current().checkHelpers, [](std::size_t helper) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "rc check %zu", helper);
+        AgcDriver::DriverDetail::NameDriverThread(name);
+        CpuCacheProfile::PinBackgroundThread(name);
+        HostStall::MarkGuestBlockingThread();
+    });
+    return crew;
+}
+
 }
 
 std::string MemoryCore::ConsumeReport() {
@@ -97,14 +108,7 @@ void MemoryCore::checkBusyEarly(EarlyChecks& early, bool onlyRead) {
         for (std::size_t part = 0; part < parts; ++part) check(part);
         return;
     }
-    static auto& crew = *new HelperCrew(CpuCacheProfile::Current().checkHelpers, [](std::size_t helper) {
-        char name[16];
-        std::snprintf(name, sizeof(name), "rc check %zu", helper);
-        AgcDriver::DriverDetail::NameDriverThread(name);
-        CpuCacheProfile::PinBackgroundThread(name);
-        HostStall::MarkGuestBlockingThread();
-    });
-    crew.Run(parts, check);
+    checkCrew().Run(parts, check);
 }
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, const ConsumeHooks& hooks, ConsumeWalk* walk) {
@@ -168,12 +172,14 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
             std::vector<std::uint64_t> addrs;
             std::vector<std::uint64_t> hashes;
             std::vector<std::uint8_t> readable;
+            std::vector<std::uint8_t> flags;
         };
         static FastTls<RearmedBatchScratch> rearmedScratchTls;
         auto& rearmedScratch = rearmedScratchTls.Get();
         auto& rearmedAddrs = rearmedScratch.addrs;
         auto& rearmedHashes = rearmedScratch.hashes;
         auto& rearmedReadable = rearmedScratch.readable;
+        auto& rearmedFlags = rearmedScratch.flags;
         rearmedAddrs.clear();
         rearmedHashes.clear();
         for (const auto& [page, hash] : rearmed) {
@@ -184,26 +190,100 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
         if (!rearmedAddrs.empty()) {
             const bool probeFirst = probesBeforeGuardedHash();
             if (probeFirst) Protector::QueryReadableBatch(rearmedAddrs, rearmedReadable);
-            const ProbeReadGuard probeGuard;
-            for (std::size_t index = 0; index < rearmedAddrs.size(); ++index) {
-                const auto page = rearmedAddrs[index] / PageBytes;
-                std::uint64_t current = 0;
-                if ((probeFirst && rearmedReadable[index] == 0u) || !tryPageHash(page, current, nullptr, true)) {
-                    unreadableHashes.fetch_add(1, std::memory_order_relaxed);
-                    continue;
+            constexpr std::size_t Part = 64u;
+            const auto parts = (rearmedAddrs.size() + Part - 1u) / Part;
+            if (parts >= 2u && CpuCacheProfile::Current().checkHelpers >= 1u) {
+                rearmedFlags.assign(rearmedAddrs.size(), 0u);
+                checkCrew().Run(parts, [&](std::size_t part) {
+                    const auto first = part * Part;
+                    const auto count = std::min(Part, rearmedAddrs.size() - first);
+                    const ProbeReadGuard probeGuard;
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const auto idx = first + i;
+                        const auto page = rearmedAddrs[idx] / PageBytes;
+                        std::uint64_t cur = 0;
+                        if ((probeFirst && rearmedReadable[idx] == 0u) || !tryPageHash(page, cur, nullptr, true)) {
+                            rearmedFlags[idx] = 2u;
+                        } else if (cur != rearmedHashes[idx]) {
+                            rearmedFlags[idx] = 1u;
+                        }
+                    }
+                });
+                for (std::size_t idx = 0; idx < rearmedAddrs.size(); ++idx) {
+                    if (rearmedFlags[idx] == 2u) {
+                        unreadableHashes.fetch_add(1, std::memory_order_relaxed);
+                    } else if (rearmedFlags[idx] == 1u) {
+                        ranges.push_back({rearmedAddrs[idx], PageBytes});
+                        rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
-                if (current == rearmedHashes[index]) continue;
-                ranges.push_back({page * PageBytes, PageBytes});
-                rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                const ProbeReadGuard probeGuard;
+                for (std::size_t index = 0; index < rearmedAddrs.size(); ++index) {
+                    const auto page = rearmedAddrs[index] / PageBytes;
+                    std::uint64_t current = 0;
+                    if ((probeFirst && rearmedReadable[index] == 0u) || !tryPageHash(page, current, nullptr, true)) {
+                        unreadableHashes.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (current == rearmedHashes[index]) continue;
+                    ranges.push_back({page * PageBytes, PageBytes});
+                    rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
     }
     if (!unchanged.empty()) {
-        const ProbeReadGuard probeGuard;
-        for (const auto page : unchanged) {
-            if (pages.StateOf(page * PageBytes) != PageState::CpuClean || !changedSinceHashed(page, okBegin, okEnd, true)) continue;
-            ranges.push_back({page * PageBytes, PageBytes});
-            rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+        constexpr std::size_t Part = 64u;
+        if (unchanged.size() >= 128u && CpuCacheProfile::Current().checkHelpers >= 1u) {
+            struct UnchangedBatchScratch {
+                std::vector<std::uint64_t> cleanPages;
+                std::vector<std::uint64_t> addrs;
+                std::vector<std::uint8_t> readable;
+                std::vector<std::uint64_t> hashes;
+                std::vector<std::uint8_t> ok;
+            };
+            static FastTls<UnchangedBatchScratch> scratchTls;
+            auto& sc = scratchTls.Get();
+            sc.cleanPages.clear();
+            sc.addrs.clear();
+            for (const auto page : unchanged) {
+                if (pages.StateOf(page * PageBytes) != PageState::CpuClean) continue;
+                sc.cleanPages.push_back(page);
+                sc.addrs.push_back(page * PageBytes);
+            }
+            if (!sc.cleanPages.empty()) {
+                const bool probeFirst = probesBeforeGuardedHash();
+                if (probeFirst) Protector::QueryReadableBatch(sc.addrs, sc.readable);
+                sc.hashes.assign(sc.cleanPages.size(), 0u);
+                sc.ok.assign(sc.cleanPages.size(), 0u);
+                const auto parts = (sc.cleanPages.size() + Part - 1u) / Part;
+                checkCrew().Run(parts, [&](std::size_t part) {
+                    const auto first = part * Part;
+                    const auto count = std::min(Part, sc.cleanPages.size() - first);
+                    const ProbeReadGuard probeGuard;
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const auto idx = first + i;
+                        if (probeFirst && sc.readable[idx] == 0u) continue;
+                        if (tryPageHash(sc.cleanPages[idx], sc.hashes[idx], nullptr, true)) sc.ok[idx] = 1u;
+                    }
+                });
+                for (std::size_t idx = 0; idx < sc.cleanPages.size(); ++idx) {
+                    if (sc.ok[idx] == 0u) continue;
+                    const auto page = sc.cleanPages[idx];
+                    if (compareStored(page, sc.hashes[idx]) == EarlyCheck::Same) continue;
+                    if (!rehashKnown(page, false, sc.hashes[idx])) continue;
+                    ranges.push_back({page * PageBytes, PageBytes});
+                    rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        } else {
+            const ProbeReadGuard probeGuard;
+            for (const auto page : unchanged) {
+                if (pages.StateOf(page * PageBytes) != PageState::CpuClean || !changedSinceHashed(page, okBegin, okEnd, true)) continue;
+                ranges.push_back({page * PageBytes, PageBytes});
+                rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     if (!ranges.empty() && hooks.takesRanges != nullptr) hooks.takesRanges(hooks.context, ranges);
@@ -462,13 +542,58 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     closePages(changes);
     reopenRacedDirty(changes);
     if (!unchanged.empty()) {
-        const ProbeReadGuard probeGuard;
-        std::uint64_t okBegin = 0;
-        std::uint64_t okEnd = 0;
-        for (const auto page : unchanged) {
-            if (pages.StateOf(page * PageBytes) != PageState::CpuClean || !changedSinceHashed(page, okBegin, okEnd, true)) continue;
-            ranges.push_back({page * PageBytes, PageBytes});
-            rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+        constexpr std::size_t Part = 64u;
+        if (unchanged.size() >= 128u && CpuCacheProfile::Current().checkHelpers >= 1u) {
+            struct UnchangedInScratch {
+                std::vector<std::uint64_t> cleanPages;
+                std::vector<std::uint64_t> addrs;
+                std::vector<std::uint8_t> readable;
+                std::vector<std::uint64_t> hashes;
+                std::vector<std::uint8_t> ok;
+            };
+            static FastTls<UnchangedInScratch> scratchTls;
+            auto& sc = scratchTls.Get();
+            sc.cleanPages.clear();
+            sc.addrs.clear();
+            for (const auto page : unchanged) {
+                if (pages.StateOf(page * PageBytes) != PageState::CpuClean) continue;
+                sc.cleanPages.push_back(page);
+                sc.addrs.push_back(page * PageBytes);
+            }
+            if (!sc.cleanPages.empty()) {
+                const bool probeFirst = probesBeforeGuardedHash();
+                if (probeFirst) Protector::QueryReadableBatch(sc.addrs, sc.readable);
+                sc.hashes.assign(sc.cleanPages.size(), 0u);
+                sc.ok.assign(sc.cleanPages.size(), 0u);
+                const auto parts = (sc.cleanPages.size() + Part - 1u) / Part;
+                checkCrew().Run(parts, [&](std::size_t part) {
+                    const auto first = part * Part;
+                    const auto count = std::min(Part, sc.cleanPages.size() - first);
+                    const ProbeReadGuard probeGuard;
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const auto idx = first + i;
+                        if (probeFirst && sc.readable[idx] == 0u) continue;
+                        if (tryPageHash(sc.cleanPages[idx], sc.hashes[idx], nullptr, true)) sc.ok[idx] = 1u;
+                    }
+                });
+                for (std::size_t idx = 0; idx < sc.cleanPages.size(); ++idx) {
+                    if (sc.ok[idx] == 0u) continue;
+                    const auto page = sc.cleanPages[idx];
+                    if (compareStored(page, sc.hashes[idx]) == EarlyCheck::Same) continue;
+                    if (!rehashKnown(page, false, sc.hashes[idx])) continue;
+                    ranges.push_back({page * PageBytes, PageBytes});
+                    rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        } else {
+            const ProbeReadGuard probeGuard;
+            std::uint64_t okBegin = 0;
+            std::uint64_t okEnd = 0;
+            for (const auto page : unchanged) {
+                if (pages.StateOf(page * PageBytes) != PageState::CpuClean || !changedSinceHashed(page, okBegin, okEnd, true)) continue;
+                ranges.push_back({page * PageBytes, PageBytes});
+                rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     if (!watchedRanges.empty()) ranges.insert(ranges.end(), watchedRanges.begin(), watchedRanges.end());

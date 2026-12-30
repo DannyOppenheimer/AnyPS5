@@ -925,10 +925,16 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         if (!learn.imageSpans.empty()) {
             if (learn.storageWrittenVersion != live.storageWrittenVersion) return fail(Check::Images);
             const auto stamps = learn.stamps.Load();
-            if (live.now.shared != stamps.shared || live.now.images != stamps.images) {
+            const bool checkShared = live.now.shared > stamps.shared;
+            const bool checkImages = live.now.images > stamps.images;
+            if (checkShared || checkImages) {
                 for (const auto& span : learn.imageSpans) {
-                    if (Events::Shared().ChangedSince(span.address, span.bytes, stamps.shared) || Events::Images().ChangedSince(span.address, span.bytes, stamps.images)) return fail(Check::Images);
+                    if ((checkShared && Events::Shared().ChangedSince(span.address, span.bytes, stamps.shared))
+                        || (checkImages && Events::Images().ChangedSince(span.address, span.bytes, stamps.images))) {
+                        return fail(Check::Images);
+                    }
                 }
+                learn.stamps.Advance(live.now);
             }
         }
         auto& resolved = out.stages[index];

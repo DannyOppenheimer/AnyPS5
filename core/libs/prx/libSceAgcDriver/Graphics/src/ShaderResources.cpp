@@ -43,6 +43,9 @@
 #include <functional>
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#endif
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -7699,7 +7702,11 @@ void DescriptorCache::release(const SetAllocation& allocation, std::shared_ptr<c
     if (pool.handle != allocation.pool || pool.liveSets == 0) std::terminate();
     if (freeDescriptorSets != nullptr && freeDescriptorSets(context.device, allocation.pool, 1, &allocation.set) != VK_SUCCESS) std::terminate();
     if (--pool.liveSets != 0) return;
+#if ANYPS5_UNIFIED
+    if (Unified::CommandEncoder::ResetCompletedDescriptorPool(context.device, pool.handle, 0, resetPool) != VK_SUCCESS) std::terminate();
+#else
     if (resetPool(context.device, pool.handle, 0) != VK_SUCCESS) std::terminate();
+#endif
     pool.exhausted = false;
 }
 

@@ -3,6 +3,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#endif
 #include "prx/libSceAgcDriver/Graphics/shaders/PackedMerge_spv.h"
 #include <array>
 #include <limits>
@@ -170,7 +173,11 @@ private:
                 }
             }
             if (next < pools.size()) {
+#if ANYPS5_UNIFIED
+                Check(Unified::CommandEncoder::ResetCompletedDescriptorPool(context.device, pools[next], 0, context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool")), "vkResetDescriptorPool staged merge");
+#else
                 Check(context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool")(context.device, pools[next], 0), "vkResetDescriptorPool staged merge");
+#endif
             } else {
                 const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, setsPerPool * 2u};
                 VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};

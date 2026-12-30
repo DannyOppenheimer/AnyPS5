@@ -60,14 +60,17 @@ inline std::optional<Pm4::MemoryCopy> Runner::memoryCopyOf(std::span<const std::
     return Pm4::MemoryCopy{from, to, bytes};
 }
 
-inline void Runner::submitSoon(Graphics::Recorder& recorder) {
+inline void Runner::submitSoon(Graphics::Recorder& recorder, bool urgent) {
     if (inRow) {
         owesSubmit = true;
         return;
     }
     const auto now = TickClock::now();
     const auto recentSubmit = loadSharedSubmit();
-    if (recentSubmit.time_since_epoch().count() != 0 && now - recentSubmit < WaitSubmitInterval) {
+    const auto interval = (!urgent && recorder.RenderPassOpen() && !Graphics::Recorder::PendingUrgentSince().has_value())
+        ? std::max(WaitSubmitInterval, PassLabelDeadline * 2)
+        : WaitSubmitInterval;
+    if (recentSubmit.time_since_epoch().count() != 0 && now - recentSubmit < interval) {
         totals().submitsDeferred.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -266,7 +269,7 @@ inline void Runner::store(VulkanDevice& device, const Item& item) {
             const auto select = (item.words[2] >> 24u) & 7u;
             if (select != 0u && select != 3u) {
                 raise(context, item.words[7] & 0x0fffffffu);
-                submitSoon(*context.recorder);
+                submitSoon(*context.recorder, true);
             }
         }
         return;
