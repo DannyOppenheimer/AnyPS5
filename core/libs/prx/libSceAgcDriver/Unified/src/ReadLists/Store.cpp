@@ -171,7 +171,7 @@ void Lookup(const StageKey& key, std::span<const std::uint32_t> userData, Found&
     const auto hash = key.Hash();
     const auto set = static_cast<std::size_t>(hash % Table::Sets);
     {
-        std::lock_guard lock(held.stripes[set % Table::Stripes]);
+        std::shared_lock lock(held.stripes[set % Table::Stripes]);
         for (const auto& entry : held.sets[set]) {
             if (entry.list == nullptr || !(entry.key == key)) continue;
             if (entry.list->shape == nullptr) found.refused = true;
@@ -183,7 +183,8 @@ void Lookup(const StageKey& key, std::span<const std::uint32_t> userData, Found&
 }
 
 void Touch(const ReadList& list) {
-    list.used.Store(table().clock.fetch_add(1, std::memory_order_relaxed) + 1u);
+    const auto now = table().clock.load(std::memory_order_relaxed);
+    if (list.used.Load() != now) list.used.Store(now);
 }
 
 void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {

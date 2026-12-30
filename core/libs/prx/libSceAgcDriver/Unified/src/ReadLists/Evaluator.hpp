@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_READLISTS_EVALUATOR_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_READLISTS_EVALUATOR_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/src/ReadLists/Shared.hpp"
 
 namespace AgcDriver::Unified::ReadLists {
@@ -199,9 +200,9 @@ struct Entry {
 struct Table {
     static constexpr std::size_t Sets = 4096;
     static constexpr std::size_t Stripes = 64;
-    std::array<std::mutex, Stripes> stripes;
+    std::array<SrwMutex, Stripes> stripes;
     std::array<std::vector<Entry>, Sets> sets{};
-    std::atomic<std::uint64_t> clock{0};
+    std::atomic<std::uint64_t> clock{1};
 };
 
 Table& table() {

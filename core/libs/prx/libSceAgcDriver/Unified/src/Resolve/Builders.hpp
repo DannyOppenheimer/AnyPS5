@@ -150,11 +150,12 @@ private:
             job->reason = error.what();
         }
         setResolvingQueue(~0u);
-        {
+        job->done.store(true, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (job->doneWaiters.load(std::memory_order_acquire) != 0u) {
             std::lock_guard doneLock(job->doneMutex);
-            job->done.store(true, std::memory_order_release);
+            job->doneCv.notify_all();
         }
-        job->doneCv.notify_all();
         if (job->renew) {
             job->renew(*job);
             return false;

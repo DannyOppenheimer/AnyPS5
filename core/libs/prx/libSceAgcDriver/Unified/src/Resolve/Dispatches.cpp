@@ -48,13 +48,19 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::newJob(std::uint32_t queue) {
     return job;
 }
 
-inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& operation, const ResolveInput& state) {
-    auto job = std::make_shared<BuiltDrawJob>();
-    job->held = Loop::NewItem();
-    job->Op() = operation;
-    job->state.Take(state.Live(), state.versions, banksFor(operation.queue));
+inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& operation, const ResolveInput& state, bool allocateItem) {
+    auto job = newJob(operation.queue);
+    const auto patch = state.Patch();
+    job->patch.assign(patch.begin(), patch.end());
+    job->state.Take(state.Live(), state.versions, banksFor(operation.queue), patch.empty() || patch.size() >= StructKeys::PatchLimit ? 0u : state.shaderBase);
     job->submission = state.CurrentSubmission();
-    job->Item().submission = state.Held();
+    if (allocateItem) {
+        job->held = Loop::NewItem();
+        job->Op() = operation;
+        job->Item().submission = state.Held();
+    } else {
+        job->held = loopItem(operation, nullptr, state);
+    }
     job->targets = buildTargets.load(std::memory_order_acquire);
     job->memoryTicket = state.memoryTicket;
     job->finish = &Resolver::finishJob;
@@ -84,10 +90,7 @@ inline void Resolver::awaitMemory(const Operation& operation, const ResolveInput
 }
 
 inline void Resolver::holdDispatch(const Operation& operation, const ResolveInput& state) {
-    auto job = dispatchJob(operation, state);
-    const auto patch = state.Patch();
-    job->patch.assign(patch.begin(), patch.end());
-    job->held = loopItem(operation, nullptr, state);
+    auto job = dispatchJob(operation, state, false);
     job->replay = &Resolver::replayDispatch;
     auto& held = heldDraws[operation.queue];
     held.Hold(std::move(job), true);

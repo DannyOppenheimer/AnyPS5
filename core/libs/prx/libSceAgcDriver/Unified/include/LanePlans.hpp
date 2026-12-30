@@ -129,6 +129,19 @@ struct StageSource {
     std::uint32_t pointerAt = NoWord;
 };
 
+struct AtomicPointer {
+    std::atomic<const void*> value{nullptr};
+    AtomicPointer() = default;
+    explicit AtomicPointer(const void* ptr) : value(ptr) {}
+    AtomicPointer(const AtomicPointer& other) : value(other.value.load(std::memory_order_relaxed)) {}
+    AtomicPointer& operator=(const AtomicPointer& other) {
+        value.store(other.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
+    [[nodiscard]] const void* Load() const noexcept { return value.load(std::memory_order_acquire); }
+    void Store(const void* ptr) noexcept { value.store(ptr, std::memory_order_release); }
+};
+
 struct PlanStage {
     StageSource source;
     StageProgram program;
@@ -139,6 +152,7 @@ struct PlanStage {
     bool allDirectImagesDeferred = false;
     std::vector<std::uint16_t> deferredImageIndex;
     std::vector<std::uint16_t> deferredUseIndex;
+    mutable AtomicPointer gpuImagesRegistered{};
 };
 
 struct ImagePlaces {
@@ -201,7 +215,7 @@ struct Plan {
     std::uint32_t instancePatches = 0;
     std::size_t bytes = 0;
     RecordAhead::PipelineSlot pipeline;
-    mutable std::atomic<std::uint64_t> used{0};
+    alignas(64) mutable std::atomic<std::uint64_t> used{0};
     mutable std::atomic<std::uint64_t> lastAccess{0};
     mutable std::atomic<bool> sleepersAsked{false};
 };

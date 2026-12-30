@@ -181,8 +181,15 @@ inline void Resolver::drainQueue(std::uint32_t queue, std::size_t keepLimit, boo
         {
             const LaneStage watched(queue, why != nullptr ? why : waitFor->dispatch ? "awaiting a pooled dispatch build" : "awaiting a pooled draw build");
             static_cast<void>(Waits::Enabled() && Waits::Spin(Waits::Kind::Lane, [&] { return waitFor->done.load(std::memory_order_acquire); }));
-            std::unique_lock doneLock(waitFor->doneMutex);
-            waitFor->doneCv.wait(doneLock, [&] { return waitFor->done.load(std::memory_order_acquire); });
+            if (!waitFor->done.load(std::memory_order_acquire)) {
+                waitFor->doneWaiters.fetch_add(1u, std::memory_order_acq_rel);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!waitFor->done.load(std::memory_order_acquire)) {
+                    std::unique_lock doneLock(waitFor->doneMutex);
+                    waitFor->doneCv.wait(doneLock, [&] { return waitFor->done.load(std::memory_order_acquire); });
+                }
+                waitFor->doneWaiters.fetch_sub(1u, std::memory_order_release);
+            }
         }
         StageCosts::Note(StageCosts::Stage::Resolve, elapsed(wallStarted), 0u);
     }

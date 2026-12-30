@@ -422,6 +422,10 @@ private:
     std::uint64_t large = 0;
     std::uint64_t unplain = 0;
     std::uint64_t refusedCopies = 0;
+    std::uint64_t answeredCount = 0;
+    std::uint64_t openRunsCount = 0;
+    std::uint64_t leavesInputsCount = 0;
+    std::uint64_t leavesConstantsCount = 0;
     Layout layout;
     std::uint32_t wantedCount = 0;
     std::uint32_t vertexCount = 0;

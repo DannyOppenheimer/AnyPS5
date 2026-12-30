@@ -245,6 +245,7 @@ struct BuiltDrawJob : JobFacts {
     JobState state;
     std::vector<PatchWord> patch;
     std::atomic<bool> done{false};
+    std::atomic<std::uint32_t> doneWaiters{0};
     SrwMutex doneMutex;
     SrwCondVar doneCv;
 
@@ -256,6 +257,7 @@ struct BuiltDrawJob : JobFacts {
         static_cast<JobFacts&>(*this) = JobFacts{};
         patch.clear();
         done.store(false, std::memory_order_relaxed);
+        doneWaiters.store(0u, std::memory_order_relaxed);
     }
 
     void Release() {

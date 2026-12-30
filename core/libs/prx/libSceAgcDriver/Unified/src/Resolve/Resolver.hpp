@@ -25,7 +25,7 @@ public:
     void awaitTurn(std::uint32_t queue);
     [[nodiscard]] SharedBanks& banksFor(std::uint32_t queue);
     [[nodiscard]] std::shared_ptr<BuiltDrawJob> newJob(std::uint32_t queue);
-    std::shared_ptr<BuiltDrawJob> dispatchJob(const Operation& operation, const ResolveInput& state);
+    std::shared_ptr<BuiltDrawJob> dispatchJob(const Operation& operation, const ResolveInput& state, bool allocateItem = true);
     std::shared_ptr<BuiltDrawJob> drawJob(const Operation& operation, const ResolveInput& state);
 
     static bool poolsReplays(std::uint32_t queue) {

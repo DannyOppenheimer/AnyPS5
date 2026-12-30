@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawPacks.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
@@ -115,9 +116,10 @@ private:
 
     void give(std::unique_ptr<Pack> pack) {
         for (auto& chunk : pack->chunks) chunk.reset();
+        const std::size_t limit = CpuCacheProfile::Current().nonTemporalStaging ? LeastKept : SpareLimit;
         std::vector<std::unique_ptr<Pack>> unused;
         std::lock_guard lock(mutex);
-        if (spare.size() < SpareLimit) spare.push_back(std::move(pack));
+        if (spare.size() < limit) spare.push_back(std::move(pack));
         if (++given < GivenPerLook) return;
         given = 0;
         if (const auto idle = std::min(std::exchange(fewest, spare.size()), spare.size()); idle > LeastKept) {
@@ -540,6 +542,10 @@ void Writer::Close() {
     add(shared.large, std::exchange(large, 0u));
     add(shared.unplain, std::exchange(unplain, 0u));
     add(shared.full, std::exchange(refusedCopies, 0u));
+    add(shared.answered, std::exchange(answeredCount, 0u));
+    add(shared.openRuns, std::exchange(openRunsCount, 0u));
+    add(shared.leavesInputs, std::exchange(leavesInputsCount, 0u));
+    add(shared.leavesConstants, std::exchange(leavesConstantsCount, 0u));
     pack.reset();
     state.reset();
     called.reset();
@@ -671,7 +677,7 @@ std::uint64_t Writer::copy(std::uint64_t address, std::uint64_t bytes) {
         ++refusedCopies;
         return 0u;
     }
-    std::memcpy(chunk->bytes.data() + chunkUsed, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(bytes));
+    CpuCacheProfile::CopyStaging(chunk->bytes.data() + chunkUsed, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(bytes));
     const auto device = chunk->device + chunkUsed;
     chunkUsed += size;
     copied = true;
@@ -848,11 +854,10 @@ bool Writer::AnswerMemory(const Reference& reference) {
     if (const auto why = answer(before, pack->draws[reference.index], out)) return refuse(*why);
     if (memory.removals() != removals) return refuse(Unanswered::Removals);
     if (given == 0u) pack->removals = removals;
-    auto& shared = tally();
-    shared.answered.fetch_add(1u, std::memory_order_relaxed);
-    if (out.openRunsEnd != openRuns) shared.openRuns.fetch_add(out.openRunsEnd - openRuns, std::memory_order_relaxed);
-    if (out.leavesInputs) shared.leavesInputs.fetch_add(1u, std::memory_order_relaxed);
-    if (out.leavesConstants) shared.leavesConstants.fetch_add(1u, std::memory_order_relaxed);
+    ++answeredCount;
+    if (out.openRunsEnd != openRuns) openRunsCount += out.openRunsEnd - openRuns;
+    if (out.leavesInputs) ++leavesInputsCount;
+    if (out.leavesConstants) ++leavesConstantsCount;
     openRuns = out.openRunsEnd;
     pack->answers[reference.index] = out;
     std::ranges::copy(placedSpans, pack->served.begin() + before.spansEnd);

@@ -543,8 +543,10 @@ void Select(const Found& found, const Live& live, Candidates& out) try {
 }
 
 void Touch(const Plan& plan, std::uint64_t frame) {
-    if (plan.used.load(std::memory_order_relaxed) != frame) plan.used.store(frame, std::memory_order_relaxed);
-    plan.lastAccess.store(static_cast<std::uint64_t>(Waits::Now()), std::memory_order_relaxed);
+    if (plan.used.load(std::memory_order_relaxed) != frame) {
+        plan.used.store(frame, std::memory_order_relaxed);
+        plan.lastAccess.store(static_cast<std::uint64_t>(Waits::Now()), std::memory_order_relaxed);
+    }
 }
 
 void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
@@ -986,7 +988,10 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         resolved.tableMap = std::move(tableMap);
         if (stage.tableMap != nullptr) {
             if (auto* table = GpuImages::Installed(); table != nullptr && resolved.program.variant != nullptr && resolved.program.capture != nullptr) {
-                table->Register(GpuImages::UsesOf(resolved.program.variant->info, resolved.program.capture->snapshot));
+                if (stage.gpuImagesRegistered.Load() != table) {
+                    table->Register(GpuImages::UsesOf(resolved.program.variant->info, resolved.program.capture->snapshot));
+                    stage.gpuImagesRegistered.Store(table);
+                }
             }
         }
         std::string reason;
