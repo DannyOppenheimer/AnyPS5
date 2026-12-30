@@ -90,10 +90,12 @@ inline void Resolver::awaitMemory(const Operation& operation, const ResolveInput
 }
 
 inline void Resolver::holdDispatch(const Operation& operation, const ResolveInput& state) {
+    auto& held = heldDraws[operation.queue];
+    const std::uint64_t groupKey = operation.barrierEpoch != 0u ? operation.barrierEpoch : operation.submission;
+    if (PassUnits::Enabled() && !held.Empty() && !held.SameGroup(true, groupKey)) sendHeldDraws(operation.queue);
     auto job = dispatchJob(operation, state, false);
     job->replay = &Resolver::replayDispatch;
-    auto& held = heldDraws[operation.queue];
-    held.Hold(std::move(job), true);
+    held.Hold(std::move(job), true, true, groupKey);
     if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
 }
 
@@ -119,10 +121,12 @@ inline bool Resolver::replayDispatch(void* resolver, BuiltDrawJob& job) {
 }
 
 inline void Resolver::holdDraw(const Operation& operation, const ResolveInput& state) {
+    auto& held = heldDraws[operation.queue];
+    const std::uint64_t groupKey = state.versions.context;
+    if (PassUnits::Enabled() && !held.Empty() && !held.SameGroup(false, groupKey)) sendHeldDraws(operation.queue);
     auto job = drawJob(operation, state);
     job->replay = &Resolver::replayHeld;
-    auto& held = heldDraws[operation.queue];
-    held.Hold(std::move(job), true);
+    held.Hold(std::move(job), true, false, groupKey);
     if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
 }
 

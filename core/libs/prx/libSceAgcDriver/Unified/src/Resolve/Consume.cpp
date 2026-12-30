@@ -37,8 +37,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
                 pushReplayed(operation, state, std::move(attempt.resolved), true, std::move(early), std::move(attempt.packed));
                 return;
             }
-            auto job = dispatchJob(operation, state);
-            job->held = loopItem(operation, nullptr, state);
+            auto job = dispatchJob(operation, state, false);
             job->Item().early = early;
             job->early = std::move(early);
             takeAttempt(*job, std::move(attempt));

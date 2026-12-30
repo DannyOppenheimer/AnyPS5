@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PassUnit.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
 #include "prx/libSceAgcDriver/Unified/tests/PlanDifference.hpp"
@@ -1120,6 +1121,26 @@ void testHeldBatch() {
     held.Hold(std::make_shared<int>(0), true);
     for (int marker = 0; marker < 15; ++marker) held.Hold(std::make_shared<int>(marker), false);
     Expect(held.Full(2u), "batch: many markers fill it too");
+    static_cast<void>(held.Take());
+    Expect(!held.HasGroup() && held.SameGroup(false, 42u), "batch: empty batch accepts any pass group");
+    held.Hold(std::make_shared<int>(10), true, false, 42u);
+    Expect(held.HasGroup() && held.SameGroup(false, 42u) && !held.SameGroup(false, 43u) && !held.SameGroup(true, 42u), "batch: tracks pass and compute epoch group identity");
+    static_cast<void>(held.Take());
+    Expect(!held.HasGroup(), "batch: taking resets pass group");
+
+    PassUnits::WorkerBumpArena arena(4096u);
+    void* p0 = arena.Allocate(1024u, 64u);
+    void* p1 = arena.Allocate(1024u, 64u);
+    Expect(p0 != nullptr && p1 != nullptr && (reinterpret_cast<std::uintptr_t>(p0) & 63u) == 0u && arena.SlabCount() == 1u, "pass unit arena allocates aligned memory from first slab");
+    arena.MarkActiveRetire(5u);
+    void* p2 = arena.Allocate(3072u, 64u);
+    Expect(p2 != nullptr && arena.SlabCount() == 2u, "pass unit arena spills to second slab when full");
+    arena.RetireThrough(5u);
+    void* p3 = arena.Allocate(256u, 64u);
+    Expect(p3 == p0, "pass unit arena recycles retired slab LIFO for hot cache reuse");
+    const std::array<PassUnits::Range, 5> raw{{{0x3000u, 0x4000u, false}, {0x1000u, 0x1800u, false}, {0x1400u, 0x2000u, true}, {0x2000u, 0x2400u, false}, {0x5000u, 0x5000u, false}}};
+    const auto merged = PassUnits::BuildRangeUnion(arena, raw);
+    Expect(merged.size() == 2u && merged[0].begin == 0x1000u && merged[0].end == 0x2400u && merged[0].write && merged[1].begin == 0x3000u && merged[1].end == 0x4000u && !merged[1].write, "pass unit range union sorts, deduplicates, and merges overlapping and adjacent ranges");
 }
 
 void testDifference() {

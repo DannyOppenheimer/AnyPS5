@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_SRC_RESOLVE_JOBS_HPP
 
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PassUnit.hpp"
 #include "prx/libSceAgcDriver/Unified/src/Resolve/Shared.hpp"
 
 namespace AgcDriver::Unified::Resolve {
@@ -161,7 +162,8 @@ std::size_t poolWorkers() {
 }
 
 std::size_t pooledReplayBatch() {
-    return RecordAhead::OnBuilders() ? std::size_t{16} : std::size_t{0};
+    if (!RecordAhead::OnBuilders()) return std::size_t{0};
+    return PassUnits::Enabled() ? PassUnits::PassUnitCap : std::size_t{16};
 }
 
 struct CatchUp {

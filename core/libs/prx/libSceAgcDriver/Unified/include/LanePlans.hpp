@@ -347,10 +347,19 @@ public:
 
     [[nodiscard]] bool Empty() const { return ordered.empty(); }
     [[nodiscard]] bool Full(std::size_t limit) const { return places.size() >= limit || ordered.size() >= 8u * limit; }
+    [[nodiscard]] bool HasGroup() const { return hasGroup; }
+    [[nodiscard]] bool SameGroup(bool dispatch, std::uint64_t key) const { return !hasGroup || (groupDispatch == dispatch && groupKey == key); }
 
-    void Hold(std::shared_ptr<Job> job, bool works) {
+    void Hold(std::shared_ptr<Job> job, bool works, bool dispatch = false, std::uint64_t key = 0u) {
         if (ordered.capacity() == 0u) ordered.reserve(Room);
-        if (works) places.push_back(ordered.size());
+        if (works) {
+            if (!hasGroup) {
+                hasGroup = true;
+                groupDispatch = dispatch;
+                groupKey = key;
+            }
+            places.push_back(ordered.size());
+        }
         ordered.push_back(std::move(job));
     }
 
@@ -359,6 +368,9 @@ public:
         taken.work.reserve(places.size());
         for (const auto place : places) taken.work.push_back(taken.ordered[place]);
         places.clear();
+        hasGroup = false;
+        groupDispatch = false;
+        groupKey = 0u;
         return taken;
     }
 
@@ -367,6 +379,9 @@ private:
 
     std::vector<std::shared_ptr<Job>> ordered;
     std::vector<std::size_t> places;
+    bool hasGroup = false;
+    bool groupDispatch = false;
+    std::uint64_t groupKey = 0u;
 };
 
 template <typename Object, std::size_t Most = 4096u>
