@@ -83,22 +83,15 @@ inline void Resolver::awaitMemory(const Operation& operation, const ResolveInput
     Intake::AwaitMemory(state.memoryTicket);
 }
 
-inline bool Resolver::poolsDispatch(const Operation& operation, const ResolveInput& state) {
-    return state.memoryTicket != 0u && poolsReplays(operation.queue) && !Intake::MemoryCollected(state.memoryTicket);
-}
-
-inline void Resolver::poolDispatch(const Operation& operation, const ResolveInput& state) {
+inline void Resolver::holdDispatch(const Operation& operation, const ResolveInput& state) {
     auto job = dispatchJob(operation, state);
     const auto patch = state.Patch();
     job->patch.assign(patch.begin(), patch.end());
     job->held = loopItem(operation, nullptr, state);
     job->replay = &Resolver::replayDispatch;
-    {
-        std::lock_guard pendingLock(pendingMutex);
-        pushPendingLocked(operation.queue, job);
-    }
-    builderPool.Submit(std::move(job), [this](std::uint32_t queue) { askCommit(queue); }, [this](ProgramSet& programs) { prepareTables(programs); });
-    drainQueue(operation.queue, PendingLimit, false, "awaiting builds: pending limit at a dispatch");
+    auto& held = heldDraws[operation.queue];
+    held.Hold(std::move(job), true);
+    if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
 }
 
 inline bool Resolver::replayDispatch(void* resolver, BuiltDrawJob& job) {
@@ -115,6 +108,7 @@ inline bool Resolver::replayDispatch(void* resolver, BuiltDrawJob& job) {
     job.Item().resolved = std::move(attempt.resolved);
     job.Item().pack = std::move(attempt.packed.pack);
     job.Item().packDraw = attempt.packed.index;
+    Record::AnswerOnBuilder(job.Item().pack, job.Item().packDraw, job.Op().submission);
     job.passthrough = true;
     job.replayed = true;
     return true;
@@ -189,6 +183,7 @@ inline bool Resolver::replayHeld(void* resolver, BuiltDrawJob& job) {
     job.passthrough = true;
     job.replayed = true;
     job.Item().prepared = Record::PrepareOnBuilder(*job.Item().resolved, job.Op().submission);
+    Record::AnswerOnBuilder(job.Item().pack, job.Item().packDraw, job.Op().submission);
     if (job.Item().parameters && job.Item().offsetRefusal == nullptr) job.Item().follows = DrawPacks::NoteCall({job.Item().pack, job.Item().packDraw}, job.Item().resolved, *job.Item().parameters);
     return true;
 }

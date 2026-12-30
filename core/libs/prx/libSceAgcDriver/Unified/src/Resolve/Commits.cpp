@@ -104,6 +104,7 @@ inline void Resolver::finishJob(void* resolver, BuiltDrawJob& job) {
             if (item.parameters && item.offsetRefusal == nullptr) item.follows = DrawPacks::NoteCall({item.pack, item.packDraw}, draw, *item.parameters);
         }
     }
+    Record::AnswerOnBuilder(item.pack, item.packDraw, job.Op().submission);
     item.resolved = std::move(draw);
     job.replayed = item.resolved != nullptr;
     job.passthrough = true;

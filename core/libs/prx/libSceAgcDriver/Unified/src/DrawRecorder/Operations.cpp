@@ -301,6 +301,7 @@ inline bool DrawRecorder::StorePassesChains(std::uint64_t address, std::uint64_t
 
 inline bool DrawRecorder::storePasses(std::uint64_t address, std::uint64_t bytes, std::uint32_t count) {
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
+    settleSeen(main);
     const auto* table = Resolve::Surfaces();
     const auto written = [&](const auto& range) { return range.first < address + bytes && address < range.second; };
     const bool passes = table != nullptr && !main.chainRanges.Seen(address, bytes) && !table->OccupiedIn(span) && std::ranges::none_of(registeredWrites.ranges, written) && Images::Depths().OverlappingIn(span).empty();

@@ -67,7 +67,31 @@ bool plain(std::uint64_t address, std::uint64_t bytes) {
     return std::ranges::none_of(gpuPages, [&](std::uint64_t page) { return page < address + bytes && address < page + Page; });
 }
 
-constexpr DrawPacks::Memory TestMemory{&plain, [] { return changes; }, nullptr, [] { return checks; }};
+constexpr std::uint64_t Mirror = 0x700000000000ull;
+constexpr std::uint64_t MirrorHandle = 0x77ull;
+std::map<std::uint64_t, std::uint64_t> settledPages;
+std::set<std::uint64_t> unmappedPages;
+std::uint64_t removals = 1;
+
+std::uint64_t settled(std::uint64_t address, std::uint64_t bytes, bool) {
+    std::uint64_t least = 50;
+    for (auto page = address & ~(Page - 1u); page < address + bytes; page += Page) {
+        if (const auto found = settledPages.find(page); found != settledPages.end()) least = std::min(least, found->second);
+    }
+    return least;
+}
+
+bool mapped(std::uint64_t address, std::uint64_t bytes) {
+    return std::ranges::none_of(unmappedPages, [&](std::uint64_t page) { return page < address + bytes && address < page + Page; });
+}
+
+bool place(std::uint64_t address, std::uint64_t bytes, DrawChain::Served& out) {
+    if (!mapped(address, bytes)) return false;
+    out = {Mirror + address, MirrorHandle, address - Page};
+    return true;
+}
+
+constexpr DrawPacks::Memory TestMemory{&plain, [] { return changes; }, nullptr, [] { return checks; }, &settled, &mapped, &place, [] { return removals; }};
 
 struct ArenaMemory {
     std::shared_ptr<std::vector<std::byte>> bytes;
@@ -465,6 +489,98 @@ void testRuns() {
     for (std::uint32_t at = 1; at < entry.runsEnd; ++at) apart = apart && pack.runs[at - 1u].begin <= pack.runs[at].begin && (pack.runs[at - 1u].end < pack.runs[at].begin || !pack.runs[at - 1u].SameKind(pack.runs[at]));
     Expect(apart && entry.runsEnd != 0u && entry.runsEnd < entry.spansEnd + entry.readsEnd + entry.constantsEnd, "neighbouring pages of one kind are one run");
     Expect(pack.draws[1].runsEnd > entry.runsEnd, "a draw with new memory brings runs of its own");
+    bool same = true;
+    std::uint32_t reads = 0;
+    for (std::uint32_t draw = 0, at = 0; draw < 2u; ++draw) {
+        for (; at < pack.draws[draw].runsEnd; ++at) {
+            const auto& run = pack.runs[at];
+            same = same && pack.ranges[at] == DrawPacks::GuestRange{run.begin, run.end};
+            if (run.reads) same = same && pack.readRuns[reads++] == DrawPacks::GuestRange{run.begin, run.end - run.begin};
+        }
+        same = same && pack.draws[draw].readRunsEnd == reads;
+    }
+    Expect(same && reads != 0u && reads < pack.draws[1].runsEnd, "the ranges of the runs and those that count as reads are listed as well");
+}
+
+void testAnswers() {
+    constexpr std::uint64_t Wide = Vertices + 0x4000000u;
+    constexpr std::uint64_t Small = Vertices + 0x200000u;
+    constexpr std::uint64_t Decoded = Targets + 0x30000000u;
+    constexpr std::uint64_t Large = Targets + 0x20000000u;
+    constexpr std::uint64_t Step = 0x100000u;
+    Arena arena;
+    const ArenaMemory memory(arena, 4);
+    const Programs programs;
+    PagesOf guest(64);
+    Writer writer(arena, TestMemory);
+    const auto drawOf = [&](std::size_t page) {
+        auto draw = makeDraw(programs);
+        draw.stages[0].program.vertexAttributes = {attributeAt(Small + page * Step, 32, 100), attributeAt(Wide + page * Step, 32, 4000)};
+        draw.stages[0].knownBuffers[0] = knownAt(guest.At(page * Page), 64);
+        draw.stages[0].knownBuffers[1] = knownAt(guest.At((36u + page * 2u) * Page), Page + 64u);
+        draw.stages[1].knownBuffers[0] = knownAt(guest.At((8u + page * 4u) * Page), 2u * Page);
+        draw.stages[1].knownBuffers[2] = knownAt(Large + page * Step, DrawInputs::KnownCopyLimitBytes + 64u);
+        setReads(draw, {{Targets + 0x10000000u + page * Page, 100}}, {{Decoded + page * Step, 3u * Page}});
+        return draw;
+    };
+    const auto constantOf = [&](std::size_t page) { return guest.At((8u + page * 4u) * Page); };
+    settledPages = {{Wide, 9}, {Small + Step, 0}, {Wide + 2u * Step + Page, 0}, {constantOf(3), 0}};
+    unmappedPages = {Decoded + 2u * Step + Page, Large + 4u * Step};
+    std::vector<Reference> added;
+    for (std::size_t page = 0; page < 5u; ++page) added.push_back(writer.Add(drawOf(page), indexed()));
+    for (const auto& reference : added) {
+        Expect(reference && reference.pack == added.front().pack, "the draws share a pack");
+        if (!reference || reference.pack != added.front().pack) return;
+    }
+    const auto& pack = *added.front().pack;
+    Expect(!writer.AnswerMemory(added.front()) && pack.answered.load() == 0u, "only the newest draw is answered for");
+    writer.Close();
+    const auto bitOf = [](const Pack& held, std::uint32_t draw) { return (held.answered.load(std::memory_order_acquire) >> draw & 1u) != 0u; };
+    const auto lackingOf = [](const Pack& held, std::uint32_t draw) {
+        std::uint32_t lacking = 0;
+        bool right = true;
+        for (auto at = draw != 0u ? held.draws[draw - 1u].spansEnd : 0u; at < held.draws[draw].spansEnd; ++at) {
+            lacking += held.served[at] == DrawChain::Served{} ? 1u : 0u;
+            right = right && (held.served[at] == DrawChain::Served{} || held.served[at] == DrawChain::Served{Mirror + held.spans[at].address, MirrorHandle, held.spans[at].address - Page});
+        }
+        for (auto at = draw != 0u ? held.draws[draw - 1u].constantsEnd : 0u; at < held.draws[draw].constantsEnd; ++at) {
+            const bool copied = held.constants[at].device != 0u;
+            lacking += !copied && held.places[at] == 0u ? 1u : 0u;
+            right = right && (held.places[at] == 0u || (!copied && held.places[at] == Mirror + held.constants[at].address));
+        }
+        Expect(right, "a place that is given is the one in the mirror");
+        return lacking;
+    };
+    const auto answer = [&](std::size_t page) {
+        const auto reference = writer.Add(drawOf(page), indexed());
+        Expect(reference && writer.AnswerMemory(reference) && bitOf(*reference.pack, reference.index), "a draw is answered for once it is packed");
+        return reference;
+    };
+    const auto first = answer(0);
+    const auto& held = *first.pack;
+    Expect(held.removals == removals && held.answers[0].settled == 9u && held.answers[0].openRunsEnd == 0u && !held.answers[0].leavesInputs && !held.answers[0].leavesConstants && lackingOf(held, 0) == 0u, "settled and mapped memory leaves nothing open, and the answer holds up to the oldest check it rests on");
+    const auto second = answer(1);
+    Expect(second.pack == first.pack && held.answers[1].openRunsEnd == 0u && held.answers[1].leavesInputs && !held.answers[1].leavesConstants && lackingOf(held, 1) == 1u && held.answers[1].settled == 50u, "a small input the game still writes is left to the recorder, the rest is answered");
+    const auto third = answer(2);
+    const auto open = std::span(held.openRuns).first(held.answers[2].openRunsEnd);
+    const auto names = [&](std::uint64_t page) { return std::ranges::any_of(open, [&](std::uint16_t run) { return run >= held.draws[1].runsEnd && run < held.draws[2].runsEnd && held.runs[run].begin <= page && page < held.runs[run].end; }); };
+    Expect(third.pack == first.pack && open.size() == 2u && names(Wide + 2u * Step + Page) && names(Decoded + 2u * Step + Page) && !held.answers[2].leavesInputs, "ranges that are still written or not mapped are named one by one");
+    const auto fourth = answer(3);
+    const auto fifth = answer(4);
+    Expect(held.answers[3].leavesConstants && lackingOf(held, 3) == 1u && held.answers[3].openRunsEnd == open.size(), "a constant that is still written is left open");
+    Expect(held.answers[4].leavesConstants && lackingOf(held, 4) == 1u && fourth.pack == fifth.pack, "and so is one without a place");
+    const auto sixth = answer(3);
+    Expect(sixth.pack == first.pack && held.draws[5].constantsEnd == held.draws[4].constantsEnd && held.answers[5].leavesConstants && !held.answers[5].leavesInputs, "a draw that shares such a constant says so too, although it brought none");
+    const auto seventh = answer(1);
+    Expect(seventh.pack == first.pack && held.draws[6].spansEnd == held.draws[5].spansEnd && held.answers[6].leavesInputs && !held.answers[6].leavesConstants, "the same goes for an input");
+    ++removals;
+    const auto eighth = writer.Add(drawOf(5), indexed());
+    Expect(eighth.pack == first.pack && !writer.AnswerMemory(eighth) && !bitOf(held, 7) && lackingOf(held, 7) == 5u, "behind a change of the mirror nothing is answered in the same pack");
+    writer.Close();
+    Expect(answer(0).pack->removals == removals, "the next pack goes on");
+    --removals;
+    settledPages.clear();
+    unmappedPages.clear();
 }
 
 void testMapChanges() {
@@ -1137,12 +1253,58 @@ void testBlocks() {
     Expect(expander->Compared() == 2u && expander->Differed() == 1u, "a difference is counted");
 }
 
+void testPlacesOfThePack() {
+    Arena arena;
+    const ArenaMemory memory(arena, 4);
+    const Programs programs;
+    PagesOf guest(16);
+    Writer writer(arena, TestMemory);
+    auto draw = makeDraw(programs);
+    draw.stages[0].knownBuffers[0] = knownAt(guest.At(0), 64);
+    draw.stages[1].knownBuffers[0] = knownAt(guest.At(4u * Page), 2u * Page);
+    setReads(draw, {});
+    const auto added = addNoted(writer, std::move(draw), indexed());
+    Expect(added.reference && writer.AnswerMemory(added.reference), "a draw with constants in the mirror is answered");
+    if (!added.reference) return;
+    const auto& pack = *added.reference.pack;
+    EncodedDraws::Setup setup;
+    Expect(DrawPacks::LayOut(*added.draw, Alignment, setup.layout), "it can be laid out");
+    setup.pushCount = 1u;
+    setup.pushes[0] = VkPushConstantRange{VK_SHADER_STAGE_VERTEX_BIT, 0, 128};
+    auto expander = std::make_unique<EncodedDraws::Expander>();
+    expander->Open(0, setup, {});
+    expander->Take(2, added.reference.pack);
+    const auto stride = static_cast<std::uint32_t>((setup.layout.wordBytes + Alignment - 1u) / Alignment * Alignment);
+    std::vector<std::byte> ring(stride);
+    EncodedDraws::Block block;
+    block.words = ring.data();
+    block.stride = stride;
+    block.pack = 2;
+    block.count = 1;
+    const auto drawn = [&](std::uint64_t handle, std::uint64_t vertices, std::uint64_t constant) {
+        issued.clear();
+        expander->Draw(block, TakenCalls);
+        const auto bound = std::ranges::find(issued, 'v', &Issued::what);
+        const auto at = setup.layout.stages[1].known[0] - setup.layout.wordsBegin;
+        return bound != issued.end() && bound->values.front() == static_cast<std::uint32_t>(vertices) && (handle == 0u || std::ranges::find(issued, 'i', &Issued::what)->handle == handle) && (wordAt(ring, at) | (std::uint64_t{wordAt(ring, at + 4u)} << 32u)) == constant;
+    };
+    const auto span = pack.inputs[0].span;
+    Expect(drawn(MirrorHandle, pack.spans[span].address + pack.inputs[0].offset - Page, Mirror + guest.At(4u * Page)), "the encoder takes places nobody sent from the pack");
+    const EncodedDraws::Input input{span, 0x88u, 0x4000u};
+    const auto constant = pack.known[pack.draws[0].knownBegin].constant;
+    const EncodedDraws::Place place{constant, 0x990000000ull};
+    expander->Put(2, std::span(&place, 1u), std::span(&input, 1u));
+    Expect(drawn(0u, 0x4000u + pack.inputs[0].offset, 0x990000000ull), "a place that was sent comes first");
+}
+
 int main() {
     testCalls();
     testBlocks();
+    testPlacesOfThePack();
     testWordsAndInputs();
     testLeftToRecorder();
     testRuns();
+    testAnswers();
     testMapChanges();
     testNewPacks();
     testFullPack();

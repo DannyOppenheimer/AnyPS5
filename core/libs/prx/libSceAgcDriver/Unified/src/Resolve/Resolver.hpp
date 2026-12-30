@@ -38,8 +38,7 @@ public:
     void sendHeldDraws(std::uint32_t queue);
     static bool replayHeld(void* resolver, BuiltDrawJob& job);
     static void awaitMemory(const Operation& operation, const ResolveInput& state);
-    static bool poolsDispatch(const Operation& operation, const ResolveInput& state);
-    void poolDispatch(const Operation& operation, const ResolveInput& state);
+    void holdDispatch(const Operation& operation, const ResolveInput& state);
     static bool replayDispatch(void* resolver, BuiltDrawJob& job);
     void NoteMemoryCollected(std::uint64_t ticket) { builderPool.NoteMemoryCollected(ticket); }
     [[nodiscard]] std::size_t PickedTableCount() const { return pickedTables.Size(); }

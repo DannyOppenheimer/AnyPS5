@@ -6,10 +6,12 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/KnownReads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -75,6 +77,11 @@ struct Tally {
     std::atomic<std::uint64_t> unplain{0};
     std::atomic<std::uint64_t> full{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Refusal::Count)> refusals{};
+    std::atomic<std::uint64_t> answered{0};
+    std::atomic<std::uint64_t> openRuns{0};
+    std::atomic<std::uint64_t> leavesInputs{0};
+    std::atomic<std::uint64_t> leavesConstants{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Unanswered::Count)> unanswered{};
 };
 
 Tally& tally() {
@@ -96,6 +103,7 @@ public:
         }
         if (pack == nullptr) pack = std::make_unique_for_overwrite<Pack>();
         pack->ready.store(0u, std::memory_order_relaxed);
+        pack->answered.store(0u, std::memory_order_relaxed);
         pack->id = next.fetch_add(1u, std::memory_order_relaxed) + 1u;
         return {pack.release(), [this](Pack* done) { give(std::unique_ptr<Pack>(done)); }};
     }
@@ -155,6 +163,30 @@ bool plainMemory(std::uint64_t address, std::uint64_t bytes) {
     return pages.NoGpuOwnedIn(address, bytes) && !pages.GpuWrittenIn(address, bytes) && !core.Written().Any(address, bytes) && readablePage(address, bytes);
 }
 
+std::uint64_t settledMemory(std::uint64_t address, std::uint64_t bytes, bool reads) {
+    constexpr std::uint64_t PageLimit = 262144u;
+    auto& core = MemoryCore::Get();
+    const auto& pages = core.Pages();
+    const auto now = core.BusyCheckEpoch();
+    if (pages.QuietIn(address, bytes)) return now;
+    const auto floor = core.BusyCheckFloor();
+    const std::array<GuestRange, 1> span{{{address, bytes}}};
+    return floor != 0u && pages.RegisteredIn(address, bytes) && pages.AlreadyCheckedIn(span, floor, PageLimit, true, reads) && core.BusyCheckFloor() == floor ? floor : 0u;
+}
+
+bool mappedMemory(std::uint64_t address, std::uint64_t bytes) {
+    const std::array<GuestRange, 1> span{{{address, bytes}}};
+    return ResidencyService::Get().UnmappedPagesIn(span).empty();
+}
+
+bool placeInMirror(std::uint64_t address, std::uint64_t bytes, DrawChain::Served& out) {
+    const auto first = address & ~(Page - 1u);
+    const auto place = ResidencyService::Get().Translate(first, alignUp(address + bytes, Page) - first);
+    if (!place || place->address == 0u || place->handle == 0u) return false;
+    out = {place->address + (address - first), place->handle, place->offset + (address - first)};
+    return true;
+}
+
 Writer& threadWriter() {
     static FastTls<Writer> writers;
     return writers.Get();
@@ -173,7 +205,7 @@ std::uint32_t CompareEvery() {
 }
 
 const Memory& GuestMemoryView() {
-    static constexpr Memory view{&plainMemory, [] { return Events::Shared().SettledSerial(); }, [](std::uint64_t address, std::uint64_t bytes) { return DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes)); }, [] { return MemoryCore::Get().BusyCheckEpoch(); }};
+    static constexpr Memory view{&plainMemory, [] { return Events::Shared().SettledSerial(); }, [](std::uint64_t address, std::uint64_t bytes) { return DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes)); }, [] { return MemoryCore::Get().BusyCheckEpoch(); }, &settledMemory, &mappedMemory, &placeInMirror, [] { return ResidencyService::Get().Removals(); }};
     return view;
 }
 
@@ -487,7 +519,7 @@ void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations)
         constantEntries.fill({});
         stamp = 1u;
     }
-    draws = spans = reads = pages = pagesFrom = constants = runs = chunks = inputs = known = writes = written = data = 0u;
+    draws = spans = reads = pages = pagesFrom = constants = runs = readRuns = openRuns = chunks = inputs = known = writes = written = data = 0u;
     full = false;
     largeReads.clear();
 }
@@ -520,6 +552,7 @@ std::uint32_t Writer::spanFor(std::uint64_t first, std::uint64_t last, bool vert
     }
     const auto page = first & ~(Page - 1u);
     pack->spans[spans] = {first, last - first, vertex, memory.aliased != nullptr && memory.aliased(page, alignUp(last, Page) - page)};
+    pack->served[spans] = {};
     return spans++;
 }
 
@@ -660,6 +693,7 @@ std::uint32_t Writer::constantFor(std::uint64_t address, std::uint32_t bytes, bo
     else if (!copyable(address, bytes, entry.reads, places)) ++unplain;
     else device = copy(address, bytes);
     pack->constants[constants] = {address, device, bytes, owned, places};
+    pack->places[constants] = 0u;
     return constants++;
 }
 
@@ -745,6 +779,86 @@ void Writer::addRuns(std::uint32_t spansFrom, std::uint32_t readsFrom, std::uint
         else *kept++ = *at;
     }
     runs = static_cast<std::uint32_t>(kept - pack->runs.begin());
+    for (auto at = first; at != kept; ++at) {
+        pack->ranges[static_cast<std::size_t>(at - pack->runs.begin())] = {at->begin, at->end};
+        if (at->reads) pack->readRuns[readRuns++] = {at->begin, at->end - at->begin};
+    }
+}
+
+bool Writer::settles(std::uint64_t address, std::uint64_t bytes, bool asReader, Answer& out) const {
+    const auto at = memory.settled(address, bytes, asReader);
+    if (at != 0u) out.settled = std::min(out.settled, at);
+    return at != 0u;
+}
+
+void Writer::answerRuns(const Draw& before, const Draw& entry, Answer& out) {
+    static_assert(Pack::Runs <= 0x10000u);
+    out.openRunsEnd = openRuns;
+    for (auto at = before.runsEnd; at < entry.runsEnd; ++at) {
+        const auto& run = pack->runs[at];
+        const bool holds = (!run.settles || settles(run.begin, run.end - run.begin, true, out)) && (!run.decodes || memory.mapped(run.begin, run.end - run.begin));
+        if (!holds) pack->openRuns[out.openRunsEnd++] = static_cast<std::uint16_t>(at);
+    }
+}
+
+std::optional<Unanswered> Writer::answer(const Draw& before, const Draw& entry, Answer& out) {
+    out = {};
+    out.settled = ~std::uint64_t{0};
+    answerRuns(before, entry, out);
+    placedSpans.clear();
+    for (auto at = before.spansEnd; at < entry.spansEnd; ++at) {
+        const auto& span = pack->spans[at];
+        if (span.aliased) return Unanswered::Aliased;
+        auto& place = placedSpans.emplace_back();
+        const bool holds = (span.bytes > DrawInputs::InputCopyLimitBytes || settles(span.address, span.bytes, true, out)) && memory.place(span.address, span.bytes, place);
+        if (!holds) place = {};
+    }
+    placedConstants.clear();
+    for (auto at = before.constantsEnd; at < entry.constantsEnd; ++at) {
+        const auto& constant = pack->constants[at];
+        auto& device = placedConstants.emplace_back(0u);
+        if (constant.device != 0u) continue;
+        DrawChain::Served place;
+        const bool inPlace = constant.bytes > DrawInputs::KnownCopyLimitBytes || settles(constant.address, constant.bytes, false, out);
+        if (inPlace && memory.place(constant.address, constant.bytes, place)) device = place.device;
+    }
+    for (std::uint32_t at = entry.inputsBegin; at < entry.inputsBegin + entry.vertexCount + (entry.indexed ? 1u : 0u); ++at) {
+        const auto span = pack->inputs[at].span;
+        const auto& place = span < before.spansEnd ? pack->served[span] : placedSpans[span - before.spansEnd];
+        out.leavesInputs = out.leavesInputs || place.handle == 0u;
+    }
+    for (auto at = entry.knownBegin; at < entry.copiedBegin; ++at) {
+        const auto constant = pack->known[at].constant;
+        out.leavesConstants = out.leavesConstants || (constant < before.constantsEnd ? pack->places[constant] : placedConstants[constant - before.constantsEnd]) == 0u;
+    }
+    return std::nullopt;
+}
+
+bool Writer::AnswerMemory(const Reference& reference) {
+    if (pack == nullptr || reference.pack.get() != pack.get() || reference.index + 1u != draws || memory.settled == nullptr) return false;
+    const auto refuse = [](Unanswered why) {
+        tally().unanswered[static_cast<std::size_t>(why)].fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    };
+    const auto removals = memory.removals();
+    const auto given = pack->answered.load(std::memory_order_relaxed);
+    if (given != 0u && pack->removals != removals) return refuse(Unanswered::Removals);
+    const auto before = reference.index != 0u ? pack->draws[reference.index - 1u] : Draw{};
+    Answer out;
+    if (const auto why = answer(before, pack->draws[reference.index], out)) return refuse(*why);
+    if (memory.removals() != removals) return refuse(Unanswered::Removals);
+    if (given == 0u) pack->removals = removals;
+    auto& shared = tally();
+    shared.answered.fetch_add(1u, std::memory_order_relaxed);
+    if (out.openRunsEnd != openRuns) shared.openRuns.fetch_add(out.openRunsEnd - openRuns, std::memory_order_relaxed);
+    if (out.leavesInputs) shared.leavesInputs.fetch_add(1u, std::memory_order_relaxed);
+    if (out.leavesConstants) shared.leavesConstants.fetch_add(1u, std::memory_order_relaxed);
+    openRuns = out.openRunsEnd;
+    pack->answers[reference.index] = out;
+    std::ranges::copy(placedSpans, pack->served.begin() + before.spansEnd);
+    std::ranges::copy(placedConstants, pack->places.begin() + before.constantsEnd);
+    pack->answered.store(given | std::uint32_t{1} << reference.index, std::memory_order_release);
+    return true;
 }
 
 Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
@@ -810,6 +924,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     entry.constantsEnd = constants;
     entry.chunksEnd = chunks;
     entry.runsEnd = runs;
+    entry.readRunsEnd = readRuns;
     data = static_cast<std::uint32_t>(alignUp(data + layout.Bytes(), LineBytes));
     if (std::exchange(copied, false)) std::atomic_thread_fence(std::memory_order_seq_cst);
     pack->ready.store(++draws, std::memory_order_release);
@@ -856,6 +971,18 @@ Reference AddDispatch(const Resolve::ResolvedDraw& dispatch) {
     return dispatch.readPages.prepared && TakesDispatch(dispatch) ? threadWriter().Add(dispatch, none) : Reference{};
 }
 
+bool AnswersBlocks() {
+    static const bool answers = [] {
+        const char* const value = std::getenv("APS5_RECODE_BLOCK_ANSWERS");
+        return ChecksBlocks() && (value == nullptr || std::string_view(value) != "0");
+    }();
+    return answers;
+}
+
+bool AnswerMemory(const Reference& reference) {
+    return reference && AnswersBlocks() && threadWriter().AnswerMemory(reference);
+}
+
 void Close() {
     if (Chosen() != DrawChain::Mode::Off) threadWriter().Close();
 }
@@ -884,7 +1011,7 @@ void CollectTouches(const Reference& reference, Resolve::ResolvedDraw& draw) {
 
 std::string WriterLine() {
     static SrwMutex mutex;
-    static std::array<std::uint64_t, 10 + static_cast<std::size_t>(Refusal::Count)> before{};
+    static std::array<std::uint64_t, 14 + static_cast<std::size_t>(Refusal::Count) + static_cast<std::size_t>(Unanswered::Count)> before{};
     std::lock_guard lock(mutex);
     auto& shared = tally();
     std::size_t next = 0;
@@ -915,6 +1042,12 @@ std::string WriterLine() {
         line += std::to_string(count);
         any = true;
     }
+    line += "; memory of " + std::to_string(since(shared.answered)) + " draws answered ahead, open in it";
+    line += " " + std::to_string(since(shared.openRuns)) + " ranges, inputs of " + std::to_string(since(shared.leavesInputs)) + " and constants of " + std::to_string(since(shared.leavesConstants)) + " draws; not answered because of";
+    for (std::size_t index = 0; index < shared.unanswered.size(); ++index) {
+        const auto count = since(shared.unanswered[index]);
+        if (count != 0u) line += " " + std::string(UnansweredName(static_cast<Unanswered>(index))) + " " + std::to_string(count);
+    }
     return line;
 }
 
@@ -936,6 +1069,11 @@ bool ChecksBlocks() {
     return checks;
 }
 
+std::string_view UnansweredName(Unanswered why) {
+    static constexpr std::array<std::string_view, static_cast<std::size_t>(Unanswered::Count)> names{"aliased input", "memory given up"};
+    return names[static_cast<std::size_t>(why)];
+}
+
 std::string_view BlockStopName(BlockStop stop) {
     static constexpr std::array<std::string_view, static_cast<std::size_t>(BlockStop::Count)> names{"input", "aliased input", "changed memory", "pass target", "ghost", "unsaved image", "upload", "queued store", "unmapped page", "no mirror place"};
     return names[static_cast<std::size_t>(stop)];
@@ -947,7 +1085,7 @@ std::string Line(const Counts& now, const Counts& before) {
     std::snprintf(text, sizeof(text), "[recode-draw-pack] %llu draws from packs with %llu checks, %llu of them split, %llu packs checked draw by draw, %llu packs older than the memory their draws need, %llu changed pages of constants, %llu draws from before a change of the memory map, %llu of another layout, %llu left to the usual checks; constants placed by the recorder %llu, used again %llu; left to the encoder thread %llu draws in %llu blocks", of(&Counts::packed), of(&Counts::checks), of(&Counts::split), of(&Counts::alone), of(&Counts::older), of(&Counts::changed), of(&Counts::remapped), of(&Counts::unusable), of(&Counts::left), of(&Counts::placed), of(&Counts::repeated), of(&Counts::blockDraws), of(&Counts::blocks));
     std::string line = text;
     line += "; constants copied again in place " + std::to_string(of(&Counts::renewed));
-    line += "; " + std::to_string(of(&Counts::keptMapped)) + " blocks kept over a change of the memory map elsewhere; " + std::to_string(of(&Counts::whole)) + " blocks checked whole with " + std::to_string(of(&Counts::wholeRanges)) + " ranges, of them " + std::to_string(of(&Counts::taken)) + " with changed memory; left to the check by range because of";
+    line += "; " + std::to_string(of(&Counts::keptMapped)) + " blocks kept over a change of the memory map elsewhere; " + std::to_string(of(&Counts::whole)) + " blocks checked whole with " + std::to_string(of(&Counts::wholeRanges)) + " ranges, of them " + std::to_string(of(&Counts::taken)) + " with changed memory; " + std::to_string(of(&Counts::answered)) + " blocks answered ahead (" + std::to_string(of(&Counts::openRuns)) + " ranges open, " + std::to_string(of(&Counts::answeredConstants)) + " with constants left), " + std::to_string(of(&Counts::unanswered)) + " not answered, " + std::to_string(of(&Counts::answersOutdated)) + " outdated; left to the check by range because of";
     for (std::size_t index = 0; index < now.stops.size(); ++index) {
         if (const auto count = now.stops[index] - before.stops[index]; count != 0u) line += " " + std::string(BlockStopName(static_cast<BlockStop>(index))) + " " + std::to_string(count);
     }

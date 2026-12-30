@@ -57,18 +57,111 @@ inline void DrawRecorder::verifyPackPart(Hand& hand, const Context& context, Gra
     }
 }
 
-inline std::optional<DrawPacks::BlockStop> DrawRecorder::holdBlock(Hand& hand, const Graphics::Recorder& recorder) {
+inline std::optional<DrawPacks::BlockStop> DrawRecorder::holdBlock(Hand& hand, const Graphics::Recorder& recorder, std::span<const DrawPacks::GuestRange> ranges, std::span<const DrawPacks::GuestRange> reads) {
     using DrawPacks::BlockStop;
-    if (hand.chainPairs.empty()) return std::nullopt;
-    if (!hand.computes && RecordPlans::PassFeedback(true, hand.chainPairs, passTargets)) return BlockStop::Feedback;
-    if (pendingGhostsOverlap(hand.chainSpans)) return BlockStop::Ghosts;
+    if (ranges.empty()) return std::nullopt;
+    if (!hand.computes && RecordPlans::PassFeedback(true, ranges, passTargets)) return BlockStop::Feedback;
+    if (!pendingGhosts.empty()) {
+        hand.chainSpans.clear();
+        for (const auto& [begin, end] : ranges) hand.chainSpans.emplace_back(begin, end - begin);
+        if (pendingGhostsOverlap(hand.chainSpans)) return BlockStop::Ghosts;
+    }
     refreshTapeDepth();
-    if (!hand.chainReads.empty() && !RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, hand.chainReads, {}) && readsUnsaved(hand.chainReads)) return BlockStop::Records;
-    if (RouteMemory::PublishesInFlight()) RouteMemory::AwaitPublishesOver(hand.chainPairs);
-    if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(hand.chainPairs)) return BlockStop::Uploads;
-    if (queuedStoresTouch(recorder, hand.chainPairs)) return BlockStop::Stores;
-    if (!hand.blockDecodes.empty() && !ResidencyService::Get().UnmappedPagesIn(hand.blockDecodes).empty()) return BlockStop::Unmapped;
+    if (!reads.empty() && !RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, reads, {}) && readsUnsaved(reads)) return BlockStop::Records;
+    if (RouteMemory::PublishesInFlight()) RouteMemory::AwaitPublishesOver(ranges);
+    if (RouteMemory::UploadsPendingNow() && RouteMemory::UploadsPendingNowOverlappingRanges(ranges)) return BlockStop::Uploads;
+    if (queuedStoresTouch(recorder, ranges)) return BlockStop::Stores;
     return std::nullopt;
+}
+
+inline void DrawRecorder::setPackBits(std::span<std::uint64_t> bits, std::uint32_t first, std::uint32_t end) {
+    for (auto at = first; at < end;) {
+        const auto count = std::min(end - at, 64u - at % 64u);
+        bits[at / 64u] |= (count == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << count) - 1u) << (at % 64u);
+        at += count;
+    }
+}
+
+inline std::optional<std::uint32_t> DrawRecorder::answeredThrough(const Hand& hand, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last) {
+    const auto& use = *hand.packUse;
+    if (use.mixed || use.failed || use.older || use.runDraws > index || !DrawPacks::AnswersBlocks()) return std::nullopt;
+    const auto answered = pack.answered.load(std::memory_order_acquire);
+    const auto floor = MemoryCore::Get().BusyCheckFloor();
+    if ((answered >> index & 1u) == 0u) {
+        ++packCounts.unanswered;
+        return std::nullopt;
+    }
+    if (pack.removals != hand.chainScope.removals) {
+        ++packCounts.answersOutdated;
+        return std::nullopt;
+    }
+    for (auto draw = use.runDraws; draw <= last; ++draw) {
+        if ((answered >> draw & 1u) != 0u && pack.answers[draw].settled >= floor) continue;
+        if (draw > index) return draw - 1u;
+        ++packCounts.answersOutdated;
+        return std::nullopt;
+    }
+    return last;
+}
+
+inline void DrawRecorder::seeBlock(Hand& hand, const PackedDraw& source, const SeenBlock& block) {
+    if (hand.computes) return;
+    hand.seenBlocks.push_back(block);
+    if (source.owner != nullptr) hand.seenBlocks.back().pack = *source.owner;
+    else hand.seenBlocks.back().pack = std::shared_ptr<const DrawPacks::Pack>(std::shared_ptr<const void>(), source.pack);
+    if (source.owner == nullptr) settleSeen(hand);
+}
+
+inline void DrawRecorder::settleSeen(Hand& hand) {
+    for (const auto& block : hand.seenBlocks) {
+        for (auto at = block.runsFrom; at < block.runsTo; ++at) hand.chainRanges.See(block.pack->ranges[at].first, block.pack->ranges[at].second - block.pack->ranges[at].first);
+        for (auto at = block.pagesFrom; at < block.pagesTo; ++at) hand.chainRanges.See(block.pack->pages[at].address, block.pack->pages[at].bytes);
+    }
+    hand.seenBlocks.clear();
+}
+
+inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, std::uint32_t pagesFrom) {
+    constexpr auto Page = DrawPacks::Page;
+    static constexpr DrawPacks::Draw None{};
+    const auto& pack = *source.pack;
+    auto& use = *hand.packUse;
+    const auto& to = pack.draws[last];
+    const auto& from = use.runDraws != 0u ? pack.draws[use.runDraws - 1u] : None;
+    const auto ranges = std::span(pack.ranges).subspan(from.runsEnd, to.runsEnd - from.runsEnd);
+    const auto reads = std::span(pack.readRuns).subspan(from.readRunsEnd, to.readRunsEnd - from.readRunsEnd);
+    hand.packSpans.clear();
+    hand.packCopies.clear();
+    hand.packConstants.clear();
+    const BlockSeen before{use.answeredSpans, use.answeredConstants};
+    BlockSeen seen{use.askedSpans, use.askedConstants};
+    setPackBits(use.answeredSpans, from.spansEnd, to.spansEnd);
+    setPackBits(use.answeredConstants, from.constantsEnd, to.constantsEnd);
+    auto stop = askOpen(hand, context, recorder, source, last, seen);
+    if (!stop) stop = holdBlock(hand, recorder, ranges, reads);
+    if (!stop && !hand.blockDecodes.empty() && !ResidencyService::Get().UnmappedPagesIn(hand.blockDecodes).empty()) stop = DrawPacks::BlockStop::Unmapped;
+    if (stop) {
+        ++packCounts.stops[static_cast<std::size_t>(*stop)];
+        use.answeredSpans = before.spans;
+        use.answeredConstants = before.constants;
+        return false;
+    }
+    use.askedSpans = seen.spans;
+    use.askedConstants = seen.constants;
+    noteInputCopies(hand, pack, recorder);
+    for (auto at = from.spansEnd; at < to.spansEnd; ++at) {
+        if (pack.served[at].handle == 0u) continue;
+        const auto& span = pack.spans[at];
+        const auto first = span.address & ~(Page - 1u);
+        recorder.NotePendingRead(first, static_cast<std::size_t>(((span.address + span.bytes + Page - 1u) & ~(Page - 1u)) - first), Graphics::Recorder::ReadKind::DrawInput);
+    }
+    seeBlock(hand, source, {nullptr, from.runsEnd, to.runsEnd, pagesFrom, use.pages});
+    hand.chainOwed.insert(hand.chainOwed.end(), ranges.begin(), ranges.end());
+    use.runs = to.runsEnd;
+    use.runDraws = last + 1u;
+    use.NoteAsked(source.index, last);
+    ++packCounts.answered;
+    if (!hand.packConstants.empty()) ++packCounts.answeredConstants;
+    return true;
 }
 
 inline bool DrawRecorder::holdsGpuResults(const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) const {
@@ -76,44 +169,69 @@ inline bool DrawRecorder::holdsGpuResults(const Graphics::Recorder& recorder, st
     return !pages.NoGpuOwnedIn(address, bytes) || pages.GpuWrittenIn(address, bytes) || gpuPending(address, bytes) || recorder.PendingWriteOverlaps(address, static_cast<std::size_t>(bytes));
 }
 
+inline std::optional<DrawPacks::BlockStop> DrawRecorder::askRun(Hand& hand, const Graphics::Recorder& recorder, const DrawPacks::Run& run) {
+    const auto bytes = run.end - run.begin;
+    if (run.settles && !chainClean(run.begin, bytes, true)) {
+        if (holdsGpuResults(recorder, run.begin, bytes)) return run.reads ? DrawPacks::BlockStop::Changed : DrawPacks::BlockStop::Input;
+        hand.blockChanged.emplace_back(run.begin, bytes);
+    }
+    if (run.decodes) hand.blockDecodes.emplace_back(run.begin, bytes);
+    return std::nullopt;
+}
+
+inline void DrawRecorder::takeChangedRuns(Hand& hand) {
+    if (hand.blockChanged.empty()) return;
+    packCounts.taken += hand.blockChanged.size();
+    static_cast<void>(RouteMemory::ConsumeIn(hand.blockChanged, nullptr, MemoryCore::Get().BusyCheckFloor()));
+}
+
 inline std::optional<DrawPacks::BlockStop> DrawRecorder::listBlock(Hand& hand, const Graphics::Recorder& recorder, std::span<const DrawPacks::Run> runs) {
     hand.chainPairs.clear();
-    hand.chainSpans.clear();
     hand.chainReads.clear();
     hand.blockDecodes.clear();
     hand.blockChanged.clear();
     for (const auto& run : runs) {
-        const auto bytes = run.end - run.begin;
-        if (run.settles && !chainClean(run.begin, bytes, true)) {
-            if (holdsGpuResults(recorder, run.begin, bytes)) return run.reads ? DrawPacks::BlockStop::Changed : DrawPacks::BlockStop::Input;
-            hand.blockChanged.emplace_back(run.begin, bytes);
-        }
+        if (const auto stop = askRun(hand, recorder, run)) return stop;
         hand.chainPairs.emplace_back(run.begin, run.end);
-        hand.chainSpans.emplace_back(run.begin, bytes);
-        if (run.reads) hand.chainReads.emplace_back(run.begin, bytes);
-        if (run.decodes) hand.blockDecodes.emplace_back(run.begin, bytes);
+        if (run.reads) hand.chainReads.emplace_back(run.begin, run.end - run.begin);
     }
-    if (hand.blockChanged.empty()) return std::nullopt;
-    packCounts.taken += hand.blockChanged.size();
-    static_cast<void>(RouteMemory::ConsumeIn(hand.blockChanged, nullptr, MemoryCore::Get().BusyCheckFloor()));
+    takeChangedRuns(hand);
     return std::nullopt;
 }
 
-inline std::optional<DrawPacks::BlockStop> DrawRecorder::placeBlockMemory(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last, BlockSeen& seen) {
-    using DrawPacks::BlockStop;
+inline DrawChain::Served DrawRecorder::mirrorPlaceOf(const Context& context, std::uint64_t address, std::uint64_t bytes) {
     constexpr auto Page = DrawPacks::Page;
+    const auto first = address & ~(Page - 1u);
+    const auto end = (address + bytes + Page - 1u) & ~(Page - 1u);
+    RouteMemory::OwnedSpan span;
+    if (!RouteMemory::ServeOwned(context, first, end - first, &span) || span.address == 0u) return {};
+    return {span.address + (address - first), span.handle, address - span.origin};
+}
+
+inline bool DrawRecorder::placeConstants(Hand& hand, const Context& context, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, std::span<std::uint64_t> asked) {
     auto& use = *hand.packUse;
-    const auto placeOf = [&](std::uint64_t address, std::uint64_t bytes) -> DrawChain::Served {
-        const auto first = address & ~(Page - 1u);
-        const auto end = (address + bytes + Page - 1u) & ~(Page - 1u);
-        RouteMemory::OwnedSpan span;
-        if (!RouteMemory::ServeOwned(context, first, end - first, &span) || span.address == 0u) return {};
-        return {span.address + (address - first), span.handle, address - span.origin};
-    };
-    const auto& to = pack.draws[last];
-    for (auto at = pack.draws[index].inputsBegin; at < to.inputsBegin + to.vertexCount + (to.indexed ? 1u : 0u); ++at) {
+    for (auto at = entry.knownBegin; at < packKnownEnd(hand, entry); ++at) {
+        const auto place = pack.known[at].constant;
+        const auto& constant = pack.constants[place];
+        if (packCopyHolds(hand, constant) || answersConstant(use, pack, place) || !takePackBit(asked, place)) continue;
+        use.places[place] = {};
+        if (constant.bytes > DrawInputs::KnownCopyLimitBytes || (constant.owned && constantClean(constant.address, constant.bytes))) {
+            const auto found = mirrorPlaceOf(context, constant.address, constant.bytes);
+            if (found.handle == 0u) return false;
+            use.places[place].device = found.device;
+            ++chainCounts.knownServed;
+        }
+        hand.packConstants.push_back(place);
+    }
+    return true;
+}
+
+inline std::optional<DrawPacks::BlockStop> DrawRecorder::placeInputs(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t first, std::uint32_t end, std::span<std::uint64_t> asked) {
+    using DrawPacks::BlockStop;
+    auto& use = *hand.packUse;
+    for (auto at = first; at < end; ++at) {
         const auto place = pack.inputs[at].span;
-        if (!takePackBit(seen.spans, place)) continue;
+        if (answersSpan(use, pack, place) || !takePackBit(asked, place)) continue;
         const auto& span = pack.spans[place];
         if (span.aliased) return BlockStop::Aliased;
         if (span.bytes <= DrawInputs::InputCopyLimitBytes && !chainClean(span.address, span.bytes, true)) {
@@ -121,48 +239,48 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::placeBlockMemory(Hand& 
             hand.packCopies.push_back(place);
             continue;
         }
-        use.served[place] = placeOf(span.address, span.bytes);
+        use.served[place] = mirrorPlaceOf(context, span.address, span.bytes);
         if (use.served[place].handle == 0u) return BlockStop::Place;
         hand.packSpans.push_back(place);
-    }
-    for (auto draw = index; draw <= last; ++draw) {
-        const auto& entry = pack.draws[draw];
-        for (auto at = entry.knownBegin; at < packKnownEnd(hand, entry); ++at) {
-            const auto place = pack.known[at].constant;
-            const auto& constant = pack.constants[place];
-            if (packCopyHolds(hand, constant) || !takePackBit(seen.constants, place)) continue;
-            use.places[place] = {};
-            if (constant.bytes > DrawInputs::KnownCopyLimitBytes || (constant.owned && constantClean(constant.address, constant.bytes))) {
-                const auto found = placeOf(constant.address, constant.bytes);
-                if (found.handle == 0u) return BlockStop::Place;
-                use.places[place].device = found.device;
-                ++chainCounts.knownServed;
-            }
-            hand.packConstants.push_back(place);
-        }
     }
     return std::nullopt;
 }
 
-inline bool DrawRecorder::askBlock(Hand& hand, const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last) {
+inline std::optional<DrawPacks::BlockStop> DrawRecorder::placeBlockMemory(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last, BlockSeen& seen) {
+    const auto& to = pack.draws[last];
+    if (const auto stop = placeInputs(hand, context, recorder, pack, pack.draws[index].inputsBegin, to.inputsBegin + to.vertexCount + (to.indexed ? 1u : 0u), seen.spans)) return stop;
+    for (auto draw = index; draw <= last; ++draw) {
+        if (!placeConstants(hand, context, pack, pack.draws[draw], seen.constants)) return DrawPacks::BlockStop::Place;
+    }
+    return std::nullopt;
+}
+
+inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen& seen) {
+    const auto& pack = *source.pack;
+    const auto& use = *hand.packUse;
+    hand.blockDecodes.clear();
+    hand.blockChanged.clear();
+    const auto openFrom = use.runDraws != 0u ? pack.answers[use.runDraws - 1u].openRunsEnd : 0u;
+    const auto openEnd = pack.answers[last].openRunsEnd;
+    for (auto at = openFrom; at < openEnd; ++at) {
+        if (const auto stop = askRun(hand, recorder, pack.runs[pack.openRuns[at]])) return stop;
+    }
+    takeChangedRuns(hand);
+    packCounts.openRuns += openEnd - openFrom;
+    for (auto draw = source.index; draw <= last; ++draw) {
+        const auto& entry = pack.draws[draw];
+        const auto& answer = pack.answers[draw];
+        if (answer.leavesInputs) {
+            if (const auto stop = placeInputs(hand, context, recorder, pack, entry.inputsBegin, entry.inputsBegin + entry.vertexCount + (entry.indexed ? 1u : 0u), seen.spans)) return stop;
+        }
+        if ((use.changed || answer.leavesConstants) && !placeConstants(hand, context, pack, entry, seen.constants)) return DrawPacks::BlockStop::Place;
+    }
+    return std::nullopt;
+}
+
+inline void DrawRecorder::noteInputCopies(Hand& hand, const DrawPacks::Pack& pack, Graphics::Recorder& recorder) {
     constexpr auto Page = DrawPacks::Page;
     auto& use = *hand.packUse;
-    const auto runs = std::span(pack.runs).subspan(use.runs, pack.draws[last].runsEnd - use.runs);
-    BlockSeen seen{use.askedSpans, use.askedConstants};
-    hand.packSpans.clear();
-    hand.packCopies.clear();
-    hand.packConstants.clear();
-    auto stop = listBlock(hand, recorder, runs);
-    if (!stop) stop = placeBlockMemory(hand, context, recorder, pack, index, last, seen);
-    if (!stop) stop = holdBlock(hand, recorder);
-    if (stop) {
-        ++packCounts.stops[static_cast<std::size_t>(*stop)];
-        hand.chainPairs.clear();
-        return false;
-    }
-    use.askedSpans = seen.spans;
-    use.askedConstants = seen.constants;
-    use.runs = pack.draws[last].runsEnd;
     for (const auto place : hand.packSpans) {
         const auto& span = pack.spans[place];
         const auto first = span.address & ~(Page - 1u);
@@ -173,6 +291,30 @@ inline bool DrawRecorder::askBlock(Hand& hand, const Context& context, Graphics:
         use.served[place] = copy.value_or(DrawChain::Served{});
         use.failed = use.failed || !copy.has_value();
     }
+}
+
+inline bool DrawRecorder::askBlock(Hand& hand, const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last) {
+    auto& use = *hand.packUse;
+    const auto runsEnd = std::max(use.runs, pack.draws[last].runsEnd);
+    const auto runs = std::span(pack.runs).subspan(use.runs, runsEnd - use.runs);
+    BlockSeen seen{use.askedSpans, use.askedConstants};
+    hand.packSpans.clear();
+    hand.packCopies.clear();
+    hand.packConstants.clear();
+    auto stop = listBlock(hand, recorder, runs);
+    if (!stop) stop = placeBlockMemory(hand, context, recorder, pack, index, last, seen);
+    if (!stop) stop = holdBlock(hand, recorder, hand.chainPairs, hand.chainReads);
+    if (!stop && !hand.blockDecodes.empty() && !ResidencyService::Get().UnmappedPagesIn(hand.blockDecodes).empty()) stop = DrawPacks::BlockStop::Unmapped;
+    if (stop) {
+        ++packCounts.stops[static_cast<std::size_t>(*stop)];
+        hand.chainPairs.clear();
+        return false;
+    }
+    use.askedSpans = seen.spans;
+    use.askedConstants = seen.constants;
+    use.runs = runsEnd;
+    use.runDraws = std::max(use.runDraws, last + 1u);
+    noteInputCopies(hand, pack, recorder);
     for (const auto& run : runs) hand.chainRanges.See(run.begin, run.end - run.begin);
     hand.chainOwed.insert(hand.chainOwed.end(), hand.chainPairs.begin(), hand.chainPairs.end());
     use.NoteAsked(index, last);
@@ -192,9 +334,11 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     auto last = index;
     while (!use.alone && last + 1u < ready && !use.Asked(last + 1u) && (!steps || pack.draws[last + 1u].step == pack.draws[index].step)) ++last;
     ++packCounts.checks;
+    const auto answered = answeredThrough(hand, pack, index, last);
+    if (answered) last = *answered;
     const auto& to = pack.draws[last];
+    const auto pagesFrom = use.pages;
     for (auto at = use.pages; at < to.pagesEnd; ++at) {
-        hand.chainRanges.See(pack.pages[at].address, pack.pages[at].bytes);
         if ((!use.older || use.renews) && packPageCurrent(recorder, pack.pages[at], pack.stamp)) continue;
         use.changedPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
         use.changed = true;
@@ -202,7 +346,13 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     }
     use.pages = std::max(use.pages, to.pagesEnd);
     if (use.renews) renewPack(hand, pack, to.constantsEnd);
-    if (DrawPacks::ChecksBlocks() && !use.failed && askBlock(hand, context, recorder, pack, index, last)) {
+    if (answered && askAnswered(hand, context, recorder, source, last, pagesFrom)) {
+        if (!hand.computes) sendPlaces(hand, context, source);
+        return;
+    }
+    use.mixed = true;
+    for (auto at = pagesFrom; at < use.pages; ++at) hand.chainRanges.See(pack.pages[at].address, pack.pages[at].bytes);
+    if (!answered && DrawPacks::ChecksBlocks() && !use.failed && askBlock(hand, context, recorder, pack, index, last)) {
         if (!hand.computes) sendPlaces(hand, context, source);
         hand.chainPairs.clear();
         return;
@@ -212,7 +362,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     hand.packConstants.clear();
     for (auto at = pack.draws[index].inputsBegin; at < to.inputsBegin + to.vertexCount + (to.indexed ? 1u : 0u); ++at) {
         const auto span = pack.inputs[at].span;
-        if (!takePackBit(use.askedSpans, span)) continue;
+        if (answersSpan(use, pack, span) || !takePackBit(use.askedSpans, span)) continue;
         if (copiesChangedInput(hand, recorder, pack.spans[span].address, pack.spans[span].bytes)) {
             hand.packCopies.push_back(span);
             continue;
@@ -238,7 +388,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
         const auto& entry = pack.draws[draw];
         for (auto at = entry.knownBegin; at < packKnownEnd(hand, entry); ++at) {
             const auto constant = pack.known[at].constant;
-            if (packCopyHolds(hand, pack.constants[constant]) || !takePackBit(use.askedConstants, constant)) continue;
+            if (packCopyHolds(hand, pack.constants[constant]) || answersConstant(use, pack, constant) || !takePackBit(use.askedConstants, constant)) continue;
             askPackConstant(hand, pack.constants[constant], use.places[constant]);
             hand.packConstants.push_back(constant);
         }
@@ -308,7 +458,7 @@ inline bool DrawRecorder::packFails(Hand& hand, const DrawPacks::Pack& pack, std
     for (std::uint32_t input = 0; input < entry.vertexCount + (entry.indexed ? 1u : 0u); ++input) {
         const auto span = pack.inputs[entry.inputsBegin + input].span;
         const auto& held = pack.spans[span];
-        if (use.served[span].handle == 0u && !hand.chainRanges.Find(held.address, held.bytes, use.served[span]) && !(held.vertex && findVertices(hand, held.address, held.bytes, use.served[span]))) return true;
+        if (packSpanAt(use, pack, span).handle == 0u && !hand.chainRanges.Find(held.address, held.bytes, use.served[span]) && !(held.vertex && findVertices(hand, held.address, held.bytes, use.served[span]))) return true;
     }
     for (auto at = entry.knownBegin; at < packKnownEnd(hand, entry); ++at) {
         const auto& constant = pack.constants[pack.known[at].constant];
@@ -380,7 +530,9 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         use.pages = 0;
         use.chunks = 0;
         use.runs = 0;
+        use.runDraws = 0;
         use.failed = false;
+        use.mixed = false;
         use.sent = false;
         use.unsendable = false;
         use.changed = false;
@@ -389,6 +541,8 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         use.failedReads = {};
         use.askedSpans = {};
         use.askedConstants = {};
+        use.answeredSpans = {};
+        use.answeredConstants = {};
         if (use.older) ++packCounts.older;
     }
     if (!use.Asked(source.index)) askPack(hand, context, recorder, source);
@@ -426,16 +580,18 @@ inline DrawChain::Miss DrawRecorder::buildPacked(Hand& hand, const Context& cont
     auto& use = *hand.packUse;
     const auto inputOf = [&](std::uint32_t index) {
         const auto& input = pack.inputs[entry.inputsBegin + index];
-        const auto& at = use.served[input.span];
+        const auto at = packSpanAt(use, pack, input.span);
         return DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(at.handle)), static_cast<VkDeviceSize>(at.offset + input.offset)};
     };
     next.vertexCount = entry.vertexCount;
     for (std::uint32_t index = 0; index < next.vertexCount; ++index) {
         const auto input = inputOf(index);
+        if (input.buffer == VK_NULL_HANDLE) return Miss::Input;
         next.vertexBuffers[index] = input.buffer;
         next.vertexOffsets[index] = input.offset;
     }
     next.index = entry.indexed ? inputOf(next.vertexCount) : DrawInput{};
+    if (entry.indexed && next.index.buffer == VK_NULL_HANDLE) return Miss::Index;
     next.indexType = !entry.indexed ? VK_INDEX_TYPE_MAX_ENUM : parameters.indexSize == 2u ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     const auto& layout = hand.chain->packed;
     alignas(64) std::array<std::byte, DrawPacks::DrawDataBytes> bytes;
@@ -446,8 +602,11 @@ inline DrawChain::Miss DrawRecorder::buildPacked(Hand& hand, const Context& cont
     }
     for (auto at = entry.knownBegin; at < packKnownEnd(hand, entry); ++at) {
         const auto& word = pack.known[at];
-        if (packCopyHolds(hand, pack.constants[word.constant])) continue;
-        const auto known = placePackConstant(hand, context, pack.constants[word.constant], use.places[word.constant], completed);
+        const auto& constant = pack.constants[word.constant];
+        if (packCopyHolds(hand, constant)) continue;
+        const bool answered = answersConstant(use, pack, word.constant);
+        if (!answered && takePackBit(use.askedConstants, word.constant)) use.places[word.constant] = {};
+        const auto known = answered ? pack.places[word.constant] : placePackConstant(hand, context, constant, use.places[word.constant], completed);
         if (known == 0u) return Miss::KnownCopy;
         std::memcpy(bytes.data() + word.at, &known, sizeof(known));
     }

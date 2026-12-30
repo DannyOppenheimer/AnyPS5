@@ -79,6 +79,22 @@ bool PageTable::QuietIn(std::uint64_t address, std::uint64_t bytes) const {
     return true;
 }
 
+bool PageTable::RegisteredIn(std::uint64_t address, std::uint64_t bytes) const {
+    const auto end = endPage(address, bytes);
+    for (auto page = firstPage(address); page < end;) {
+        const auto* region = tracked(page);
+        if (region == nullptr) return false;
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        for (auto at = slot; at < stop; ++at) {
+            const auto state = region->states[at].load(std::memory_order_acquire);
+            if (state != PageState::CpuClean && state != PageState::CpuDirty && state != PageState::GpuOwned) return false;
+        }
+        page += stop - slot;
+    }
+    return true;
+}
+
 PageTable::DirtyScan::DirtyScan(const Region& source, Mode mode, bool includeWatched, bool checkFaults)
     : region(source),
       opening(checkFaults || region.openingPages.load(std::memory_order_acquire) != 0u),

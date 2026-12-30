@@ -105,7 +105,7 @@ void Expander::Take(std::uint32_t at, std::shared_ptr<const DrawPacks::Pack> pac
 void Expander::Put(std::uint32_t at, std::span<const Place> places, std::span<const Input> inputs) {
     auto& held = packs[at];
     for (const auto& place : places) held.places[place.constant] = {place.device, held.stamp};
-    for (const auto& input : inputs) held.inputs[input.span] = input;
+    for (const auto& input : inputs) held.inputs[input.span] = {input.handle, input.offset, held.stamp};
 }
 
 void Expander::Expect(const Drawn& drawn, std::span<const std::byte> words) {
@@ -125,8 +125,9 @@ void Expander::fill(const HeldSetup& setup, const HeldPack& held, const DrawPack
     const auto end = patched ? entry.knownEnd : entry.copiedBegin;
     for (auto at = entry.knownBegin; at < end; ++at) {
         const auto& word = pack.known[at];
-        const auto& place = held.places[word.constant];
-        if (place.stamp == held.stamp) std::memcpy(bytes.data() + word.at, &place.device, sizeof(place.device));
+        const auto device = held.DeviceOf(word.constant);
+        if (device != 0u) std::memcpy(bytes.data() + word.at, &device, sizeof(device));
+        else if (at < entry.copiedBegin) noteUnplaced(held, "constant", word.constant);
     }
 }
 
@@ -134,13 +135,19 @@ void Expander::bind(const HeldPack& held, const DrawPacks::Draw& entry, const Dr
     const auto& pack = *held.pack;
     const auto inputOf = [&](std::uint32_t index) {
         const auto& input = pack.inputs[entry.inputsBegin + index];
-        const auto& at = held.inputs[input.span];
-        return std::pair{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(at.handle)), static_cast<VkDeviceSize>(at.offset + input.offset)};
+        const auto [handle, offset] = held.PlaceOf(input.span);
+        if (handle == 0u) noteUnplaced(held, "input", input.span);
+        return std::pair{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(handle)), static_cast<VkDeviceSize>(offset + input.offset)};
     };
     now.vertexCount = entry.vertexCount;
     for (std::uint32_t index = 0; index < now.vertexCount; ++index) std::tie(now.vertexBuffers[index], now.vertexOffsets[index]) = inputOf(index);
     now.indexType = call.indexSize == 0u ? VK_INDEX_TYPE_MAX_ENUM : call.indexSize == 2u ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     if (call.indexSize != 0u) std::tie(now.indexBuffer, now.indexOffset) = inputOf(now.vertexCount);
+}
+
+void Expander::noteUnplaced(const HeldPack& held, const char* what, std::uint32_t at) {
+    if (unplaced.fetch_add(1u, std::memory_order_relaxed) >= 64u) return;
+    std::fprintf(stderr, "[recode-encoded-draw-unplaced] %s %u of pack %llu has no place\n", what, at, static_cast<unsigned long long>(held.pack->id));
 }
 
 void Expander::Draw(const Block& block, const CommandEncoder::DrawCalls& calls) {
@@ -254,7 +261,7 @@ void Send(const Block& block) {
 }
 
 Checks Checked() {
-    return {expander().Compared(), expander().Differed()};
+    return {expander().Compared(), expander().Differed(), expander().Unplaced()};
 }
 
 std::string Line() {

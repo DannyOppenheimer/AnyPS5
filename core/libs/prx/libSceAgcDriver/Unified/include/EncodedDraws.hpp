@@ -12,6 +12,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Unified::EncodedDraws {
@@ -78,6 +79,7 @@ public:
     void Draw(const Block& block, const CommandEncoder::DrawCalls& calls);
     [[nodiscard]] std::uint64_t Compared() const { return compared.load(std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t Differed() const { return differed.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t Unplaced() const { return unplaced.load(std::memory_order_relaxed); }
 
 private:
     struct HeldSetup {
@@ -88,11 +90,22 @@ private:
         std::uint64_t device = 0;
         std::uint64_t stamp = 0;
     };
+    struct HeldInput {
+        std::uint64_t handle = 0;
+        std::uint64_t offset = 0;
+        std::uint64_t stamp = 0;
+    };
     struct HeldPack {
         std::shared_ptr<const DrawPacks::Pack> pack;
         std::uint64_t stamp = 0;
         std::array<HeldPlace, DrawPacks::Pack::Constants> places{};
-        std::array<Input, DrawPacks::Pack::Spans> inputs{};
+        std::array<HeldInput, DrawPacks::Pack::Spans> inputs{};
+
+        [[nodiscard]] std::uint64_t DeviceOf(std::uint32_t constant) const { return places[constant].stamp == stamp ? places[constant].device : pack->places[constant]; }
+        [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> PlaceOf(std::uint32_t span) const {
+            if (inputs[span].stamp == stamp) return {inputs[span].handle, inputs[span].offset};
+            return {pack->served[span].handle, pack->served[span].offset};
+        }
     };
     struct Expected {
         Drawn drawn;
@@ -100,8 +113,9 @@ private:
     };
     using Bytes = std::array<std::byte, DrawPacks::DrawDataBytes>;
 
-    static void fill(const HeldSetup& setup, const HeldPack& held, const DrawPacks::Draw& entry, bool patched, Bytes& bytes);
-    static void bind(const HeldPack& held, const DrawPacks::Draw& entry, const DrawPacks::Call& call, Drawn& now);
+    void fill(const HeldSetup& setup, const HeldPack& held, const DrawPacks::Draw& entry, bool patched, Bytes& bytes);
+    void bind(const HeldPack& held, const DrawPacks::Draw& entry, const DrawPacks::Call& call, Drawn& now);
+    void noteUnplaced(const HeldPack& held, const char* what, std::uint32_t at);
     void compare(const Drawn& now, std::span<const std::byte> words, const Block& block, std::uint32_t index);
 
     std::array<HeldSetup, Setups> setups;
@@ -109,6 +123,7 @@ private:
     std::deque<Expected> expected;
     std::atomic<std::uint64_t> compared{0};
     std::atomic<std::uint64_t> differed{0};
+    std::atomic<std::uint64_t> unplaced{0};
 };
 
 void SendSetup(std::uint32_t at, const Setup& setup, std::span<const std::vector<std::uint32_t>> slots);
@@ -120,6 +135,7 @@ void Send(const Block& block);
 struct Checks {
     std::uint64_t compared = 0;
     std::uint64_t differed = 0;
+    std::uint64_t unplaced = 0;
 };
 
 [[nodiscard]] Checks Checked();

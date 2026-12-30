@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Unified::DrawPacks {
@@ -188,6 +190,7 @@ struct Draw {
     std::uint32_t constantsEnd = 0;
     std::uint32_t chunksEnd = 0;
     std::uint32_t runsEnd = 0;
+    std::uint32_t readRunsEnd = 0;
     std::uint32_t inputsBegin = 0;
     std::uint32_t knownBegin = 0;
     std::uint32_t copiedBegin = 0;
@@ -220,6 +223,15 @@ struct Call {
     bool follows = false;
 };
 
+using GuestRange = std::pair<std::uint64_t, std::uint64_t>;
+
+struct Answer {
+    std::uint64_t settled = 0;
+    std::uint32_t openRunsEnd = 0;
+    bool leavesInputs = false;
+    bool leavesConstants = false;
+};
+
 struct Pack {
     static constexpr std::size_t Draws = 16;
     static constexpr std::size_t Spans = 256;
@@ -249,10 +261,18 @@ struct Pack {
     std::array<Span, Pages> pages;
     std::array<Constant, Constants> constants;
     std::array<Run, Runs> runs;
+    std::array<GuestRange, Runs> ranges;
+    std::array<GuestRange, Runs> readRuns;
     std::array<Input, Inputs> inputs;
     std::array<KnownWord, Known> known;
     std::array<Span, Writes> writes;
     std::array<Written, Writes> written;
+    std::atomic<std::uint32_t> answered{0};
+    std::uint64_t removals = 0;
+    std::array<Answer, Draws> answers;
+    std::array<std::uint16_t, Runs> openRuns;
+    std::array<DrawChain::Served, Spans> served;
+    std::array<std::uint64_t, Constants> places;
     alignas(64) std::array<std::byte, DataBytes> data;
 };
 
@@ -285,11 +305,18 @@ enum class Refusal : std::uint8_t {
 
 [[nodiscard]] std::string_view RefusalName(Refusal refusal);
 
+enum class Unanswered : std::uint8_t { Aliased, Removals, Count };
+[[nodiscard]] std::string_view UnansweredName(Unanswered why);
+
 struct Memory {
     bool (*plain)(std::uint64_t address, std::uint64_t bytes) = nullptr;
     std::uint64_t (*changes)() = nullptr;
     bool (*aliased)(std::uint64_t address, std::uint64_t bytes) = nullptr;
     std::uint64_t (*epoch)() = nullptr;
+    std::uint64_t (*settled)(std::uint64_t address, std::uint64_t bytes, bool reads) = nullptr;
+    bool (*mapped)(std::uint64_t address, std::uint64_t bytes) = nullptr;
+    bool (*place)(std::uint64_t address, std::uint64_t bytes, DrawChain::Served& out) = nullptr;
+    std::uint64_t (*removals)() = nullptr;
 };
 
 [[nodiscard]] const Memory& GuestMemoryView();
@@ -303,6 +330,7 @@ public:
 
     [[nodiscard]] Reference Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
     bool NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters);
+    bool AnswerMemory(const Reference& reference);
     void Close();
 
 private:
@@ -355,6 +383,9 @@ private:
     [[nodiscard]] bool copyable(std::uint64_t address, std::uint64_t bytes, std::array<std::uint16_t, 2>& reads, std::array<std::uint8_t, 2>& places);
     [[nodiscard]] std::uint64_t copy(std::uint64_t address, std::uint64_t bytes);
     [[nodiscard]] PageEntry& pageEntry(std::uint64_t page);
+    [[nodiscard]] std::optional<Unanswered> answer(const Draw& before, const Draw& entry, Answer& out);
+    void answerRuns(const Draw& before, const Draw& entry, Answer& out);
+    [[nodiscard]] bool settles(std::uint64_t address, std::uint64_t bytes, bool reads, Answer& out) const;
 
     Arena& arena;
     const Memory& memory;
@@ -376,6 +407,8 @@ private:
     std::uint32_t pagesFrom = 0;
     std::uint32_t constants = 0;
     std::uint32_t runs = 0;
+    std::uint32_t readRuns = 0;
+    std::uint32_t openRuns = 0;
     std::uint32_t chunks = 0;
     std::uint32_t inputs = 0;
     std::uint32_t known = 0;
@@ -397,6 +430,8 @@ private:
     std::size_t writtenCount = 0;
     std::array<Span, MaxWrites> wantedWrites{};
     std::vector<LargeRead> largeReads;
+    std::vector<DrawChain::Served> placedSpans;
+    std::vector<std::uint64_t> placedConstants;
     std::array<PageEntry, PageSlots> pageEntries{};
     std::array<ConstantEntry, ConstantSlots> constantEntries{};
 };
@@ -405,6 +440,8 @@ private:
 bool NoteCall(const Reference& reference, const std::shared_ptr<const Resolve::ResolvedDraw>& draw, const Pm4::DrawParameters& parameters);
 [[nodiscard]] bool TakesDispatch(const Resolve::ResolvedDraw& dispatch);
 [[nodiscard]] Reference AddDispatch(const Resolve::ResolvedDraw& dispatch);
+bool AnswerMemory(const Reference& reference);
+[[nodiscard]] bool AnswersBlocks();
 void Close();
 void CollectTouches(const Reference& reference, Resolve::ResolvedDraw& draw);
 
@@ -435,6 +472,11 @@ struct Counts {
     std::uint64_t whole = 0;
     std::uint64_t wholeRanges = 0;
     std::uint64_t taken = 0;
+    std::uint64_t answered = 0;
+    std::uint64_t openRuns = 0;
+    std::uint64_t unanswered = 0;
+    std::uint64_t answersOutdated = 0;
+    std::uint64_t answeredConstants = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(BlockStop::Count)> stops{};
     std::array<std::uint64_t, static_cast<std::size_t>(DrawChain::Miss::Count)> misses{};
 };

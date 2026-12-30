@@ -1779,6 +1779,19 @@ Optimisations have broken these before, so:
   Tests: `agc_unified_record_queue` (`testAPipelineOfAnEarlierDeviceIsNotOffered`), `agc_driver_unified_draw_storm`; a counting build compared 400,000 pipelines from plans with the usual search, none differed.
   One run each: 007 cabin 222 to 218 ms of processor time a frame, a builder thread 10.4 to 9.6; no change of the frame time in 007, Stray and Astro Bot.
 
+- **I137. The builder answers what a block of draws has to know about its memory, and names what it left open.** No picture fault in a released version. After I120 the record thread still asked about 27 ranges for every block of draws: 3.9 of its 18 ms a frame in Astro Bot, 2.8 in Stray, 2.1 in 007, its
+  largest part in all three. None of that depends on the record thread: the memory of a submission is collected before a builder starts (I105), and what the game writes later does not count for it (I16).
+  Rule: (a) Right after a draw or compute job is packed, its builder asks whether the ranges are settled and mapped and where they lie in the mirror (`Writer::AnswerMemory`, `Pack::answers`, `served`, `places`). An answer holds up to the check number it rests on: the number of the moment for a quiet page, the floor of
+  the submission for a page that was only compared (`Answer::settled`). If the floor of the queue is higher when the block is recorded (I122), the old check runs. The same after a change of the mirror (`Pack::removals`).
+  (b) What stays open is named, never dropped: ranges one by one (`openRuns`), inputs and constants **by the draw that uses them** (`leavesInputs`, `leavesConstants`), not by the draw that brought them into the block. A block is often taken up again in the middle, after a pass or a wait. The first version noted it only
+  at the draw that brought a constant; the draws behind it then sent address 0 to the card, and Astro Bot and Stray lost the device within a minute (30 Dec). The storm tests were silent, because none of their constants was larger than 4 KB: now three sizes up to 72 KB are shared by several draws and written while they are used.
+  (c) Everything that depends on what the record thread did in between stays with it (`holdBlock`): targets of the pass, ghosts, unsaved images, collections under way, copies not recorded, queued stores. A block that fails there goes the old way for the rest of the scope (`PackUse::mixed`).
+  (d) The encoder thread takes places from the block itself; what the record thread sends comes first. It counts every input and constant without a place (`Expander::Unplaced`, `[recode-encoded-draw-unplaced]`): anything but 0 is a fault.
+  (e) Constants of more than 4 KB are read in place if their memory is settled, whatever the program (before: only programs with a page table). Small stores between draws ask for the pages a block has read only when such a store comes (`settleSeen`).
+  (f) Compute jobs of queue 0 travel in the same batches as draws (`holdDispatch`): the lane no longer works them out itself, and they get blocks and answers like draws.
+  Record thread, block checks, one run each: Astro Bot 3.9 to 1.7 ms, Stray 2.8 to 2.2, 007 2.1 to 1.6; frame time within the spread of the runs.
+  `APS5_RECODE_BLOCK_ANSWERS=0` brings the old check back. Tests: `agc_unified_draw_packs` (`testAnswers`, `testPlacesOfThePack`), `agc_driver_unified_draw_storm*` (0 of 491,520 draws wrong; fails with the first version), `agc_driver_unified_dispatch_storm`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

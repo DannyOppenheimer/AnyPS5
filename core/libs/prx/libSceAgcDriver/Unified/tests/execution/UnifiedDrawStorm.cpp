@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/EncodedDraws.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -58,7 +59,7 @@ constexpr std::uint32_t Passes = 2;
 constexpr std::uint32_t Submissions = 24;
 constexpr std::uint32_t Rounds = Passes * Submissions;
 constexpr std::size_t TargetStride = 0x10000;
-constexpr std::size_t PassStride = 0x50000;
+constexpr std::size_t PassStride = 0x70000;
 constexpr std::size_t IndicesOffset = 0x10000;
 constexpr std::size_t TableOffset = 0x18000;
 constexpr std::uint32_t TableRecords = 64;
@@ -67,6 +68,14 @@ constexpr std::size_t TexturesOffset = 0x20000;
 constexpr std::size_t TextureStride = 0x1000;
 constexpr std::size_t TextureRow = 0x100;
 constexpr std::size_t ConstantsStride = 0x100;
+struct SharedConstants {
+    std::size_t offset = 0;
+    std::uint32_t bytes = 0;
+};
+constexpr std::array<SharedConstants, 3> Shared{SharedConstants{0x50000, 0x1400}, SharedConstants{0x52000, 0x5000}, SharedConstants{0x58000, 0x12000}};
+constexpr std::uint32_t SharedWords = 256;
+constexpr std::uint32_t SharedRun = 5;
+constexpr std::uint32_t SharedWord = 24;
 constexpr std::size_t IndexStride = 0x10;
 constexpr std::size_t DataOffset = Rounds * TargetStride;
 constexpr std::size_t DumpOffset = DataOffset + Sets * Passes * PassStride;
@@ -171,9 +180,14 @@ void WriteBackTargets(AgcDriver::VulkanDevice& device) {
 [[nodiscard]] bool isIndexed(std::uint32_t draw, std::uint32_t round) { return (draw + round) % 3u != 0u; }
 [[nodiscard]] std::size_t dataOf(std::uint32_t round) { return DataOffset + ((round / Passes) % Sets * Passes + round % Passes) * PassStride; }
 
+[[nodiscard]] bool readsShared(std::uint32_t program) { return program % 4u == 2u; }
+[[nodiscard]] std::uint32_t sharedOf(std::uint32_t draw, std::uint32_t round) { return (draw / SharedRun + round) % static_cast<std::uint32_t>(Shared.size()); }
+[[nodiscard]] std::uint32_t sharedWordOf(std::uint32_t program) { return (0x1000u / 4u + program * 2u) % (Shared.front().bytes / 4u); }
+[[nodiscard]] float sharedValueOf(std::uint32_t shared, std::uint32_t word, std::uint32_t round) { return static_cast<float>(1u << ((shared + word / 2u + round) % 4u)); }
+
 [[nodiscard]] float expected(std::uint32_t draw, std::uint32_t round) {
     const auto program = programOf(draw, round);
-    const auto value = valueOf(draw, round) * scaleOf(draw, round) * factorOf(program);
+    const auto value = valueOf(draw, round) * scaleOf(draw, round) * factorOf(program) * (readsShared(program) ? sharedValueOf(sharedOf(draw, round), sharedWordOf(program), round) : 1.0f);
     return isTextured(program) ? value * texelOf(textureOf(draw, round), round) : value;
 }
 
@@ -182,10 +196,12 @@ void MakePrograms() {
         std::vector<std::uint32_t> code{0xf4080100u, 0xfa000000u};
         if (picksTexture(program)) code.insert(code.end(), {0xf4080400u, 0xfa000040u, 0x8f148505u, 0xf42c0208u, 0x28000000u});
         else if (isTextured(program)) code.insert(code.end(), {0xf40c0200u, 0xfa000020u});
+        if (readsShared(program)) code.insert(code.end(), {0xf420058cu, 0xfa000000u | sharedWordOf(program) * 4u});
         code.push_back(0xbf8cc07fu);
         if (isTextured(program)) code.insert(code.end(), {0x7e040280u, 0x7e060280u, 0xf0001108u, 0x00020402u, 0xbf8c3f70u});
         code.insert(code.end(), {0x7e000204u, 0x7e020205u});
         if (isTextured(program)) code.push_back(0x10000104u);
+        if (readsShared(program)) code.push_back(0x10000016u);
         code.insert(code.end(), {0x1000001du, 0x100000ffu, std::bit_cast<std::uint32_t>(factorOf(program)), 0xf800180fu, 0x01010100u, 0xbf810000u});
         std::ranges::copy(code, PixelCodes[program].begin());
         Registered(PixelHeaders[program], PixelCodes[program].data(), code.size() * sizeof(std::uint32_t), 1);
@@ -238,6 +254,12 @@ void Fill(const GuestBlock& block, std::uint32_t round) {
         const std::array<std::uint16_t, 6> indices = draw % 2u == 0u ? std::array<std::uint16_t, 6>{0, 1, 2, 3, 4, 5} : std::array<std::uint16_t, 6>{4, 5, 3, 1, 2, 0};
         std::memcpy(block.Data(data + IndicesOffset + draw * IndexStride), indices.data(), sizeof(indices));
     }
+    for (std::uint32_t shared = 0; shared < Shared.size(); ++shared) {
+        for (std::uint32_t word = 0x1000u / 4u; word < 0x1000u / 4u + SharedWords; ++word) {
+            const auto value = sharedValueOf(shared, word, round);
+            std::memcpy(block.Data(data + Shared[shared].offset + word * sizeof(float)), &value, sizeof(value));
+        }
+    }
     for (std::uint32_t word = 0; word < Width * Height; ++word) std::memcpy(block.Data(round * TargetStride + word * sizeof(float)), &Untouched, sizeof(float));
 }
 
@@ -261,6 +283,12 @@ void AppendDraw(std::vector<std::uint32_t>& commands, const GuestBlock& block, s
     Append(commands, 0x76, {0x008, static_cast<std::uint32_t>(pixel >> 8u), static_cast<std::uint32_t>(pixel >> 40u)});
     data32 = {0x00cu, static_cast<std::uint32_t>(constants), static_cast<std::uint32_t>(constants >> 32u)};
     for (std::uint32_t word = 2; word < UserData; ++word) data32[1u + word] = 0x3f800000u + draw * 64u + word;
+    if (readsShared(programOf(draw, round))) {
+        const auto& shared = Shared[sharedOf(draw, round)];
+        const auto address = block.Address(data + shared.offset);
+        const std::array<std::uint32_t, 4> buffer{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) & 0xffffu, shared.bytes, 0x31016facu};
+        std::ranges::copy(buffer, data32.begin() + 1u + SharedWord);
+    }
     data32[UserData] = std::bit_cast<std::uint32_t>(scaleOf(draw, round));
     AppendUserData(commands, data32);
     if (!isIndexed(draw, round)) {
@@ -356,9 +384,9 @@ private:
         while (!stops.load(std::memory_order_relaxed)) {
             seed = seed * 1664525u + 1013904223u;
             const auto data = DataOffset + (seed >> 8u) % (Sets * Passes) * PassStride;
-            const auto what = (seed >> 16u) % 9u;
+            const auto what = (seed >> 16u) % 12u;
             const auto draw = (seed >> 20u) % Draws;
-            auto* const at = what == 8u ? block.Data(data + TableOffset + (Textures + draw % (TableRecords - Textures)) * RecordBytes) : what < 5u ? block.Data(data + draw * ConstantsStride + 0xc0u) : what < 7u ? block.Data(data + IndicesOffset + draw * IndexStride + 12u) : block.Data(data + TexturesOffset + draw % Textures * TextureStride + draw % 4u * TextureRow + 0x40u);
+            auto* const at = what > 8u ? block.Data(data + Shared[what - 9u].offset + draw * sizeof(std::uint32_t)) : what == 8u ? block.Data(data + TableOffset + (Textures + draw % (TableRecords - Textures)) * RecordBytes) : what < 5u ? block.Data(data + draw * ConstantsStride + 0xc0u) : what < 7u ? block.Data(data + IndicesOffset + draw * IndexStride + 12u) : block.Data(data + TexturesOffset + draw % Textures * TextureStride + draw % 4u * TextureRow + 0x40u);
             *reinterpret_cast<volatile std::uint32_t*>(at) = seed;
             for (int spin = 0; spin < 40; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
         }
@@ -407,9 +435,10 @@ int main() {
         const auto followed = Record::FollowedDraws();
         const auto picked = AgcDriver::Unified::Resolve::PickedTableCount();
         const auto counts = Loop::Counts();
+        const auto unplaced = AgcDriver::Unified::EncodedDraws::Checked().unplaced;
         AgcDriverShutdown_nid_postfix();
-        std::printf("%u laps, %llu draws, %llu refused, %llu in a block behind another, %zu maps of picked pictures, %zu wrong pixels\n", laps, static_cast<unsigned long long>(counts.draws), static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(followed), picked, wrong);
-        if (wrong != 0u || picked == 0u || (std::getenv("AGC_EXPECTS_BLOCKS") != nullptr && followed < counts.draws / 2u)) return 1;
+        std::printf("%u laps, %llu draws, %llu refused, %llu in a block behind another, %zu maps of picked pictures, %llu inputs or constants without a place, %zu wrong pixels\n", laps, static_cast<unsigned long long>(counts.draws), static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(followed), picked, static_cast<unsigned long long>(unplaced), wrong);
+        if (wrong != 0u || unplaced != 0u || picked == 0u || (std::getenv("AGC_EXPECTS_BLOCKS") != nullptr && followed < counts.draws / 2u)) return 1;
         std::puts("unified draw storm tests passed");
         return 0;
     } catch (const std::exception& error) {

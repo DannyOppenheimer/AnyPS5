@@ -19,21 +19,20 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
     watch.kind.store(static_cast<std::uint32_t>(operation.kind), std::memory_order_relaxed);
     std::optional<LaneStage> watched;
     if (!IsDraw(operation.kind)) watched.emplace(operation.queue, "resolving");
-    if (!IsDraw(operation.kind) && !StaysAmongDraws(operation)) sendHeldDraws(operation.queue);
+    const bool holdsDispatch = IsDispatch(operation.kind) && poolsReplays(operation.queue) && canResolve(state);
+    if (!IsDraw(operation.kind) && !holdsDispatch && !StaysAmongDraws(operation)) sendHeldDraws(operation.queue);
     if (operation.kind == OpKind::Flip) {
         NoteLaneFlip();
         if (Plans::Enabled()) Plans::NoteFlip();
     }
+    if (holdsDispatch) return holdDispatch(operation, state);
     if (IsDispatch(operation.kind)) {
         if (canResolve(state)) {
-            if (poolsDispatch(operation, state)) {
-                poolDispatch(operation, state);
-                return;
-            }
             awaitMemory(operation, state);
             auto early = earlyDispatch(operation, state);
             auto attempt = attemptDispatch(operation, state, early.get());
             if (attempt.resolved != nullptr) {
+                Record::AnswerOnBuilder(attempt.packed.pack, attempt.packed.index, operation.submission);
                 pushReplayed(operation, state, std::move(attempt.resolved), true, std::move(early), std::move(attempt.packed));
                 return;
             }

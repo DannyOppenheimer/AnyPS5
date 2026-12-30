@@ -165,6 +165,12 @@ bool PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submissio
     return prepared.pipeline && !prepared.busy;
 }
 
+void AnswerOnBuilder(const std::shared_ptr<const DrawPacks::Pack>& pack, std::uint32_t draw, std::uint64_t submission) {
+    if (pack == nullptr) return;
+    const MemoryCore::RecordingSubmission recording(submission);
+    static_cast<void>(DrawPacks::AnswerMemory({pack, draw}));
+}
+
 bool RecordDispatchPrecheck(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::string& reason) {
     return shared().DispatchPrecheck(context, owner, dispatch, reason);
 }

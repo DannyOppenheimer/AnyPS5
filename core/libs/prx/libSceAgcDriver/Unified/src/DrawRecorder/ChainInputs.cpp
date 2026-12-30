@@ -6,6 +6,7 @@ namespace {
 
 inline void DrawRecorder::clearChainRanges(Hand& hand) {
     hand.chainRanges.Clear();
+    hand.seenBlocks.clear();
     hand.chainVertices.clear();
     hand.chainOwed.clear();
     ++hand.chainRangesEpoch;
