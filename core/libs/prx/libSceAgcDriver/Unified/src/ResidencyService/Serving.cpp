@@ -211,18 +211,31 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std
         });
         if (allHit && !bindBlocked.load(std::memory_order_acquire)) return missing;
     }
-    std::lock_guard lock(mutex);
-    if (ledger == nullptr) return missing;
-    renewMappedPagesLocked();
-    for (const auto& [address, size] : ranges) {
-        if (address == 0 || size == 0) continue;
-        for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
-            if (bindBlocked.load(std::memory_order_acquire)) {
+    std::vector<std::uint64_t> toLearn;
+    {
+        std::shared_lock lock(mutex);
+        if (ledger == nullptr) return missing;
+        for (const auto& [address, size] : ranges) {
+            if (address == 0 || size == 0) continue;
+            for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
+                if (bindBlocked.load(std::memory_order_acquire)) {
+                    if (std::ranges::find(missing, page) == missing.end()) missing.push_back(page);
+                    continue;
+                }
+                if (ledger->Translate(page, ChunkBytes)) {
+                    if (!mappedPages.HoldsWhole(page)) toLearn.push_back(page);
+                    continue;
+                }
                 if (std::ranges::find(missing, page) == missing.end()) missing.push_back(page);
-                continue;
             }
-            if (mappedPages.HoldsWhole(page) || (ledger->Translate(page, ChunkBytes) && learnMappedLocked(page))) continue;
-            if (std::ranges::find(missing, page) == missing.end()) missing.push_back(page);
+        }
+    }
+    if (!toLearn.empty()) {
+        if (std::unique_lock learnLock(mutex, std::try_to_lock); learnLock.owns_lock() && ledger != nullptr && !bindBlocked.load(std::memory_order_acquire)) {
+            renewMappedPagesLocked();
+            for (const auto page : toLearn) {
+                if (!mappedPages.HoldsWhole(page)) static_cast<void>(learnMappedLocked(page));
+            }
         }
     }
     return missing;

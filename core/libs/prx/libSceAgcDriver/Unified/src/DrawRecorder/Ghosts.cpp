@@ -11,16 +11,19 @@ inline void DrawRecorder::dropPendingGhost(const PendingGhost& ghost) {
 
 inline void DrawRecorder::holdPendingGhost(PendingGhost&& ghost) {
     pendingGhostBytes += ghost.bytes;
+    if (EpochView::Enabled()) ghostAttention.Mark(ghost.begin, ghost.begin + ghost.bytes);
     pendingGhosts.push_back(std::move(ghost));
     pendingGhostCount.store(pendingGhosts.size(), std::memory_order_release);
 }
 
 inline bool DrawRecorder::pendingGhostsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> a, std::span<const std::pair<std::uint64_t, std::uint64_t>> b) const {
     if (pendingGhosts.empty()) return false;
+    const bool useAttention = EpochView::Enabled() && !ghostAttention.Empty();
     const auto hits = [&](std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         for (const auto& [address, size] : ranges) {
             if (size == 0u) continue;
             const auto end = address + size;
+            if (useAttention && !ghostAttention.MayOverlap(address, end)) continue;
             for (const auto& ghost : pendingGhosts) {
                 if (address >= ghost.begin + ghost.bytes || ghost.begin >= end) continue;
                 for (const auto& [liveBegin, liveEnd] : ghost.live) {
@@ -38,6 +41,7 @@ inline DrawRecorder::PendingGhost DrawRecorder::takePendingGhostAt(std::size_t i
     pendingGhostBytes -= taken.bytes;
     if (index + 1u < pendingGhosts.size()) pendingGhosts[index] = std::move(pendingGhosts.back());
     pendingGhosts.pop_back();
+    if (pendingGhosts.empty()) ghostAttention.Clear();
     pendingGhostCount.store(pendingGhosts.size(), std::memory_order_release);
     return taken;
 }

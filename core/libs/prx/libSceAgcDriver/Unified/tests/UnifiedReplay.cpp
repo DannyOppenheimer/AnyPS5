@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/EpochMemoryView.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PassUnit.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
@@ -1141,6 +1142,25 @@ void testHeldBatch() {
     const std::array<PassUnits::Range, 5> raw{{{0x3000u, 0x4000u, false}, {0x1000u, 0x1800u, false}, {0x1400u, 0x2000u, true}, {0x2000u, 0x2400u, false}, {0x5000u, 0x5000u, false}}};
     const auto merged = PassUnits::BuildRangeUnion(arena, raw);
     Expect(merged.size() == 2u && merged[0].begin == 0x1000u && merged[0].end == 0x2400u && merged[0].write && merged[1].begin == 0x3000u && merged[1].end == 0x4000u && !merged[1].write, "pass unit range union sorts, deduplicates, and merges overlapping and adjacent ranges");
+
+    EpochView::AttentionMap attention;
+    Expect(attention.Empty() && !attention.MayOverlap(0x100000u, 0x110000u), "attention map starts empty");
+    attention.Mark(0x100000u, 0x130000u);
+    Expect(!attention.Empty() && attention.MayOverlap(0x120000u, 0x140000u) && !attention.MayOverlap(0x130000u, 0x140000u) && !attention.MayOverlap(0x200000u, 0x210000u), "attention map tracks 64 KiB block overlaps precisely");
+    attention.Clear();
+    Expect(attention.Empty() && !attention.MayOverlap(0x100000u, 0x130000u), "attention map clears cleanly");
+
+    EpochView::ImmutableEpochView view;
+    view.windowBase = 0x1000000u;
+    view.windowEnd = 0x20000000u;
+    view.windowDeviceAddr = 0x500000000u;
+    view.Reset(1u);
+    view.MarkMapped(0x2000000u, 0x2040000u);
+    view.MarkGpuWritten(0x2010000u, 0x2020000u);
+    Expect(view.AllMapped(0x2000000u, 0x2040000u) && !view.AllMapped(0x2000000u, 0x2050000u), "epoch view tracks mapped 64 KiB blocks");
+    Expect(view.AnyGpuWritten(0x2010000u, 0x2020000u) && !view.AnyGpuWritten(0x2020000u, 0x2040000u), "epoch view tracks GPU-written 64 KiB blocks");
+    view.Reset(2u);
+    Expect(view.epochId == 2u && !view.AllMapped(0x2000000u, 0x2010000u) && !view.AnyGpuWritten(0x2010000u, 0x2020000u), "epoch view resets cleanly for next epoch");
 }
 
 void testDifference() {

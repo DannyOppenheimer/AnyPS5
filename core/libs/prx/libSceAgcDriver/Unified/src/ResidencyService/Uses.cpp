@@ -46,12 +46,17 @@ std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std
         if (handle != 0u && detaches.load(std::memory_order_acquire) == detachGen) return DeviceSpan{handle, address - MirrorGuestBase(), device, size};
     }
     NoteUse(address, size);
-    std::lock_guard lock(mutex);
-    if (ledger == nullptr || bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
-    const auto span = ledger->Translate(address, size);
+    std::optional<DeviceSpan> span;
+    {
+        std::shared_lock lock(mutex);
+        if (ledger == nullptr || bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
+        span = ledger->Translate(address, size);
+    }
     if (span && span->address != 0u && address >= MirrorGuestBase() && address + size <= MirrorWindowEnd() && span->offset == address - MirrorGuestBase()) {
-        learnSpanLocked(address, size, span->address);
         windowHandle.store(span->handle, std::memory_order_release);
+        if (std::unique_lock learnLock(mutex, std::try_to_lock); learnLock.owns_lock() && ledger != nullptr && !bindBlocked.load(std::memory_order_acquire)) {
+            learnSpanLocked(address, size, span->address);
+        }
     }
     return span;
 }
@@ -87,13 +92,21 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
     const auto windowStart = MirrorGuestBase();
     if (address < windowStart || address + size > MirrorWindowEnd()) return {0u, 0u};
     if (const auto device = knownAddress(address, size); device != 0u) return {device, size};
-    std::lock_guard lock(mutex);
-    if (bindBlocked.load(std::memory_order_acquire)) return {0u, 0u};
-    NoteUse(address, size);
-    const auto held = ledger->HeldPrefix(address, size);
-    if (held == 0u) return {0u, 0u};
-    const auto mirror = ledger->MirrorAddress(address);
-    if (held == size && mirror != 0u) learnSpanLocked(address, size, mirror);
+    std::uint64_t held = 0u;
+    std::uint64_t mirror = 0u;
+    {
+        std::shared_lock lock(mutex);
+        if (ledger == nullptr || bindBlocked.load(std::memory_order_acquire)) return {0u, 0u};
+        NoteUse(address, size);
+        held = ledger->HeldPrefix(address, size);
+        if (held == 0u) return {0u, 0u};
+        mirror = ledger->MirrorAddress(address);
+    }
+    if (held == size && mirror != 0u) {
+        if (std::unique_lock learnLock(mutex, std::try_to_lock); learnLock.owns_lock() && ledger != nullptr && !bindBlocked.load(std::memory_order_acquire)) {
+            learnSpanLocked(address, size, mirror);
+        }
+    }
     return {mirror, held};
 }
 

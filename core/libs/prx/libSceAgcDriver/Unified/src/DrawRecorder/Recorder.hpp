@@ -747,14 +747,19 @@ private:
     };
 
     struct Hand {
-        Hand() = default;
+        explicit Hand(bool allocateChains = true) {
+            if (allocateChains) {
+                chains.resize(DrawChain::MaxHeld);
+                chain = chains.data();
+            }
+        }
         Hand(const Hand&) = delete;
         Hand& operator=(const Hand&) = delete;
 
-        std::array<Chain, DrawChain::MaxHeld> chains;
+        std::vector<Chain> chains;
         std::array<std::uint64_t, DrawChain::MaxHeld> chainShapes{};
         std::size_t chainsUsed = 0;
-        Chain* chain = &chains.front();
+        Chain* chain = nullptr;
         std::size_t chainNext = 0;
         ChainScope chainScope;
         DrawChain::CheckedRanges chainRanges;
@@ -794,7 +799,7 @@ private:
         bool chainReusesCopies = false;
         bool computes = false;
     };
-    Hand main;
+    Hand main{true};
     bool encoding = false;
     std::vector<EncodedDraws::Place> encodedPlaces;
     std::vector<EncodedDraws::Input> encodedInputs;
@@ -837,7 +842,7 @@ private:
         VkDeviceSize argumentOffset = 0;
     };
 
-    Hand compute;
+    Hand compute{false};
     struct ComputePlace {
         std::uint64_t shape = 0;
         bool usable = false;
@@ -1411,6 +1416,7 @@ private:
     static constexpr std::size_t PendingGhostMaxEntries = 48;
     static constexpr std::uint64_t PendingGhostMaxBytes = std::uint64_t{384} << 20u;
     std::vector<PendingGhost> pendingGhosts;
+    EpochView::AttentionMap ghostAttention;
     std::uint64_t pendingGhostBytes = 0;
     std::uint64_t pendingGhostFrame = 0;
     std::atomic<std::size_t> pendingGhostCount{0};

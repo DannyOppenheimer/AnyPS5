@@ -182,13 +182,14 @@ inline void DrawRecorder::Detach(const Context& context) {
     wordsRingCache = {};
     dropBase();
     for (auto& place : computeSetups) place = {};
-    compute.chain = &compute.chains.front();
+    compute.chain = nullptr;
     compute.chainScope = {};
     clearChainRanges(compute);
-    main.chains = {};
+    main.chains.assign(DrawChain::MaxHeld, Chain{});
     main.chainShapes = {};
     main.chainsUsed = 0;
-    main.chain = &main.chains.front();
+    main.chain = main.chains.data();
+    ghostAttention.Clear();
     main.chainNext = 0;
     main.chainScope = {};
     clearChainRanges(main);

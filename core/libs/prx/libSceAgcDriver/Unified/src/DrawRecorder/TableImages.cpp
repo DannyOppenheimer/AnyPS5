@@ -1294,7 +1294,8 @@ inline void DrawRecorder::followChanges(const TableImages& held, const Tables::C
     feed.JoinedSince(noted, places);
     if (places.empty()) return;
     auto& marks = touchedMarksScratch;
-    marks.assign(held.index.Size(), 0u);
+    if (marks.size() < held.index.Size()) marks.resize(held.index.Size(), 0u);
+    const std::size_t base = touched.size();
     for (const auto& place : places) {
         const auto at = counted ? place.position : EveryNote;
         held.index.In(place.begin, place.end, [&](std::uint32_t position) {
@@ -1307,6 +1308,7 @@ inline void DrawRecorder::followChanges(const TableImages& held, const Tables::C
             marks[position] = static_cast<std::uint32_t>(touched.size());
         });
     }
+    for (std::size_t index = base; index < touched.size(); ++index) marks[touched[index].position] = 0u;
 }
 
 }

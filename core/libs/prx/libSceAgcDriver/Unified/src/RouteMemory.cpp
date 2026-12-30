@@ -449,7 +449,7 @@ void insertOwnedServeLocked(std::map<std::uint64_t, OwnedServe>& served, std::ui
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> OwnedServedSince(std::uint64_t frame) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
-    std::lock_guard lock(ownedServesMutex);
+    std::shared_lock lock(ownedServesMutex);
     for (const auto& [from, kept] : ownedServes()) {
         if (kept.frame >= frame) spans.emplace_back(from, kept.to - from);
     }
@@ -479,6 +479,35 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     const auto frame = service.Frame();
     const auto removals = service.Removals();
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    {
+        std::shared_lock readLock(servedMutex);
+        if (ownedServesGen == generation) {
+            if (const auto found = ownedServeBefore(served, first); found != served.end()) {
+                const auto& kept = found->second;
+                if (first < kept.to && kept.removals == removals && kept.frame == frame && kept.generation >= ownedOverflowGen) {
+                    bool covers = last <= kept.to;
+                    if (!covers) {
+                        auto curTo = kept.to;
+                        auto next = std::next(found);
+                        while (next != served.end() && next->first == curTo && next->second.removals == removals && next->second.generation >= ownedOverflowGen && next->second.span.handle == kept.span.handle && next->second.span.address == kept.span.address + (next->first - found->first)) {
+                            curTo = next->second.to;
+                            if (last <= curTo) {
+                                covers = true;
+                                break;
+                            }
+                            ++next;
+                        }
+                    }
+                    if (covers) {
+                        service.NoteUse(first, last - first);
+                        *span = kept.span;
+                        span->address += address - found->first;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     std::lock_guard lock(servedMutex);
     syncOwnedServesLocked(served, generation);
     if (const auto found = ownedServeBefore(served, first); found != served.end()) {
