@@ -19,6 +19,7 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -171,13 +172,22 @@ void WriteBackTargets(AgcDriver::VulkanDevice& device) {
 [[nodiscard]] bool isTextured(std::uint32_t program) { return program % 2u == 1u; }
 [[nodiscard]] bool picksTexture(std::uint32_t program) { return program % 4u == 3u; }
 [[nodiscard]] float factorOf(std::uint32_t program) { return static_cast<float>(1u + program) * (program % 4u < 2u ? 1.0f : -1.0f); }
-[[nodiscard]] std::uint32_t programOf(std::uint32_t draw, std::uint32_t round) { return (draw * 7u + round * 13u + (draw / Columns) * round) % Programs; }
-[[nodiscard]] std::uint32_t textureOf(std::uint32_t draw, std::uint32_t round) { return (draw + round) % Textures; }
-[[nodiscard]] std::uint32_t recordOf(std::uint32_t texture, std::uint32_t round) { return (texture * 5u + round * 11u) % Textures; }
-[[nodiscard]] float texelOf(std::uint32_t texture, std::uint32_t round) { return static_cast<float>(1u << ((texture + round) % 5u)); }
+[[nodiscard]] std::uint32_t targetCount() {
+    static const std::uint32_t count = [] {
+        const char* value = std::getenv("AGC_STORM_TARGETS");
+        return value != nullptr ? std::clamp(static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)), Passes, Rounds) : Rounds;
+    }();
+    return count;
+}
+[[nodiscard]] std::uint32_t sceneOf(std::uint32_t round) { return targetCount() < Rounds ? round % (Sets * Passes) : round; }
+[[nodiscard]] std::uint32_t programOf(std::uint32_t draw, std::uint32_t round) { return (draw * 7u + sceneOf(round) * 13u + (draw / Columns) * sceneOf(round)) % Programs; }
+[[nodiscard]] std::uint32_t textureOf(std::uint32_t draw, std::uint32_t round) { return (draw + sceneOf(round)) % Textures; }
+[[nodiscard]] std::uint32_t recordOf(std::uint32_t texture, std::uint32_t round) { return (texture * 5u + sceneOf(round) * 11u) % Textures; }
+[[nodiscard]] float texelOf(std::uint32_t texture, std::uint32_t round) { return static_cast<float>(1u << ((texture + (texture % 4u == 0u ? round : sceneOf(round))) % 5u)); }
 [[nodiscard]] float valueOf(std::uint32_t draw, std::uint32_t round) { return static_cast<float>(1u + draw + 300u * round); }
 [[nodiscard]] float scaleOf(std::uint32_t draw, std::uint32_t round) { return (draw + round) % 5u == 0u ? 2.0f : 1.0f; }
 [[nodiscard]] bool isIndexed(std::uint32_t draw, std::uint32_t round) { return (draw + round) % 3u != 0u; }
+[[nodiscard]] std::size_t targetOf(std::uint32_t round) { return round % targetCount() * TargetStride; }
 [[nodiscard]] std::size_t dataOf(std::uint32_t round) { return DataOffset + ((round / Passes) % Sets * Passes + round % Passes) * PassStride; }
 
 [[nodiscard]] bool readsShared(std::uint32_t program) { return program % 4u == 2u; }
@@ -260,7 +270,7 @@ void Fill(const GuestBlock& block, std::uint32_t round) {
             std::memcpy(block.Data(data + Shared[shared].offset + word * sizeof(float)), &value, sizeof(value));
         }
     }
-    for (std::uint32_t word = 0; word < Width * Height; ++word) std::memcpy(block.Data(round * TargetStride + word * sizeof(float)), &Untouched, sizeof(float));
+    for (std::uint32_t word = 0; round < targetCount() && word < Width * Height; ++word) std::memcpy(block.Data(round * TargetStride + word * sizeof(float)), &Untouched, sizeof(float));
 }
 
 void AppendUserData(std::vector<std::uint32_t>& commands, const std::array<std::uint32_t, 1u + UserData>& words) {
@@ -337,7 +347,7 @@ void Submit(const GuestBlock& block, std::uint32_t submission, std::uint32_t sta
     for (std::uint32_t pass = 0; pass < Passes; ++pass) {
         const auto round = submission * Passes + pass;
         Fill(block, round);
-        AppendState(commands, block.Address(round * TargetStride));
+        AppendState(commands, block.Address(targetOf(round)));
         Append(commands, 0x76, {0x8b, UserData << 1u});
         Append(commands, 0x76, {0x00b, UserData << 1u});
         Append(commands, 0x2a, {0});
@@ -357,7 +367,7 @@ void Submit(const GuestBlock& block, std::uint32_t submission, std::uint32_t sta
 
 [[nodiscard]] std::size_t Check(const GuestBlock& block, std::uint32_t lap, std::uint32_t round) {
     std::vector<float> drawn(Width * Height);
-    AgcDriver::GuestMemory::Read(block.Address(round * TargetStride), std::as_writable_bytes(std::span(drawn)), 4);
+    AgcDriver::GuestMemory::Read(block.Address(targetOf(round)), std::as_writable_bytes(std::span(drawn)), 4);
     std::size_t wrong = 0;
     for (std::uint32_t row = 0; row < Height; ++row) {
         for (std::uint32_t column = 0; column < Width; ++column) {
@@ -427,7 +437,7 @@ int main() {
             const auto device = AgcDriver::Unified::Resolve::AttachedDevice();
             Require(device != nullptr, "no attached Unified device");
             WriteBackTargets(*device);
-            for (std::uint32_t round = 0; round < Rounds; ++round) wrong += Check(block, lap, round);
+            for (std::uint32_t round = Rounds - targetCount(); round < Rounds; ++round) wrong += Check(block, lap, round);
             if (wrong != 0u) break;
         }
         const auto report = Record::RecordLine();
