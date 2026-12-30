@@ -209,7 +209,7 @@ void MemoryCore::FinishHostWrite(std::uint64_t address, std::uint64_t size) {
             if (first == 0u && last == PageBytes) {
                 sharedPreImages.erase(page);
                 landedInShared.erase(page);
-            } else if (isSharedPage(page)) {
+            } else if (isSharedPage(page) && (state == PageState::CpuClean || sharedPreImages.contains(page))) {
                 keepSharedPreImage(page);
                 landedInShared[page].emplace_back(first, last);
             }

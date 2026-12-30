@@ -252,7 +252,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
                             noteRead(*region, word, std::uint64_t{1} << bit);
                             if ((region->asleep[word].load(std::memory_order_relaxed) & (std::uint64_t{1} << bit)) != 0u) {
                                 wake(*region, regionBase + bitSlot);
-                                if (!wokenAhead) region->restless[word] |= std::uint64_t{1} << bit;
+                                if (!wokenAhead) noteWoken(*region, word, std::uint64_t{1} << bit);
                                 dirty.push_back(regionBase + bitSlot);
                             }
                             pages.push_back(regionBase + bitSlot);

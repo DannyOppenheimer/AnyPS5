@@ -164,8 +164,10 @@ void PageTable::AdvanceFrame() {
     ++frameEpoch;
     if (!sleeps || frameEpoch % UnreadFrames != 0u) return;
     const bool settles = frameEpoch % sleepRules.restlessFrames == 0u;
+    const bool ages = frameEpoch % sleepRules.wokenFrames == 0u;
     for (const auto& [index, region] : regions) {
         if (settles) region->restless.fill(0u);
+        if (ages) region->wokenBefore = std::exchange(region->wokenNow, {});
         for (std::size_t word = 0; word < region->readNow.size(); ++word) region->readBefore[word].store(region->readNow[word].exchange(0u, std::memory_order_relaxed), std::memory_order_relaxed);
     }
     const auto asleep = sleepingPages.load(std::memory_order_relaxed);

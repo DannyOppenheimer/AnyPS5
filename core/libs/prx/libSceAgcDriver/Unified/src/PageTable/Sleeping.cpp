@@ -72,16 +72,22 @@ void PageTable::Watch(std::uint64_t address, std::uint64_t size) const noexcept 
     });
 }
 
+bool PageTable::halfSleeps(const Region& region, std::size_t slot) noexcept {
+    constexpr auto Words = HalfRegionBytes / PageBytes / 64u;
+    const auto first = slot / 64u / Words * Words;
+    return std::any_of(region.asleep.begin() + first, region.asleep.begin() + first + Words, [](const auto& bits) { return bits.load(std::memory_order_acquire) != 0u; });
+}
+
 std::uint64_t PageTable::sleepingHalf(std::uint64_t address) const noexcept {
     const auto base = address & ~(HalfRegionBytes - 1u);
     const auto page = base / PageBytes;
     const auto* region = tracked(page);
-    if (region == nullptr || region->asleepPages.load(std::memory_order_acquire) == 0u) return 0u;
-    const auto first = slotOf(page) / 64u;
-    for (auto word = first; word < first + HalfRegionBytes / PageBytes / 64u; ++word) {
-        if (region->asleep[word].load(std::memory_order_acquire) != 0u) return base;
-    }
-    return 0u;
+    return region != nullptr && region->asleepPages.load(std::memory_order_acquire) != 0u && halfSleeps(*region, slotOf(page)) ? base : 0u;
+}
+
+void PageTable::noteWoken(Region& region, std::size_t word, std::uint64_t bits) noexcept {
+    region.restless[word] |= region.wokenBefore[word] & bits;
+    region.wokenNow[word] |= bits;
 }
 
 void PageTable::KeepAwake(std::uint64_t address) {
@@ -115,16 +121,19 @@ void PageTable::putToSleep(std::vector<std::uint64_t>& found) {
         const auto word = slot / 64;
         const auto bit = std::uint64_t{1} << (slot % 64);
         if ((region->listed[word].load(std::memory_order_relaxed) & bit) == 0u || region->states[slot] != PageState::CpuDirty) return false;
-        if (((region->readNow[word].load(std::memory_order_relaxed) | region->readBefore[word].load(std::memory_order_relaxed) | region->watchedReads[word].load(std::memory_order_acquire) | region->restless[word]) & bit) != 0u) return false;
-        if (((region->gpuWritten[word].load(std::memory_order_acquire) | region->unproven[word].load(std::memory_order_acquire) | region->failedOpen[word].load(std::memory_order_acquire) | region->mirrorAhead[word].load(std::memory_order_acquire)) & bit) != 0u) return false;
+        if (((region->readNow[word].load(std::memory_order_relaxed) | region->readBefore[word].load(std::memory_order_relaxed) | region->watchedReads[word].load(std::memory_order_acquire) | region->restless[word] | region->wokenNow[word]) & bit) != 0u) return false;
+        const auto resultsAlone = region->gpuWritten[word].load(std::memory_order_acquire) & ~region->shared[word].load(std::memory_order_acquire);
+        if (((resultsAlone | region->unproven[word].load(std::memory_order_acquire) | region->failedOpen[word].load(std::memory_order_acquire) | region->mirrorAhead[word].load(std::memory_order_acquire)) & bit) != 0u) return false;
         if ((region->awakeHalves.load(std::memory_order_acquire) >> (slot * PageBytes / HalfRegionBytes) & 1u) != 0u) return false;
         const auto gap = frameEpoch - region->lastConsume[slot];
         if (gap >= HistoryFrames || std::popcount(static_cast<std::uint8_t>(region->history[slot] << gap)) < sleepRules.afterWrites) return false;
         setBusy(*region, slot, 0u);
         forget(*region, slot);
         sleepFilter.Mark(page * PageBytes);
+        const bool firstOfHalf = !halfSleeps(*region, slot);
         region->asleep[word].fetch_or(bit, std::memory_order_acq_rel);
-        if (region->asleepPages.fetch_add(1u, std::memory_order_acq_rel) == 0u) sleepGeneration.fetch_add(1u, std::memory_order_acq_rel);
+        region->asleepPages.fetch_add(1u, std::memory_order_acq_rel);
+        if (firstOfHalf) sleepGeneration.fetch_add(1u, std::memory_order_acq_rel);
         sleepingPages.fetch_add(1u, std::memory_order_acq_rel);
         ++counts.fellAsleep;
         return true;

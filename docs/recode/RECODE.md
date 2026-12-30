@@ -1205,13 +1205,13 @@ Optimisations have broken these before, so:
   there and then (`serveKnownBuffers`).
   (e) Falling asleep takes the busy mark away. The check for newly written memory ignores busy pages because a collection compared them, which
   nobody does for a sleeping one.
-  (f) Pages with GPU results, driver stores, or bytes the mirror got ahead never sleep.
+  (f) Pages with GPU results, driver stores, or bytes the mirror got ahead never sleep. Since I139 only results on pages that are not marked as shared, and bytes the mirror got ahead.
   (g) A shader that reads through addresses it works out itself (`shaderHasUnattributedBdaAccess`) names no range. The 2 MiB around every
   pointer it is given stay awake for good, except where the pointer is the start of a buffer with a known size.
   (h) Memory under an image or depth record never sleeps (`SurfaceTable::indexSurface` and `DepthRecords` register it). For most readers a
   wrong "changed" only costs time. For an image the GPU drew into it means "the CPU overwrote it", and the drawn picture is dropped. Only such
   records may ask with `RecordChangedSince`, which does not look for sleepers.
-  (i) A page that the recorder had to wake stays awake for up to 2,048 frames. Reads of a closed page are not seen, so memory that is written and
+  (i) A page that the recorder had to wake stays awake for up to 2,048 frames (since I139 for 128 the first time). Reads of a closed page are not seen, so memory that is written and
   read now and then would otherwise fall asleep again and again and be collected by the recorder each time. Builders and `rc ahead` wake what an
   operation reads before the recorder gets there (`wakeAhead`); such pages may sleep again as soon as nobody reads them.
   (k) Two changes in eight frames are enough. Astro Bot keeps three sets of per-frame memory, 15 MB each, and rewrites one of them in every
@@ -1798,6 +1798,17 @@ Optimisations have broken these before, so:
   (b) A reader that comes late learns of everything before it: pages that were never walked count as written.
   (c) Windows only. On Linux the watch belongs to the kernel, and a store has to be announced to it.
   Stray, switched inside one run: 0.81 ms a frame less (error 0.10); Astro Bot and 007 within the error (-0.16 and -0.26). Test: `agc_unified_own_stores` (with our core and as the shared one).
+
+
+- **I139. Unread memory sleeps sooner, also where the card once wrote.** No picture fault in a released version. More than half of what was collected at the start of a frame had no reader: 2,200 of 3,080 changed pages in Stray, 1,170 of 1,750 in Astro Bot. The collection stands in front of the first draw, so its length is frame time.
+  Three things kept such pages awake (I68).
+  Rule: (a) A page the recorder had to wake may sleep again after 128 frames (`SleepRules::wokenFrames`), no longer after 2,048. If the recorder has to wake it again in the 128 frames after that, it stays awake for up to 2,048 (`noteWoken`, `restless`).
+  (b) A page both sides have written may sleep like any other (I68 (f) no longer holds for pages marked as shared). Its old copy stays, landings go on updating it, and the reader that wakes the page gets exactly the changed words. Pages with results of the card that are not marked as shared, and pages the mirror is ahead of, still never sleep.
+  (c) An old copy may only be made while the page is closed or the whole page is being sent. `FinishHostWrite` made one from an open page that had none: whatever the game had written there before and nobody had sent yet was lost with it. Possible before as well, for a page that became shared in its sleep; found by the random test, never seen in a game.
+  (d) `SleepGeneration` counts for each half of a region (2 MiB) by itself. Before, a half that got its first sleeper beside a sleeping other half raised nothing, and a remembered search for pointers into it stayed valid.
+  Tried and dropped: letting memory near pointers of unknown reach (I68 (g)) sleep again after 256 frames. The pointers come back in every frame, and Astro Bot stood still for 3.6 s at a change of scene.
+  Stray, one run each, together with I138: 21.0 to 19.5 ms, first collection of a frame 6.0 to 4.0 ms, second 2.0 to 1.6. Astro Bot 19.9 and 19.5 (before 20.7 and 19.9), 007 unchanged.
+  Tests: `agc_unified_page_table` (`testPagesWokenOftenStayAwakeLonger`, `testEachHalfWithItsFirstSleeperIsNoticed`), `agc_unified_gpu_owned` (`testSharedPagesStayOpenAndExact` with sleeping pages: 15,000 random sequences of 1,500 steps, every word after every step).
 
 
 **Checking a change against these rules**

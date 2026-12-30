@@ -122,6 +122,7 @@ struct TakeNotice {
 
 struct SleepRules {
     std::uint32_t restlessFrames = 2048;
+    std::uint32_t wokenFrames = 128;
     std::uint32_t worthwhilePages = 0;
     int afterWrites = 3;
 };
@@ -342,6 +343,8 @@ private:
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> readBefore{};
         mutable std::array<std::atomic<std::uint64_t>, RegionPages / 64> watchedReads{};
         std::array<std::uint64_t, RegionPages / 64> restless{};
+        std::array<std::uint64_t, RegionPages / 64> wokenNow{};
+        std::array<std::uint64_t, RegionPages / 64> wokenBefore{};
         std::atomic<std::uint32_t> asleepPages{0};
         std::atomic<std::uint8_t> awakeHalves{0};
         std::uint32_t trackedPages = 0;
@@ -393,6 +396,8 @@ private:
     void eachWordIn(std::uint64_t address, std::uint64_t size, Visit&& visit) const noexcept;
     void putToSleep(std::vector<std::uint64_t>& found);
     void takeSleeping(std::vector<std::uint64_t>& found);
+    [[nodiscard]] static bool halfSleeps(const Region& region, std::size_t slot) noexcept;
+    static void noteWoken(Region& region, std::size_t word, std::uint64_t bits) noexcept;
     [[nodiscard]] std::uint64_t sleepingHalf(std::uint64_t address) const noexcept;
     void wake(Region& region, std::uint64_t page);
 

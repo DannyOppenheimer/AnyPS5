@@ -1177,10 +1177,11 @@ struct SleepBench {
     std::vector<ProtectionChange> changes;
     PageTable::WriteCheck written = [](std::uint64_t, bool) { return true; };
 
-    static constexpr std::uint32_t Restless = 64;
+    static constexpr std::uint32_t Restless = 512;
+    static constexpr std::uint32_t Woken = 64;
 
     SleepBench(std::uint64_t pages, bool sleeps = true, std::uint32_t worthwhile = 0, int afterWrites = 3) {
-        table.SetSleeping(sleeps, {.restlessFrames = Restless, .worthwhilePages = worthwhile, .afterWrites = afterWrites});
+        table.SetSleeping(sleeps, {.restlessFrames = Restless, .wokenFrames = Woken, .worthwhilePages = worthwhile, .afterWrites = afterWrites});
         static_cast<void>(table.Register(Base, pages * PageBytes));
         static_cast<void>(table.ConsumeDirty(changes, written));
     }
@@ -1255,7 +1256,7 @@ void testSleepingPagesWakeForReads() {
     Expect(SleepBench::Holds(after, 0), "the next collection reports the woken page again");
     bench.Frames(PageTable::UnreadFrames * 4u);
     Expect(!bench.Sleeps(0), "a page a read had to wake does not sleep again at once");
-    bench.Frames(SleepBench::Restless + PageTable::UnreadFrames * 3u);
+    bench.Frames(SleepBench::Woken + PageTable::UnreadFrames * 3u);
     Expect(bench.Sleeps(0), "a page nobody reads any more falls asleep again");
     static_cast<void>(bench.table.MarkGpuOwned(Base, PageBytes));
     Expect(!bench.table.AnySleeping(), "a page the GPU takes over does not sleep");
@@ -1408,6 +1409,46 @@ void testPagesWokenAheadMaySleepAgain() {
     };
     Expect(sleepsAgain(true), "a page a helper woke may sleep again once it goes unread");
     Expect(!sleepsAgain(false), "a page the recorder had to wake stays awake for longer");
+}
+
+void testPagesWokenOftenStayAwakeLonger() {
+    SleepBench bench(2);
+    std::uint32_t frames = 0;
+    std::vector<std::uint32_t> woken;
+    const auto step = [&](bool reads) {
+        bench.table.AdvanceFrame();
+        ++frames;
+        bench.Write(0);
+        static_cast<void>(bench.Submission());
+        if (!reads || !bench.Sleeps(0)) return;
+        static_cast<void>(bench.Read(0));
+        woken.push_back(frames);
+    };
+    while (frames < SleepBench::Restless) step(frames % (PageTable::UnreadFrames * 4u) == 0u);
+    Expect(woken.size() == 2u, "a page that is read again and again is woken twice, then it stays awake");
+    const auto count = woken.size();
+    while (frames < SleepBench::Restless * 2u) step(frames % (SleepBench::Woken * 3u) == 0u);
+    Expect(woken.size() >= count + 2u, "a page that is read once in a while sleeps in between");
+}
+
+void testEachHalfWithItsFirstSleeperIsNoticed() {
+    constexpr std::uint64_t Other = HalfRegionBytes / PageBytes;
+    SleepBench bench(2 * Other);
+    const auto frames = [&](bool both) {
+        for (std::uint32_t frame = 0; frame < PageTable::UnreadFrames * 3u; ++frame) {
+            bench.table.AdvanceFrame();
+            bench.Write(0);
+            if (both) bench.Write(Other);
+            static_cast<void>(bench.Submission());
+        }
+    };
+    const auto none = bench.table.SleepGeneration();
+    frames(false);
+    const auto one = bench.table.SleepGeneration();
+    Expect(bench.Sleeps(0) && !bench.Sleeps(Other) && one != none, "the first sleeper of a half is noticed");
+    Expect(bench.table.SleepingHalf(Base) == Base && bench.table.SleepingHalf(Base + HalfRegionBytes) == 0u, "the other half has none");
+    frames(true);
+    Expect(bench.Sleeps(Other) && bench.table.SleepGeneration() != one && bench.table.SleepingHalf(Base + HalfRegionBytes) == Base + HalfRegionBytes, "and so is the first of the other half beside it");
 }
 
 void testAQuestionAboutACopyIsNoRead() {
@@ -1649,6 +1690,8 @@ int main() {
     testMemoryWrittenEveryThirdFrameFallsAsleep();
     testAQuestionAboutACopyIsNoRead();
     testPagesWokenAheadMaySleepAgain();
+    testPagesWokenOftenStayAwakeLonger();
+    testEachHalfWithItsFirstSleeperIsNoticed();
     testUnregisteredPagesLeaveNoSleeper();
     testReadersNeverMissAWrite();
     testOpenGpuWritesChangeNothing();

@@ -664,8 +664,9 @@ public:
     static constexpr std::size_t PageWords = PageBytes / sizeof(std::uint32_t);
     static constexpr std::size_t Words = PageCount * PageWords;
 
-    explicit SharedMemoryModel(std::uint32_t seed) : random(seed), memory(PageCount * PageBytes) {
+    SharedMemoryModel(std::uint32_t seed, bool sleeps) : random(seed), memory(PageCount * PageBytes) {
         if (memory.guest == nullptr || memory.alias == nullptr) return;
+        if (sleeps) core->Pages().SetSleeping(true, {.restlessFrames = 64u, .wokenFrames = 16u, .afterWrites = 2});
         host.base = reinterpret_cast<std::uintptr_t>(memory.guest);
         host.alias = memory.alias;
         core->Protection().Track([](std::uintptr_t, std::size_t, std::uint32_t, bool* held) {
@@ -686,6 +687,7 @@ public:
 
     [[nodiscard]] bool Ready() const { return memory.guest != nullptr && memory.alias != nullptr; }
     [[nodiscard]] std::uint64_t KeptOpen() const { return core->Pages().Counts().sharedKeptOpen; }
+    [[nodiscard]] std::uint64_t Slept() const { return core->Pages().Counts().fellAsleep; }
 
     [[nodiscard]] const char* Step() {
         switch (random() % 16u) {
@@ -704,6 +706,9 @@ public:
             break;
         case 9: loadByGame(random() % PageCount); break;
         case 10: storeByDriver(); break;
+        case 11:
+            if (random() % 8u == 0u) readByCard(random() % PageCount);
+            break;
         default: storeByGame(); break;
         }
         return wrong();
@@ -736,7 +741,20 @@ private:
         upload(core->ConsumeDirty());
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> own{{{host.base + (PageCount - 1u) * PageBytes, PageBytes}}};
         upload(core->ConsumeDirtyIn(own));
-        for (std::size_t page = 0; page < PageCount; ++page) settle(page);
+        for (std::size_t page = 0; page < PageCount; ++page) {
+            if (!asleep(page)) settle(page);
+        }
+    }
+
+    [[nodiscard]] bool asleep(std::size_t page) const { return core->Pages().SleepingIn(host.base + page * PageBytes, PageBytes); }
+
+    void readByCard(std::size_t page) {
+        const auto first = random() % PageWords;
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{addressOf(page * PageWords + first), (1u + random() % (PageWords - first)) * sizeof(std::uint32_t)}}};
+        static_cast<void>(core->BumpCheckEpoch());
+        upload(core->ConsumeDirtyIn(span));
+        Expect(!asleep(page), "a page the card reads is awake");
+        settle(page);
     }
 
     void settle(std::size_t page) {
@@ -807,6 +825,7 @@ private:
         const auto page = random() % (PageCount - 1u);
         if (stateOf(page) == PageState::GpuOwned) return;
         collect();
+        if (random() % 2u == 0u) readByCard(page);
         Landing landing;
         landing.first = page * PageWords + random() % 24u * (random() % 2u == 0u ? 1u : 37u);
         landing.values.resize(1u + random() % 3u);
@@ -834,6 +853,7 @@ private:
         write(landing);
         ahead[page] = false;
         if (mark.owned.empty()) landings.push_back(std::move(landing));
+        else stored[page] = false;
     }
 
     void write(const Landing& landing) {
@@ -841,6 +861,7 @@ private:
         for (std::size_t index = 0; index < landing.values.size(); ++index) {
             card[landing.first + index] = landing.values[index];
             known[landing.first + index] = true;
+            dirty[landing.first + index] = false;
         }
     }
 
@@ -886,6 +907,7 @@ private:
         const auto page = random() % (PageCount - 1u);
         if (pendingIn(page) || stateOf(page) == PageState::GpuOwned) return;
         collect();
+        readByCard(page);
         for (std::size_t word = page * PageWords; word < (page + 1u) * PageWords; ++word) {
             card[word] = 0xff000000u | random() % 4u;
             known[word] = true;
@@ -924,10 +946,11 @@ private:
     std::uint64_t serial = 0;
 };
 
-void testSharedPagesStayOpenAndExact() {
+void testSharedPagesStayOpenAndExact(bool sleeps) {
     std::uint64_t kept = 0;
-    for (std::uint32_t seed = 1; seed <= 60u; ++seed) {
-        const auto model = std::make_unique<SharedMemoryModel>(seed);
+    std::uint64_t slept = 0;
+    for (std::uint32_t seed = 1; seed <= (sleeps ? 200u : 60u); ++seed) {
+        const auto model = std::make_unique<SharedMemoryModel>(seed, sleeps);
         Expect(model->Ready(), "a section is mapped twice");
         if (!model->Ready()) return;
         for (std::uint32_t step = 0; step < 1500u; ++step) {
@@ -938,8 +961,10 @@ void testSharedPagesStayOpenAndExact() {
             break;
         }
         kept += model->KeptOpen();
+        slept += model->Slept();
     }
     Expect(kept > 5000u, "shared pages stayed open meanwhile");
+    Expect(sleeps ? slept > 200u : slept == 0u, "unread pages slept meanwhile, where they may");
 }
 
 #ifdef _WIN32
@@ -1747,7 +1772,8 @@ int main() {
     testLargeSpanFlushEnrollsWriteBacksAndBatchesReadMirrorRanges();
     testWriteBackSlotsEvictCompletedLruAndProtectInFlight();
     testUnwrittenOwnedReadAndSubpageOffset();
-    testSharedPagesStayOpenAndExact();
+    testSharedPagesStayOpenAndExact(false);
+    testSharedPagesStayOpenAndExact(true);
 #ifdef _WIN32
     testOwnedPagesLandOnFault();
     testAViewLookupWaitsOutABusyResolver();
