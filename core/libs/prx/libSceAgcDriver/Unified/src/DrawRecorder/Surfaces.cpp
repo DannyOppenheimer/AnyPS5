@@ -98,6 +98,10 @@ inline void DrawRecorder::drainSurfaces(const Context& context, Graphics::Record
     }
 }
 
+inline bool DrawRecorder::writtenByCard(const Images::SurfaceKey& key) {
+    return Events::GpuWrites().ChangedSincePrecise(key.address, key.bytes, 0u, Events::TargetOwner);
+}
+
 inline std::shared_ptr<Images::Surface> DrawRecorder::targetRecord(const Context& context, const Graphics::ColorTarget& color, VkImageView& view) {
     const auto refuse = [&](const std::string& why) {
         lastTargetRefusal = why;
@@ -123,7 +127,7 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::targetRecord(const Context
     auto owned = ownedRecord(context, *table, ownedKey->surface, &containingLayer, &absorbed, &replaced);
     if (owned == nullptr && ownedWhy.empty()) {
         auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy, false);
-        if ((replaced || (!holdsBlockTexels(ownedKey->surface) && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
+        if ((replaced || (!holdsBlockTexels(ownedKey->surface) && writtenByCard(ownedKey->surface))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
         owned = table->Seed(adopted);
         absorbLayers(context, *table, owned, absorbed);
     }
@@ -469,7 +473,7 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context&
         noteOwned(3);
         return nullptr;
     }
-    const bool willStartCleared = replaced != nullptr && !blockTexels && Events::GpuWrites().ChangedSince(key.address, key.bytes, 0u);
+    const bool willStartCleared = replaced != nullptr && !blockTexels && writtenByCard(key);
     if (willStartCleared && !pendingGhosts.empty()) {
         const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
         clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));

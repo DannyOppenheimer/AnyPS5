@@ -1897,6 +1897,13 @@ Optimisations have broken these before, so:
   (c) Finished items wait in one list (`KeepFinished`). A builder without a spare item takes a handful from there and empties them itself before it makes new ones, so the memory cannot grow while finished items wait.
   Measured: Stray, switched inside one run, 0.14 ms a frame less (error 0.04). Astro Bot: `rc item reaper` 1.9 instead of 8.0 to 8.7 ms a frame, 66 chunks always free. The first version kept records in a ring and took "two owners" for "nobody reads it": with a full ring the second owner is a reader, its record was emptied under it and Stray crashed. So the owners are counted by `shared_ptr` itself; its counter lives in the record (`OwnersRoom`), and the record goes back when the last owner is gone, whoever that is.
   Tests: `testARecordIsFilledAgain` (a used record against a new one, field by field), `testARecordComesBackWithItsLastReader`, `testARecordBelongsToOneDraw` (240,000 records, four builders, two readers), `testRefilledWords` (`UnifiedReplay.cpp`), `testFinishedItemsAreUsedBeforeNewOnes` (`UnifiedRecordQueue.cpp`).
+- **I152. Announcing a target is no write of the card.** Symptom: pixels a draw leaves out in a new colour target, or a shader in a new image it writes, are 0 instead of what the game's memory holds. Found by `agc_driver_unified_sample_location_grid` (156 pixels, the same on an RTX 5080 and an RX 5700 XT, issue 16 of the fork); no picture fault in a game is tied to it.
+  Cause: the builder notes every new target in `Events::GpuWrites` before the recorder makes its record (`noteTargetWrites`, owner `TargetOwner`). The recorder then asked whether the card had ever written there, found that very note, and every new target started cleared.
+  Rule: (a) Ask through `writtenByCard`. Notes of `TargetOwner` don't count; the writes themselves are noted under their record (`noteDrawWritten`, `noteStorageWrites`, depth without an owner). A new way for the card to write an image has to note it there, otherwise the next target at that address is filled from old memory.
+  (b) The answer is exact (`ChangedSincePrecise`), not per 64 KiB: a small target beside another one keeps its memory.
+  (c) Where the card did write before, a target of another shape still starts cleared.
+  Measured: 007's cutscene and Astro Bot's flight clear as many new targets as before (365,000 and 131,000 in a run, 349,000 and 129,000 before), and their pictures are right. Where the card has written before, nothing changes.
+  Test: `agc_driver_unified_sample_location_grid`, unchanged; it had failed since 27 Dec.
 
 **Checking a change against these rules**
 

@@ -223,7 +223,7 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedStorage(const Context
         layer = 0;
         record = table->Create(surface, request.words, why, true);
         created = record != nullptr;
-        const bool clearNew = !wide && (replaced || (directWrite && !holdsBlockTexels(surface) && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u)) || (speculativeTable && skippedGpuNewer));
+        const bool clearNew = !wide && (replaced || (directWrite && !holdsBlockTexels(surface) && writtenByCard(surface)) || (speculativeTable && skippedGpuNewer));
         if (clearNew && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record, false, !speculativeTable);
         record = table->Seed(record);
         if (record != nullptr) {
