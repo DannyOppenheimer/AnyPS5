@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/src/Programs/Shared.hpp"
+#include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
 
 namespace AgcDriver::Unified::Resolve {
 
@@ -53,9 +54,17 @@ bool runReadLists(const ReadLists::StageKey& key, std::span<const std::uint32_t>
     return false;
 }
 
-void takeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads) {
+std::shared_ptr<ShaderRecompiler::ResourceCapture> captureIn(std::shared_ptr<ShaderRecompiler::ResourceCapture>* room) {
+    if (room == nullptr) return std::make_shared<ShaderRecompiler::ResourceCapture>();
+    if (*room != nullptr && room->use_count() == 1) std::atomic_thread_fence(std::memory_order_acquire);
+    else *room = std::make_shared<ShaderRecompiler::ResourceCapture>();
+    return *room;
+}
+
+void takeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads, std::shared_ptr<ShaderRecompiler::ResourceCapture>* room) {
     if (state.changed) {
-        auto capture = std::make_shared<ShaderRecompiler::ResourceCapture>();
+        stage.capture.reset();
+        auto capture = captureIn(room);
         capture->plan = list.capture->plan;
         capture->source = list.capture->source;
         capture->snapshot = list.capture->snapshot;
@@ -63,7 +72,7 @@ void takeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& st
         capture->userDataUse.asValue = list.capture->userDataUse.asValue;
         capture->userDataUse.asComputed = list.capture->userDataUse.asComputed;
         ReadLists::Apply(list, state, capture->snapshot);
-        ShaderRecompiler::RefillTemplate(*list.templateShape, capture->snapshot, stage.words);
+        RefillWords(*list.templateShape, capture->snapshot, stage.words);
         stage.capture = std::move(capture);
     } else {
         stage.capture = list.capture;

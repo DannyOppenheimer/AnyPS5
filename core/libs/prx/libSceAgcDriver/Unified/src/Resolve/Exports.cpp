@@ -81,17 +81,6 @@ std::string TakeRefusal() {
     return shared().TakeRefusal();
 }
 
-std::uint64_t HashGuestRange(std::uint64_t address, std::uint64_t bytes) {
-    const auto* data = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address));
-    if (bytes == 0u || !GuestMemory::Accessible(data, static_cast<std::size_t>(bytes), false)) return 0u;
-    std::uint64_t hash = 0xcbf29ce484222325ull;
-    for (std::uint64_t index = 0; index < bytes; ++index) {
-        hash ^= static_cast<std::uint64_t>(data[index]);
-        hash *= 0x100000001b3ull;
-    }
-    return hash == 0u ? 1u : hash;
-}
-
 bool EarlyHolds(const Loop::Item& item) {
     return shared().EarlyHolds(item);
 }

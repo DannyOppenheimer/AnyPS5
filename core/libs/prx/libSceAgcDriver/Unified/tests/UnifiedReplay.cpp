@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
+#include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
 #include "prx/libSceAgcDriver/Unified/tests/PlanDifference.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
@@ -438,6 +440,140 @@ void testLearnThenHit() {
     const auto found = HeldPlans(Key, 10u);
     Expect(found.size() == 1u && found[0] == s.plan, "learn: a stored plan is found by its key");
     Plans::Clear();
+}
+
+void ExpectFresh(Scene& s, const ResolvedDraw& used, const std::string& what) {
+    ResolvedDraw fresh;
+    auto check = Plans::Check::Count;
+    ExpectMiss(Plans::Replay(*s.plan, s.Live(), fresh, check), Plans::Miss::None, what + ": a new record replays");
+    Expect(Plans::Difference(used, fresh).empty(), what + ": " + Plans::Difference(used, fresh));
+    Expect(used.complete == fresh.complete && used.writtenMoved == fresh.writtenMoved && used.targetBegin == fresh.targetBegin && used.targetEnd == fresh.targetEnd && used.imageBegin == fresh.imageBegin, what + ": the same places");
+    Expect(used.uses == fresh.uses && used.decodeReads == fresh.decodeReads, what + ": the same uses and reads");
+    Expect(used.aheadPipeline.Get() == nullptr && used.lanePlan == nullptr && !used.readPages.prepared && used.readPages.decode.empty() && used.readPages.others.empty() && used.touches.Lines().empty(), what + ": nothing of the draw before");
+}
+
+void testARecordIsFilledAgain() {
+    auto scene = MakeScene();
+    auto images = MakeScene(true);
+    if (scene == nullptr || images == nullptr) return;
+    images->imageSpan = &ImageSpan;
+    const auto record = std::make_shared<ResolvedDraw>();
+    auto check = Plans::Check::Count;
+    const auto use = [&](Scene& s, const std::string& what) {
+        auto& out = *record;
+        ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::None, what + ": a used record replays");
+        ExpectFresh(s, out, what);
+        out.lanePlan = s.plan;
+        out.writtenMoved = true;
+        out.stages.front().owners.push_back(s.plan);
+        auto made = std::make_unique<RecordAhead::FoundPipeline>();
+        made->detachments = RecordAhead::Detachments().load();
+        out.aheadPipeline.Publish(std::move(made));
+        out.readPages = {{{1u, 2u}}, {{3u, 4u}}, true, true};
+        out.touches.Add(0x1000u, 64u, 4u);
+    };
+    use(*scene, "first draw");
+    use(*images, "a draw with an image after it");
+    use(*scene, "the first draw again");
+    MoveTable(*scene);
+    use(*scene, "with a capture of its own");
+    const auto* const room = record->stages.front().captureRoom.get();
+    const auto plans = scene->plan.use_count();
+    scene->moved.words[32] = 0x9999u;
+    scene->Load();
+    use(*scene, "with other words in the same room");
+    Expect(room != nullptr && record->stages.front().captureRoom.get() == room && record->stages.front().program.capture.get() == room, "a capture nobody else holds is filled again");
+    const auto held = record->stages.front().program.capture;
+    scene->moved.words[32] = 0xaaaau;
+    scene->Load();
+    use(*scene, "beside a reader of the old capture");
+    Expect(record->stages.front().program.capture != held && held->snapshot.flattenedSrt[1] == 0x9999u, "a capture somebody still reads is left alone");
+    Expect(scene->plan.use_count() == plans, "a refilled record holds its plan once");
+    use(*scene, "after all of it");
+}
+
+void testARecordComesBackWithItsLastReader() {
+    auto record = TakeRecord();
+    const auto* const place = record.get();
+    const auto image = std::make_shared<int>(1);
+    record->Renew({}, 1u);
+    record->stages.front().owners.push_back(image);
+    record->uses.assign(40u, GuestUse{1u, 2u, false});
+    std::shared_ptr<const ResolvedDraw> reader = std::move(record);
+    auto last = reader;
+    reader.reset();
+    Expect(TakeRecord().get() != place && image.use_count() == 2 && last->uses.size() == 40u, "a record somebody still reads stays as it is");
+    last.reset();
+    Expect(image.use_count() == 1, "the last reader lets go of the images");
+    std::vector<std::shared_ptr<ResolvedDraw>> taken;
+    for (std::uint32_t index = 0; index < 4u; ++index) taken.push_back(TakeRecord());
+    const auto same = std::ranges::find(taken, place, [](const auto& held) -> const ResolvedDraw* { return held.get(); });
+    Expect(same != taken.end() && (*same)->uses.capacity() >= 40u, "the next draw gets the record with the room of its lists");
+}
+
+void testARecordBelongsToOneDraw() {
+    constexpr std::uint32_t Builders = 4;
+    constexpr std::uint32_t Each = 60000;
+    std::array<std::vector<std::pair<std::uint64_t, std::shared_ptr<const ResolvedDraw>>>, 2> passed;
+    std::array<std::mutex, 2> locks;
+    std::atomic<std::uint32_t> building{Builders};
+    std::atomic<std::uint32_t> mixed{0};
+    std::vector<std::thread> threads;
+    for (std::uint32_t builder = 0; builder < Builders; ++builder) {
+        threads.emplace_back([&, builder] {
+            std::shared_ptr<const ResolvedDraw> before;
+            for (std::uint32_t index = 0; index < Each; ++index) {
+                const auto number = (std::uint64_t{builder} << 32u) | index;
+                auto record = TakeRecord();
+                Operation operation;
+                operation.sequence = number;
+                record->Renew(operation, 1u + index % 3u);
+                record->uses.assign(index % 7u, GuestUse{number, number, false});
+                if (before != nullptr && before->operation.sequence != number - 1u) mixed.fetch_add(1u);
+                before = record;
+                const std::lock_guard lock(locks[index % 2u]);
+                passed[index % 2u].emplace_back(number, std::move(record));
+            }
+            building.fetch_sub(1u);
+        });
+    }
+    for (std::uint32_t side = 0; side < 2u; ++side) {
+        threads.emplace_back([&, side] {
+            for (bool more = true; more;) {
+                more = building.load() != 0u;
+                decltype(passed)::value_type taken;
+                {
+                    const std::lock_guard lock(locks[side]);
+                    taken.swap(passed[side]);
+                }
+                for (const auto& [number, record] : taken) {
+                    if (record->operation.sequence != number || !std::ranges::all_of(record->uses, [&](const GuestUse& use) { return use.address == number; })) mixed.fetch_add(1u);
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    Expect(mixed.load() == 0u, "no record is handed out while a draw still reads it");
+}
+
+void testRefilledWords() {
+    const auto result = BufferResult();
+    const auto shape = BufferTemplate(result);
+    ShaderRecompiler::ResourceSnapshot snapshot;
+    ShaderRecompiler::TemplateWords words;
+    words.pushConstants.assign(500u, std::byte{7});
+    words.bindings.assign(5u, {9u, std::vector<std::uint32_t>(3u, 9u)});
+    words.poisonedSrtReads = 5u;
+    for (std::uint32_t round = 0; round < 3u; ++round) {
+        snapshot.buffers.assign(4u, {});
+        for (std::uint32_t at = 0; at < 4u; ++at) snapshot.buffers[at].dwords = {round, at, round * at, 7u};
+        snapshot.userData.assign(64u, round);
+        snapshot.flattenedSrt.assign(2u + round, round);
+        ShaderRecompiler::TemplateWords wanted;
+        ShaderRecompiler::RefillTemplate(*shape, snapshot, wanted);
+        RefillWords(*shape, snapshot, words);
+        Expect(words.pushConstants == wanted.pushConstants && words.bindings == wanted.bindings && words.poisonedSrtReads == wanted.poisonedSrtReads, "words filled in place are those of a new template");
+    }
 }
 
 void testResizedImage() {
@@ -1994,6 +2130,10 @@ void benchmark() {
 int main() {
     testFillerBufferSpan();
     testLearnThenHit();
+    testARecordIsFilledAgain();
+    testARecordComesBackWithItsLastReader();
+    testARecordBelongsToOneDraw();
+    testRefilledWords();
     testResizedImage();
     testWrittenImageMoves();
     testPickedEntryReplays();

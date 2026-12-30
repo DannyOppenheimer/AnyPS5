@@ -45,6 +45,7 @@ public:
         if (held.compare_exchange_strong(last, made.get(), std::memory_order_acq_rel, std::memory_order_acquire)) static_cast<void>(made.release());
         else static_cast<void>(made->before.release());
     }
+    void Clear() noexcept { delete held.exchange(nullptr, std::memory_order_acq_rel); }
 
 private:
     mutable std::atomic<const FoundPipeline*> held{nullptr};

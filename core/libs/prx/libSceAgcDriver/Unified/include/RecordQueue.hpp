@@ -62,8 +62,13 @@ struct Item {
 
 using ItemPtr = std::unique_ptr<Item>;
 
+inline constexpr std::size_t FinishedTogether = 256;
+
 [[nodiscard]] ItemPtr NewItem();
 void RetireItems(std::vector<ItemPtr>& batch);
+void KeepFinished(std::vector<std::vector<ItemPtr>>& batches);
+[[nodiscard]] bool AnyFinished();
+bool RetireFinished();
 
 struct QueueCounts {
     std::uint64_t pushed = 0;

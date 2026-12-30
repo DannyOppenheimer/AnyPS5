@@ -64,6 +64,7 @@ struct ResolvedStage {
     std::vector<std::shared_ptr<const void>> owners;
     std::vector<Heap::DeferredImage> deferredImages;
     std::vector<KnownBufferMemo> knownBuffers;
+    std::shared_ptr<ShaderRecompiler::ResourceCapture> captureRoom;
 };
 
 class KeptAnswer {
@@ -116,20 +117,23 @@ struct ResolvedDraw {
     Bindings::Layout layout;
     std::shared_ptr<const Graphics::State> state;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> decodeReads;
-    mutable std::vector<std::uint64_t> readHashes;
     std::shared_ptr<const void> lanePlan;
     DrawOffsets offsets;
     RecordAhead::PipelineSlot aheadPipeline;
     KeptAnswer nonTargetWrite;
     ReadPages readPages;
     Touches::List touches;
+
+    void Renew(const Operation& next, std::size_t stageCount);
+    void LetGo();
 };
+
+[[nodiscard]] std::shared_ptr<ResolvedDraw> TakeRecord();
 
 [[nodiscard]] DrawOffsets OffsetsOf(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> userData, std::uint32_t firstUserSgpr, std::uint32_t userDataBase, std::uint32_t hiddenUserWords);
 [[nodiscard]] const char* ApplyDrawOffsets(const ResolvedDraw& draw, Pm4::DrawParameters& parameters);
 [[nodiscard]] bool NeedsIndirectFirstInstance(const Pm4::DrawParameters& parameters);
 
-[[nodiscard]] std::uint64_t HashGuestRange(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool EarlyHolds(const Loop::Item& item);
 [[nodiscard]] bool TakeRenewed(Loop::Item& item);
 

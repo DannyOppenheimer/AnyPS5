@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/DepthExpand.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include <set>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -516,6 +517,35 @@ void testItemsComeBackClean() {
     Expect(clean, "a kept item comes back empty");
 }
 
+void testFinishedItemsAreUsedBeforeNewOnes() {
+    std::vector<Loop::ItemPtr> all;
+    std::set<const Loop::Item*> known;
+    for (std::uint32_t index = 0; index < 600u; ++index) all.push_back(Loop::NewItem());
+    const auto slot = std::make_shared<int>(0);
+    const std::shared_ptr<const Resolve::ResolvedDraw> draw(slot, reinterpret_cast<const Resolve::ResolvedDraw*>(slot.get()));
+    std::vector<std::vector<Loop::ItemPtr>> passed(3u);
+    for (std::uint32_t index = 0; index < all.size(); ++index) {
+        known.insert(all[index].get());
+        all[index]->resolved = draw;
+        all[index]->packDraw = index;
+        passed[index < 500u ? 0u : 2u].push_back(std::move(all[index]));
+    }
+    all.clear();
+    Loop::KeepFinished(passed);
+    Expect(passed.empty() && Loop::AnyFinished() && draw.use_count() == 602, "finished items wait with their work");
+    bool clean = true;
+    std::size_t made = 0;
+    for (std::uint32_t index = 0; index < 300u; ++index) {
+        all.push_back(Loop::NewItem());
+        clean = clean && all.back()->resolved == nullptr && all.back()->packDraw == 0u;
+        made += known.contains(all.back().get()) ? 0u : 1u;
+    }
+    Expect(clean && made == 0u, "a builder without a spare item frees finished ones instead of making more");
+    std::uint32_t rounds = 0;
+    while (Loop::RetireFinished()) ++rounds;
+    Expect(!Loop::AnyFinished() && rounds >= 2u && draw.use_count() == 2, "the rest is freed in handfuls");
+}
+
 void testABatchKeepsItsOrder() {
     Loop::RecordQueue queue;
     std::vector<Loop::ItemPtr> batch;
@@ -536,6 +566,7 @@ void testABatchKeepsItsOrder() {
 
 int main() {
     testItemsComeBackClean();
+    testFinishedItemsAreUsedBeforeNewOnes();
     testABatchKeepsItsOrder();
     testDepthBackingAliases();
     testFailedExpandSeed();

@@ -406,10 +406,10 @@ void joinPages(PageRuns& runs) {
     runs.resize(kept);
 }
 
-PageRuns splitPages(const PageRuns& runs) {
+void splitPages(const PageRuns& runs, PageRuns& pieces) {
     constexpr auto Piece = CheckedRanges::SmallPages * CheckedRanges::Page;
     constexpr auto Largest = 4u * Piece;
-    PageRuns pieces;
+    pieces.clear();
     pieces.reserve(runs.size() + 4u);
     for (const auto& [first, last] : runs) {
         if (last - first > Largest) {
@@ -422,7 +422,6 @@ PageRuns splitPages(const PageRuns& runs) {
             at = end;
         }
     }
-    return pieces;
 }
 
 }
@@ -455,8 +454,8 @@ void CollectReadPages(Resolve::ResolvedDraw& draw) {
         }
         if (first < last) rest.emplace_back(first, last);
     }
-    pages.decode = splitPages(decode);
-    pages.others = splitPages(rest);
+    splitPages(decode, pages.decode);
+    splitPages(rest, pages.others);
     pages.prepared = true;
 }
 

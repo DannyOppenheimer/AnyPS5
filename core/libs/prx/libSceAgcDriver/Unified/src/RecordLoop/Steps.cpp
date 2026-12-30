@@ -68,11 +68,7 @@ public:
 
     void RetirePassed(std::vector<std::vector<ItemPtr>>& passed) {
         if (passed.empty()) return;
-        {
-            std::lock_guard lock(mutex);
-            for (auto& batch : passed) pendingPassed.push_back(std::move(batch));
-        }
-        passed.clear();
+        KeepFinished(passed);
         rest.Wake(mutex, wake, [] {});
     }
 
@@ -80,17 +76,15 @@ private:
     void run() {
         AgcDriver::DriverDetail::NameDriverThread("rc item reaper");
         std::vector<Item> local;
-        std::vector<std::vector<ItemPtr>> localPassed;
         for (;;) {
             {
                 std::unique_lock lock(mutex);
-                rest.Wait(lock, wake, [&] { return !pending.empty() || !pendingPassed.empty(); });
+                rest.Wait(lock, wake, [&] { return !pending.empty() || AnyFinished(); });
                 local.swap(pending);
-                localPassed.swap(pendingPassed);
             }
             local.clear();
-            for (auto& batch : localPassed) RetireItems(batch);
-            localPassed.clear();
+            while (RetireFinished()) {
+            }
         }
     }
 
@@ -98,7 +92,6 @@ private:
     std::condition_variable wake;
     Waits::SleepFlag rest;
     std::vector<Item> pending;
-    std::vector<std::vector<ItemPtr>> pendingPassed;
 };
 
 ItemReaper& itemReaper() {

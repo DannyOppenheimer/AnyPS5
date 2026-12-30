@@ -48,9 +48,10 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                 live.storageWrittenVersion = storageWrittenVersion.load(std::memory_order_relaxed);
                 live.now = memo->Now();
                 Plans::Select(found, live, shared.candidates);
+                const auto record = shared.candidates.empty() ? nullptr : TakeRecord();
                 for (std::size_t index = 0; index < shared.candidates.size(); ++index) {
                     const auto& plan = *shared.candidates[index].plan;
-                    ResolvedDraw out;
+                    auto& out = *record;
                     auto failed = Plans::Check::Count;
                     const auto result = Plans::Replay(*plan, live, out, failed);
                     if (result == Plans::Miss::None) {
@@ -62,7 +63,7 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                             if (attempt.packed) DrawPacks::CollectTouches(attempt.packed, out);
                             else Touches::Collect(out);
                         }
-                        attempt.resolved = std::make_shared<const ResolvedDraw>(std::move(out));
+                        attempt.resolved = record;
                         used = plan;
                         miss = Plans::Miss::None;
                         break;

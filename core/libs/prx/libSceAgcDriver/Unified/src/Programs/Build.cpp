@@ -323,8 +323,8 @@ bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts
     return false;
 }
 
-void TakeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads) {
-    takeReadList(list, state, stage, decodeReads);
+void TakeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads, std::shared_ptr<ShaderRecompiler::ResourceCapture>* room) {
+    takeReadList(list, state, stage, decodeReads, room);
 }
 
 void FormGpuKeys(StageProgram& stage, std::span<const std::uint32_t> userData) {

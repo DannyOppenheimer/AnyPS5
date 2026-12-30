@@ -82,7 +82,7 @@ struct ProgramSet {
 void NoteLaneFlip();
 [[nodiscard]] bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramSet& out, std::string& reason);
 [[nodiscard]] bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts, ProgramSet& out, std::string& reason);
-void TakeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads);
+void TakeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads, std::shared_ptr<ShaderRecompiler::ResourceCapture>* room = nullptr);
 void FormGpuKeys(StageProgram& stage, std::span<const std::uint32_t> userData);
 [[nodiscard]] std::uint64_t VertexFormatHash(const ShaderRecompiler::ShaderVertexStageInfo& vertex);
 [[nodiscard]] std::array<std::uint32_t, 4> MeshIndexWords(const DrawFacts& facts);

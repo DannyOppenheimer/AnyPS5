@@ -49,6 +49,30 @@ SpareItems& spareItems() {
     return spare;
 }
 
+struct FinishedItems {
+    SrwMutex mutex;
+    std::deque<std::vector<ItemPtr>> batches;
+};
+
+FinishedItems& finishedItems() {
+    static auto& finished = *new FinishedItems();
+    return finished;
+}
+
+void takeFinished(std::vector<ItemPtr>& out, std::size_t most) {
+    auto& finished = finishedItems();
+    std::vector<ItemPtr> emptied;
+    std::lock_guard lock(finished.mutex);
+    if (finished.batches.empty()) return;
+    auto& batch = finished.batches.front();
+    const auto first = batch.end() - static_cast<std::ptrdiff_t>(std::min(batch.size(), most));
+    out.assign(std::make_move_iterator(first), std::make_move_iterator(batch.end()));
+    batch.erase(first, batch.end());
+    if (!batch.empty()) return;
+    emptied.swap(batch);
+    finished.batches.pop_front();
+}
+
 }
 
 void Item::Reset() {
@@ -82,10 +106,41 @@ ItemPtr NewItem() {
         own.assign(std::make_move_iterator(first), std::make_move_iterator(spare.held.end()));
         spare.held.erase(first, spare.held.end());
     }
+    if (own.empty()) {
+        takeFinished(own, SpareItems::Handful);
+        std::erase(own, nullptr);
+        for (const auto& item : own) item->Reset();
+    }
     if (own.empty()) return std::make_unique<Item>();
     auto item = std::move(own.back());
     own.pop_back();
     return item;
+}
+
+void KeepFinished(std::vector<std::vector<ItemPtr>>& batches) {
+    auto& finished = finishedItems();
+    {
+        std::lock_guard lock(finished.mutex);
+        for (auto& batch : batches) {
+            if (!batch.empty()) finished.batches.push_back(std::move(batch));
+        }
+    }
+    batches.clear();
+}
+
+bool AnyFinished() {
+    auto& finished = finishedItems();
+    std::lock_guard lock(finished.mutex);
+    return !finished.batches.empty();
+}
+
+bool RetireFinished() {
+    static FastTls<std::vector<ItemPtr>> batchTls;
+    auto& batch = batchTls.Get();
+    takeFinished(batch, FinishedTogether);
+    if (batch.empty()) return false;
+    RetireItems(batch);
+    return true;
 }
 
 void RetireItems(std::vector<ItemPtr>& batch) {

@@ -8,6 +8,7 @@
 
 namespace AgcDriver::Unified::Resolve {
 
+void RefillWords(const ShaderRecompiler::ResultTemplate& entry, const ShaderRecompiler::ResourceSnapshot& snapshot, ShaderRecompiler::TemplateWords& out);
 [[nodiscard]] bool PatchSlots(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> slots, ShaderRecompiler::TemplateWords& words, std::string& reason);
 
 }

@@ -779,7 +779,6 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     struct ReplayScratch {
         DrawInputs inputs;
         std::vector<ReadLists::RunState> runStates;
-        std::vector<StageProgram> programs;
         std::array<std::vector<Heap::ImageUse>, MaxStages> movedImageUses{};
         std::array<std::shared_ptr<const std::vector<Heap::ImageUse>>, MaxStages> pickedUses{};
         std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
@@ -820,7 +819,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         if (!relocate(*movedState, deltas) || !reachable(*movedState, deltas)) return fail(Check::TargetMemory);
         takeClears(*movedState, plan, live.patch);
     }
-    out = ResolvedDraw{operation, {}, {}, true};
+    out.Renew(operation, stageCount);
     for (std::size_t index = 0; index < stageCount; ++index) {
         const auto& stage = plan.stages[index];
         const auto& stageInputs = inputs.At(inputOf[index]);
@@ -830,17 +829,14 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
             if (read.address != 0u && read.size != 0u) out.decodeReads.emplace_back(read.address, static_cast<std::uint64_t>(read.size));
         }
     }
-    auto& programs = scratch.programs;
-    programs.clear();
-    programs.resize(stageCount);
     std::array<bool, MaxStages> stageMovedImage{};
     for (std::size_t index = 0; index < stageCount; ++index) {
         const auto& stage = plan.stages[index];
         const auto& learned = stage.program;
         const auto& list = *learned.readList;
         const auto& runState = runStates[index];
-        auto& program = programs[index];
-        TakeReadList(list, runState, program, out.decodeReads);
+        auto& program = out.stages[index].program;
+        TakeReadList(list, runState, program, out.decodeReads, &out.stages[index].captureRoom);
         if (runState.changed && learned.capture != nullptr) {
             if (program.capture->snapshot.samplers != learned.capture->snapshot.samplers) return fail(Check::Slots);
             if (!runState.imageMoved) {
@@ -871,6 +867,8 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         program.readList = learned.readList;
         program.vertexKey = learned.vertexKey;
         program.vertexAttributes = learned.vertexAttributes;
+        program.tables.reset();
+        program.preparedTables.reset();
         FormGpuKeys(program, inputs.At(inputOf[index]).userData);
         if (plan.stages[index].source.decodesVertex) {
             const auto& vertex = inputs.At(inputOf[index]).vertex;
@@ -919,7 +917,6 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     for (std::size_t i = 0; i < movedImageUses.size(); ++i) movedImageUses[i].clear();
     auto& pickedUses = scratch.pickedUses;
     for (auto& uses : pickedUses) uses.reset();
-    out.stages.reserve(stageCount);
     for (std::size_t index = 0; index < stageCount; ++index) {
         const auto& stage = plan.stages[index];
         const auto& learn = stage.learn;
@@ -932,17 +929,19 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
                 }
             }
         }
-        std::vector<std::shared_ptr<const void>> owners;
-        owners.reserve(learn.owners.size());
+        auto& resolved = out.stages[index];
+        resolved.owners.clear();
+        resolved.owners.reserve(learn.owners.size());
         for (const auto& weak : learn.owners) {
             auto owner = weak.lock();
             if (owner == nullptr) return fail(Check::Owners);
-            owners.push_back(std::move(owner));
+            resolved.owners.push_back(std::move(owner));
         }
-        auto& program = programs[index];
-        std::vector<KnownBufferMemo> knownMemo;
-        live.bufferUses(program.variant, program.capture->plan, program.capture->snapshot, out.uses, &knownMemo);
-        std::vector<Heap::DeferredImage> deferred = stage.deferredImages;
+        auto& program = resolved.program;
+        resolved.knownBuffers.clear();
+        live.bufferUses(program.variant, program.capture->plan, program.capture->snapshot, out.uses, &resolved.knownBuffers);
+        auto& deferred = resolved.deferredImages;
+        deferred = stage.deferredImages;
         if (index < stageMovedImage.size() && stageMovedImage[index]) {
             movedImageUses[index] = learn.imageUses;
             const auto& curImages = program.capture->snapshot.images;
@@ -983,7 +982,8 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
             tableUseCount += found.uses->size();
             pickedUses[index] = std::move(found.uses);
         }
-        ResolvedStage resolved{std::move(program), stage.slots, std::move(tableMap), std::move(owners), std::move(deferred), std::move(knownMemo)};
+        resolved.slots = stage.slots;
+        resolved.tableMap = std::move(tableMap);
         if (stage.tableMap != nullptr) {
             if (auto* table = GpuImages::Installed(); table != nullptr && resolved.program.variant != nullptr && resolved.program.capture != nullptr) {
                 table->Register(GpuImages::UsesOf(resolved.program.variant->info, resolved.program.capture->snapshot));
@@ -993,7 +993,6 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         if (!PatchSlots(*resolved.program.result, resolved.slots, resolved.program.words, reason)) return fail(Check::Slots);
         imageCount += learn.imageUses.size();
         tableUseCount += learn.tableUses.size();
-        out.stages.push_back(std::move(resolved));
     }
     out.imageBegin = out.uses.size();
     out.uses.reserve(out.uses.size() + tableUseCount + imageCount);
