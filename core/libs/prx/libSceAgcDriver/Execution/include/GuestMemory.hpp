@@ -307,6 +307,7 @@ private:
 #if ANYPS5_UNIFIED
 using StoreHook = void (*)(std::uint64_t address, std::uint64_t bytes);
 void SetStoreHook(StoreHook hook);
+void TrackWritesOnceRead();
 void SetGpuWriteHook(StoreHook hook);
 struct ViewWriteHooks {
     void (*begin)() = nullptr;

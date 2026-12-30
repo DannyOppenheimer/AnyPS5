@@ -1792,6 +1792,14 @@ Optimisations have broken these before, so:
   Record thread, block checks, one run each: Astro Bot 3.9 to 1.7 ms, Stray 2.8 to 2.2, 007 2.1 to 1.6; frame time within the spread of the runs.
   `APS5_RECODE_BLOCK_ANSWERS=0` brings the old check back. Tests: `agc_unified_draw_packs` (`testAnswers`, `testPlacesOfThePack`), `agc_driver_unified_draw_storm*` (0 of 491,520 draws wrong; fails with the first version), `agc_driver_unified_dispatch_storm`.
 
+- **I138. A store of our own closes no page while nobody reads the older write tracker.** No picture fault behind it. `GuestMemory` still kept the tracker of the shared core up to date: each landed result, label or driver store walked its pages before and after and closed them again, so that a later reader could tell the
+  game's writes from ours. With our core nobody reads it. The game's next write then faulted on a page our page table had left open ("stale" fault): 190 to 225 of 670 fault calls a frame in Stray, 80 to 110 of 185 in Astro Bot, 40 to 50 of 300 in 007, each with a wait for the lock of the memory core.
+  Rule: (a) `MemoryCore::Install` calls `GuestMemory::TrackWritesOnceRead`. From then on stores and results of the card are only stamped until somebody walks the tracker for the first time (`WriteTracker::read`); after that everything is as before. The shared core never calls it and keeps its behaviour.
+  (b) A reader that comes late learns of everything before it: pages that were never walked count as written.
+  (c) Windows only. On Linux the watch belongs to the kernel, and a store has to be announced to it.
+  Stray, switched inside one run: 0.81 ms a frame less (error 0.10); Astro Bot and 007 within the error (-0.16 and -0.26). Test: `agc_unified_own_stores` (with our core and as the shared one).
+
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

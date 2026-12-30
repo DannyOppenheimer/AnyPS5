@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/Shared.hpp"
 
 namespace AgcDriver::Unified {
@@ -63,6 +64,7 @@ bool MemoryCore::Install() {
 #ifdef _WIN32
     static_cast<void>(ensureProbeTlsSlot());
     if (!GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handleGuestFault)) return false;
+    GuestMemory::TrackWritesOnceRead();
     GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch(prepareGuestHostWrite);
     GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(tryPrepareGuestHostWrite);
     GuestArena::GuestArenaSetGpuHostWriteDoneHook_nid_no_patch(finishGuestHostWrite);

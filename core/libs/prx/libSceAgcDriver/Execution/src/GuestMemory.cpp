@@ -1645,6 +1645,12 @@ struct WriteTracker {
     AgcDriver::Mutex mutex;
     bool initialized = false;
     bool watched = false;
+#if ANYPS5_UNIFIED && defined(_WIN32)
+    bool read = false;
+    static inline std::atomic<bool> onceRead{false};
+
+    [[nodiscard]] bool idle() const { return !read && onceRead.load(std::memory_order_acquire); }
+#endif
     static constexpr std::size_t CoarseBlocks = 64;
     static constexpr std::size_t LeafBlocks = std::size_t{1} << 16;
     struct Leaf {
@@ -2541,6 +2547,9 @@ bool walkWrites(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, 
     observationPoint(1);
     StampRuns runs{tracker, kind, 0, window, {}};
 #ifdef _WIN32
+#if ANYPS5_UNIFIED
+    tracker.read = tracker.read || !armedOnly;
+#endif
     static std::atomic<int> armResident{-1};
     const int armWanted = Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ArmResident) ? 1 : 0;
     if (armResident.load(std::memory_order_relaxed) != armWanted && armResident.exchange(armWanted, std::memory_order_relaxed) != armWanted) GuestArena::GuestArenaSetArmResident_nid_no_patch(armWanted != 0);
@@ -3962,6 +3971,12 @@ private:
     StoredRanges ranges;
 };
 
+void TrackWritesOnceRead() {
+#ifdef _WIN32
+    WriteTracker::onceRead.store(true, std::memory_order_release);
+#endif
+}
+
 void SetStoreHook(StoreHook hook) {
     storeHook.store(hook, std::memory_order_release);
 }
@@ -4065,6 +4080,9 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
     tracker.initialize();
+#if ANYPS5_UNIFIED && defined(_WIN32)
+    if (tracker.idle()) return stampStored(tracker, store({}));
+#endif
     if (!tracker.watched || bytes > std::numeric_limits<std::uint64_t>::max() - address || !tracker.covers(address, bytes)) return stampStored(tracker, store({}));
     constexpr std::uint64_t page = 4096;
     const auto first = address & ~(page - 1);
@@ -4182,7 +4200,9 @@ static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool 
         const auto blockFirst = address & ~(std::uint64_t{WriteBlockBytes} - 1);
         const auto blockStop = (address + bytes + WriteBlockBytes - 1) & ~(std::uint64_t{WriteBlockBytes} - 1);
         StampRuns runs{tracker, StampKind::Fresh};
-#ifdef _WIN32
+#if ANYPS5_UNIFIED && defined(_WIN32)
+        const bool collected = tracker.idle() || collectWindowsWrites(runs, blockFirst, blockStop, false);
+#elif defined(_WIN32)
         const bool collected = collectWindowsWrites(runs, blockFirst, blockStop, false);
 #else
         const bool collected = GuestWriteWatch::GuestWriteWatchCollectFresh_nid_postfix(static_cast<std::uintptr_t>(blockFirst), static_cast<std::size_t>(blockStop - blockFirst), &stampWrittenRun, &runs);
