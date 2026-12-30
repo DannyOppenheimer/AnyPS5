@@ -72,9 +72,12 @@ bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
         }
         if (state == PageState::CpuDirty) pages.NoteWriteProof(page);
         if (state == PageState::CpuClean && pages.HandleWrite(page, changes)) hostWritesOpened.fetch_add(1, std::memory_order_relaxed);
+        if (pages.OpeningForWrite(page)) {
+            pages.AwaitOpenings(page, PageBytes);
 #ifdef __linux__
-        if (pages.OpeningForWrite(page)) GuestArena::GuestArenaAssistHostOpen_nid_no_patch(page, address, size);
+            GuestArena::GuestArenaAssistHostOpen_nid_no_patch(page, address, size);
 #endif
+        }
     }
     if (anySharedPage()) {
         for (const auto& change : changes) {

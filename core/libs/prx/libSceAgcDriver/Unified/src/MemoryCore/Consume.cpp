@@ -293,6 +293,7 @@ void MemoryCore::reopenRacedDirty(std::span<const ProtectionChange> changes) {
         if (change.protection != Protection::ReadOnly) continue;
         for (auto at = change.address; at < change.address + change.size; at += PageBytes) {
             if (pages.StateOf(at) == PageState::CpuDirty) {
+                pages.AwaitOpenings(at, PageBytes);
                 protector.Open(at, PageBytes);
                 pages.ClearBusyChecked(at, PageBytes);
                 reopened = true;

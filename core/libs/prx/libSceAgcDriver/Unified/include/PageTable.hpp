@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -177,6 +178,7 @@ public:
     static constexpr std::uint32_t UnreadFrames = 8;
     static constexpr std::uint32_t PoorSleepRounds = 16;
     static constexpr std::uint32_t RestFrames = 2048;
+    static constexpr std::chrono::milliseconds OpeningPatience{100};
 
     std::vector<ProtectionChange> Register(std::uint64_t address, std::uint64_t size);
     void Reserve(std::uint64_t address, std::uint64_t size);
@@ -456,6 +458,7 @@ private:
     void account(Region& region, std::size_t slot, PageState state, PageState next);
     void settle(Region& region, std::uint64_t page, bool listed);
     bool beginOpening(Region& region, std::size_t slot, bool requireHash);
+    [[nodiscard]] static bool openingEnds(const Region& region, std::size_t slot, std::chrono::steady_clock::time_point latest);
     static void clearBusyChecked(Region& region, std::size_t slot) {
         const auto mask = ~(std::uint64_t{1} << (slot % 64u));
         region.busyChecked[slot / 64u].fetch_and(mask, std::memory_order_acq_rel);

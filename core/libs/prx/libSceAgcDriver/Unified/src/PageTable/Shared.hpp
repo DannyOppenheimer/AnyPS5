@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdlib>

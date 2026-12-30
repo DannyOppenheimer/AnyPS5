@@ -1196,6 +1196,71 @@ void testOwnedPagesLandOnFault() {
     VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
 }
 
+void testNobodyOvertakesAnOpening() {
+    using Clock = std::chrono::steady_clock;
+    constexpr std::size_t PageCount = 4;
+    const TwiceMapped memory(PageCount * PageBytes);
+    Expect(memory.guest != nullptr && memory.alias != nullptr, "a section is mapped twice");
+    if (memory.guest == nullptr || memory.alias == nullptr) return;
+    auto& core = MemoryCore::Get();
+    FakeHost fake;
+    fake.base = reinterpret_cast<std::uintptr_t>(memory.guest);
+    fake.alias = memory.alias;
+    _putenv_s("APS5_PROTECT_TRACKING", "1");
+    Expect(core.Install(), "forcing write faults installs the handler");
+    core.SetHost(&fake);
+    void* handler = AddVectoredExceptionHandler(1, routeToGuestArena);
+    core.Register(fake.base, memory.bytes);
+    core.Pages().Watch(fake.base, memory.bytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.Pages().NoteGpuWritten(fake.base, memory.bytes);
+    core.TrackGpuShared(fake.base, memory.bytes);
+    struct Passage {
+        bool before = false;
+        Clock::duration took{};
+    };
+    const auto passes = [&](std::size_t page, std::chrono::milliseconds held, const auto& act) {
+        const auto address = fake.base + page * PageBytes;
+        Expect(core.Pages().BeginWriteFault(address), "a closed page can be opened");
+        std::atomic<bool> through{false};
+        Clock::time_point started;
+        Clock::time_point finished;
+        std::thread other([&] {
+            started = Clock::now();
+            act(address);
+            finished = Clock::now();
+            through.store(true);
+        });
+        const auto latest = Clock::now() + held;
+        while (!through.load() && Clock::now() < latest) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto ended = Clock::now();
+        core.Pages().EndWriteFault(address);
+        other.join();
+        return Passage{finished < ended, finished - started};
+    };
+    const auto waits = [&](std::size_t page, const auto& act) {
+        const auto seen = passes(page, std::chrono::milliseconds(30), act);
+        return !seen.before || seen.took >= PageTable::OpeningPatience;
+    };
+    const auto goesOn = [&](std::size_t page, const auto& act) { return passes(page, std::chrono::seconds(10), act).before; };
+    const auto write = [](std::uint64_t address) { reinterpret_cast<volatile std::uint32_t*>(address)[7] = 41u; };
+    const auto prepare = [&](std::uint64_t address) { static_cast<void>(core.PrepareHostWrite(address, 64u)); };
+    Expect(waits(0u, write), "a second writer waits until the first has the old contents");
+    Expect(reinterpret_cast<volatile std::uint32_t*>(memory.guest)[7] == 41u, "the second write arrives afterwards");
+    Expect(waits(1u, prepare), "a host write waits until the writer has the old contents");
+    Expect(goesOn(2u, write), "a writer does not wait for ever for one that was stopped");
+    Expect(goesOn(3u, prepare), "a host write does not wait for ever for a writer that was stopped");
+    std::uint64_t sent = 0;
+    for (const auto& range : core.ConsumeDirty()) {
+        if (range.address <= fake.base + 7u * sizeof(std::uint32_t) && fake.base + 8u * sizeof(std::uint32_t) <= range.address + range.size) ++sent;
+    }
+    Expect(sent == 1u, "the second write reaches the card");
+    RemoveVectoredExceptionHandler(handler);
+    core.SetHost(nullptr);
+    core.Uninstall();
+    core.Unregister(fake.base, memory.bytes);
+}
+
 void testResultsLandBesideOpeningPages(bool returns) {
     constexpr std::size_t PageCount = 64;
     constexpr std::size_t PageWords = PageBytes / sizeof(std::uint32_t);
@@ -2041,6 +2106,7 @@ int main() {
     testSharedPagesStayOpenAndExact(true);
 #ifdef _WIN32
     testOwnedPagesLandOnFault();
+    testNobodyOvertakesAnOpening();
     testResultsLandBesideOpeningPages(false);
     testResultsLandBesideOpeningPages(true);
     testAWriteDuringACollectionHidesNoEarlierOne();

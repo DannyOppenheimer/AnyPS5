@@ -97,25 +97,26 @@ bool PageTable::WaitOpening(std::uint64_t address) const {
     const auto* region = tracked(page);
     if (region == nullptr) return false;
     const auto slot = slotOf(page);
-    const auto bit = std::uint64_t{1} << (slot % 64);
-    if ((region->opening[slot / 64].load(std::memory_order_acquire) & bit) == 0u) return false;
-    for (int spin = 0; spin < 4096; ++spin) {
-        if ((region->opening[slot / 64].load(std::memory_order_acquire) & bit) == 0u) {
-            return region->states[slot].load(std::memory_order_acquire) == PageState::CpuDirty;
-        }
-        if ((spin & 63) == 63) std::this_thread::yield();
+    if ((region->opening[slot / 64].load(std::memory_order_acquire) >> (slot % 64) & 1u) == 0u) return false;
+    return openingEnds(*region, slot, std::chrono::steady_clock::now() + OpeningPatience) && region->states[slot].load(std::memory_order_acquire) == PageState::CpuDirty;
+}
+
+bool PageTable::openingEnds(const Region& region, std::size_t slot, std::chrono::steady_clock::time_point latest) {
+    for (std::uint32_t spin = 1; (region.opening[slot / 64].load(std::memory_order_acquire) >> (slot % 64) & 1u) != 0u; ++spin) {
+        if (spin % 64u != 0u) Waits::Pause();
+        else if (std::chrono::steady_clock::now() >= latest) return false;
+        else std::this_thread::yield();
     }
-    return false;
+    return true;
 }
 
 void PageTable::AwaitOpenings(std::uint64_t address, std::uint64_t size) const {
     if (size == 0u || !HasOpeningFaults()) return;
+    const auto latest = std::chrono::steady_clock::now() + OpeningPatience;
     const auto end = endPage(address, size);
     for (auto page = firstPage(address); page < end; ++page) {
         const auto* region = tracked(page);
-        if (region == nullptr) continue;
-        const auto slot = slotOf(page);
-        while ((region->opening[slot / 64].load(std::memory_order_acquire) >> (slot % 64) & 1u) != 0u) std::this_thread::yield();
+        if (region != nullptr && !openingEnds(*region, slotOf(page), latest)) return;
     }
 }
 
