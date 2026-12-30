@@ -384,6 +384,7 @@ void FillDeviceFunctions(const Context& context, DeviceFunctions& functions) {
         functions.cmdPipelineBarrier2 = context.Function<PFN_vkCmdPipelineBarrier2KHR>("vkCmdPipelineBarrier2KHR");
         functions.queueSubmit2 = context.Function<PFN_vkQueueSubmit2KHR>("vkQueueSubmit2KHR");
     }
+    if (context.pushDescriptors) functions.cmdPushDescriptorSet = context.Function<PFN_vkCmdPushDescriptorSetKHR>("vkCmdPushDescriptorSetKHR");
 #endif
     functions.cmdCopyBuffer = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
     functions.cmdUpdateBuffer = context.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer");

@@ -9,7 +9,7 @@ inline bool DrawRecorder::shortDispatchAllowed() {
     return allowed && !Downgrades::Watching() && nanCensus().draws == 0u && frameCapture().ops == 0u;
 }
 
-inline bool DrawRecorder::prepareCompute(const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup& setup) {
+inline bool DrawRecorder::prepareCompute(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup& setup) {
     const auto& dispatch = *offer;
     const auto& stage = dispatch.stages.front();
     const auto& program = stage.program;
@@ -21,7 +21,7 @@ inline bool DrawRecorder::prepareCompute(const std::shared_ptr<const Resolve::Re
     held->layout = dispatch.layout;
     setup.chain.opener = held;
     if (!dispatchPrecheck(dispatch, reason) || program.result->workgroupMemoryDwords != 0u || program.result->splitStateLanes != 0u || !sharesRun(dispatch, false) || gpuImagesProgram(dispatch) != nullptr) return true;
-    setup.pipeline = builtPipelineFast(dispatch);
+    setup.pipeline = builtPipelineFast(context, dispatch);
     if (setup.pipeline == nullptr) return false;
     auto& chain = setup.chain;
     for (const auto& binding : held->layout.bindings) {
@@ -37,12 +37,12 @@ inline bool DrawRecorder::prepareCompute(const std::shared_ptr<const Resolve::Re
     return true;
 }
 
-inline DrawRecorder::ComputeSetup* DrawRecorder::computeSetup(const std::shared_ptr<const Resolve::ResolvedDraw>& offer, std::uint64_t shape) {
+inline DrawRecorder::ComputeSetup* DrawRecorder::computeSetup(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, std::uint64_t shape) {
     if (shape == 0u) return nullptr;
     auto& place = computeSetups[static_cast<std::size_t>((shape * 0x9e3779b97f4a7c15ull) >> 53u)];
     if (place.shape != shape) {
         auto setup = std::make_unique<ComputeSetup>();
-        if (!prepareCompute(offer, *setup)) return nullptr;
+        if (!prepareCompute(context, offer, *setup)) return nullptr;
         ++computeCounts.opened;
         place = {shape, setup->usable, std::move(setup)};
     }
@@ -127,7 +127,7 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     for (std::uint32_t axis = 0; axis < 3u && !indirect; ++axis) {
         if (groups[axis] > context.limits.maxComputeWorkGroupCount[axis]) return Miss::Indirect;
     }
-    auto* const setup = computeSetup(offer, source.pack->draws[source.index].computeShape);
+    auto* const setup = computeSetup(context, offer, source.pack->draws[source.index].computeShape);
     if (setup == nullptr) return Miss::Stages;
     auto& chain = setup->chain;
     if (chain.heap != Resolve::HeapDevice()) return Miss::Surfaces;
@@ -160,7 +160,25 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     }
     if (const auto miss = computeApart(*table); miss != Miss::None) return miss;
     if (const auto miss = computeImages(hand, recorder, dispatch); miss != Miss::None) return miss;
-    if (setup->setSerial != serial || (chain.pageTable != VK_NULL_HANDLE && mirrorTableHandle() != chain.pageTable)) {
+    const bool pushSet = usesComputePushDescriptors(context, dispatch, 0u);
+    VkBuffer pushFault = VK_NULL_HANDLE;
+    if (pushSet) {
+        chain.sets[0] = VK_NULL_HANDLE;
+        chain.pageTable = VK_NULL_HANDLE;
+        for (const auto& binding : dispatch.layout.bindings) {
+            if (binding.set != 0u) continue;
+            if (binding.source == Bindings::Source::PageTable) {
+                chain.pageTable = mirrorTableHandle();
+                if (chain.pageTable == VK_NULL_HANDLE) return Miss::Set;
+            } else if (binding.source == Bindings::Source::Fault) {
+                pushFault = faultFor(context, serial, completed);
+            }
+        }
+        if (setup->setSerial != serial) {
+            setup->setSerial = serial;
+            setup->keptSerial = 0u;
+        }
+    } else if (setup->setSerial != serial || (chain.pageTable != VK_NULL_HANDLE && mirrorTableHandle() != chain.pageTable)) {
         VkBuffer fault = VK_NULL_HANDLE;
         chain.pageTable = VK_NULL_HANDLE;
         setup->setSerial = 0u;
@@ -234,7 +252,38 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     context.BindComputePipeline(commands, bound);
     if (std::exchange(setup->named, bound) != bound) Downgrades::NotePipeline(handleBits(bound), stage.program.codeAddress, stage.program.result->spirv.ContentHash().low);
     const auto bind = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
-    bindComputeSet(hand, bind, commands, setup->pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, chain.sets[0], offsets);
+    if (pushSet) {
+        std::array<VkDescriptorBufferInfo, 8> pushInfos{};
+        std::array<VkWriteDescriptorSet, 8> pushWrites{};
+        std::uint32_t pushWriteCount = 0u;
+        std::uint32_t wordIdx = 0u;
+        const VkDeviceSize ringBytes = ring->Bytes().size();
+        for (const auto& binding : dispatch.layout.bindings) {
+            if (binding.set != 0u) continue;
+            VkDescriptorBufferInfo info{};
+            if (binding.source == Bindings::Source::Words) {
+                const auto offset = offsets[wordIdx++];
+                info = {ring->Handle(), offset, std::min<VkDeviceSize>(DynamicWordsRange, ringBytes - offset)};
+            } else if (binding.source == Bindings::Source::PageTable) {
+                info = {chain.pageTable, 0u, VK_WHOLE_SIZE};
+            } else if (binding.source == Bindings::Source::Fault) {
+                info = {pushFault, 0u, VK_WHOLE_SIZE};
+            }
+            const std::uint32_t idx = pushWriteCount++;
+            pushInfos[idx] = info;
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstBinding = binding.binding;
+            write.descriptorCount = 1u;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write.pBufferInfo = &pushInfos[idx];
+            pushWrites[idx] = write;
+        }
+        if (pushWriteCount != 0u) {
+            context.Resolved(&Graphics::DeviceFunctions::cmdPushDescriptorSet, "vkCmdPushDescriptorSetKHR")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, setup->pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, pushWriteCount, pushWrites.data());
+        }
+    } else {
+        bindComputeSet(hand, bind, commands, setup->pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, chain.sets[0], offsets);
+    }
     bindComputeSet(hand, bind, commands, setup->pipeline->layout, ShaderRecompiler::RuntimeAbi::DirectHeapSet, chain.heap->Set(), {});
     if (!stage.program.words.pushConstants.empty()) {
         const auto push = cmdPushConstantsFn != nullptr ? cmdPushConstantsFn : context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants");

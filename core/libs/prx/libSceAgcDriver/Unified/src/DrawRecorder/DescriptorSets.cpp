@@ -6,15 +6,38 @@ namespace {
 
 constexpr std::uint64_t DynamicWordsRange = 65536u;
 constexpr std::uint32_t DynamicLayoutBit = 0x80000000u;
+constexpr std::uint32_t PushLayoutBit = 0x40000000u;
 
 constexpr std::uint32_t StaticPoolBuffers = 16384;
 
-inline std::vector<std::uint32_t> DrawRecorder::layoutKeyFor(const Resolve::ResolvedDraw& draw, std::uint32_t set) {
+inline bool DrawRecorder::pushDescriptorsEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_RECODE_PUSH_DESCRIPTORS");
+        return value == nullptr || value[0] == '\0' || value[0] != '0';
+    }();
+    return enabled;
+}
+
+inline bool DrawRecorder::usesComputePushDescriptors(const Context& context, const Resolve::ResolvedDraw& draw, std::uint32_t set) {
+    if (!context.pushDescriptors || !pushDescriptorsEnabled() || set != 0u) return false;
+    if (draw.stages.size() != 1u || draw.stages[0].program.stage != ShaderRecompiler::ShaderStage::Compute) return false;
+    std::uint32_t count = 0u;
+    for (const auto& binding : draw.layout.bindings) {
+        if (binding.set != set) continue;
+        if (binding.count != 1u || ++count > 8u) return false;
+    }
+    return true;
+}
+
+inline std::vector<std::uint32_t> DrawRecorder::layoutKeyFor(const Resolve::ResolvedDraw& draw, std::uint32_t set, bool push) {
     auto key = draw.layout.keys[set];
     std::size_t pos = 0;
     for (const auto& binding : draw.layout.bindings) {
         if (binding.set != set) continue;
-        if (isDynamicWordsBinding(binding) && pos + 2u < key.size()) key[pos + 2u] |= DynamicLayoutBit;
+        if (pos + 2u < key.size()) {
+            if (push) key[pos + 2u] |= PushLayoutBit;
+            else if (isDynamicWordsBinding(binding)) key[pos + 2u] |= DynamicLayoutBit;
+        }
         pos += 3u;
     }
     return key;
@@ -22,7 +45,8 @@ inline std::vector<std::uint32_t> DrawRecorder::layoutKeyFor(const Resolve::Reso
 
 inline VkDescriptorSetLayout DrawRecorder::setLayout(const Context& context, const Resolve::ResolvedDraw& draw, std::uint32_t set) {
     std::lock_guard layoutLock(layoutMutex);
-    const auto key = layoutKeyFor(draw, set);
+    const bool push = usesComputePushDescriptors(context, draw, set);
+    const auto key = layoutKeyFor(draw, set, push);
     if (const auto found = layouts.find(key); found != layouts.end()) return found->second;
     std::vector<VkDescriptorSetLayoutBinding> bindings;
     for (const auto& binding : draw.layout.bindings) {
@@ -31,10 +55,11 @@ inline VkDescriptorSetLayout DrawRecorder::setLayout(const Context& context, con
         for (const auto& stage : draw.stages) {
             if ((binding.stages & Bindings::StageBit(stage.program.stage)) != 0u) stages |= Graphics::VulkanStage(stage.program.stage);
         }
-        const VkDescriptorType type = isDynamicWordsBinding(binding) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        const VkDescriptorType type = (!push && isDynamicWordsBinding(binding)) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings.push_back({binding.binding, type, binding.count, stages, nullptr});
     }
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    if (push) info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     info.bindingCount = static_cast<std::uint32_t>(bindings.size());
     info.pBindings = bindings.data();
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
@@ -433,6 +458,73 @@ inline bool DrawRecorder::writeSet(const Context& context, const Resolve::Resolv
     if (flush && !writes.empty()) {
         const auto updateFn = updateDescriptorSetsFn != nullptr ? updateDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets");
         updateFn(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0u, nullptr);
+    }
+    return true;
+}
+
+inline bool DrawRecorder::writeSetPush(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, std::string& reason, std::array<VkDescriptorBufferInfo, 8>& infos, std::array<VkWriteDescriptorSet, 8>& writes, std::uint32_t& writeCount, VkBuffer* faultHandle) {
+    writeCount = 0u;
+    for (const auto& binding : draw.layout.bindings) {
+        if (binding.set != set) continue;
+        if (writeCount >= infos.size()) {
+            reason = "too many push descriptor bindings";
+            return false;
+        }
+        VkDescriptorBufferInfo info{};
+        switch (binding.source) {
+            case Bindings::Source::Words: {
+                std::uint32_t offset = 0;
+                if (!writeWordsToRing(context, stages, binding, serial, completed, offset, reason)) return false;
+                info = {ring->Handle(), offset, writeSetBytes.size()};
+                break;
+            }
+            case Bindings::Source::PageTable:
+                if (pageTableHandle == VK_NULL_HANDLE) pageTableHandle = mirrorTableHandle();
+                if (pageTableHandle == VK_NULL_HANDLE) {
+                    reason = "no GPU page table";
+                    return false;
+                }
+                info = {pageTableHandle, 0, VK_WHOLE_SIZE};
+                break;
+            case Bindings::Source::Fault: {
+                const auto faultBuffer = (faultHandle != nullptr && *faultHandle != VK_NULL_HANDLE) ? *faultHandle : faultFor(context, serial, completed);
+                if (faultHandle != nullptr && *faultHandle == VK_NULL_HANDLE) *faultHandle = faultBuffer;
+                info = {faultBuffer, 0, VK_WHOLE_SIZE};
+                break;
+            }
+            case Bindings::Source::TableMap: {
+                const auto& mirror = stageTableMap(binding.stage, stages[binding.stage]);
+                if (mirror == nullptr) {
+                    reason = "table map without a mirror";
+                    return false;
+                }
+                info = {mapBuffer(context, *mirror, serial, completed), 0, VK_WHOLE_SIZE};
+                break;
+            }
+            case Bindings::Source::Gds: {
+                const auto gds = Pm4::GdsAddress();
+                const auto memory = Gds::ForGpu(context, context.recorder);
+                if (!memory) {
+                    reason = "GDS not imported";
+                    return false;
+                }
+                info = {memory->buffer, memory->offset, Pm4::GdsBytes};
+                const std::array written{std::pair{gds, gds + Pm4::GdsBytes}};
+                Events::NoteRanges(written, 0, "descriptor-set writes");
+                if (context.recorder != nullptr) context.recorder->NotePendingWrite(gds, Pm4::GdsBytes);
+                totals.gdsBindings++;
+                break;
+            }
+            default: reason = "guest buffer binding"; return false;
+        }
+        const std::uint32_t idx = writeCount++;
+        infos[idx] = info;
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstBinding = binding.binding;
+        write.descriptorCount = 1u;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &infos[idx];
+        writes[idx] = write;
     }
     return true;
 }

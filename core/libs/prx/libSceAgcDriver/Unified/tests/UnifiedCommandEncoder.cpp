@@ -62,6 +62,17 @@ struct Submit2Seen {
 };
 
 std::vector<Submit2Seen> submits2;
+struct PushSeen {
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    std::uint32_t set = 0;
+    std::uint32_t binding = 0;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceSize range = 0;
+    std::thread::id thread;
+};
+std::vector<PushSeen> pushesSeen;
 std::atomic<std::uint32_t> allocCalls{0};
 std::atomic<std::uint32_t> sparseCalls{0};
 std::atomic<std::uint32_t> fenceWaits{0};
@@ -103,6 +114,23 @@ VKAPI_ATTR void VKAPI_CALL takeDestroyBuffer(VkDevice, VkBuffer, const VkAllocat
     destroyCalls.fetch_add(1u, std::memory_order_acq_rel);
 }
 
+VKAPI_ATTR void VKAPI_CALL takePushDescriptorSet(VkCommandBuffer commands, VkPipelineBindPoint, VkPipelineLayout layout, std::uint32_t set, std::uint32_t count, const VkWriteDescriptorSet* writes) {
+    for (std::uint32_t i = 0; i < count; ++i) {
+        PushSeen entry;
+        entry.commands = commands;
+        entry.layout = layout;
+        entry.set = set;
+        entry.binding = writes[i].dstBinding;
+        if (writes[i].pBufferInfo != nullptr) {
+            entry.buffer = writes[i].pBufferInfo->buffer;
+            entry.offset = writes[i].pBufferInfo->offset;
+            entry.range = writes[i].pBufferInfo->range;
+        }
+        entry.thread = std::this_thread::get_id();
+        pushesSeen.push_back(entry);
+    }
+}
+
 void blockingWork(std::byte*) {
     workEntered.store(true, std::memory_order_release);
     while (blockWork.load(std::memory_order_acquire)) std::this_thread::yield();
@@ -117,6 +145,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL deviceProc(VkDevice, const char* name) 
     if (std::strcmp(name, "vkQueueBindSparse") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeSparse);
     if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeWaitFences);
     if (std::strcmp(name, "vkDestroyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeDestroyBuffer);
+    if (std::strcmp(name, "vkCmdPushDescriptorSetKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takePushDescriptorSet);
     return nullptr;
 }
 
@@ -232,6 +261,20 @@ int main() {
         Expect(says(summary, "drains 0") && says(summary, "direct 1"), "cross-thread alloc, sparse bind, fence wait, and destroy never drained the encoder");
         blockWork.store(false, std::memory_order_release);
         CommandEncoder::Drain();
+        static_cast<void>(CommandEncoder::Line());
+        const auto pushFn = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(encoded(device, "vkCmdPushDescriptorSetKHR"));
+        const auto layout = reinterpret_cast<VkPipelineLayout>(std::uintptr_t{0x88});
+        const VkDescriptorBufferInfo bufInfo{buffer, 128u, 4096u};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstBinding = 61u;
+        write.descriptorCount = 1u;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &bufInfo;
+        pushFn(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0u, 1u, &write);
+        CommandEncoder::Flush();
+        CommandEncoder::Drain();
+        Expect(pushesSeen.size() == 1u && pushesSeen[0].commands == commands && pushesSeen[0].layout == layout && pushesSeen[0].binding == 61u && pushesSeen[0].buffer == buffer && pushesSeen[0].offset == 128u && pushesSeen[0].range == 4096u && pushesSeen[0].thread != std::this_thread::get_id(), "vkCmdPushDescriptorSetKHR defers and replays on encoder thread");
+        Expect(says(CommandEncoder::Line(), "direct on the record thread 0 (most none 0)"), "vkCmdPushDescriptorSetKHR does not drain the record thread");
     }
     if (failures == 0) std::puts("unified command encoder: all checks passed");
     return failures == 0 ? 0 : 1;

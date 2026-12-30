@@ -262,7 +262,7 @@ inline bool DrawRecorder::recordBound(const Context& context, const Resolve::Res
         pipeline = std::static_pointer_cast<ComputePipeline>(planned.plan->pipeline);
     } else {
         main = setLayoutFast(context, dispatch, 0);
-        pipeline = builtPipelineFast(dispatch);
+        pipeline = builtPipelineFast(context, dispatch);
     }
     if (pipeline == nullptr) {
         reason = "compute pipeline not ready";
@@ -283,56 +283,66 @@ inline bool DrawRecorder::recordBound(const Context& context, const Resolve::Res
     StaticSetEntry staticKey;
     std::array<const Bindings::Binding*, 8> dynamicBindings{};
     std::uint32_t dynamicBindingCount = 0;
+    const bool pushSet = usesComputePushDescriptors(context, dispatch, 0u);
+    std::array<VkDescriptorBufferInfo, 8> pushInfos{};
+    std::array<VkWriteDescriptorSet, 8> pushWrites{};
+    std::uint32_t pushWriteCount = 0u;
     const auto setsStart = splitTimers ? TickClock::now() : TickClock::time_point{};
-    const bool emittedSet = emitStaticSet(context, dispatch, stages, 0u, serial, completed, pageTableHandle, set);
-    const bool reusedSet = emittedSet || tryReuseStaticSet(context, dispatch, stages, 0, main, serial, completed, pageTableHandle, faultHandle, set, staticSlot, staticKey, &dynamicBindings, &dynamicBindingCount);
-    if (!reusedSet) {
-        if (staticSlot != nullptr) {
-            bool cachedStatic = false;
-            set = allocateStaticSet(context, main, staticKey.hasTableMap, serial, completed, cachedStatic);
-            if (!cachedStatic) staticSlot = nullptr;
-            else if (staticKey.hasTableMap) staticKey.mapRetireEpoch = tableMapStaticEpoch;
-        } else {
-            set = allocateSet(context, main, serial, completed);
-        }
-    }
     std::array<std::byte, Graphics::ComputePushConstantBytes> block{};
     const auto& push = stageWords(0u, stage).pushConstants;
-    bool setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason, true, true, &faultHandle);
     std::array<std::uint32_t, 8> dynamicOffsets{};
     std::uint32_t dynamicOffsetCount = 0;
-    if (setWritten) {
-        const auto emitDynamic = [&](const Bindings::Binding& binding) {
-            if (dynamicOffsetCount >= dynamicOffsets.size()) {
-                reason = "too many dynamic word bindings";
-                setWritten = false;
-                return false;
-            }
-            if (!writeWordsToRing(context, stages, binding, serial, completed, dynamicOffsets[dynamicOffsetCount], reason)) {
-                emitFallback(RecordPlans::EmitMiss::RingFull);
-                setWritten = false;
-                return false;
-            }
-            ++dynamicOffsetCount;
-            return true;
-        };
-        if (reusedSet && !emittedSet) {
-            for (std::uint32_t dynIdx = 0; dynIdx < dynamicBindingCount; ++dynIdx) {
-                if (!emitDynamic(*dynamicBindings[dynIdx])) break;
-            }
-        } else {
-            for (const auto& binding : dispatch.layout.bindings) {
-                if (binding.set != 0u || !isDynamicWordsBinding(binding)) continue;
-                if (!emitDynamic(binding)) break;
+    bool setWritten = false;
+    if (pushSet) {
+        setWritten = writeSetPush(context, dispatch, stages, 0u, serial, completed, pageTableHandle, reason, pushInfos, pushWrites, pushWriteCount, &faultHandle);
+        if (splitTimers) totals.knownSplit[0] += elapsed(setsStart);
+    } else {
+        const bool emittedSet = emitStaticSet(context, dispatch, stages, 0u, serial, completed, pageTableHandle, set);
+        const bool reusedSet = emittedSet || tryReuseStaticSet(context, dispatch, stages, 0, main, serial, completed, pageTableHandle, faultHandle, set, staticSlot, staticKey, &dynamicBindings, &dynamicBindingCount);
+        if (!reusedSet) {
+            if (staticSlot != nullptr) {
+                bool cachedStatic = false;
+                set = allocateStaticSet(context, main, staticKey.hasTableMap, serial, completed, cachedStatic);
+                if (!cachedStatic) staticSlot = nullptr;
+                else if (staticKey.hasTableMap) staticKey.mapRetireEpoch = tableMapStaticEpoch;
+            } else {
+                set = allocateSet(context, main, serial, completed);
             }
         }
+        setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason, true, true, &faultHandle);
+        if (setWritten) {
+            const auto emitDynamic = [&](const Bindings::Binding& binding) {
+                if (dynamicOffsetCount >= dynamicOffsets.size()) {
+                    reason = "too many dynamic word bindings";
+                    setWritten = false;
+                    return false;
+                }
+                if (!writeWordsToRing(context, stages, binding, serial, completed, dynamicOffsets[dynamicOffsetCount], reason)) {
+                    emitFallback(RecordPlans::EmitMiss::RingFull);
+                    setWritten = false;
+                    return false;
+                }
+                ++dynamicOffsetCount;
+                return true;
+            };
+            if (reusedSet && !emittedSet) {
+                for (std::uint32_t dynIdx = 0; dynIdx < dynamicBindingCount; ++dynIdx) {
+                    if (!emitDynamic(*dynamicBindings[dynIdx])) break;
+                }
+            } else {
+                for (const auto& binding : dispatch.layout.bindings) {
+                    if (binding.set != 0u || !isDynamicWordsBinding(binding)) continue;
+                    if (!emitDynamic(binding)) break;
+                }
+            }
+        }
+        if (splitTimers) totals.knownSplit[0] += elapsed(setsStart);
+        if (!reusedSet && setWritten && staticSlot != nullptr) {
+            staticKey.set = set;
+            *staticSlot = staticKey;
+        }
+        if (setWritten && !emittedSet) rememberStaticSet(context, dispatch, stages, 0u, serial, completed, pageTableHandle, set, reusedSet || staticSlot != nullptr);
     }
-    if (splitTimers) totals.knownSplit[0] += elapsed(setsStart);
-    if (!reusedSet && setWritten && staticSlot != nullptr) {
-        staticKey.set = set;
-        *staticSlot = staticKey;
-    }
-    if (setWritten && !emittedSet) rememberStaticSet(context, dispatch, stages, 0u, serial, completed, pageTableHandle, set, reusedSet || staticSlot != nullptr);
     if (setWritten) {
         if (!push.empty()) std::memcpy(block.data(), push.data(), push.size());
         servePushKnownBuffers(context, stage, block, serial, completed);
@@ -562,6 +572,9 @@ inline bool DrawRecorder::recordBound(const Context& context, const Resolve::Res
                 const auto bound = pipeline->Bound();
                 context.BindComputePipeline(commands, bound);
                 Downgrades::NotePipeline(handleBits(bound), stage.program.codeAddress, stage.program.result != nullptr ? stage.program.result->spirv.ContentHash().low : 0u);
+                if (pushSet && pushWriteCount != 0u) {
+                    context.Resolved(&Graphics::DeviceFunctions::cmdPushDescriptorSet, "vkCmdPushDescriptorSetKHR")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, pushWriteCount, pushWrites.data());
+                }
                 return true;
             }
             case RecordPlans::Op::Sets: return bindSets(bind, commands, serial, false, values);
@@ -603,7 +616,7 @@ inline bool DrawRecorder::recordBound(const Context& context, const Resolve::Res
         }
     };
     if (computeExpected.dispatch != nullptr) compareCompute(dispatch, stages, pipeline->Bound(), set, block, std::span<const std::uint32_t>(dynamicOffsets.data(), dynamicOffsetCount), argumentBuffer, argumentOffset);
-    planned.emitShape = (static_cast<std::uint64_t>(dynamicOffsetCount) << 8u) | (workgroupSlice != nullptr ? 1u : 0u) | (push.empty() ? 2u : 0u) | (indirect ? 4u : 0u);
+    planned.emitShape = (static_cast<std::uint64_t>(dynamicOffsetCount) << 8u) | (workgroupSlice != nullptr ? 1u : 0u) | (push.empty() ? 2u : 0u) | (indirect ? 4u : 0u) | (pushSet ? 8u : 0u);
     emitBatch[BatchHeap] = handleBits(heapSet);
     emitBatch[BatchWorkgroup] = workgroupSlice != nullptr ? handleBits(workgroupSlice->set) : 0u;
     emitBatch[BatchSet0] = handleBits(set);
@@ -627,8 +640,10 @@ inline bool DrawRecorder::recordBound(const Context& context, const Resolve::Res
     if (!issued) {
         const std::array pipelineOperand{fixedOperand(handleBits(pipeline->pipeline))};
         bool ok = issueCommand(issueDispatch, RecordPlans::Op::Pipeline, pipelineOperand);
-        setsOperands(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, BatchSet0, set, std::span<const std::uint32_t>(dynamicOffsets.data(), dynamicOffsetCount), PatchDynamic);
-        ok = ok && issueCommand(issueDispatch, RecordPlans::Op::Sets, emitOperands);
+        if (!pushSet) {
+            setsOperands(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, BatchSet0, set, std::span<const std::uint32_t>(dynamicOffsets.data(), dynamicOffsetCount), PatchDynamic);
+            ok = ok && issueCommand(issueDispatch, RecordPlans::Op::Sets, emitOperands);
+        }
         if (workgroupSlice != nullptr) {
             setsOperands(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, ShaderRecompiler::WorkgroupMemoryDescriptorSet, BatchWorkgroup, workgroupSlice->set, {}, PatchDynamic);
             ok = ok && issueCommand(issueDispatch, RecordPlans::Op::Sets, emitOperands);

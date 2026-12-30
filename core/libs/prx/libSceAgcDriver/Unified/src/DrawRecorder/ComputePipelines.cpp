@@ -6,10 +6,10 @@ namespace {
 
 constexpr std::uint64_t UnsavedBuildNanoseconds = 1'000'000'000u;
 
-inline std::vector<std::uint64_t> DrawRecorder::pipelineKey(const Resolve::ResolvedDraw& dispatch) {
+inline std::vector<std::uint64_t> DrawRecorder::pipelineKey(const Context& context, const Resolve::ResolvedDraw& dispatch) {
     const auto hash = dispatch.stages.front().program.result->spirv.ContentHash();
     std::vector<std::uint64_t> key{hash.low, hash.high};
-    const auto layoutKey = layoutKeyFor(dispatch, 0);
+    const auto layoutKey = layoutKeyFor(dispatch, 0, usesComputePushDescriptors(context, dispatch, 0));
     key.insert(key.end(), layoutKey.begin(), layoutKey.end());
     return key;
 }
@@ -199,14 +199,14 @@ inline void DrawRecorder::Prebuild(const Context& context, VulkanDevice& owner, 
     std::string reason;
     if (attachedDevice.load(std::memory_order_acquire) != context.device || dispatch.stages.size() != 1u || dispatch.stages.front().program.result == nullptr || !dispatchPrecheck(dispatch, reason)) return;
     attachedOwner.store(&owner, std::memory_order_release);
-    const auto key = pipelineKey(dispatch);
+    const auto key = pipelineKey(context, dispatch);
     std::lock_guard pipelineLock(pipelineMutex);
     if (computePipelines.contains(key) || buildingPipelines.contains(key) || failedPipelines.contains(key)) return;
     if (queuePipeline(context, owner, dispatch, key, reason)) pipelinesPrebuilt.fetch_add(1, std::memory_order_relaxed);
 }
 
 inline bool DrawRecorder::pipelineReady(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::unique_lock<SrwMutex>& lock, std::string& reason) {
-    const auto key = pipelineKey(dispatch);
+    const auto key = pipelineKey(context, dispatch);
     std::unique_lock pipelineLock(pipelineMutex);
     if (computePipelines.contains(key)) return true;
     if (!queuePipeline(context, owner, dispatch, key, reason)) return false;
@@ -354,7 +354,7 @@ inline void DrawRecorder::buildPipelines() {
 }
 
 inline VkDescriptorSetLayout DrawRecorder::setLayoutFast(const Context& context, const Resolve::ResolvedDraw& draw, std::uint32_t set) {
-    const auto key = layoutKeyFor(draw, set);
+    const auto key = layoutKeyFor(draw, set, usesComputePushDescriptors(context, draw, set));
     std::size_t hash = key.size();
     for (const auto word : key) hash = hash * 1315423911u + word;
     auto& entry = layoutFastCache[hash & (layoutFastCache.size() - 1u)];
@@ -366,8 +366,8 @@ inline VkDescriptorSetLayout DrawRecorder::setLayoutFast(const Context& context,
     return layout;
 }
 
-inline std::shared_ptr<ComputePipeline> DrawRecorder::builtPipelineFast(const Resolve::ResolvedDraw& dispatch) {
-    const auto key = pipelineKey(dispatch);
+inline std::shared_ptr<ComputePipeline> DrawRecorder::builtPipelineFast(const Context& context, const Resolve::ResolvedDraw& dispatch) {
+    const auto key = pipelineKey(context, dispatch);
     std::size_t hash = key.size();
     for (const auto w : key) hash = hash * 1315423911u + w;
     auto& entry = computePipelineFastCache[hash & (computePipelineFastCache.size() - 1u)];

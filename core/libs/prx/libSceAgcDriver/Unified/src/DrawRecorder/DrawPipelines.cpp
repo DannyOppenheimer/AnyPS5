@@ -322,7 +322,7 @@ inline bool DrawRecorder::DispatchPipelinePending(const Context& context, Vulkan
     std::unique_lock lock(mutex);
     std::string reason;
     if (excludedStages(dispatch, reason) || !dispatchPrecheck(dispatch, reason)) return false;
-    const auto key = pipelineKey(dispatch);
+    const auto key = pipelineKey(context, dispatch);
     std::lock_guard pipelineLock(pipelineMutex);
     if (computePipelines.contains(key) || failedPipelines.contains(key)) return false;
     if (!queuePipeline(context, owner, dispatch, key, reason)) return false;

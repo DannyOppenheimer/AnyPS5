@@ -182,7 +182,7 @@ bool onOwner() {
     CUSTOM(vkCmdClearColorImage) CUSTOM(vkCmdClearDepthStencilImage) CUSTOM(vkCmdClearAttachments) CUSTOM(vkCmdBeginRenderPass) \
     CUSTOM(vkCmdBeginRendering) CUSTOM(vkCmdBeginRenderingKHR) CUSTOM(vkAllocateCommandBuffers) CUSTOM(vkFreeCommandBuffers) CUSTOM(vkBeginCommandBuffer) \
     CUSTOM(vkCmdPipelineBarrier2) CUSTOM(vkCmdPipelineBarrier2KHR) LOCKED(vkCmdWaitEvents) LOCKED(vkCmdWaitEvents2) LOCKED(vkCmdWaitEvents2KHR) \
-    LOCKED(vkCmdSetEvent2) LOCKED(vkCmdSetEvent2KHR) LOCKED(vkCmdPushDescriptorSetKHR) LOCKED(vkCmdBindShadersEXT) LOCKED(vkCmdTraceRaysKHR) \
+    LOCKED(vkCmdSetEvent2) LOCKED(vkCmdSetEvent2KHR) CUSTOM(vkCmdPushDescriptorSetKHR) LOCKED(vkCmdBindShadersEXT) LOCKED(vkCmdTraceRaysKHR) \
     CUSTOM(vkEndCommandBuffer) CUSTOM(vkQueueSubmit) CUSTOM(vkQueuePresentKHR) CUSTOM(vkWaitForFences) CUSTOM(vkWaitSemaphores) CUSTOM(vkWaitSemaphoresKHR) CUSTOM(vkCmdSetCheckpointNV) \
     CUSTOM(vkCmdSetDepthBias2EXT) LOCKED(vkCmdSetBlendConstants) LOCKED(vkCmdSetLineWidth) CUSTOM(vkResetCommandBuffer) \
     LOCKED(vkResetCommandPool) LOCKED(vkTrimCommandPool) LOCKED(vkDestroyCommandPool) \
@@ -770,6 +770,67 @@ void replayBindDescriptorSets(const std::byte* at) {
     const auto* sets = in.array<VkDescriptorSet>(count);
     const auto* offsets = in.array<std::uint32_t>(dynamicCount);
     real<PFN_vkCmdBindDescriptorSets>(K_vkCmdBindDescriptorSets)(commands, point, layout, first, count, sets, dynamicCount, offsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL pushDescriptorSet(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipelineLayout layout, std::uint32_t set, std::uint32_t writeCount, const VkWriteDescriptorSet* writes) {
+    constexpr std::uint32_t MaxWrites = 16u;
+    if (!onOwner() || writeCount > MaxWrites || (writeCount != 0u && writes == nullptr)) {
+        return direct<K_vkCmdPushDescriptorSetKHR, PFN_vkCmdPushDescriptorSetKHR>(commands, point, layout, set, writeCount, writes);
+    }
+    std::size_t payload = align16(sizeof(commands)) + align16(sizeof(point)) + align16(sizeof(layout)) + 2u * align16(sizeof(std::uint32_t)) + arrayBytes<VkWriteDescriptorSet>(writeCount);
+    for (std::uint32_t i = 0; i < writeCount; ++i) {
+        const auto& w = writes[i];
+        if (w.pNext != nullptr || w.pTexelBufferView != nullptr) {
+            return direct<K_vkCmdPushDescriptorSetKHR, PFN_vkCmdPushDescriptorSetKHR>(commands, point, layout, set, writeCount, writes);
+        }
+        payload += align16(sizeof(std::uint8_t));
+        if (w.pBufferInfo != nullptr) payload += arrayBytes<VkDescriptorBufferInfo>(w.descriptorCount);
+        else if (w.pImageInfo != nullptr) payload += arrayBytes<VkDescriptorImageInfo>(w.descriptorCount);
+    }
+    if (!fitsInRing(payload)) {
+        return direct<K_vkCmdPushDescriptorSetKHR, PFN_vkCmdPushDescriptorSetKHR>(commands, point, layout, set, writeCount, writes);
+    }
+    Out out{reserve(payload, K_vkCmdPushDescriptorSetKHR)};
+    out.value(commands);
+    out.value(point);
+    out.value(layout);
+    out.value(set);
+    out.value(writeCount);
+    out.array(writes, writeCount);
+    for (std::uint32_t i = 0; i < writeCount; ++i) {
+        const auto& w = writes[i];
+        if (w.pBufferInfo != nullptr) {
+            out.value<std::uint8_t>(1u);
+            out.array(w.pBufferInfo, w.descriptorCount);
+        } else if (w.pImageInfo != nullptr) {
+            out.value<std::uint8_t>(2u);
+            out.array(w.pImageInfo, w.descriptorCount);
+        } else {
+            out.value<std::uint8_t>(0u);
+        }
+    }
+    commit();
+}
+
+void replayPushDescriptorSet(const std::byte* at) {
+    In in{at};
+    const auto commands = in.value<VkCommandBuffer>();
+    const auto point = in.value<VkPipelineBindPoint>();
+    const auto layout = in.value<VkPipelineLayout>();
+    const auto set = in.value<std::uint32_t>();
+    const auto writeCount = in.value<std::uint32_t>();
+    const auto* rawWrites = in.array<VkWriteDescriptorSet>(writeCount);
+    std::array<VkWriteDescriptorSet, 16> writes{};
+    for (std::uint32_t i = 0; i < writeCount; ++i) {
+        writes[i] = rawWrites[i];
+        writes[i].pBufferInfo = nullptr;
+        writes[i].pImageInfo = nullptr;
+        writes[i].pTexelBufferView = nullptr;
+        const auto kind = in.value<std::uint8_t>();
+        if (kind == 1u) writes[i].pBufferInfo = in.array<VkDescriptorBufferInfo>(writes[i].descriptorCount);
+        else if (kind == 2u) writes[i].pImageInfo = in.array<VkDescriptorImageInfo>(writes[i].descriptorCount);
+    }
+    real<PFN_vkCmdPushDescriptorSetKHR>(K_vkCmdPushDescriptorSetKHR)(commands, point, layout, set, writeCount, writeCount != 0u ? writes.data() : nullptr);
 }
 
 VKAPI_ATTR void VKAPI_CALL pushConstants(VkCommandBuffer commands, VkPipelineLayout layout, VkShaderStageFlags stages, std::uint32_t offset, std::uint32_t size, const void* values) {
@@ -1373,6 +1434,7 @@ PFN_vkVoidFunction drainedThunk() {
 PFN_vkVoidFunction customThunk(std::uint32_t kind) {
     switch (kind) {
     case K_vkCmdBindDescriptorSets: replays[kind] = &replayBindDescriptorSets; return reinterpret_cast<PFN_vkVoidFunction>(&bindDescriptorSets);
+    case K_vkCmdPushDescriptorSetKHR: replays[kind] = &replayPushDescriptorSet; return reinterpret_cast<PFN_vkVoidFunction>(&pushDescriptorSet);
     case K_vkCmdPushConstants: replays[kind] = &replayPushConstants; return reinterpret_cast<PFN_vkVoidFunction>(&pushConstants);
     case K_vkCmdBindVertexBuffers: replays[kind] = &replayBindVertexBuffers; return reinterpret_cast<PFN_vkVoidFunction>(&bindVertexBuffers);
     case K_vkCmdSetDepthBias2EXT: replays[kind] = &replaySetDepthBias2; return reinterpret_cast<PFN_vkVoidFunction>(&setDepthBias2);

@@ -183,8 +183,11 @@ private:
         return binding.source == Bindings::Source::Words && binding.count == 1u;
     }
 
-    static std::vector<std::uint32_t> layoutKeyFor(const Resolve::ResolvedDraw& draw, std::uint32_t set);
+    static bool pushDescriptorsEnabled();
+    static bool usesComputePushDescriptors(const Context& context, const Resolve::ResolvedDraw& draw, std::uint32_t set);
+    static std::vector<std::uint32_t> layoutKeyFor(const Resolve::ResolvedDraw& draw, std::uint32_t set, bool push = false);
     VkDescriptorSetLayout setLayout(const Context& context, const Resolve::ResolvedDraw& draw, std::uint32_t set);
+    bool writeSetPush(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, std::string& reason, std::array<VkDescriptorBufferInfo, 8>& infos, std::array<VkWriteDescriptorSet, 8>& writes, std::uint32_t& writeCount, VkBuffer* faultHandle = nullptr);
     VkDescriptorPool createPool(const Context& context, std::uint32_t maxSets = PoolSets, std::uint32_t maxBuffers = PoolBuffers);
 
     static constexpr std::uint32_t MaxStaticSets = StaticPoolSets * 8u;
@@ -370,7 +373,7 @@ private:
     VkDescriptorSetLayout emptySetLayout(const Context& context);
     VkDescriptorSetLayout workgroupSetLayout(const Context& context);
     std::shared_ptr<WorkgroupMemoryBuffer> workgroupMemoryFor(const Context& context, std::uint64_t neededBytes, std::string& reason);
-    static std::vector<std::uint64_t> pipelineKey(const Resolve::ResolvedDraw& dispatch);
+    static std::vector<std::uint64_t> pipelineKey(const Context& context, const Resolve::ResolvedDraw& dispatch);
     static std::filesystem::path computeCachePath(const PipelineJob& job);
 
     static bool mergesHelpers(const PipelineJob& job) {
@@ -1142,8 +1145,8 @@ private:
     DrawChain::Miss askUsual(Hand& hand, const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
     DrawChain::Miss recordOnChain(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool direct, bool& emitted);
     static bool shortDispatchAllowed();
-    [[nodiscard]] bool prepareCompute(const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup& setup);
-    [[nodiscard]] ComputeSetup* computeSetup(const std::shared_ptr<const Resolve::ResolvedDraw>& offer, std::uint64_t shape);
+    [[nodiscard]] bool prepareCompute(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup& setup);
+    [[nodiscard]] ComputeSetup* computeSetup(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, std::uint64_t shape);
     void openComputeRanges(Hand& hand, const Resolve::ResolvedDraw& dispatch);
     [[nodiscard]] DrawChain::Miss computeApart(const Images::SurfaceTable& table);
     [[nodiscard]] DrawChain::Miss computeImages(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& dispatch);
@@ -1339,7 +1342,7 @@ private:
     std::array<MappedKnownEntry, 8192> mappedKnownCache{};
     std::array<OwnedKnownEntry, 8192> ownedKnownCache{};
     std::array<MappedKnownEntry, 4096> mirrorSpanCache{};
-    static constexpr std::size_t StaticSetBuckets = 4096u;
+    static constexpr std::size_t StaticSetBuckets = 128u;
     std::vector<std::array<StaticSetEntry, 4>> staticSetCache;
     std::vector<std::uint8_t> staticSetVictim;
     std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorSet>> cachedStaticSets;
@@ -1482,7 +1485,7 @@ private:
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         bool valid = false;
     };
-    std::shared_ptr<ComputePipeline> builtPipelineFast(const Resolve::ResolvedDraw& dispatch);
+    std::shared_ptr<ComputePipeline> builtPipelineFast(const Context& context, const Resolve::ResolvedDraw& dispatch);
 
     struct ComputePipelineFastEntry {
         std::vector<std::uint64_t> key;
