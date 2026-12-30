@@ -14,7 +14,7 @@ on:
       - core/libs/tests/EmscriptenModuleUnwind.cpp
       - core/libs/tests/GuestLongDouble.cpp
   push:
-    branches: [main]
+    branches: [ci/verify-emsdk-7253]
     paths: *portability_paths
 
 permissions:
