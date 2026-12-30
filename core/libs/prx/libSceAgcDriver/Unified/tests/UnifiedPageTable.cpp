@@ -1301,10 +1301,72 @@ void testAskedPagesStayAwake() {
     Expect(!bench.table.AnySleeping(), "a page with a standing reader never sleeps");
 }
 
+void testOpenPagesLeftForTheFrame() {
+    SleepBench bench(3);
+    const auto page = Base + PageBytes;
+    const auto collect = [&] {
+        const bool found = SleepBench::Holds(bench.Submission(), 1);
+        bench.table.ForgetLeft();
+        return found;
+    };
+    const auto frames = [&](std::uint32_t count) {
+        for (std::uint32_t frame = 0; frame < count; ++frame) {
+            bench.table.AdvanceFrame();
+            bench.Write(1);
+            Expect(collect(), "the first collection of a frame looks at every open page");
+            static_cast<void>(bench.Read(1));
+        }
+    };
+    const auto leaves = [&] {
+        frames(1);
+        return !collect();
+    };
+    frames(PageTable::BusyAfterWrites + 1u);
+    Expect(bench.table.StateOf(page) == PageState::CpuDirty && !bench.table.AnySleeping(), "a page that is written and read in every frame stays open and awake");
+    const auto generation = bench.table.SleepGeneration();
+    Expect(collect() && bench.table.SleepGeneration() != generation && bench.table.UnseenHalf(Base + 0x1234u) == Base, "before the first page of its 2 MiB is left, readers of unknown addresses can know of it");
+    Expect(!collect() && !collect() && bench.table.Counts().busyLeftForFrame != 0u, "then later collections of the frame leave it");
+    SleepBench::Spans unseen;
+    bench.table.AppendSleeping(page, PageBytes, unseen);
+    Expect(unseen.size() == 1u && unseen.front().first == page, "a list of changes names the page that was left");
+    Expect(SleepBench::Holds(bench.Read(1), 1), "an operation that names the page gets it");
+    Expect(bench.table.AskedAsleep(page, PageBytes) && !bench.table.AskedAsleep(Base, PageBytes), "a page that was left counts as changed for whoever asks");
+    frames(1);
+    Expect(!bench.table.AskedAsleep(page, PageBytes), "the next frame's first collection has seen it");
+    Expect(collect(), "a page somebody asks about is collected every time");
+    frames(PageTable::UnreadFrames * 2u);
+    Expect(leaves(), "without a question it is left again");
+    frames(1);
+    bench.table.NoteMirrorAhead(page, PageBytes);
+    Expect(collect(), "a page the mirror is ahead of is not left");
+    static_cast<void>(bench.table.TakeMirrorAhead(page));
+    frames(PageTable::BusyAfterWrites + 1u);
+    Expect(leaves(), "afterwards it is");
+    bench.table.KeepAwake(Base);
+    Expect(bench.table.UnseenHalf(Base) == 0u && !leaves(), "memory near pointers of unknown reach is collected every time");
+}
+
+void testAWatchedPageIsNeverLeft() {
+    SleepBench bench(2);
+    const auto twice = [&] {
+        bench.table.AdvanceFrame();
+        bench.Write(1);
+        static_cast<void>(bench.Submission());
+        bench.table.ForgetLeft();
+        static_cast<void>(bench.Read(1));
+        static_cast<void>(bench.Submission());
+        return SleepBench::Holds(bench.Submission(), 1);
+    };
+    for (std::uint32_t frame = 0; frame <= PageTable::BusyAfterWrites; ++frame) static_cast<void>(twice());
+    Expect(!twice(), "an open page is left");
+    bench.table.Watch(Base + PageBytes, PageBytes);
+    Expect(twice() && twice(), "one whose changes somebody follows is not");
+}
+
 void testRegionsKeptAwake() {
     SleepBench bench(2);
     bench.Frames(PageTable::UnreadFrames * 3u);
-    Expect(bench.table.SleepingHalf(Base + 0x123456u) == Base && bench.table.SleepingHalf(Base + HalfRegionBytes) == 0u, "a pointer finds the 2 MiB with sleeping pages it points into");
+    Expect(bench.table.UnseenHalf(Base + 0x123456u) == Base && bench.table.UnseenHalf(Base + HalfRegionBytes) == 0u, "a pointer finds the 2 MiB with sleeping pages it points into");
     bench.table.KeepAwake(Base + 0x123456u);
     static_cast<void>(bench.Read(0));
     bench.Frames(PageTable::UnreadFrames * 3u);
@@ -1371,7 +1433,7 @@ void testFilterNeverHidesASleeper() {
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> span{{Base, PageBytes}};
     changes.clear();
     static_cast<void>(consumeIn(table, span, changes, written));
-    Expect(!table.SleepingIn(Base, PageBytes) && table.SleepingIn(Far, PageBytes) && table.SleepingHalf(Far) == Far && table.SleepingHalf(Base) == 0u, "waking one leaves the other asleep");
+    Expect(!table.SleepingIn(Base, PageBytes) && table.SleepingIn(Far, PageBytes) && table.UnseenHalf(Far) == Far && table.UnseenHalf(Base) == 0u, "waking one leaves the other asleep");
 }
 
 void testMemoryWrittenEveryThirdFrameFallsAsleep() {
@@ -1449,9 +1511,9 @@ void testEachHalfWithItsFirstSleeperIsNoticed() {
     frames(false);
     const auto one = bench.table.SleepGeneration();
     Expect(bench.Sleeps(0) && !bench.Sleeps(Other) && one != none, "the first sleeper of a half is noticed");
-    Expect(bench.table.SleepingHalf(Base) == Base && bench.table.SleepingHalf(Base + HalfRegionBytes) == 0u, "the other half has none");
+    Expect(bench.table.UnseenHalf(Base) == Base && bench.table.UnseenHalf(Base + HalfRegionBytes) == 0u, "the other half has none");
     frames(true);
-    Expect(bench.Sleeps(Other) && bench.table.SleepGeneration() != one && bench.table.SleepingHalf(Base + HalfRegionBytes) == Base + HalfRegionBytes, "and so is the first of the other half beside it");
+    Expect(bench.Sleeps(Other) && bench.table.SleepGeneration() != one && bench.table.UnseenHalf(Base + HalfRegionBytes) == Base + HalfRegionBytes, "and so is the first of the other half beside it");
 }
 
 void testAQuestionAboutACopyIsNoRead() {
@@ -1684,6 +1746,8 @@ void testReadsAnsweredByChecksKeepPagesAwake() {
 int main() {
     testUnreadPagesFallAsleep();
     testSleepingPagesWakeForReads();
+    testOpenPagesLeftForTheFrame();
+    testAWatchedPageIsNeverLeft();
     testRegionsKeptAwake();
     testSharedMarksAreExact();
     testAskedPagesStayAwake();

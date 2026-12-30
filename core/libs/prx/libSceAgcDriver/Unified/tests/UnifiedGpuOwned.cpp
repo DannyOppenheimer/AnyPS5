@@ -664,7 +664,7 @@ public:
     static constexpr std::size_t PageWords = PageBytes / sizeof(std::uint32_t);
     static constexpr std::size_t Words = PageCount * PageWords;
 
-    SharedMemoryModel(std::uint32_t seed, bool sleeps) : random(seed), memory(PageCount * PageBytes) {
+    SharedMemoryModel(std::uint32_t seed, bool sleeps) : random(seed), memory(PageCount * PageBytes), follows(sleeps) {
         if (memory.guest == nullptr || memory.alias == nullptr) return;
         if (sleeps) core->Pages().SetSleeping(true, {.restlessFrames = 64u, .wokenFrames = 16u, .afterWrites = 2});
         host.base = reinterpret_cast<std::uintptr_t>(memory.guest);
@@ -688,6 +688,8 @@ public:
     [[nodiscard]] bool Ready() const { return memory.guest != nullptr && memory.alias != nullptr; }
     [[nodiscard]] std::uint64_t KeptOpen() const { return core->Pages().Counts().sharedKeptOpen; }
     [[nodiscard]] std::uint64_t Slept() const { return core->Pages().Counts().fellAsleep; }
+    [[nodiscard]] std::uint64_t LeftForFrame() const { return core->Pages().Counts().busyLeftForFrame; }
+    [[nodiscard]] std::uint64_t Unseen() const { return unseen; }
     [[nodiscard]] std::uint64_t StoredTogether() const { return storedTogether; }
     [[nodiscard]] std::uint64_t RefusedParts() const { return refusedParts; }
 
@@ -744,10 +746,16 @@ private:
     void collect() {
         static_cast<void>(core->BumpCheckEpoch());
         upload(core->ConsumeDirty());
-        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> own{{{host.base + (PageCount - 1u) * PageBytes, PageBytes}}};
-        upload(core->ConsumeDirtyIn(own));
+        core->Pages().ForgetLeft();
+        if (!follows) {
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> own{{{host.base + (PageCount - 1u) * PageBytes, PageBytes}}};
+            upload(core->ConsumeDirtyIn(own));
+        }
         for (std::size_t page = 0; page < PageCount; ++page) {
-            if (!asleep(page)) settle(page);
+            const bool seen = !asleep(page) && !core->Pages().LeftIn(host.base + page * PageBytes, PageBytes);
+            if (follows && random() % 32u == 0u) Expect(core->Pages().AskedAsleep(host.base + page * PageBytes, PageBytes) != seen, "whoever asks hears which pages were not looked at");
+            if (seen) settle(page);
+            else ++unseen;
         }
     }
 
@@ -968,6 +976,8 @@ private:
     std::array<bool, Words> known{};
     std::uint64_t storedTogether = 0;
     std::uint64_t refusedParts = 0;
+    std::uint64_t unseen = 0;
+    bool follows = false;
     std::array<bool, Words> dirty{};
     std::array<bool, PageCount> stored{};
     std::array<bool, PageCount> ahead{};
@@ -980,6 +990,8 @@ void testSharedPagesStayOpenAndExact(bool sleeps) {
     std::uint64_t slept = 0;
     std::uint64_t together = 0;
     std::uint64_t refused = 0;
+    std::uint64_t left = 0;
+    std::uint64_t unseen = 0;
     for (std::uint32_t seed = 1; seed <= (sleeps ? 200u : 60u); ++seed) {
         const auto model = std::make_unique<SharedMemoryModel>(seed, sleeps);
         Expect(model->Ready(), "a section is mapped twice");
@@ -995,10 +1007,13 @@ void testSharedPagesStayOpenAndExact(bool sleeps) {
         slept += model->Slept();
         together += model->StoredTogether();
         refused += model->RefusedParts();
+        left += model->LeftForFrame();
+        unseen += model->Unseen();
     }
     Expect(kept > 5000u, "shared pages stayed open meanwhile");
     Expect(together > 1000u && refused > 100u, "stores of several parts were taken and refused");
     Expect(sleeps ? slept > 200u : slept == 0u, "unread pages slept meanwhile, where they may");
+    Expect(!sleeps || (left > 500u && unseen > 100u), "open pages were left for the frame meanwhile, and questions about them said so");
 }
 
 #ifdef _WIN32

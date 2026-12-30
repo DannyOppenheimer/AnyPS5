@@ -195,6 +195,7 @@ void consumeMemory(std::size_t pagesPerSlice) {
         if (!walk.slice.more) break;
         MemoryCore::Get().LetWaitersPass();
     }
+    MemoryCore::Get().Pages().ForgetLeft();
     MemoryCore::Get().NoteCollected(through);
     Loop::Wake();
     MemoryCore::Get().LandAhead();

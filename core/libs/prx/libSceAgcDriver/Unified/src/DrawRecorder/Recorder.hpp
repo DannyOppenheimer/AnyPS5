@@ -1001,7 +1001,7 @@ private:
     void keepDirect(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw);
 
     void wakeChained(const Hand& hand, const Resolve::ResolvedDraw& draw) {
-        if (chainReadsUnnamed(hand) && MemoryCore::Get().Pages().AnySleeping()) static_cast<void>(wakeFor(draw));
+        if (chainReadsUnnamed(hand) && MemoryCore::Get().Pages().AnyUnseen()) static_cast<void>(wakeFor(draw));
     }
 
     void clearChainRanges(Hand& hand);

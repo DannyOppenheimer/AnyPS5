@@ -64,6 +64,8 @@ struct PageTableCounts {
     std::uint64_t rearmed = 0;
     std::uint64_t unchangedBusy = 0;
     std::uint64_t busyLeftForFrame = 0;
+    std::uint64_t notLeftAsked = 0;
+    std::uint64_t notLeftNearPointers = 0;
     std::uint64_t fellAsleep = 0;
     std::uint64_t woken = 0;
     std::uint64_t leftAsleep = 0;
@@ -202,7 +204,10 @@ public:
     [[nodiscard]] bool AnySleeping() const noexcept { return sleepingPages.load(std::memory_order_acquire) != 0u; }
     [[nodiscard]] std::uint64_t SleepingCount() const noexcept { return sleepingPages.load(std::memory_order_acquire); }
     [[nodiscard]] bool SleepingIn(std::uint64_t address, std::uint64_t size, std::uint64_t busyFloor = 0) const noexcept;
-    [[nodiscard]] std::uint64_t SleepingHalf(std::uint64_t address) const noexcept { return sleepFilter.MayHold(address) ? sleepingHalf(address) : 0u; }
+    [[nodiscard]] bool AnyUnseen() const noexcept { return AnySleeping() || leavingHalfCount.load(std::memory_order_acquire) != 0u; }
+    [[nodiscard]] std::uint64_t UnseenHalf(std::uint64_t address) const noexcept { return sleepFilter.MayHold(address) || leavingFilter.MayHold(address) ? unseenHalf(address) : 0u; }
+    [[nodiscard]] bool LeftIn(std::uint64_t address, std::uint64_t size) const noexcept;
+    void ForgetLeft();
     [[nodiscard]] std::uint64_t SleepGeneration() const noexcept { return sleepGeneration.load(std::memory_order_acquire); }
     [[nodiscard]] bool AskedAsleep(std::uint64_t address, std::uint64_t size) const noexcept;
     void AppendSleeping(std::uint64_t address, std::uint64_t size, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
@@ -343,6 +348,11 @@ private:
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> asleep{};
         mutable std::array<std::atomic<std::uint64_t>, RegionPages / 64> readNow{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> readBefore{};
+        mutable std::array<std::atomic<std::uint64_t>, RegionPages / 64> askedNow{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> askedBefore{};
+        std::array<std::array<std::atomic<std::uint64_t>, RegionPages / 64>, 2> left{};
+        std::atomic<std::uint8_t> holdsLeft{0};
+        std::atomic<std::uint8_t> leavingHalves{0};
         mutable std::array<std::atomic<std::uint64_t>, RegionPages / 64> watchedReads{};
         std::array<std::uint64_t, RegionPages / 64> restless{};
         std::array<std::uint64_t, RegionPages / 64> wokenNow{};
@@ -400,7 +410,10 @@ private:
     void takeSleeping(std::vector<std::uint64_t>& found);
     [[nodiscard]] static bool halfSleeps(const Region& region, std::size_t slot) noexcept;
     static void noteWoken(Region& region, std::size_t word, std::uint64_t bits) noexcept;
-    [[nodiscard]] std::uint64_t sleepingHalf(std::uint64_t address) const noexcept;
+    [[nodiscard]] std::uint64_t unseenHalf(std::uint64_t address) const noexcept;
+    [[nodiscard]] bool mayLeave(Region& region, std::size_t slot);
+    void markLeft(Region& region, std::size_t slot);
+    [[nodiscard]] static std::uint64_t leftBits(const Region& region, std::size_t word) noexcept { return region.left[0][word].load(std::memory_order_acquire) | region.left[1][word].load(std::memory_order_acquire); }
     void wake(Region& region, std::uint64_t page);
 
     void maybeClearRegionDirtyLocked(const Region& region) noexcept {
@@ -430,7 +443,7 @@ private:
     enum class Fate : std::uint8_t { Taken, LeftForFrame, LeftChecked, Unchanged };
     static constexpr std::size_t LooksPerTaken = 64;
 
-    [[nodiscard]] Fate fateOf(const Region& region, std::uint64_t page, ConsumeSlice* slice) const;
+    [[nodiscard]] Fate fateOf(Region& region, std::uint64_t page, ConsumeSlice* slice);
     Region* regionOf(std::uint64_t page, bool create);
     const Region* regionOf(std::uint64_t page) const;
     Region* tracked(std::uint64_t page) const;
@@ -599,6 +612,9 @@ private:
     std::atomic<std::uint64_t> sleepingPages{0};
     std::atomic<std::uint64_t> sleepGeneration{0};
     SleepFilter sleepFilter;
+    SleepFilter leavingFilter;
+    std::atomic<std::uint32_t> leavingHalfCount{0};
+    std::array<std::vector<Region*>, 2> leftRegions;
     SleepRules sleepRules;
     std::uint32_t poorRounds = 0;
     std::uint32_t restsUntil = 0;
@@ -609,6 +625,7 @@ private:
     std::size_t walkNext = 0;
     std::uint64_t walkSerial = 0;
     bool walkLeavesBusy = false;
+    std::uint32_t walkFrame = 0;
     std::uint32_t consumeEpoch = 0;
     std::uint32_t frameEpoch = 0;
     std::uint32_t busyHashedEpoch = 0;

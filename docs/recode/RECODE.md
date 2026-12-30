@@ -1609,7 +1609,7 @@ Optimisations have broken these before, so:
   or nobody asks about it. Runs of a draw that is ready never change.
   (b) The recorder asks for the runs up to the last draw of the block. In a new scope it starts from the first run, also when the block starts in the middle of the pack: a later draw may use memory an earlier one listed.
   (c) An input of up to 64 KiB in memory the game still writes is copied from the game's memory; larger inputs and pages read by address are taken by the check itself (`blockChanged`), except where the GPU has results. A finished collection does not mean that every page is settled:
-  busy pages are compared once a frame, and later collections of that frame leave them (`Fate::LeftForFrame`).
+  busy pages are compared once a frame, and later collections of that frame leave them (`Fate::LeftForFrame`, under the rule of I148).
   (d) `CheckedRanges::Seen`, which small stores between draws ask, looks at large ranges only when a mark for their 2 MiB says so.
   Stray: that part 5.1 to 3.4 ms, 95 of 100 blocks pass whole. Tests: `agc_unified_draw_packs` (`testRuns`), `agc_unified_draw_chain`, `agc_driver_unified_draw_storm*`, `agc_driver_unified_block_checks*`.
 
@@ -1871,6 +1871,14 @@ Optimisations have broken these before, so:
   (b) A queue is handed over under its own lock (`commitMutexFor`), also by a lane that waits for room (`drainQueue`). Nobody calls `askCommit` with that lock held.
   (c) What the builder has taken ahead (I65) is the only look ahead. The rest the recorder does in its turn; it checks everything anyway. With fewer than eight processor threads nothing is taken ahead (`RecordAhead::OnBuilders`).
   Result, Stray, switched every 32 frames in one run: -0.29 ms a frame (error 0.08). Tests: `agc_unified_record_queue`, `agc_driver_unified_draw_storm`, `agc_driver_image_table*`.
+- **I148. A page that later collections of a frame leave alone counts as unseen.** The first collection of a frame compares every open page, later ones leave pages that stay open to whoever reads them. That held for pages only the game writes, and nobody told the others: a question to the change log, a table that remembers regions and a shader that works out its own addresses took such a page for unchanged until the next frame, although the game may have written it for the very work that asked. No picture fault is tied to it; every driver since 28 Nov has the gap.
+  Rule: (a) A page is left only if nobody follows its changes (`mayLeave`): it is not watched (I68 c), nobody asked the change log about it for 8 to 16 frames (`askedNow`, `askedBefore`), it does not lie near a pointer of unknown reach (I68 g), and the mirror is not ahead of it. All others are collected every time.
+  (b) A page that was left carries a mark (`left`, one set for odd and one for even frames) until the first collection of a later frame has looked at it and its notes are written (`ForgetLeft`). For questions it counts like a sleeping page (`AskedAsleep`, `AppendSleeping`): it may have changed.
+  (c) Readers that name their memory need no mark. The page is open, listed and not checked in this round, so they collect it themselves.
+  (d) Before the first page of a 2 MiB block is left, the block is marked (`leavingHalves`) and the page collected once more. A shader with unknown addresses that points into such a block finds it (`UnseenHalf`), collects it and keeps it awake for good.
+  (e) Pages of both sides are collected every time, as before. Leaving them brought 0.35 ms a frame in Stray only as long as nobody was told; under this rule it cost 0.24 (error 0.05), 0.5 on the record thread: too many ask about them.
+  Stray, switched every 32 frames in one run: +0.06 ms a frame (error 0.06), record thread -0.06 (error 0.07). Kept because it is exact (user, 30 Dec).
+  Tests: `agc_unified_page_table` (`testOpenPagesLeftForTheFrame`, `testAWatchedPageIsNeverLeft`), `agc_unified_gpu_owned` (`testSharedPagesStayOpenAndExact`: after every collection the card has all pages that are not marked).
 
 **Checking a change against these rules**
 

@@ -168,7 +168,10 @@ void PageTable::AdvanceFrame() {
     for (const auto& [index, region] : regions) {
         if (settles) region->restless.fill(0u);
         if (ages) region->wokenBefore = std::exchange(region->wokenNow, {});
-        for (std::size_t word = 0; word < region->readNow.size(); ++word) region->readBefore[word].store(region->readNow[word].exchange(0u, std::memory_order_relaxed), std::memory_order_relaxed);
+        for (std::size_t word = 0; word < region->readNow.size(); ++word) {
+            region->readBefore[word].store(region->readNow[word].exchange(0u, std::memory_order_relaxed), std::memory_order_relaxed);
+            region->askedBefore[word].store(region->askedNow[word].exchange(0u, std::memory_order_relaxed), std::memory_order_relaxed);
+        }
     }
     const auto asleep = sleepingPages.load(std::memory_order_relaxed);
     poorRounds = asleep != 0u && asleep < sleepRules.worthwhilePages ? poorRounds + 1u : 0u;

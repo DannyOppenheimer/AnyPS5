@@ -2,12 +2,15 @@
 
 namespace AgcDriver::Unified {
 
-PageTable::Fate PageTable::fateOf(const Region& region, std::uint64_t page, ConsumeSlice* slice) const {
+PageTable::Fate PageTable::fateOf(Region& region, std::uint64_t page, ConsumeSlice* slice) {
     const auto slot = slotOf(page);
     const auto bit = std::uint64_t{1} << (slot % 64);
     if (((region.gpuWritten[slot / 64].load(std::memory_order_acquire) | region.shared[slot / 64].load(std::memory_order_acquire) | region.unproven[slot / 64].load(std::memory_order_acquire)) & bit) != 0u) return Fate::Taken;
     const auto early = slice != nullptr && slice->early != nullptr ? slice->early->Of(page, slice->earlyAt) : EarlyCheck::Unknown;
-    if (walkLeavesBusy && region.busyUntil[slot] > frameEpoch) return early == EarlyCheck::Changed ? Fate::Taken : early == EarlyCheck::Same ? Fate::LeftChecked : Fate::LeftForFrame;
+    if (walkLeavesBusy && region.busyUntil[slot] > frameEpoch) {
+        if (early != EarlyCheck::Unknown) return early == EarlyCheck::Changed ? Fate::Taken : Fate::LeftChecked;
+        return mayLeave(region, slot) ? Fate::LeftForFrame : Fate::Taken;
+    }
     const auto epoch = framePaced ? frameEpoch : consumeEpoch;
     if (early != EarlyCheck::Same || region.busyUntil[slot] <= epoch || epoch - region.lastConsume[slot] >= (framePaced && windowed ? HistoryFrames : QuietEpochs)) return Fate::Taken;
     return Fate::Unchanged;
@@ -49,13 +52,13 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
             parkedBusy.clear();
         } else if (!parkedBusy.empty()) {
             std::erase_if(parkedBusy, [&](std::uint64_t page) {
-                const auto* region = regionOf(page, false);
+                auto* region = regionOf(page, false);
                 if (region == nullptr) return true;
                 const auto slot = slotOf(page);
                 const auto bit = std::uint64_t{1} << (slot % 64);
                 if ((region->listed[slot / 64].load(std::memory_order_relaxed) & bit) == 0) return true;
                 const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
-                if (!pageGpuWritten && (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0 && region->states[slot] == PageState::CpuDirty) return false;
+                if (!pageGpuWritten && (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0 && region->states[slot] == PageState::CpuDirty && mayLeave(*region, slot)) return false;
                 found.push_back(page);
                 return true;
             });
@@ -66,6 +69,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         walkPages = std::move(found);
         walkNext = 0;
         walkLeavesBusy = leaves;
+        walkFrame = frameEpoch;
         ++walkSerial;
         if (slice != nullptr) slice->walk = walkSerial;
     }
@@ -78,7 +82,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
     taken.clear();
     while (fates.size() < mostLooks && !(sliced && taken.size() == slice->most)) {
         const auto page = rest[fates.size()];
-        const auto* region = regionOf(page, false);
+        auto* region = regionOf(page, false);
         const auto fate = region != nullptr ? fateOf(*region, page, slice) : Fate::Taken;
         if (region != nullptr && fate == Fate::Taken) taken.push_back(page);
         fates.push_back(fate);
@@ -106,6 +110,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
             ++counts.busyLeftForFrame;
             parkedBusy.push_back(page);
             if (fates[index] == Fate::LeftChecked) markCollected(*region, slot, checkedEpoch);
+            else markLeft(*region, slot);
             continue;
         }
         if (fates[index] == Fate::Unchanged) {

@@ -16,7 +16,7 @@ inline void DrawRecorder::sleepingAt(const PageTable& pages, std::span<const std
         std::uint64_t value = 0;
         std::memcpy(&value, bytes.data() + offset, sizeof(value));
         const auto address = value & 0xffffffffffffull;
-        const auto base = pages.SleepingHalf(address);
+        const auto base = pages.UnseenHalf(address);
         if (base == 0u || std::ranges::find(describedStarts, address) != describedStarts.end()) continue;
         if (std::ranges::find(sleepingHalves, base) == sleepingHalves.end()) sleepingHalves.push_back(base);
     }
@@ -81,7 +81,7 @@ inline bool DrawRecorder::copiedIfChanged(const Resolve::ResolvedDraw& operation
 
 inline bool DrawRecorder::wakeFor(const Resolve::ResolvedDraw& operation) {
     auto& pages = MemoryCore::Get().Pages();
-    if (!pages.AnySleeping()) return false;
+    if (!pages.AnyUnseen()) return false;
     sleepingSpans.clear();
     for (const auto& use : operation.uses) {
         if (use.size != 0u && pages.SleepingIn(use.address, use.size) && !copiedIfChanged(operation, use)) sleepingSpans.emplace_back(use.address, use.size);
