@@ -14,6 +14,10 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
     auto& use = *hand.packUse;
     if (use.renewed >= end) return;
     const auto held = ring->Bytes();
+    const auto isQuiet = [&](std::uint8_t page) {
+        return (use.quietRenewPages[page / 64u] >> (page % 64u) & 1u) != 0u;
+    };
+    bool wrote = false;
     for (; use.renewed < end; ++use.renewed) {
         const auto& constant = pack.constants[use.renewed];
         if (constant.device == 0u) continue;
@@ -21,10 +25,12 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
             use.renewedWhole = false;
             continue;
         }
+        if (isQuiet(constant.pages[0]) && isQuiet(constant.pages[1])) continue;
         std::memcpy(held.data() + (constant.device - ringAddress), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(constant.address)), constant.bytes);
         ++packCounts.renewed;
+        wrote = true;
     }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (wrote) std::atomic_thread_fence(std::memory_order_release);
 }
 
 inline bool DrawRecorder::packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp) {
@@ -338,8 +344,17 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     if (answered) last = *answered;
     const auto& to = pack.draws[last];
     const auto pagesFrom = use.pages;
+    const auto& corePages = MemoryCore::Get().Pages();
     for (auto at = use.pages; at < to.pagesEnd; ++at) {
-        if ((!use.older || use.renews) && packPageCurrent(recorder, pack.pages[at], pack.stamp)) continue;
+        if ((!use.older || use.renews) && packPageCurrent(recorder, pack.pages[at], pack.stamp)) {
+            if (use.renews
+                && (pack.copiedUnquiet[at / 64u] >> (at % 64u) & 1u) == 0u
+                && corePages.QuietIn(pack.pages[at].address, pack.pages[at].bytes)
+                && !Events::Shared().ChangedSince(pack.pages[at].address, pack.pages[at].bytes, pack.stamp)) {
+                use.quietRenewPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
+            }
+            continue;
+        }
         use.changedPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
         use.changed = true;
         ++packCounts.changed;
@@ -537,6 +552,7 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         use.unsendable = false;
         use.changed = false;
         use.changedPages = {};
+        use.quietRenewPages = {};
         use.askedReads = {};
         use.failedReads = {};
         use.askedSpans = {};

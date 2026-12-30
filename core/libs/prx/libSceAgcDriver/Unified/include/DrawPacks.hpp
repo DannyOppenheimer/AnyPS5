@@ -259,6 +259,7 @@ struct Pack {
     std::array<InputSpan, Spans> spans;
     std::array<Read, Reads> reads;
     std::array<Span, Pages> pages;
+    std::array<std::uint64_t, Pages / 64> copiedUnquiet{};
     std::array<Constant, Constants> constants;
     std::array<Run, Runs> runs;
     std::array<GuestRange, Runs> ranges;
@@ -317,6 +318,8 @@ struct Memory {
     bool (*mapped)(std::uint64_t address, std::uint64_t bytes) = nullptr;
     bool (*place)(std::uint64_t address, std::uint64_t bytes, DrawChain::Served& out) = nullptr;
     std::uint64_t (*removals)() = nullptr;
+    bool (*quiet)(std::uint64_t address, std::uint64_t bytes) = nullptr;
+    std::uint64_t (*faultEpoch)() = nullptr;
 };
 
 [[nodiscard]] const Memory& GuestMemoryView();

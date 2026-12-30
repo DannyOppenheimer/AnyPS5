@@ -207,7 +207,7 @@ std::uint32_t CompareEvery() {
 }
 
 const Memory& GuestMemoryView() {
-    static constexpr Memory view{&plainMemory, [] { return Events::Shared().SettledSerial(); }, [](std::uint64_t address, std::uint64_t bytes) { return DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes)); }, [] { return MemoryCore::Get().BusyCheckEpoch(); }, &settledMemory, &mappedMemory, &placeInMirror, [] { return ResidencyService::Get().Removals(); }};
+    static constexpr Memory view{&plainMemory, [] { return Events::Shared().SettledSerial(); }, [](std::uint64_t address, std::uint64_t bytes) { return DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes)); }, [] { return MemoryCore::Get().BusyCheckEpoch(); }, &settledMemory, &mappedMemory, &placeInMirror, [] { return ResidencyService::Get().Removals(); }, [](std::uint64_t address, std::uint64_t bytes) { return MemoryCore::Get().Pages().QuietIn(address, bytes); }, [] { return MemoryCore::Get().WriteFaultEpoch(); }};
     return view;
 }
 
@@ -513,6 +513,7 @@ void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations)
     pack->allocations = allocations;
     pack->epoch = memory.epoch != nullptr ? memory.epoch() : 0u;
     pack->stamp = memory.changes();
+    pack->copiedUnquiet = {};
     state = draw.state;
     submission = draw.operation.submission;
     queue = draw.operation.queue;
@@ -697,7 +698,15 @@ std::uint32_t Writer::constantFor(std::uint64_t address, std::uint32_t bytes, bo
     entry = {address, bytes, stamp, constants, {NoRead, NoRead}, owned};
     if (bytes > CopyLimitBytes) ++large;
     else if (!copyable(address, bytes, entry.reads, places)) ++unplain;
-    else device = copy(address, bytes);
+    else {
+        const std::uint64_t faultBefore = memory.faultEpoch != nullptr ? memory.faultEpoch() : 0u;
+        const bool wasQuiet = memory.quiet != nullptr && memory.quiet(address, bytes);
+        device = copy(address, bytes);
+        if (device != 0u && (!wasQuiet || memory.faultEpoch == nullptr || memory.faultEpoch() != faultBefore)) {
+            pack->copiedUnquiet[places[0] / 64u] |= std::uint64_t{1} << (places[0] % 64u);
+            pack->copiedUnquiet[places[1] / 64u] |= std::uint64_t{1} << (places[1] % 64u);
+        }
+    }
     pack->constants[constants] = {address, device, bytes, owned, places};
     pack->places[constants] = 0u;
     return constants++;

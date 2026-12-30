@@ -154,7 +154,6 @@ void PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submissio
 }
 
 void WakeOnBuilder(const Resolve::ResolvedDraw& work) {
-    if (PassUnits::Enabled()) return;
     if (RecordAhead::OnBuilders() && (work.sleepersAsked == nullptr || work.sleepersAsked->load(std::memory_order_relaxed))) DrawRecorder::WakeAhead(work);
 }
 

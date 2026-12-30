@@ -719,6 +719,7 @@ private:
         bool sent = false;
         bool unsendable = false;
         std::array<std::uint64_t, DrawPacks::Pack::Pages / 64> changedPages{};
+        std::array<std::uint64_t, DrawPacks::Pack::Pages / 64> quietRenewPages{};
         DrawPacks::Pack::ReadBits askedReads{};
         DrawPacks::Pack::ReadBits failedReads{};
         std::array<std::uint64_t, DrawPacks::Pack::Spans / 64> askedSpans{};
