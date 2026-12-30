@@ -93,6 +93,29 @@ void testExpiredOwnerRecyclesInPlace() {
     Expect(revivedSlotC == revivedSlotA && device.writes.size() == writesBeforeRevive + 2u, "a new viewOwner forces a descriptor rewrite when reusing an expired slot");
 }
 
+void testReusedHandleIsWrittenWhileAnOldHolderLives() {
+    FakeDevice device;
+    SlotTable table(device);
+    const auto oldLease = Owner();
+    auto oldImage = Owner();
+    const auto slot = table.ImageSlot(3, {0x10, 1u, oldLease, oldImage});
+    Expect(table.ImageSlot(3, {0x10, 1u, Owner(), oldImage}) == slot && device.writes.size() == 1u, "another holder of the same view hits its slot");
+    oldImage.reset();
+    const auto newLease = Owner();
+    const auto newImage = Owner();
+    Expect(table.ImageSlot(3, {0x10, 1u, newLease, newImage}) == slot && device.writes.size() == 2u && device.writes.back().slot == slot && table.Counts().replaced == 1u, "a handle that names a new view is written although a holder of the old one lives");
+    Expect(table.ImageSlot(3, {0x10, 1u, newLease, newImage}) == slot && device.writes.size() == 2u, "the new view then hits");
+    auto gone = Owner();
+    const auto goneLease = Owner();
+    const auto other = table.ImageSlot(3, {0x20, 1u, goneLease, gone});
+    gone.reset();
+    const auto view = Owner();
+    Expect(table.ImageSlot(3, {0x20, 1u, view}) == other && device.writes.size() == 4u && table.Counts().replaced == 2u, "a caller that owns its view gets a new entry when the old view is gone");
+    Expect(table.ImageSlot(3, {0x20, 1u, view}) == other && device.writes.size() == 4u, "and hits after that");
+    const auto later = Owner();
+    Expect(table.ImageSlot(3, {0x20, 1u, later, later}) == other && device.writes.size() == 5u, "a view whose image was never named is written once it is");
+}
+
 void testLiveHandoffPreservesEarlierOwnerAcrossSweep() {
     FakeDevice device;
     SlotTable table(device, 3u, 8u);
@@ -281,6 +304,7 @@ int main() {
     testImageSlotsSkipThePlaceholder();
     testExpiredOwnerRecyclesInPlace();
     testLiveHandoffPreservesEarlierOwnerAcrossSweep();
+    testReusedHandleIsWrittenWhileAnOldHolderLives();
     testFullTableSweepsExpiredOwners();
     testPlainImagesHaveMoreRoom();
     testAFullTableIsNotSearchedForEveryImage();

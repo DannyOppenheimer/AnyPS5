@@ -14,6 +14,12 @@ bool SameControlBlock(const std::weak_ptr<const void>& a, const std::shared_ptr<
     return !a.owner_before(b) && !b.owner_before(a);
 }
 
+bool NamesAnotherView(const std::weak_ptr<const void>& known, const std::shared_ptr<const void>& asked) {
+    if (asked != nullptr) return !SameControlBlock(known, asked);
+    const std::weak_ptr<const void> none;
+    return known.expired() && (known.owner_before(none) || none.owner_before(known));
+}
+
 void AttachOwner(std::weak_ptr<const void>& primary, std::vector<std::weak_ptr<const void>>& extras, const std::shared_ptr<const void>& next) {
     if (!primary.expired() && SameControlBlock(primary, next)) return;
     std::erase_if(extras, [](const std::weak_ptr<const void>& held) { return held.expired(); });
@@ -101,23 +107,25 @@ std::uint32_t SlotTable::ImageSlot(std::uint32_t kind, const ImageRef& image, st
     auto& table = kinds[kind];
     const SlotKey slotKey{image.view, image.layout};
     if (const auto found = table.slots.find(slotKey); found != table.slots.end()) {
-        if (found->second.Alive()) {
-            AttachOwner(found->second.owner, found->second.extraOwners, image.owner);
-            if (image.viewOwner != nullptr && found->second.viewOwner.expired()) found->second.viewOwner = image.viewOwner;
-            counts.hits++;
-            return found->second.index;
+        auto& entry = found->second;
+        const bool alive = entry.Alive();
+        const bool sameView = !NamesAnotherView(entry.viewOwner, image.viewOwner) && (alive || image.viewOwner != nullptr);
+        if (alive && sameView) {
+            AttachOwner(entry.owner, entry.extraOwners, image.owner);
+        } else {
+            entry.extraOwners.clear();
+            entry.owner = image.owner;
         }
-        found->second.extraOwners.clear();
-        found->second.owner = image.owner;
-        if (image.viewOwner != nullptr && !found->second.viewOwner.expired() && SameControlBlock(found->second.viewOwner, image.viewOwner)) {
+        if (sameView) {
             counts.hits++;
-            return found->second.index;
+            return entry.index;
         }
-        found->second.viewOwner = image.viewOwner;
-        device.WriteImage(kind, found->second.index, image.view, image.layout);
+        entry.viewOwner = image.viewOwner;
+        device.WriteImage(kind, entry.index, image.view, image.layout);
         counts.writes++;
-        counts.recycled++;
-        return found->second.index;
+        if (alive) counts.replaced++;
+        else counts.recycled++;
+        return entry.index;
     }
     auto remaining = table.Remaining(capacity);
     if (remaining == 0u || (minFreeSlots != 0u && remaining <= minFreeSlots)) {

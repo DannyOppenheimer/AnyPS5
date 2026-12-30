@@ -1752,6 +1752,14 @@ Optimisations have broken these before, so:
   Tests: `agc_unified_read_list` (`testPickedEntriesMatchTheCapture`: 4,000 random changes against the full capture), `agc_unified_replay` (`testPickedEntryReplays`, `testPickedTablesAreFoundByContent`), `agc_driver_unified_draw_storm` (a quarter of the draws picks).
   007 cabin, one run each: builders 119.5 to 87.9 ms of processor time a frame, all threads 271 to 233, frame 22.5 to 21.3 ms.
 
+- **I134. A descriptor slot belongs to a view, not to the view's handle.** Found while looking for a rare wrong picture in `agc_driver_unified_table_storm` (about one wrong job in ten million, still open); this gap wasn't shown to be its cause.
+  The slot table finds a slot by the handle of the image view. The graphics driver gives the handle of a destroyed view to a new one. If a holder of the old entry still lived at that moment, the table took the new view for the known one and the shaders went on
+  reading the memory of the old image. In 007 about 50,000 handles come back in 90 s, up to now always after the last holder had gone.
+  Rule: (a) `SlotTable::ImageSlot` answers from an entry only if the entry was made for the same image (`viewOwner`, compared by control block); a handle that names another view is written again in place, also while an old holder lives.
+  (b) Every caller that binds a view of an image names the image, not only the lease of its record.
+  (c) A cache that is keyed by a Vulkan handle also compares the object that owns the handle (`Pipeline::AcquireFramebuffer` does the same).
+  Test: `agc_unified_heap` (`testReusedHandleIsWrittenWhileAnOldHolderLives`; fails with the driver before). The report counts them as "for a new view under an old handle".
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

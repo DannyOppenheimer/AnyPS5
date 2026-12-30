@@ -25,7 +25,7 @@ inline std::string Resolver::Line() {
     if (refill != nullptr) {
         const auto refills = refill->Counts();
         const auto slotCounts = table->Counts();
-        std::snprintf(text, sizeof(text), "; memo %llu hits, %llu lookups, %llu placeholders, %llu deferred to record; heap %llu writes, %llu recycled, %llu full", static_cast<unsigned long long>(refills.memoHits), static_cast<unsigned long long>(refills.lookups), static_cast<unsigned long long>(refills.placeholders), static_cast<unsigned long long>(refills.deferred), static_cast<unsigned long long>(slotCounts.writes), static_cast<unsigned long long>(slotCounts.recycled), static_cast<unsigned long long>(slotCounts.full));
+        std::snprintf(text, sizeof(text), "; memo %llu hits, %llu lookups, %llu placeholders, %llu deferred to record; heap %llu writes, %llu recycled, %llu for a new view under an old handle, %llu full", static_cast<unsigned long long>(refills.memoHits), static_cast<unsigned long long>(refills.lookups), static_cast<unsigned long long>(refills.placeholders), static_cast<unsigned long long>(refills.deferred), static_cast<unsigned long long>(slotCounts.writes), static_cast<unsigned long long>(slotCounts.recycled), static_cast<unsigned long long>(slotCounts.replaced), static_cast<unsigned long long>(slotCounts.full));
         line += text;
         std::snprintf(text, sizeof(text), ", %llu sweeps, fullest kind %u with %u of %u", static_cast<unsigned long long>(slotCounts.sweeps), slotCounts.fullestKind, slotCounts.fullestSlots, slotCounts.fullestCapacity);
         line += text;

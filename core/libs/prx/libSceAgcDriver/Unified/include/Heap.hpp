@@ -46,6 +46,7 @@ struct SlotCounts {
     std::uint64_t writes = 0;
     std::uint64_t hits = 0;
     std::uint64_t recycled = 0;
+    std::uint64_t replaced = 0;
     std::uint64_t full = 0;
     std::uint64_t sweeps = 0;
     std::uint32_t fullestKind = 0;

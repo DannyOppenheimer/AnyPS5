@@ -136,7 +136,7 @@ inline std::optional<Heap::ResolvedImage> Resolver::surfaceImage(const Heap::Slo
         return std::nullopt;
     }
     Heap::ResolvedImage resolved;
-    resolved.image = {view, found->surface->device->Layout(), found->surface};
+    resolved.image = {view, found->surface->device->Layout(), found->surface, found->surface->device};
     resolved.memory = {key->surface.address, key->surface.bytes};
     return resolved;
 }
