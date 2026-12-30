@@ -139,7 +139,9 @@ int main() {
         AgcDriverShutdown_nid_postfix();
         std::printf("draws that followed another in a row: %llu of %u with queries, %llu with stores into constants, %llu with waits between\n", static_cast<unsigned long long>(followed[0]), Rounds * Draws, static_cast<unsigned long long>(followed[1]), static_cast<unsigned long long>(followed[2]));
         const char* const plain = std::getenv("APS5_RECODE_DRAW_CHAIN");
-        Require(plain != nullptr || followed[0] >= Rounds * Draws / 2u, "most draws between queries still stand alone");
+        const bool makesBlocks = AgcDriver::Unified::RecordAhead::OnBuilders();
+        if (!makesBlocks) std::puts("too few processor threads for blocks, only the counters are checked");
+        Require(plain != nullptr || !makesBlocks || followed[0] >= Rounds * Draws / 2u, "most draws between queries still stand alone");
         std::puts("unified query row tests passed");
         return 0;
     } catch (const std::exception& error) {

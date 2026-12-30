@@ -448,7 +448,9 @@ int main() {
         const auto unplaced = AgcDriver::Unified::EncodedDraws::Checked().unplaced;
         AgcDriverShutdown_nid_postfix();
         std::printf("%u laps, %llu draws, %llu refused, %llu in a block behind another, %zu maps of picked pictures, %llu inputs or constants without a place, %zu wrong pixels\n", laps, static_cast<unsigned long long>(counts.draws), static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(followed), picked, static_cast<unsigned long long>(unplaced), wrong);
-        if (wrong != 0u || unplaced != 0u || picked == 0u || (std::getenv("AGC_EXPECTS_BLOCKS") != nullptr && followed < counts.draws / 2u)) return 1;
+        const bool makesBlocks = AgcDriver::Unified::RecordAhead::OnBuilders();
+        if (!makesBlocks) std::puts("too few processor threads for blocks, only the pixels are checked");
+        if (wrong != 0u || unplaced != 0u || picked == 0u || (makesBlocks && std::getenv("AGC_EXPECTS_BLOCKS") != nullptr && followed < counts.draws / 2u)) return 1;
         std::puts("unified draw storm tests passed");
         return 0;
     } catch (const std::exception& error) {

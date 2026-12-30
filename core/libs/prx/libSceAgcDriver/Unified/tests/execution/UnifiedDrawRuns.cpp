@@ -232,13 +232,15 @@ int main() {
         const auto left = Record::DrawsLeftToEncoder();
         const auto checks = EncodedDraws::Checked();
         AgcDriverShutdown_nid_postfix();
-        if (followed == 0u) {
+        const bool makesBlocks = AgcDriver::Unified::RecordAhead::OnBuilders();
+        if (!makesBlocks) std::puts("too few processor threads for blocks, only the pixels are checked");
+        if (makesBlocks && followed == 0u) {
             std::puts("no draw was recorded in a block behind another");
             return 1;
         }
         std::printf("%llu draws were left to the encoder thread, %llu compared, %llu differed\n", static_cast<unsigned long long>(left), static_cast<unsigned long long>(checks.compared), static_cast<unsigned long long>(checks.differed));
         const auto mode = EncodedDraws::Chosen();
-        Require((left != 0u) == (mode != EncodedDraws::Mode::Off), "the encoder thread got the wrong share of the draws");
+        Require((left != 0u) == (makesBlocks && mode != EncodedDraws::Mode::Off), "the encoder thread got the wrong share of the draws");
         Require(checks.differed == 0u && (mode != EncodedDraws::Mode::Compare || checks.compared == left), "draws written by the encoder thread differ from the usual way");
         std::puts("unified draw run tests passed");
         return 0;

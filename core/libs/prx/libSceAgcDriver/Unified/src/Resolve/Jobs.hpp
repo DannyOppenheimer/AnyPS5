@@ -160,10 +160,7 @@ std::size_t poolWorkers() {
 }
 
 std::size_t pooledReplayBatch() {
-    static const std::size_t batch = [] {
-        return std::thread::hardware_concurrency() >= 8u ? std::size_t{16} : std::size_t{0};
-    }();
-    return batch;
+    return RecordAhead::OnBuilders() ? std::size_t{16} : std::size_t{0};
 }
 
 struct CatchUp {
