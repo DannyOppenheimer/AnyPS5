@@ -88,8 +88,8 @@ struct SharedBanks {
 struct BatchPin {
     std::vector<std::shared_ptr<const Registers>> banks;
     std::vector<std::shared_ptr<const DriverDetail::Submission>> submissions;
-    std::array<const Registers*, 64> rawSeen{};
-    std::size_t rawCount = 0;
+    std::array<const Registers*, 128> rawSeen{};
+    bool rawDirty = false;
     const Registers* lastContext = nullptr;
     const Registers* lastUserConfig = nullptr;
     const Registers* lastShaderFull = nullptr;
@@ -100,10 +100,10 @@ struct BatchPin {
         const auto* raw = ptr.get();
         if (raw != last) {
             last = raw;
-            for (std::size_t i = 0; i < rawCount; ++i) {
-                if (rawSeen[i] == raw) return raw;
-            }
-            if (rawCount < rawSeen.size()) rawSeen[rawCount++] = raw;
+            const auto slot = static_cast<std::size_t>(((reinterpret_cast<std::uintptr_t>(raw) >> 6u) * 0x9e3779b97f4a7c15ull) >> 57u);
+            if (rawSeen[slot] == raw) return raw;
+            rawSeen[slot] = raw;
+            rawDirty = true;
             if (banks.capacity() == 0u) banks.reserve(32u);
             banks.push_back(ptr);
         }
@@ -125,7 +125,10 @@ struct BatchPin {
     }
 
     void MoveInto(std::vector<std::shared_ptr<const Registers>>& dstBanks, std::vector<std::shared_ptr<const DriverDetail::Submission>>& dstSubmissions) {
-        rawCount = 0;
+        if (rawDirty) {
+            rawSeen.fill(nullptr);
+            rawDirty = false;
+        }
         lastContext = nullptr;
         lastUserConfig = nullptr;
         lastShaderFull = nullptr;
@@ -144,7 +147,10 @@ struct BatchPin {
     }
 
     void Clear() {
-        rawCount = 0;
+        if (rawDirty) {
+            rawSeen.fill(nullptr);
+            rawDirty = false;
+        }
         lastContext = nullptr;
         lastUserConfig = nullptr;
         lastShaderFull = nullptr;

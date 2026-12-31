@@ -117,7 +117,9 @@ public:
 
     void Run() {
         const auto& commands = submission.commands;
-        const bool hasWaitsOrFlips = !submission.renderingWaits.empty() || !submission.flips.empty();
+        std::size_t firstSpecial = commands.size();
+        for (const auto& [pos, unused] : submission.renderingWaits) firstSpecial = std::min(firstSpecial, pos);
+        for (const auto& [pos, unused] : submission.flips) firstSpecial = std::min(firstSpecial, pos);
         static const bool traceContextState = std::getenv("APS5_TRACE_CONTEXT_STATE") != nullptr;
         startBarrierEpoch();
         for (std::size_t cursor = 0; cursor < commands.size();) {
@@ -131,9 +133,9 @@ public:
                 ++state.counts.truncated;
                 return;
             }
-            if ((header & 0xc00000fdu) == 0xc0000000u && count >= 2u && !hasWaitsOrFlips && ranges.empty() && state.guards.empty() && cursor >= conditionalUntil) {
+            if ((header & 0xc00000fdu) == 0xc0000000u && ranges.empty() && state.guards.empty() && cursor >= conditionalUntil && (cursor < firstSpecial || (!submission.renderingWaits.contains(cursor) && !submission.flips.contains(cursor)))) {
                 const auto opcode = (header >> 8u) & 0xffu;
-                if (opcode == 0x76u) {
+                if (opcode == 0x76u && count >= 2u) {
                     const auto regWord = commands[cursor + 1u];
                     if (regWord != 0xffffffffu) {
                         const auto offset = regWord & ~0x70000000u;
@@ -144,7 +146,7 @@ public:
                             continue;
                         }
                     }
-                } else if (opcode == 0x69u && !traceContextState && state.queueId == 0u) {
+                } else if (opcode == 0x69u && count >= 2u && !traceContextState && state.queueId == 0u) {
                     const auto regWord = commands[cursor + 1u];
                     if (regWord != 0xffffffffu) {
                         const auto offset = regWord & ~0x70000000u;
@@ -155,6 +157,9 @@ public:
                             continue;
                         }
                     }
+                } else if (opcode == 0x10u) {
+                    cursor += count;
+                    continue;
                 }
             }
             decodePacket(std::span(commands).subspan(cursor, count), cursor);

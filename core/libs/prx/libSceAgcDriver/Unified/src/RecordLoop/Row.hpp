@@ -21,6 +21,9 @@ public:
     }
     Row(const Row&) = delete;
     Row& operator=(const Row&) = delete;
+    ~Row() {
+        if (std::exchange(runner.owesWake, false)) Wake();
+    }
 
     [[nodiscard]] std::span<const Record::RunDraw> Draws() const { return std::span(run).first(count); }
 
@@ -37,12 +40,12 @@ public:
         runner.inRow = true;
         for (std::size_t place = behind(index); place < places[index]; ++place) runner.passInRow(device, waiting.At(place));
         runner.inRow = false;
-        if (std::exchange(runner.owesWake, false)) Wake();
         passed = places[index];
         reached = index;
     }
 
     void Leave(std::size_t recorded) {
+        if (std::exchange(runner.owesWake, false)) Wake();
         if (reached != recorded) runner.drawnSinceSeal = true;
         const auto done = std::max<std::size_t>(passed, behind(recorded));
         if (done == 0u) return;

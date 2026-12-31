@@ -400,8 +400,13 @@ public:
         for (std::size_t tried = 0; tried < std::min(MostPassed, kept.size()); ++tried) {
             if (next >= kept.size()) {
                 next = 0;
-                shrink();
+                if (++wraps >= ShrinkEveryWraps) {
+                    wraps = 0;
+                    shrink();
+                    if (kept.empty()) break;
+                }
             }
+            if (next + 2u < kept.size()) __builtin_prefetch(&kept[next + 2u], 0, 0);
             if (isFree(next)) return kept[next++];
             ++next;
         }
@@ -417,15 +422,27 @@ public:
 private:
     static constexpr std::size_t LeastKept = 64;
     static constexpr std::size_t MostPassed = 4;
+    static constexpr std::uint32_t ShrinkEveryWraps = 64;
 
     void shrink() {
         const auto size = kept.size();
-        if (size <= LeastKept) return;
-        const auto begin = kept.begin() + static_cast<std::ptrdiff_t>(size / 2u);
-        const auto end = begin + static_cast<std::ptrdiff_t>(size / 4u);
-        const auto idle = [](const auto& object) { return object.use_count() == 1; };
-        if (static_cast<std::size_t>(std::count_if(begin, end, idle)) * 8u < size / 4u * 7u) return;
-        kept.erase(std::remove_if(begin, end, idle), end);
+        if (size <= LeastKept * 4u) return;
+        const auto begin = size / 2u;
+        const auto count = size / 4u;
+        std::size_t idleCount = 0;
+        for (std::size_t i = begin; i < begin + count; ++i) {
+            if (kept[i].use_count() == 1) ++idleCount;
+        }
+        if (idleCount * 8u < count * 7u) return;
+        std::size_t end = size;
+        for (std::size_t i = begin + count; i > begin;) {
+            --i;
+            if (kept[i].use_count() == 1) {
+                --end;
+                if (i != end) kept[i] = std::move(kept[end]);
+            }
+        }
+        kept.resize(end);
     }
 
     [[nodiscard]] bool isFree(std::size_t index) const {
@@ -437,6 +454,7 @@ private:
     std::vector<std::shared_ptr<Object>> kept;
     std::size_t next = 0;
     std::size_t most = Most;
+    std::uint32_t wraps = 0;
 };
 
 }

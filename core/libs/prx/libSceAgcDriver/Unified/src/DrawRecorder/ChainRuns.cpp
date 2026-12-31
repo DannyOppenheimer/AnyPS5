@@ -228,7 +228,6 @@ inline std::size_t DrawRecorder::followRun(Hand& hand, const Context& context, s
             if (run[done].apart) passStores(run[done], done + ahead, steps, follow);
             follow.emitted = false;
             if (!followDraw(hand, context, recorder, run.subspan(done), follow)) break;
-            for (std::uint32_t at = 1; at < follow.taken; ++at) steps.Prefetch(done + at + ahead);
             done += follow.taken;
         }
     } catch (const std::exception& error) {
