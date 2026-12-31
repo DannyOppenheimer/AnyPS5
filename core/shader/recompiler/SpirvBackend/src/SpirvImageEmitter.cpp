@@ -2954,6 +2954,22 @@ std::uint32_t PointSampleSnapFunction(SpirvEmitterState& state) {
     return id;
 }
 
+std::uint32_t PointSampleProductBelow(SpirvEmitterState& state, std::uint32_t value, std::uint32_t extent, std::uint32_t scaled) {
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto exponent = [&](std::uint32_t bits) { return Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, bits, ConstantU32(state, 23u)), ConstantU32(state, 0xffu)); };
+    const auto significand = [&](std::uint32_t bits) { return Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x7fffffu)), ConstantU32(state, 0x800000u)); };
+    const auto valueBits = Unary(state, spv::OpBitcast, u32, value);
+    const auto scaledBits = Unary(state, spv::OpBitcast, u32, scaled);
+    const auto shift = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpISub, u32, exponent(scaledBits), exponent(valueBits)), ConstantU32(state, 31u));
+    const auto product = Binary(state, spv::OpIMul, u32, significand(valueBits), extent);
+    const auto rounded = Binary(state, spv::OpShiftLeftLogical, u32, significand(scaledBits), shift);
+    const auto lost = Binary(state, spv::OpISub, u32, product, rounded);
+    const auto gained = Binary(state, spv::OpISub, u32, rounded, product);
+    const auto negative = Binary(state, spv::OpFOrdLessThan, boolean, value, ZeroF32(state));
+    return Binary(state, spv::OpSLessThan, boolean, Select(state, u32, negative, gained, lost), ConstantU32(state, 0u));
+}
+
 std::uint32_t PointSampleSnapNear(SpirvEmitterState& state, std::uint32_t value, std::uint32_t extent) {
     constexpr float HalfStep = 1.0f / 512.0f;
     constexpr float ExactTexels = 16384.0f;
@@ -2968,10 +2984,13 @@ std::uint32_t PointSampleSnapNear(SpirvEmitterState& state, std::uint32_t value,
     };
     const auto size = Unary(state, spv::OpConvertUToF, f32, extent);
     const auto scaled = Binary(state, spv::OpFMul, f32, value, size);
-    const auto lost = ext(GLSLstd450Fma, {value, size, Unary(state, spv::OpFNegate, f32, scaled)});
+    const auto productBelow = [&] {
+        if (!state.fusedFma) return PointSampleProductBelow(state, value, extent, scaled);
+        return Binary(state, spv::OpFOrdLessThan, boolean, ext(GLSLstd450Fma, {value, size, Unary(state, spv::OpFNegate, f32, scaled)}), ZeroF32(state));
+    };
     const auto floored = ext(GLSLstd450Floor, {Binary(state, spv::OpFAdd, f32, scaled, ConstantF32Value(state, HalfStep))});
     const auto onThreshold = Binary(state, spv::OpFOrdEqual, boolean, scaled, Binary(state, spv::OpFSub, f32, floored, ConstantF32Value(state, HalfStep)));
-    const auto below = Binary(state, spv::OpLogicalAnd, boolean, onThreshold, Binary(state, spv::OpFOrdLessThan, boolean, lost, ZeroF32(state)));
+    const auto below = Binary(state, spv::OpLogicalAnd, boolean, onThreshold, productBelow());
     const auto centre = Binary(state, spv::OpFAdd, f32, floored, Select(state, f32, below, ConstantF32Value(state, -0.5f), ConstantF32Value(state, 0.5f)));
     const auto near = Binary(state, spv::OpFOrdLessThanEqual, boolean, ext(GLSLstd450FAbs, {scaled}), ConstantF32Value(state, ExactTexels));
     return Select(state, f32, near, Binary(state, spv::OpFDiv, f32, centre, size), value);
