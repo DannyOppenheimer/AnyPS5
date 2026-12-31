@@ -42,7 +42,7 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
 
 inline bool DrawRecorder::packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp, bool checkPendingWrites, bool checkEvents) {
     const auto& pages = MemoryCore::Get().Pages();
-    return !gpuPending(page.address, page.bytes) && (!checkPendingWrites || !recorder.PendingWriteOverlaps(page.address, static_cast<std::size_t>(page.bytes))) && pages.NoGpuOwnedOrWrittenIn(page.address, page.bytes) &&
+    return pages.NoGpuOwnedOrWrittenIn(page.address, page.bytes) && !gpuPending(page.address, page.bytes) && (!checkPendingWrites || !recorder.PendingWriteOverlaps(page.address, static_cast<std::size_t>(page.bytes))) &&
         (!checkEvents || !Events::Shared().StoredSince(page.address, page.bytes, stamp));
 }
 

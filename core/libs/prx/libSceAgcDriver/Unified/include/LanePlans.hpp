@@ -406,7 +406,7 @@ public:
                     if (kept.empty()) break;
                 }
             }
-            if (next + 2u < kept.size()) __builtin_prefetch(&kept[next + 2u], 0, 0);
+            if (next + 4u < kept.size()) __builtin_prefetch(reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(kept[next + 4u].get()) - 16u), 0, 0);
             if (isFree(next)) return kept[next++];
             ++next;
         }
