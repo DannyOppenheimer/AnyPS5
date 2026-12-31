@@ -20,6 +20,9 @@
 #endif
 #include <windows.h>
 #endif
+#ifndef _WIN32
+#include "prx/libkernel/System/include/RaiseHold.hpp"
+#endif
 #ifdef __linux__
 #include <sys/uio.h>
 #include <unistd.h>
@@ -32,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string_view>
@@ -43,6 +47,19 @@
 #include "prx/libc/include/GuestArena.hpp"
 
 namespace AgcDriver::Unified {
+
+class RaisesHeld {
+public:
+#ifdef _WIN32
+    RaisesHeld() {}
+    ~RaisesHeld() {}
+#else
+    RaisesHeld() { KernelHoldRaises_nid_no_patch(); }
+    ~RaisesHeld() { KernelReleaseRaises_nid_no_patch(); }
+#endif
+    RaisesHeld(const RaisesHeld&) = delete;
+    RaisesHeld& operator=(const RaisesHeld&) = delete;
+};
 
 namespace {
 

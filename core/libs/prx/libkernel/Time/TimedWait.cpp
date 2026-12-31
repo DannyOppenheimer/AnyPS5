@@ -1,5 +1,8 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/Pthread/include/WindowsThreadLocal.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libkernel/System/include/RaiseHold.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1252,3 +1255,18 @@ void SleepNanos(std::uint64_t nanos) {
 }
 
 }  // namespace TimedWait
+
+#if ANYPS5_UNIFIED && !defined(_WIN32)
+extern "C" {
+
+void KernelHoldRaises_nid_no_patch() {
+    TimedWait::deferralDepth.fetch_add(1);
+}
+
+void KernelReleaseRaises_nid_no_patch() {
+    TimedWait::deferralDepth.fetch_sub(1);
+    TimedWait::DeliverDeferred();
+}
+
+}
+#endif
