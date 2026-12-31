@@ -44,12 +44,8 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     device->SetBatched(batchedBinds);
     ledger = std::make_unique<Residency>(*device, 0);
     ledger->SetKeep(keep);
+    ledger->SetOnSegment([this](std::uint64_t base, std::uint64_t bytes, const DeviceBuffer& buffer) { publishSegment(base, bytes, buffer); });
     uploads = std::make_unique<ResidentUploads>(*ledger, GuestMemory::CommittedRanges, &MemoryCore::Get().Written());
-    if (useStamps == nullptr) {
-        const auto granules = static_cast<std::size_t>(MirrorWindow() >> UseGranuleShift);
-        useStamps = std::make_unique<std::atomic<std::uint32_t>[]>(granules);
-        useGranules = granules;
-    }
     uploads->SetAccessible(GuestMemory::Accessible);
     uploads->SetRooms([this] { return openRoom(); });
     uploads->SetView([](std::uint64_t address, std::size_t bytes) { return static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(address, bytes)); });
@@ -59,7 +55,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
         auto bytes = mirrorTable->Bytes();
         std::memset(bytes.data(), 0, bytes.size());
         const auto window = ledger->OpenWindow();
-        const Abi::Header mirror{Abi::MirrorVersion, 0, sizeof(std::uint64_t), 0};
+        const Abi::Header mirror{Abi::MirrorVersion, Abi::MirrorSegmentSlots, sizeof(std::uint64_t), 0};
         const std::uint64_t limit = MirrorWindowEnd();
         const std::uint64_t base = window - MirrorGuestBase();
         std::memcpy(bytes.data(), &mirror, sizeof(mirror));
@@ -68,10 +64,17 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
         std::fprintf(stderr, "[recode-residency] mirror addressing: guest 0x%llx+0x%llx at device 0x%llx\n", static_cast<unsigned long long>(MirrorGuestBase()), static_cast<unsigned long long>(MirrorWindow()), static_cast<unsigned long long>(window));
         if (window == 0u) throw std::runtime_error("the mirror window could not be created");
     }
+    const auto coverageEnd = std::max(MirrorWindowEnd(), MirrorCoverageEnd());
+    const auto coverageBytes = coverageEnd > MirrorGuestBase() ? coverageEnd - MirrorGuestBase() : MirrorWindow();
+    const auto granules = static_cast<std::size_t>(coverageBytes >> UseGranuleShift);
+    if (useStamps == nullptr || useGranules != granules) {
+        useStamps = std::make_unique<std::atomic<std::uint32_t>[]>(granules);
+        useGranules = granules;
+    }
     for (const auto& [address, size] : queued) ledger->Add(address, size);
     queued.clear();
     queued.shrink_to_fit();
-    mappedPages.Open(MirrorGuestBase(), MirrorWindow());
+    mappedPages.Open(MirrorGuestBase(), coverageBytes);
     MemoryCore::Get().SetStagedHashes(true);
     uploads->TrackBusy(MemoryCore::Get());
     uploads->TrackPending(pendingFilter);
@@ -177,6 +180,9 @@ void ResidencyService::Detach() {
     context.reset();
     windowHandle.store(0, std::memory_order_release);
     windowDevice.store(0, std::memory_order_release);
+    for (auto& device : segmentDevices) device.store(0, std::memory_order_release);
+    for (auto& handle : segmentHandles) handle.store(0, std::memory_order_relaxed);
+    for (auto& offset : segmentOffsets) offset.store(0, std::memory_order_relaxed);
     detaches.fetch_add(1, std::memory_order_relaxed);
     preparesOffRecordMutex.store(false, std::memory_order_release);
     attached.store(false, std::memory_order_release);
@@ -185,6 +191,28 @@ void ResidencyService::Detach() {
 
 bool ResidencyService::Attached() const {
     return attached.load(std::memory_order_acquire);
+}
+
+void ResidencyService::publishSegment(std::uint64_t base, std::uint64_t bytes, const DeviceBuffer& buffer) {
+    if (bytes < MirrorSegmentBytes || buffer.address == 0u) return;
+    const auto end = base + bytes;
+    const auto first = (base + MirrorSegmentBytes - 1u) & ~(MirrorSegmentBytes - 1u);
+    for (auto at = first; at + MirrorSegmentBytes <= end; at += MirrorSegmentBytes) {
+        const auto slot = static_cast<std::size_t>(at >> MirrorSegmentBits);
+        if (slot >= Abi::MirrorSegmentSlots) break;
+        const auto offset = at - base;
+        const auto slotDevice = buffer.address + offset;
+        segmentHandles[slot].store(buffer.handle, std::memory_order_relaxed);
+        segmentOffsets[slot].store(offset, std::memory_order_relaxed);
+        segmentDevices[slot].store(slotDevice, std::memory_order_release);
+        if (mirrorTable != nullptr) {
+            auto tableBytes = mirrorTable->Bytes();
+            const auto byteOffset = (Abi::MirrorSegmentsWord + slot * 2u) * sizeof(std::uint32_t);
+            if (byteOffset + sizeof(slotDevice) <= tableBytes.size()) {
+                std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(tableBytes.data() + byteOffset)).store(slotDevice, std::memory_order_release);
+            }
+        }
+    }
 }
 
 }

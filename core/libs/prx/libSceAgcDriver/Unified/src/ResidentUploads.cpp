@@ -266,7 +266,7 @@ bool ResidentUploads::copy(std::byte* destination, std::uint64_t address, std::s
 
 std::span<const ResidentPiece> ResidentUploads::piecesOf(std::uint64_t address, std::uint64_t size) {
     const bool current = mapped != nullptr && mapped->LearnedAt() == Residency::Unbinds();
-    if (current && windowHandle != 0u && size != 0u && mapped->Holds(address, size)) {
+    if (current && windowHandle != 0u && size != 0u && address >= MirrorGuestBase() && size <= MirrorWindowEnd() - address && mapped->Holds(address, size)) {
         const auto offset = address - MirrorGuestBase();
         piecesScratch.assign(1u, {address, {windowHandle, offset, windowDevice + offset, size}});
         return piecesScratch;

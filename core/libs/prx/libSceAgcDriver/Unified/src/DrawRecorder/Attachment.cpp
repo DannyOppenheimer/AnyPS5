@@ -268,7 +268,7 @@ void DeviceReplaced(const Context& context, Graphics::Recorder& recorder) {
     shared().LandWrittenBack();
     auto& core = MemoryCore::Get();
     std::uint64_t landed = 0;
-    for (const auto& piece : core.Written().In(MirrorGuestBase(), MirrorWindow())) {
+    for (const auto& piece : core.Written().In(0, MirrorCoverageEnd())) {
         core.FlushGpuWrites(piece.begin, piece.end - piece.begin);
         landed += piece.end - piece.begin;
     }

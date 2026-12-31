@@ -96,8 +96,11 @@ const DeviceBuffer* Residency::segmentFor(std::uint64_t address) {
         buffer = device.CreateBuffer(MirrorWindow());
     }
     if (!buffer) return nullptr;
-    std::fprintf(stderr, "[recode-residency] mirror segment for guest 0x%llx+0x%llx at device 0x%llx\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(MirrorSegmentSize(base)), static_cast<unsigned long long>(buffer->address));
-    return &segments.emplace(base, *buffer).first->second;
+    const auto bytes = MirrorSegmentSize(base);
+    std::fprintf(stderr, "[recode-residency] mirror segment for guest 0x%llx+0x%llx at device 0x%llx\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(buffer->address));
+    const auto* inserted = &segments.emplace(base, *buffer).first->second;
+    if (onSegment) onSegment(base, bytes, *inserted);
+    return inserted;
 }
 
 bool Residency::Add(std::uint64_t address, std::uint64_t size) {
@@ -622,6 +625,11 @@ void Residency::SetBudget(std::uint64_t bytes) {
 void Residency::SetKeep(Keep next) {
     std::lock_guard lock(mutex);
     keep = next;
+}
+
+void Residency::SetOnSegment(OnSegment next) {
+    std::lock_guard lock(mutex);
+    onSegment = std::move(next);
 }
 
 ResidencyCounts Residency::Counts() const {

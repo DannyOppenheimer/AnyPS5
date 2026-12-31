@@ -11,7 +11,7 @@ inline std::uint64_t DrawRecorder::WriteBackAll(const Context& context, Graphics
     if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
     written += flushAllPendingGhosts(context, recorder, 6u);
     if (auto* table = Resolve::Surfaces(); table != nullptr) {
-        for (const auto& record : table->StaleOverlapping(MirrorGuestBase(), MirrorWindow())) {
+        for (const auto& record : table->StaleOverlapping(0, MirrorCoverageEnd())) {
             const std::array range{std::pair{record->key.address, record->key.bytes}};
             static_cast<void>(RouteMemory::ConsumeIn(range));
             if (record->retired || table->ChangedSinceWrite(*record)) continue;
@@ -23,7 +23,7 @@ inline std::uint64_t DrawRecorder::WriteBackAll(const Context& context, Graphics
             ++written;
         }
     }
-    for (const auto& record : Images::Depths().Overlapping(MirrorGuestBase(), MirrorWindow())) {
+    for (const auto& record : Images::Depths().Overlapping(0, MirrorCoverageEnd())) {
         static_cast<void>(RouteMemory::ConsumeIn(planeRangesOf(*record)));
         const auto overwritten = record->TakePlaneWrites();
         const auto unsaved = record->Initialized() ? record->TakeDrawn() & ~overwritten : VkImageAspectFlags{0};

@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -28,6 +29,12 @@ void SetMirrorWindow(std::uint64_t bytes);
 
 [[nodiscard]] inline std::uint64_t MirrorWindowEnd() {
     return MirrorGuestBase() + MirrorWindow();
+}
+
+[[nodiscard]] inline std::uint64_t MirrorCoverageEnd() {
+    constexpr std::uint64_t GuestCoverage = std::uint64_t{0x100} << 32;
+    const auto windowEnd = MirrorWindowEnd();
+    return windowEnd > GuestCoverage ? windowEnd : GuestCoverage;
 }
 
 [[nodiscard]] inline std::uint64_t MirrorSegmentBase(std::uint64_t address) {
@@ -110,6 +117,7 @@ struct ResidencyCounts {
 class Residency {
 public:
     using Keep = bool (*)(std::uint64_t address, std::uint64_t size);
+    using OnSegment = std::function<void(std::uint64_t base, std::uint64_t bytes, const DeviceBuffer& buffer)>;
 
     Residency(ResidencyDevice& device, std::uint64_t budget);
     ~Residency();
@@ -152,6 +160,7 @@ public:
     [[nodiscard]] std::uint64_t HeldPrefix(std::uint64_t address, std::uint64_t size) const;
     void SetBudget(std::uint64_t bytes);
     void SetKeep(Keep next);
+    void SetOnSegment(OnSegment next);
     std::uint64_t OpenWindow();
     [[nodiscard]] ResidencyCounts Counts() const;
 
@@ -181,6 +190,7 @@ private:
 
     ResidencyDevice& device;
     Keep keep = nullptr;
+    OnSegment onSegment;
     std::uint64_t sharedPages = 0;
     mutable SrwMutex mutex;
     Ranges ranges;

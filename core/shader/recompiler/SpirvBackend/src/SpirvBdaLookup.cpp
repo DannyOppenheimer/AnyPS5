@@ -259,18 +259,42 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         const auto validBase = binary(spv::OpINotEqual, boolean, base, BdaConstant(state, 0u));
         const auto validBytes = binary(spv::OpINotEqual, boolean, bytes, constant(0u));
         const auto noWrap = binary(spv::OpUGreaterThan, boolean, end, address);
+        const auto basicValid = binary(spv::OpLogicalAnd, boolean, validBytes, noWrap);
         const auto inLimit = binary(spv::OpULessThanEqual, boolean, end, limit);
-        const auto valid = binary(spv::OpLogicalAnd, boolean, binary(spv::OpLogicalAnd, boolean, validBase, validBytes), binary(spv::OpLogicalAnd, boolean, noWrap, inLimit));
-        std::uint32_t result = 0u;
-        if (rangeResult) {
-            const auto range = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, BdaConstant(state, 0u), limit, base);
-            const auto selector = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 3u), selector, valid, valid, valid);
-            result = Select(state, rangeType, selector, range, zero);
-        } else {
-            result = Select(state, u64, valid, binary(spv::OpIAdd, u64, base, address), zero);
-        }
+        const auto inWindow = binary(spv::OpLogicalAnd, boolean, binary(spv::OpLogicalAnd, boolean, validBase, basicValid), inLimit);
+        const auto result = EmitValueIfElse(state, inWindow, resultType, [&] {
+            if (rangeResult) {
+                const auto range = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, BdaConstant(state, 0u), limit, base);
+                return range;
+            }
+            return binary(spv::OpIAdd, u64, base, address);
+        }, [&] {
+            return EmitValueOrDefaultIfCondition(state, binary(spv::OpLogicalAnd, boolean, validBase, basicValid), resultType, zero, [&] {
+                const auto last = binary(spv::OpISub, u64, end, BdaConstant(state, 1u));
+                const auto shift = BdaConstant(state, BdaAbi::MirrorSegmentBits);
+                const auto slot = binary(spv::OpShiftRightLogical, u64, address, shift);
+                const auto lastSlot = binary(spv::OpShiftRightLogical, u64, last, shift);
+                const auto count = Unary(state, spv::OpUConvert, u64, BdaLoadWord(state, constant(1u)));
+                const auto bounded = binary(spv::OpLogicalAnd, boolean, binary(spv::OpIEqual, boolean, slot, lastSlot), binary(spv::OpLogicalAnd, boolean, binary(spv::OpULessThan, boolean, slot, count), binary(spv::OpULessThan, boolean, slot, BdaConstant(state, BdaAbi::MirrorSegmentSlots))));
+                return EmitValueOrDefaultIfCondition(state, bounded, resultType, zero, [&] {
+                    const auto slotWord = binary(spv::OpIAdd, u32, constant(BdaAbi::MirrorSegmentsWord), binary(spv::OpShiftLeftLogical, u32, Unary(state, spv::OpUConvert, u32, slot), constant(1u)));
+                    const auto segmentDevice = BdaLoadAddress(state, slotWord);
+                    const auto hasSegment = binary(spv::OpINotEqual, boolean, segmentDevice, BdaConstant(state, 0u));
+                    const auto segmentStart = binary(spv::OpShiftLeftLogical, u64, slot, shift);
+                    if (rangeResult) {
+                        const auto segmentEnd = binary(spv::OpIAdd, u64, segmentStart, BdaConstant(state, std::uint64_t{1} << BdaAbi::MirrorSegmentBits));
+                        const auto range = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, segmentStart, segmentEnd, segmentDevice);
+                        const auto selector = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 3u), selector, hasSegment, hasSegment, hasSegment);
+                        return Select(state, rangeType, selector, range, zero);
+                    }
+                    const auto offset = binary(spv::OpISub, u64, address, segmentStart);
+                    return Select(state, u64, hasSegment, binary(spv::OpIAdd, u64, segmentDevice, offset), zero);
+                });
+            });
+        });
         state.module.AddFunction(spv::OpReturnValue, result);
         state.module.AddFunction(spv::OpFunctionEnd);
         return function;
@@ -311,7 +335,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     const auto emitMirrorLookup = [&] {
         const auto length = state.module.AllocateId();
         state.module.AddFunction(spv::OpArrayLength, u32, length, state.bdaPagetableVariable, 0u);
-        fail(binary(spv::OpULessThan, boolean, length, constant(BdaAbi::MirrorTableWords)), BdaAbi::FaultReason::InvalidTable);
+        fail(binary(spv::OpULessThan, boolean, length, constant(BdaAbi::MirrorSegmentsWord)), BdaAbi::FaultReason::InvalidTable);
         const auto base = BdaLoadAddress(state, constant(BdaAbi::MirrorBaseWord));
         const auto limit = BdaLoadAddress(state, constant(BdaAbi::MirrorLimitWord));
         const auto end = binary(spv::OpIAdd, u64, address, Unary(state, spv::OpUConvert, u64, bytes));
@@ -320,8 +344,47 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
             {binary(spv::OpIEqual, boolean, base, BdaConstant(state, 0u)), BdaAbi::FaultReason::InvalidTable},
             {binary(spv::OpIEqual, boolean, bytes, constant(0)), BdaAbi::FaultReason::Overflow},
             {binary(spv::OpULessThanEqual, boolean, end, address), BdaAbi::FaultReason::Overflow},
-            {binary(spv::OpUGreaterThan, boolean, end, limit), BdaAbi::FaultReason::Unmapped},
         });
+        const auto inWindow = binary(spv::OpULessThanEqual, boolean, end, limit);
+        const auto resolved = EmitValueIfElse(state, inWindow, resultType, [&] {
+            if (rangeResult) {
+                const auto range = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, BdaConstant(state, 0u), limit, base);
+                return range;
+            }
+            return binary(spv::OpIAdd, u64, base, address);
+        }, [&] {
+            const auto last = binary(spv::OpISub, u64, end, BdaConstant(state, 1u));
+            const auto shift = BdaConstant(state, BdaAbi::MirrorSegmentBits);
+            const auto slot = binary(spv::OpShiftRightLogical, u64, address, shift);
+            const auto lastSlot = binary(spv::OpShiftRightLogical, u64, last, shift);
+            const auto count = Unary(state, spv::OpUConvert, u64, BdaLoadWord(state, constant(1u)));
+            const auto availableSlots = Unary(state, spv::OpUConvert, u64, binary(spv::OpShiftRightLogical, u32, binary(spv::OpISub, u32, length, constant(BdaAbi::MirrorSegmentsWord)), constant(1u)));
+            const auto validSlot = binary(spv::OpLogicalAnd, boolean, binary(spv::OpIEqual, boolean, slot, lastSlot), binary(spv::OpLogicalAnd, boolean, binary(spv::OpULessThan, boolean, slot, count), binary(spv::OpULessThan, boolean, slot, availableSlots)));
+            return EmitValueOrDefaultIfCondition(state, validSlot, resultType, zero, [&] {
+                const auto slotWord = binary(spv::OpIAdd, u32, constant(BdaAbi::MirrorSegmentsWord), binary(spv::OpShiftLeftLogical, u32, Unary(state, spv::OpUConvert, u32, slot), constant(1u)));
+                const auto segmentDevice = BdaLoadAddress(state, slotWord);
+                const auto hasSegment = binary(spv::OpINotEqual, boolean, segmentDevice, BdaConstant(state, 0u));
+                const auto segmentStart = binary(spv::OpShiftLeftLogical, u64, slot, shift);
+                if (rangeResult) {
+                    const auto segmentEnd = binary(spv::OpIAdd, u64, segmentStart, BdaConstant(state, std::uint64_t{1} << BdaAbi::MirrorSegmentBits));
+                    const auto range = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, segmentStart, segmentEnd, segmentDevice);
+                    const auto selector = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 3u), selector, hasSegment, hasSegment, hasSegment);
+                    return Select(state, rangeType, selector, range, zero);
+                }
+                const auto offset = binary(spv::OpISub, u64, address, segmentStart);
+                return Select(state, u64, hasSegment, binary(spv::OpIAdd, u64, segmentDevice, offset), zero);
+            });
+        });
+        const auto resolvedDevice = [&] {
+            if (!rangeResult) return resolved;
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u64, value, resolved, 2u);
+            return value;
+        }();
+        fail(binary(spv::OpIEqual, boolean, resolvedDevice, BdaConstant(state, 0u)), BdaAbi::FaultReason::Unmapped);
         if (tracksNotes) {
             const auto note = [&](std::uint32_t at) { state.module.AddFunction(spv::OpFunctionCall, state.module.Type(spv::OpTypeVoid), state.module.AllocateId(), state.bdaNoteWriteFunction, at); };
             const auto last = binary(spv::OpISub, u64, end, BdaConstant(state, 1u));
@@ -329,13 +392,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
             note(address);
             EmitIfCondition(state, binary(spv::OpINotEqual, boolean, binary(spv::OpShiftRightLogical, u64, address, pageShift), binary(spv::OpShiftRightLogical, u64, last, pageShift)), [&] { note(last); });
         }
-        if (rangeResult) {
-            const auto range = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, BdaConstant(state, 0u), limit, base);
-            leave(range);
-        } else {
-            leave(binary(spv::OpIAdd, u64, base, address));
-        }
+        leave(resolved);
     };
     if (mirror) {
         emitMirrorLookup();

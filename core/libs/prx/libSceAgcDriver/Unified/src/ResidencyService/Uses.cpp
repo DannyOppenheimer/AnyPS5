@@ -41,9 +41,8 @@ std::vector<GuestSpan> ResidencyService::UseSpans(std::uint64_t idleFrames, bool
 std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std::uint64_t size) const {
     if (!Attached()) return std::nullopt;
     const auto detachGen = detaches.load(std::memory_order_acquire);
-    if (const auto device = knownAddress(address, size); device != 0u) {
-        const auto handle = windowHandle.load(std::memory_order_acquire);
-        if (handle != 0u && detaches.load(std::memory_order_acquire) == detachGen) return DeviceSpan{handle, address - MirrorGuestBase(), device, size};
+    if (const auto known = knownSpan(address, size); known.address != 0u && known.handle != 0u) {
+        if (detaches.load(std::memory_order_acquire) == detachGen) return DeviceSpan{known.handle, known.offset, known.address, size};
     }
     NoteUse(address, size);
     std::optional<DeviceSpan> span;
@@ -51,29 +50,56 @@ std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std
         std::shared_lock lock(mutex);
         if (ledger == nullptr || bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
         span = ledger->Translate(address, size);
-        if (span && span->address != 0u && address >= MirrorGuestBase() && address + size <= MirrorWindowEnd() && span->offset == address - MirrorGuestBase()) {
-            windowHandle.store(span->handle, std::memory_order_release);
-            learnSpanLocked(address, size, span->address);
+        if (span && span->address != 0u && address >= MirrorGuestBase() && address + size <= MirrorCoverageEnd()) {
+            const bool inWindow = address + size <= MirrorWindowEnd() && span->offset == address - MirrorGuestBase();
+            const bool inSegment = !inWindow && MirrorSegmentBase(address) == MirrorSegmentBase(address + size - 1u);
+            if (inWindow) windowHandle.store(span->handle, std::memory_order_release);
+            if (inWindow || inSegment) learnSpanLocked(address, size, span->address);
         }
     }
     return span;
 }
 
-std::uint64_t ResidencyService::knownAddress(std::uint64_t address, std::uint64_t size) const {
+ResidencyService::KnownSpan ResidencyService::knownSpan(std::uint64_t address, std::uint64_t size) const {
     const auto windowStart = MirrorGuestBase();
-    if (size == 0u || address < windowStart || address + size > MirrorWindowEnd() || bindBlocked.load(std::memory_order_acquire)) return 0u;
+    if (size == 0u || address > std::numeric_limits<std::uint64_t>::max() - size || address < windowStart || address + size > MirrorCoverageEnd() || bindBlocked.load(std::memory_order_acquire)) return {};
     const auto unbinds = Residency::Unbinds();
     const auto detachGen = detaches.load(std::memory_order_acquire);
-    const auto device = windowDevice.load(std::memory_order_acquire);
-    if (device == 0u || unbinds != mappedPages.LearnedAt() || detachGen != mappedCacheDetaches.load(std::memory_order_acquire) || !mappedPages.Holds(address, size)) return 0u;
-    if (Residency::Unbinds() != unbinds || bindBlocked.load(std::memory_order_acquire)) return 0u;
+    if (unbinds != mappedPages.LearnedAt() || detachGen != mappedCacheDetaches.load(std::memory_order_acquire)) return {};
+    std::uint64_t handle = 0u;
+    std::uint64_t offset = 0u;
+    std::uint64_t device = 0u;
+    if (address + size <= MirrorWindowEnd()) {
+        const auto base = windowDevice.load(std::memory_order_acquire);
+        if (base == 0u) return {};
+        handle = windowHandle.load(std::memory_order_acquire);
+        offset = address - windowStart;
+        device = base + offset;
+    } else {
+        const auto slot = static_cast<std::size_t>(address >> MirrorSegmentBits);
+        if (slot != static_cast<std::size_t>((address + size - 1u) >> MirrorSegmentBits) || slot >= Abi::MirrorSegmentSlots) return {};
+        const auto base = segmentDevices[slot].load(std::memory_order_acquire);
+        if (base == 0u) return {};
+        const auto inSlot = address & (MirrorSegmentBytes - 1u);
+        handle = segmentHandles[slot].load(std::memory_order_relaxed);
+        offset = segmentOffsets[slot].load(std::memory_order_relaxed) + inSlot;
+        device = base + inSlot;
+    }
+    if (!mappedPages.Holds(address, size)) return {};
+    if (Residency::Unbinds() != unbinds || bindBlocked.load(std::memory_order_acquire)) return {};
     NoteUse(address, size);
-    return device + (address - windowStart);
+    return {handle, offset, device};
+}
+
+std::uint64_t ResidencyService::knownAddress(std::uint64_t address, std::uint64_t size) const {
+    return knownSpan(address, size).address;
 }
 
 void ResidencyService::learnSpanLocked(std::uint64_t address, std::uint64_t size, std::uint64_t device) const {
     renewMappedPagesLocked();
-    windowDevice.store(device - (address - MirrorGuestBase()), std::memory_order_release);
+    if (address >= MirrorGuestBase() && address + size <= MirrorWindowEnd()) {
+        windowDevice.store(device - (address - MirrorGuestBase()), std::memory_order_release);
+    }
     for (auto chunk = address & ~(ChunkBytes - 1); chunk < address + size; chunk += ChunkBytes) {
         if (!mappedPages.HoldsWhole(chunk)) static_cast<void>(learnMappedLocked(chunk));
     }
@@ -86,9 +112,9 @@ std::uint64_t ResidencyService::TranslateMapped(std::uint64_t address, std::uint
 }
 
 std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint64_t address, std::uint64_t size) const {
-    if (!Attached() || size == 0) return {0u, 0u};
+    if (!Attached() || size == 0 || address > std::numeric_limits<std::uint64_t>::max() - size) return {0u, 0u};
     const auto windowStart = MirrorGuestBase();
-    if (address < windowStart || address + size > MirrorWindowEnd()) return {0u, 0u};
+    if (address < windowStart) return {0u, 0u};
     if (const auto device = knownAddress(address, size); device != 0u) return {device, size};
     std::uint64_t held = 0u;
     std::uint64_t mirror = 0u;
@@ -99,7 +125,7 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
         held = ledger->HeldPrefix(address, size);
         if (held == 0u) return {0u, 0u};
         mirror = ledger->MirrorAddress(address);
-        if (held == size && mirror != 0u) learnSpanLocked(address, size, mirror);
+        if (held == size && mirror != 0u && address + size <= MirrorCoverageEnd() && MirrorSegmentBase(address) == MirrorSegmentBase(address + size - 1u)) learnSpanLocked(address, size, mirror);
     }
     return {mirror, held};
 }

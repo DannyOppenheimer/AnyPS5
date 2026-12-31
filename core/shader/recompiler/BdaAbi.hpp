@@ -22,7 +22,10 @@ inline constexpr bool Known(std::uint32_t version) {
 
 inline constexpr std::uint32_t MirrorBaseWord = 4;
 inline constexpr std::uint32_t MirrorLimitWord = 6;
-inline constexpr std::uint32_t MirrorTableWords = 8;
+inline constexpr std::uint32_t MirrorSegmentBits = 36;
+inline constexpr std::uint32_t MirrorSegmentSlots = 32;
+inline constexpr std::uint32_t MirrorSegmentsWord = 8;
+inline constexpr std::uint32_t MirrorTableWords = MirrorSegmentsWord + MirrorSegmentSlots * 2;
 
 inline constexpr std::uint32_t FaultPageBits = 16;
 

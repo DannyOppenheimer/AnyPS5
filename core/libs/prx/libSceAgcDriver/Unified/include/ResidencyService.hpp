@@ -237,6 +237,13 @@ private:
     UploadByteSlab takenBytesScratch;
     std::vector<MaskedUpload> takenMasksScratch;
     UploadByteSlab takenMaskBytesScratch;
+    struct KnownSpan {
+        std::uint64_t handle = 0;
+        std::uint64_t offset = 0;
+        std::uint64_t address = 0;
+    };
+    void publishSegment(std::uint64_t base, std::uint64_t bytes, const DeviceBuffer& buffer);
+    [[nodiscard]] KnownSpan knownSpan(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::uint64_t knownAddress(std::uint64_t address, std::uint64_t size) const;
     void learnSpanLocked(std::uint64_t address, std::uint64_t size, std::uint64_t device) const;
     void renewMappedPagesLocked() const;
@@ -245,6 +252,9 @@ private:
     mutable std::atomic<std::uint64_t> mappedCacheDetaches{0};
     mutable std::atomic<std::uint64_t> windowDevice{0};
     mutable std::atomic<std::uint64_t> windowHandle{0};
+    std::array<std::atomic<std::uint64_t>, ShaderRecompiler::BdaAbi::MirrorSegmentSlots> segmentDevices{};
+    std::array<std::atomic<std::uint64_t>, ShaderRecompiler::BdaAbi::MirrorSegmentSlots> segmentHandles{};
+    std::array<std::atomic<std::uint64_t>, ShaderRecompiler::BdaAbi::MirrorSegmentSlots> segmentOffsets{};
 };
 
 }

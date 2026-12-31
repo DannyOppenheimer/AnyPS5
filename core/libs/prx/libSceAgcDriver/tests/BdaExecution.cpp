@@ -694,6 +694,43 @@ void RunBdaMirrorExecutionTests(const Context& context) {
     run(base, window - 2, 32, 0, Abi::FaultReason::Unmapped);
     run(base, window, 8, 0, Abi::FaultReason::Unmapped);
     run(0, 0x100, 8, 0, Abi::FaultReason::InvalidTable);
+
+    Buffer highSegment(context, window, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    const std::array<std::uint8_t, 4> highWord{0x55, 0x66, 0x77, 0x88};
+    std::memcpy(highSegment.Bytes().data() + 0x200, highWord.data(), highWord.size());
+    const auto runSegment = [&](std::uint32_t slot, std::uint64_t address, std::uint32_t bits, std::uint32_t expected, Abi::FaultReason reason) {
+        Buffer table(context, Abi::MirrorTableWords * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        const Abi::Header header{Abi::MirrorVersion, Abi::MirrorSegmentSlots, sizeof(std::uint64_t), 0};
+        auto* bytes = table.Bytes().data();
+        std::memset(bytes, 0, table.Bytes().size());
+        std::memcpy(bytes, &header, sizeof(header));
+        std::memcpy(bytes + Abi::MirrorBaseWord * sizeof(std::uint32_t), &base, sizeof(base));
+        std::memcpy(bytes + Abi::MirrorLimitWord * sizeof(std::uint32_t), &window, sizeof(window));
+        const auto segmentDevice = highSegment.DeviceAddress();
+        std::memcpy(bytes + (Abi::MirrorSegmentsWord + slot * 2u) * sizeof(std::uint32_t), &segmentDevice, sizeof(segmentDevice));
+        std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+        const std::uint32_t sentinel = 0xdeadbeef;
+        std::memcpy(output.Bytes().data(), &sentinel, sizeof(sentinel));
+        Pipeline pipeline(context, MakeBdaTestShader(address, bits, 0, Abi::MirrorVersion), {&table, &fault, &output});
+        pipeline.Run(1);
+        Abi::Fault report{};
+        std::uint32_t result = 0;
+        std::memcpy(&report, fault.Bytes().data(), sizeof(report));
+        std::memcpy(&result, output.Bytes().data(), sizeof(result));
+        if (static_cast<std::uint32_t>(reason) == 0) {
+            Require(report.state == Abi::FaultState::Empty && result == expected, "mirror segment BDA read produced incorrect data or a fault at " + Hex(address));
+        } else {
+            Require(report.state == Abi::FaultState::Ready && report.reason == reason && report.instruction == 0x1234, "mirror segment BDA fault was not published correctly at " + Hex(address));
+            Require(result == sentinel, "faulting mirror segment BDA shader continued to output a substitute value");
+        }
+    };
+    constexpr std::uint64_t segmentBytes = std::uint64_t{1} << Abi::MirrorSegmentBits;
+    runSegment(8u, 8u * segmentBytes + 0x200u, 8, 0x55u, static_cast<Abi::FaultReason>(0));
+    runSegment(8u, 8u * segmentBytes + 0x200u, 32, 0x88776655u, static_cast<Abi::FaultReason>(0));
+    runSegment(15u, 15u * segmentBytes + 0x200u, 32, 0x88776655u, static_cast<Abi::FaultReason>(0));
+    runSegment(8u, 9u * segmentBytes + 0x200u, 32, 0, Abi::FaultReason::Unmapped);
+    runSegment(8u, std::uint64_t{Abi::MirrorSegmentSlots} * segmentBytes + 0x200u, 32, 0, Abi::FaultReason::Unmapped);
+    runSegment(10u, 9u * segmentBytes - 2u, 32, 0, Abi::FaultReason::Unmapped);
 }
 
 #endif
