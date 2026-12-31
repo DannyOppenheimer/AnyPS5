@@ -151,6 +151,30 @@ void testSurfacesAreSharedAndQueued() {
     Expect(ready.has_value() && ready->ready, "a detiled surface is ready");
 }
 
+void testQueuedSurfaceIsNotQueuedAgain() {
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable table(device, shared, gpuWrites);
+    std::string reason;
+    const auto key = Key(0x280000000ull);
+    const auto found = table.Find(key, words, reason);
+    Expect(found.has_value() && !found->ready, "a new surface waits for its contents");
+    static_cast<void>(table.Seed(found->surface));
+    Expect(table.TakeWork().size() == 1u, "a surface seeded while queued is queued once");
+    table.MarkReady(*found->surface, shared.Serial(), gpuWrites.Serial());
+    static_cast<void>(shared.Note(key.address, 0x100));
+    static_cast<void>(table.Find(key, words, reason));
+    table.MarkReady(*found->surface, shared.Serial(), gpuWrites.Serial());
+    static_cast<void>(shared.Note(key.address, 0x100));
+    static_cast<void>(table.Find(key, words, reason));
+    Expect(table.TakeWork().size() == 1u, "a surface that became ready while queued is queued once");
+    table.MarkReady(*found->surface, shared.Serial(), gpuWrites.Serial());
+    static_cast<void>(shared.Note(key.address, 0x100));
+    static_cast<void>(table.Find(key, words, reason));
+    Expect(table.TakeWork().size() == 1u, "a taken surface can be queued again");
+}
+
 void testWritesMakeSurfacesStale() {
     FakeDevice device;
     Events::ChangeLog shared;
@@ -1179,6 +1203,7 @@ int main() {
     testImageSetNotesAreNotGpuWrites();
     testBlockTexelViews();
     testSurfacesAreSharedAndQueued();
+    testQueuedSurfaceIsNotQueuedAgain();
     testWritesMakeSurfacesStale();
     testRefusals();
     testOwnGpuWritesKeepTheSurface();
