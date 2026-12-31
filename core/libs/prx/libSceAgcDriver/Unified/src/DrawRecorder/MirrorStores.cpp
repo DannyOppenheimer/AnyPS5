@@ -107,6 +107,7 @@ std::optional<SampleLanding> RecordSampleDump(const Context& context, Graphics::
     ++slots->taken;
     if (const auto serial = recorder.OpenBatchSerial(); std::exchange(slots->kept, serial) != serial) recorder.Keep(slots->buffer);
     const std::array written{std::pair{address, address + bytes}};
+    RouteMemory::NoteGpuWrites(written);
     Events::NoteRanges(written, 0, "sample dumps");
     sampleDumpsLanded.fetch_add(1, std::memory_order_relaxed);
     return SampleLanding{slots, offset};

@@ -476,6 +476,17 @@ int main() {
         Expect(says(summary, "drains 0") && says(summary, "direct 1"), "cross-thread foreign recording, present, settle submit, alloc, sparse bind, fence wait, and destroy never drained the encoder");
         blockWork.store(false, std::memory_order_release);
         CommandEncoder::Drain();
+        {
+            const auto beforeSubmits = submits2.size();
+            const auto beforePresents = presentCalls.load();
+            Expect(submit2Fn(gfxQueue, 1u, &submit, fence) == VK_SUCCESS, "deferred vkQueueSubmit2 queues before separate-queue present");
+            std::thread presenter([&] {
+                Expect(presentFn(presentQueue, &presentInfo) == VK_SUCCESS, "separate-queue present drains pending deferred graphics submit");
+                Expect(submits2.size() == beforeSubmits + 1u, "deferred graphics submit replayed before vkQueuePresentKHR on separate queue");
+            });
+            presenter.join();
+            Expect(presentCalls.load() == beforePresents + 1u, "separate-queue present completed");
+        }
         static_cast<void>(CommandEncoder::Line());
         const auto pushFn = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(encoded(device, "vkCmdPushDescriptorSetKHR"));
         const auto layout = reinterpret_cast<VkPipelineLayout>(std::uintptr_t{0x88});

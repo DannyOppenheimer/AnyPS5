@@ -222,6 +222,22 @@ bool isIndependentBuffer(VkCommandBuffer commands) {
     return independentBuffers != nullptr && independentBuffers->find(commands) != independentBuffers->end();
 }
 
+bool submitsWaitOnSemaphore(std::uint32_t count, const VkSubmitInfo* submits) {
+    if (submits == nullptr) return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (submits[i].waitSemaphoreCount != 0u) return true;
+    }
+    return false;
+}
+
+bool submits2WaitOnSemaphore(std::uint32_t count, const VkSubmitInfo2* submits) {
+    if (submits == nullptr) return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (submits[i].waitSemaphoreInfoCount != 0u) return true;
+    }
+    return false;
+}
+
 bool submitsAllIndependent(std::uint32_t count, const VkSubmitInfo* submits) {
     if (!independentReady.load(std::memory_order_acquire)) return false;
     if (count == 0u || submits == nullptr) return true;
@@ -708,6 +724,10 @@ VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(VkQueue queue, std::uint32_t count, c
         const bool allIndep = submitsAllIndependent(count, submits);
         const auto gfx = graphicsQueue.load(std::memory_order_acquire);
         if (allIndep && gfx != VK_NULL_HANDLE && queue != gfx) {
+            if (submitsWaitOnSemaphore(count, submits)) {
+                const auto queued = submitsQueued.load(std::memory_order_acquire);
+                if (submitsReplayed.load(std::memory_order_acquire) < queued) drainSubmits(queued);
+            }
             return real<PFN_vkQueueSubmit>(K_vkQueueSubmit)(queue, count, submits, fence);
         }
         if (allIndep) {
@@ -857,6 +877,10 @@ VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, std::uint32_t count, 
         const bool allIndep = submits2AllIndependent(count, submits);
         const auto gfx = graphicsQueue.load(std::memory_order_acquire);
         if (allIndep && gfx != VK_NULL_HANDLE && queue != gfx) {
+            if (submits2WaitOnSemaphore(count, submits)) {
+                const auto queued = submitsQueued.load(std::memory_order_acquire);
+                if (submitsReplayed.load(std::memory_order_acquire) < queued) drainSubmits(queued);
+            }
             return real<PFN_vkQueueSubmit2>(Kind)(queue, count, submits, fence);
         }
         if (allIndep) {
@@ -965,12 +989,12 @@ VKAPI_ATTR VkResult VKAPI_CALL queueBindSparse(VkQueue queue, std::uint32_t coun
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
+    const auto queued = submitsQueued.load(std::memory_order_acquire);
+    if (submitsReplayed.load(std::memory_order_acquire) < queued) drainSubmits(queued);
     const auto gfx = graphicsQueue.load(std::memory_order_acquire);
     if (gfx != VK_NULL_HANDLE && queue != gfx) {
         return real<PFN_vkQueuePresentKHR>(K_vkQueuePresentKHR)(queue, info);
     }
-    const auto queued = submitsQueued.load(std::memory_order_acquire);
-    if (submitsReplayed.load(std::memory_order_acquire) < queued) drainSubmits(queued);
     std::lock_guard qlock(queueMutex());
     return real<PFN_vkQueuePresentKHR>(K_vkQueuePresentKHR)(queue, info);
 }

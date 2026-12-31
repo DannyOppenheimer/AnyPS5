@@ -3612,9 +3612,6 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     poolInfo.queueFamilyIndex = family;
     check(state->DeviceFunction<PFN_vkCreateCommandPool>("vkCreateCommandPool")(state->device, &poolInfo, nullptr, &state->pool), "vkCreateCommandPool");
     check(state->DeviceFunction<PFN_vkCreateCommandPool>("vkCreateCommandPool")(state->device, &poolInfo, nullptr, &state->presentPool), "vkCreateCommandPool present");
-#if ANYPS5_UNIFIED
-    Unified::CommandEncoder::RegisterIndependentPool(state->presentPool);
-#endif
     if (state->settleQueue != VK_NULL_HANDLE) {
         VkCommandPoolCreateInfo settlePoolInfo = poolInfo;
         settlePoolInfo.queueFamilyIndex = state->settleFamily;
