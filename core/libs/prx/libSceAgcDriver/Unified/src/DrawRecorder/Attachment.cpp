@@ -9,7 +9,8 @@ constexpr std::uint64_t PackArenaBytes = 64ull << 20u;
 
 inline void DrawRecorder::Detach(const Context& context) {
     const VkDevice replaced = context.device;
-    std::lock_guard aheadLock(aheadMutex);
+    std::array<std::unique_lock<SrwMutex>, AheadMutexShards> aheadLocks;
+    for (std::size_t shard = 0; shard < AheadMutexShards; ++shard) aheadLocks[shard] = std::unique_lock(aheadMutexes[shard].mutex);
     RecordAhead::Detachments().fetch_add(1u, std::memory_order_acq_rel);
     {
         auto& builds = drawPipelineBuilds();

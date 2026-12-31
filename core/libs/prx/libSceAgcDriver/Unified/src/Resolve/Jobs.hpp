@@ -98,6 +98,11 @@ struct BatchPin {
         const auto* raw = ptr.get();
         if (raw != last) {
             last = raw;
+            const auto start = banks.size() > 4u ? banks.size() - 4u : std::size_t{0};
+            for (std::size_t i = start; i < banks.size(); ++i) {
+                if (banks[i].get() == raw) return raw;
+            }
+            if (banks.capacity() == 0u) banks.reserve(32u);
             banks.push_back(ptr);
         }
         return raw;

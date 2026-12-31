@@ -525,7 +525,45 @@ private:
 
     void indirectRegisters(std::span<const std::uint32_t> packet, std::uint32_t opcode) {
         const auto listed = submission.registerLists.find(current.cursor);
-        if (listed == nullptr || !Pm4::IndirectRegistersValid(*listed)) {
+        if (listed == nullptr) {
+            ++state.counts.stateFromMemory;
+            return;
+        }
+        const auto pairs = std::span<const std::uint32_t>(*listed);
+        static const bool traceContextState = std::getenv("APS5_TRACE_CONTEXT_STATE") != nullptr;
+        if (!traceContextState && packet.size() == 5u && pairs.size() == static_cast<std::size_t>(packet[4]) * 2u) {
+            for (std::size_t i = 0; i < pairs.size(); i += 2u) {
+                if (pairs[i] == 0xffffffffu || (pairs[i] & ~0x70000000u) > 0xffffu) {
+                    ++state.counts.stateFromMemory;
+                    return;
+                }
+            }
+            auto& bank = opcode == 0x63u ? state.state.shader : opcode == 0x9fu ? state.state.context : state.state.userConfig;
+            bool changed = false;
+            bool scalarChanged = false;
+            for (std::size_t i = 0; i < pairs.size(); i += 2u) {
+                const auto offset = pairs[i] & ~0x70000000u;
+                const auto value = pairs[i + 1u];
+                changed |= bank.Write(offset, value);
+                if (opcode == 0x64u && offset == 0x243u) {
+                    const auto nextType = value & 3u;
+                    if (state.state.indexType != nextType) {
+                        state.state.indexType = nextType;
+                        scalarChanged = true;
+                    }
+                }
+            }
+            if (changed || scalarChanged) {
+                if (opcode == 0x63u) state.shaderDirty = true;
+                else if (opcode == 0x9fu) state.contextDirty = true;
+                else {
+                    if (changed) state.userConfigDirty = true;
+                    if (scalarChanged) state.scalarsDirty = true;
+                }
+            }
+            return;
+        }
+        if (!Pm4::IndirectRegistersValid(*listed)) {
             ++state.counts.stateFromMemory;
             return;
         }

@@ -1954,7 +1954,18 @@ private:
     std::uint32_t mostBuildsAtOnce = 0;
     SrwMutex pipelineMutex;
     SrwMutex layoutMutex;
-    SrwMutex aheadMutex;
+    static constexpr std::size_t AheadMutexShards = 16;
+    struct alignas(64) AheadShard {
+        SrwMutex mutex;
+    };
+    std::array<AheadShard, AheadMutexShards> aheadMutexes;
+    std::atomic<std::uint32_t> aheadShardNext{0};
+    [[nodiscard]] SrwMutex& aheadShardForThread() {
+        static FastTlsScalar shardTls;
+        auto& held = shardTls.Get();
+        if (held == 0u) held = static_cast<std::uint64_t>(aheadShardNext.fetch_add(1u, std::memory_order_relaxed) % AheadMutexShards) + 1u;
+        return aheadMutexes[static_cast<std::size_t>(held - 1u)].mutex;
+    }
     std::atomic<VkDevice> attachedDevice{VK_NULL_HANDLE};
     std::atomic<VulkanDevice*> attachedOwner{nullptr};
     std::atomic<std::uint64_t> pipelinesQueued{0};

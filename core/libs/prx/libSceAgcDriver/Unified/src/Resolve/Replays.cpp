@@ -104,11 +104,17 @@ inline void Resolver::finishReplayed(const Operation& operation, const ResolvedD
     if (!dispatch) noteTargetWrites(std::span<const GuestUse>(draw.uses).subspan(draw.targetBegin, draw.targetEnd - draw.targetBegin));
     if (draw.writtenMoved) noteTargetWrites(std::span<const GuestUse>(draw.uses).subspan(draw.imageBegin));
     noteWriters(operation, &draw);
+    if (!dispatch) {
+        if (draw.aheadPipeline.Get() != nullptr) return;
+        const auto* bound = context.get();
+        if (bound == nullptr || attachedDevice.load(std::memory_order_acquire) == nullptr) return;
+        static_cast<void>(Record::RecordDrawPipelinePending(*bound, draw, false));
+        return;
+    }
     const auto device = attachedShared.load(std::memory_order_acquire);
     const auto* bound = context.get();
     if (device == nullptr || bound == nullptr) return;
-    if (dispatch) Record::PrebuildDispatch(*bound, *device, draw);
-    else static_cast<void>(Record::RecordDrawPipelinePending(*bound, draw, false));
+    Record::PrebuildDispatch(*bound, *device, draw);
 }
 
 inline void Resolver::pushReplayed(const Operation& operation, const ResolveInput& state, std::shared_ptr<const ResolvedDraw> resolved, bool dispatch, std::shared_ptr<EarlyDispatch> early, DrawPacks::Reference packed) {

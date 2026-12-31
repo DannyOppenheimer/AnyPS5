@@ -195,7 +195,7 @@ inline bool Resolver::replayHeld(void* resolver, BuiltDrawJob& job) {
     job.Item().packDraw = attempt.packed.index;
     job.passthrough = true;
     job.replayed = true;
-    Record::PrepareOnBuilder(*job.Item().resolved, job.Op().submission);
+    Record::PrepareOnBuilder(*job.Item().resolved, job.Op().submission, job.targets != nullptr ? job.targets->context : nullptr);
     Record::AnswerOnBuilder(job.Item().pack, job.Item().packDraw, job.Op().submission);
     if (job.Item().parameters && job.Item().offsetRefusal == nullptr) job.Item().follows = DrawPacks::NoteCall({job.Item().pack, job.Item().packDraw}, job.Item().resolved, *job.Item().parameters);
     return true;

@@ -147,10 +147,15 @@ bool RecordDrawPipelinePending(const Context& context, const Resolve::ResolvedDr
     return shared().DrawPipelinePending(context, draw, prioritize);
 }
 
-void PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission) {
+void PrepareOnBuilder(const Resolve::ResolvedDraw& work, std::uint64_t submission, const Graphics::Context* context) {
     if (!RecordAhead::OnBuilders()) return;
     if (!PassUnits::Enabled()) DrawRecorder::ConsumeReadsAhead(work, submission);
-    if (const auto device = IsDraw(work.operation.kind) ? Resolve::AttachedDevice() : nullptr; device != nullptr) static_cast<void>(shared().FindPipelineAhead(device->graphicsContextRef(), work));
+    if (!IsDraw(work.operation.kind)) return;
+    if (context != nullptr) {
+        static_cast<void>(shared().FindPipelineAhead(*context, work));
+        return;
+    }
+    if (const auto device = Resolve::AttachedDevice(); device != nullptr) static_cast<void>(shared().FindPipelineAhead(device->graphicsContextRef(), work));
 }
 
 void WakeOnBuilder(const Resolve::ResolvedDraw& work) {

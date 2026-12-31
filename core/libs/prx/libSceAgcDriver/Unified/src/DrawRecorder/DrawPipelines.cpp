@@ -266,7 +266,7 @@ inline bool DrawRecorder::drawPipeline(const Context& context, const Resolve::Re
 
 inline bool DrawRecorder::FindPipelineAhead(const Context& context, const Resolve::ResolvedDraw& draw) {
     if (draw.aheadPipeline.Get() != nullptr) return true;
-    std::shared_lock aheadLock(aheadMutex);
+    std::shared_lock aheadLock(aheadShardForThread());
     return findPipeline(context, draw);
 }
 

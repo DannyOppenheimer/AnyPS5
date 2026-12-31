@@ -42,6 +42,26 @@ inline std::optional<Heap::ResolvedImage> Resolver::deferredImage(const Heap::Sl
 }
 
 inline void Resolver::noteTargetWrites(std::span<const GuestUse> uses) {
+    if (uses.empty()) return;
+    struct TargetCache {
+        std::array<std::pair<std::uint64_t, std::uint64_t>, 64> slots{};
+        static std::size_t slotOf(std::uint64_t address, std::uint64_t size) noexcept {
+            const auto h = address * 0x9e3779b97f4a7c15ull ^ (size * 0xc2b2ae3d27d4eb4full);
+            return static_cast<std::size_t>((h ^ (h >> 32u)) & 63u);
+        }
+    };
+    static FastTls<TargetCache> cacheTls;
+    auto& cache = cacheTls.Get();
+    bool anyUnseen = false;
+    for (const auto& use : uses) {
+        if (!use.write || use.size == 0u) continue;
+        const auto& slot = cache.slots[TargetCache::slotOf(use.address, use.size)];
+        if (slot.first != use.address || slot.second != use.size) {
+            anyUnseen = true;
+            break;
+        }
+    }
+    if (!anyUnseen) return;
     bool anyMissing = false;
     {
         std::shared_lock lock(writtenTargetsMutex);
@@ -51,13 +71,16 @@ inline void Resolver::noteTargetWrites(std::span<const GuestUse> uses) {
                 anyMissing = true;
                 break;
             }
+            cache.slots[TargetCache::slotOf(use.address, use.size)] = {use.address, use.size};
         }
     }
     if (!anyMissing) return;
     std::lock_guard lock(writtenTargetsMutex);
     for (const auto& use : uses) {
-        if (!use.write || use.size == 0u || !writtenTargets.emplace(use.address, use.size).second) continue;
-        Events::GpuWrites().Note(use.address, use.size, Events::TargetOwner);
+        if (!use.write || use.size == 0u) continue;
+        const bool inserted = writtenTargets.emplace(use.address, use.size).second;
+        cache.slots[TargetCache::slotOf(use.address, use.size)] = {use.address, use.size};
+        if (inserted) Events::GpuWrites().Note(use.address, use.size, Events::TargetOwner);
     }
 }
 
