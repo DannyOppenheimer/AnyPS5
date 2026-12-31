@@ -9,30 +9,94 @@ inline bool DrawRecorder::chainAllowed() {
     return allowed && !tapeDiagnostics();
 }
 
-inline void DrawRecorder::registerWrites() {
+inline void DrawRecorder::registerWrites(std::uint64_t serial, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes) {
     const auto* table = Resolve::Surfaces();
-    const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::Depths().Generation(), {}};
+    const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::Depths().Generation(), serial, {}};
     if (!registeredWrites.SameTime(now)) {
         registeredWrites.allocations = now.allocations;
         registeredWrites.creations = now.creations;
         registeredWrites.depths = now.depths;
+        registeredWrites.serial = now.serial;
         registeredWrites.ranges.clear();
     }
-    for (const auto& range : passWritesScratch) {
+    for (const auto& range : writes) {
         if (std::ranges::find(registeredWrites.ranges, range) == registeredWrites.ranges.end()) registeredWrites.ranges.push_back(range);
     }
 }
 
-inline bool DrawRecorder::isRegisteredWrite(const std::pair<std::uint64_t, std::uint64_t>& range) const {
+inline bool DrawRecorder::isRegisteredWrite(const std::pair<std::uint64_t, std::uint64_t>& range, std::uint64_t serial) const {
     if (registeredWrites.ranges.empty()) return false;
     const auto* table = Resolve::Surfaces();
-    const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::Depths().Generation(), {}};
+    const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::Depths().Generation(), serial, {}};
     return registeredWrites.SameTime(now) && std::ranges::find(registeredWrites.ranges, range) != registeredWrites.ranges.end();
+}
+
+inline bool DrawRecorder::registerBufferWrites(const Context& context, const Resolve::ResolvedDraw& draw, std::uint64_t serial, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, bool allowsUpload) {
+    if (writes.empty() || passStepOf(draw) == 0u || serial == 0u || !apartFromImages(writes)) return false;
+    const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto removals = ResidencyService::Get().Removals();
+    std::uint64_t coveredMask = 0u;
+    if (writes.size() > 64u) return false;
+    struct Target {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t noteAddress = 0;
+        std::uint64_t noteBytes = 0;
+    };
+    std::array<Target, DrawPacks::MaxWrites> targets{};
+    std::size_t targetCount = 0u;
+    for (const auto& stage : draw.stages) {
+        if (stage.program.variant == nullptr) continue;
+        const std::size_t many = stage.program.variant->info.bindings.knownBufferCount;
+        if (many == 0u) continue;
+        if (stage.knownBuffers.size() != many) return false;
+        for (std::size_t index = 0; index < many; ++index) {
+            const auto& span = stage.knownBuffers[index];
+            if (!span.written) continue;
+            if (span.address == 0u || span.bytes == 0u) {
+                if (!span.empty) return false;
+                continue;
+            }
+            if (span.bytes > DrawInputs::KnownBufferLimitBytes || targetCount == targets.size()) return false;
+            auto first = span.address + span.bytes;
+            auto last = span.address;
+            for (std::size_t at = 0; at < writes.size(); ++at) {
+                const auto& [begin, end] = writes[at];
+                if (begin < span.address || end > span.address + span.bytes) continue;
+                coveredMask |= std::uint64_t{1} << at;
+                first = std::min(first, begin);
+                last = std::max(last, end);
+            }
+            const auto noteAddress = first < last ? first : span.address;
+            const auto noteBytes = first < last ? last - first : span.bytes;
+            if (!allowsUpload && (!knownWriteNoted(noteAddress, noteBytes, serial, allocations) || mirroredWrite(span.address, span.bytes, removals) == 0u)) return false;
+            targets[targetCount++] = {span.address, span.bytes, noteAddress, noteBytes};
+        }
+    }
+    const auto allMask = writes.size() == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << writes.size()) - 1u;
+    if (coveredMask != allMask) return false;
+    if (allowsUpload) {
+        for (std::size_t at = 0; at < targetCount; ++at) {
+            const auto& target = targets[at];
+            if (mirrorKnownWrite(target.address, target.bytes, serial, target.noteAddress, target.noteBytes) == 0u) return false;
+        }
+        if (!knownWrites.empty()) {
+            landWrites();
+            scheduleLandings(context);
+        }
+    }
+    RouteMemory::NoteGpuWrites(writes);
+    for (const auto& [begin, end] : writes) {
+        main.chainRanges.Remove(begin, end - begin);
+        std::erase_if(main.chainVertices, [&](const VertexRange& held) { return held.address < end && begin < held.address + held.bytes; });
+    }
+    ++main.chainRangesEpoch;
+    registerWrites(serial, writes);
+    return true;
 }
 
 inline void DrawRecorder::dropChains() {
     pauseChains();
-    registeredWrites.ranges.clear();
     if (main.chainsUsed == 0u) return;
     for (std::size_t index = 0; index < main.chainsUsed; ++index) {
         auto& held = main.chains[index];
@@ -239,12 +303,12 @@ inline void DrawRecorder::openChain(const Resolve::ResolvedDraw& draw, std::span
     if (const auto refusal = chainRefusal(draw, stages, recorder, start.pipeline, start.depthRecord, start.forced, start.anyWrites, start.knownWrites); refusal != DrawChain::Refusal::None) {
         if (start.knownWrites || DrawChain::LeavesSetups(refusal)) keepChains(recorder);
         else dropChains();
-        if (start.knownWrites && main.chain->open) registerWrites();
+        if (start.knownWrites && main.chain->open) registerWrites(recorder.OpenBatchSerial(), passWritesScratch);
         ++chainCounts.refusals[static_cast<std::size_t>(refusal)];
         return;
     }
     takeChainSlot(draw, recorder);
-    if (start.knownWrites) registerWrites();
+    if (start.knownWrites) registerWrites(recorder.OpenBatchSerial(), passWritesScratch);
     const auto* table = Resolve::Surfaces();
     main.chain->prepared = false;
     main.chain->bound = false;
@@ -670,12 +734,13 @@ inline bool DrawRecorder::directDepthFits(Hand& hand, const Resolve::ResolvedDra
     return record->CurrentLayout() == depthLayoutFor(*record, sampled, state.depthWrite || (state.stencilTest && writesStencil(state)) || record->PendingClear());
 }
 
-inline DrawChain::Miss DrawRecorder::directUses(Hand& hand, const Resolve::ResolvedDraw& draw) {
+inline DrawChain::Miss DrawRecorder::directUses(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw) {
     using DrawChain::Miss;
     hand.chainImages.clear();
     hand.directTargets.clear();
     hand.directWrites.clear();
     hand.directSamplesDepth = false;
+    bool needsRegistration = false;
     for (std::size_t index = 0; index < draw.uses.size(); ++index) {
         const auto& use = draw.uses[index];
         if (use.size == 0u) continue;
@@ -683,12 +748,14 @@ inline DrawChain::Miss DrawRecorder::directUses(Hand& hand, const Resolve::Resol
         if (index >= draw.targetBegin && index < draw.targetEnd) {
             hand.directTargets.push_back(range);
         } else if (use.write) {
-            if (index >= draw.imageBegin || !isRegisteredWrite(range)) return Miss::Written;
+            if (index >= draw.imageBegin) return Miss::Written;
+            if (!isRegisteredWrite(range, hand.chain->serial)) needsRegistration = true;
             hand.directWrites.push_back(range);
         } else if (index >= draw.imageBegin) {
             hand.chainImages.push_back(range);
         }
     }
+    if (needsRegistration && !registerBufferWrites(context, draw, hand.chain->serial, hand.directWrites, false)) return Miss::Written;
     const auto& state = *draw.state;
     const bool depthWritten = state.depth.has_value() && state.depthWrite;
     const bool stencilWritten = state.depth.has_value() && state.stencilTest && writesStencil(state);
@@ -820,7 +887,7 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     if (access.stores) return Miss::Written;
     std::string reason;
     if (!precheck(draw, parameters, nullptr, reason)) return Miss::Stages;
-    if (const auto miss = directUses(hand, draw); miss != Miss::None) return miss;
+    if (const auto miss = directUses(hand, context, draw); miss != Miss::None) return miss;
     const auto pipeline = Graphics::TouchCachedPipeline(context, made->hash, std::static_pointer_cast<Graphics::Pipeline>(made->pipeline.lock()));
     if (pipeline == nullptr) return Miss::Pipeline;
     const StageOverrideScope overrides(*this, draw.stages.size());

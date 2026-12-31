@@ -58,6 +58,7 @@ inline void DrawRecorder::Detach(const Context& context) {
     faults.clear();
     spareFaults.clear();
     knownWrites.clear();
+    registeredWrites.ranges.clear();
     writtenRecords.clear();
     stageStorageImages.clear();
     forgetSampled();

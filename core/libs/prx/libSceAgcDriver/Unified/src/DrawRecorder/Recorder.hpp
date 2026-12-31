@@ -694,9 +694,10 @@ private:
         std::uint64_t allocations = 0;
         std::uint64_t creations = 0;
         std::uint64_t depths = 0;
+        std::uint64_t serial = 0;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
 
-        [[nodiscard]] bool SameTime(const RegisteredWrites& other) const { return allocations == other.allocations && creations == other.creations && depths == other.depths; }
+        [[nodiscard]] bool SameTime(const RegisteredWrites& other) const { return allocations == other.allocations && creations == other.creations && depths == other.depths && serial == other.serial; }
     };
 
     struct PackUse {
@@ -927,8 +928,9 @@ private:
 
     void pauseChains() const { drawChainOpen().store(passBase.open, std::memory_order_release); }
 
-    void registerWrites();
-    [[nodiscard]] bool isRegisteredWrite(const std::pair<std::uint64_t, std::uint64_t>& range) const;
+    void registerWrites(std::uint64_t serial, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes);
+    [[nodiscard]] bool isRegisteredWrite(const std::pair<std::uint64_t, std::uint64_t>& range, std::uint64_t serial) const;
+    [[nodiscard]] bool registerBufferWrites(const Context& context, const Resolve::ResolvedDraw& draw, std::uint64_t serial, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, bool allowsUpload);
     void dropChains();
     [[nodiscard]] bool apartFromImages(Graphics::GuestRangeList writes);
     [[nodiscard]] static bool overlapsAny(std::uint64_t begin, std::uint64_t end, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -978,7 +980,7 @@ private:
         return miss == Miss::ImageNotReady || miss == Miss::Records || miss == Miss::Ghosts || miss == Miss::Uploads || miss == Miss::Work || miss == Miss::Known || miss == Miss::UnnamedReads;
     }
     [[nodiscard]] bool readyDispatch(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup* setup);
-    [[nodiscard]] static bool passSolves(DrawChain::Miss miss) { return miss == DrawChain::Miss::NotOpen || miss == DrawChain::Miss::Broken || miss == DrawChain::Miss::Pass || miss == DrawChain::Miss::Targets || miss == DrawChain::Miss::State || miss == DrawChain::Miss::Feedback || miss == DrawChain::Miss::Submission || miss == DrawChain::Miss::Surfaces || miss == DrawChain::Miss::Depths || miss == DrawChain::Miss::Clears || miss == DrawChain::Miss::Residency || readySolves(miss); }
+    [[nodiscard]] static bool passSolves(DrawChain::Miss miss) { return miss == DrawChain::Miss::NotOpen || miss == DrawChain::Miss::Broken || miss == DrawChain::Miss::Pass || miss == DrawChain::Miss::Targets || miss == DrawChain::Miss::State || miss == DrawChain::Miss::Feedback || miss == DrawChain::Miss::Submission || miss == DrawChain::Miss::Surfaces || miss == DrawChain::Miss::Depths || miss == DrawChain::Miss::Clears || miss == DrawChain::Miss::Residency || miss == DrawChain::Miss::Written || readySolves(miss); }
     [[nodiscard]] PassStartMiss passFits(const Resolve::ResolvedDraw& draw);
     [[nodiscard]] bool refusesStart(PassStartMiss why);
     [[nodiscard]] PassWish passWish(const Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw) const;
@@ -1022,7 +1024,7 @@ private:
     [[nodiscard]] static VkImageLayout depthLayoutFor(const Images::DepthRecord& record, bool sampled, bool writable);
     [[nodiscard]] bool directDepthFits(Hand& hand, const Resolve::ResolvedDraw& draw);
     [[nodiscard]] DrawChain::Miss readyGpuImages(const Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw);
-    [[nodiscard]] DrawChain::Miss directUses(Hand& hand, const Resolve::ResolvedDraw& draw);
+    [[nodiscard]] DrawChain::Miss directUses(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw);
     [[nodiscard]] DrawChain::Miss directPlace(const Hand& hand, const Resolve::ResolvedDraw& draw, const Chain*& base) const;
     [[nodiscard]] static std::pair<std::uint64_t, std::uint64_t> depthFeedbackOf(const Context& context, const Resolve::ResolvedDraw& draw);
     [[nodiscard]] bool depthWaitsForSampling(const Images::DepthRecord* keep) const;

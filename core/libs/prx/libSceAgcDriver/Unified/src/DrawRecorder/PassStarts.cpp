@@ -92,7 +92,7 @@ inline PassStartMiss DrawRecorder::passFits(const Resolve::ResolvedDraw& draw) {
             const bool readOnlyDepth = state.depth.has_value() && (((written & 1u) == 0u && state.depth->address != 0u && use.address == state.depth->address) || ((written & 2u) == 0u && state.depth->stencilAddress != 0u && use.address == state.depth->stencilAddress) || (written == 0u && state.depth->htileAddress != 0u && use.address == state.depth->htileAddress));
             if (!readOnlyDepth) drawTargetsScratch.push_back(range);
         } else if (use.write) {
-            if (index >= draw.imageBegin || passStepOf(draw) == 0u || !isRegisteredWrite(range)) return PassStartMiss::BufferWrites;
+            if (index >= draw.imageBegin || passStepOf(draw) == 0u) return PassStartMiss::BufferWrites;
             startWritesScratch.push_back(range);
         } else if (index >= draw.imageBegin) {
             passReadsScratch.push_back(range);
@@ -170,7 +170,8 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     if (wish == PassWish::Foreign) return refusesStart(PassStartMiss::Unwanted);
     const auto& state = *draw.state;
     if (wish == PassWish::None && !suitsOpenPass(context, *recorder, state)) wish = PassWish::Targets;
-    if (wish == PassWish::None && !readySolves(miss)) return opensBase(*recorder, offer);
+    const bool hasUnregisteredWrites = !startWritesScratch.empty() && (!recorder->RenderPassOpen() || std::ranges::any_of(startWritesScratch, [&](const auto& range) { return !isRegisteredWrite(range, recorder->OpenBatchSerial()); }));
+    if (wish == PassWish::None && !readySolves(miss) && !hasUnregisteredWrites) return opensBase(*recorder, offer);
     const auto generation = recorder->RenderPassOpen() ? recorder->RenderPassGeneration() : 0u;
     const auto& made = *draw.aheadPipeline.Get();
     const auto pipeline = Graphics::TouchCachedPipeline(context, made.hash, std::static_pointer_cast<Graphics::Pipeline>(made.pipeline.lock()));
@@ -190,13 +191,20 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     std::string reason;
     if (!bindsImagesAhead(context, draw) || !bindsTablesAhead(context, draw) || !prepareGpuImages(context, draw, reason)) return refusesStart(PassStartMiss::Images);
     drain();
+    if (!startWritesScratch.empty()) {
+        if (queuedStoresTouch(*recorder, startWritesScratch)) return refusesStart(PassStartMiss::QueuedStores);
+        if (!recorder->RenderPassOpen() || std::ranges::any_of(startWritesScratch, [&](const auto& range) { return !isRegisteredWrite(range, recorder->OpenBatchSerial()); })) {
+            recorder->OpenBatch();
+            if (!registerBufferWrites(context, draw, recorder->OpenBatchSerial(), startWritesScratch, true)) return refusesStart(PassStartMiss::BufferWrites);
+        }
+    }
     if (wish == PassWish::None) {
         if (miss == DrawChain::Miss::UnnamedReads) {
             recorder->FlushKeyStores();
             recorder->FlushStores();
             RouteMemory::AwaitPublishes();
         }
-        if ((miss == DrawChain::Miss::Uploads || miss == DrawChain::Miss::UnnamedReads) && RouteMemory::UploadsAnnounced()) recordUploads(*recorder);
+        if ((miss == DrawChain::Miss::Uploads || miss == DrawChain::Miss::UnnamedReads || !startWritesScratch.empty()) && RouteMemory::UploadsAnnounced()) recordUploads(*recorder);
         if (recorder->RenderPassOpen() && recorder->RenderPassGeneration() == generation && suitsOpenPass(context, *recorder, state)) return opensBase(*recorder, offer);
         wish = recorder->RenderPassOpen() ? PassWish::Targets : PassWish::Closed;
     }
@@ -264,6 +272,12 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     if (tapePass.IsOpen()) tapePass.Close();
     dropChains();
     if (!recordTargetMemo.valid || (depthRecord != nullptr && depthRecord->PendingClear())) return refusesStart(PassStartMiss::NotKept);
+    if (!startWritesScratch.empty()) {
+        const auto openSerial = recorder->OpenBatchSerial();
+        if (std::ranges::any_of(startWritesScratch, [&](const auto& range) { return !isRegisteredWrite(range, openSerial); })) {
+            static_cast<void>(registerBufferWrites(context, draw, openSerial, startWritesScratch, true));
+        }
+    }
     passBase.opener = offer;
     passBase.recorder = recorder->Id();
     passBase.generation = openPassGeneration;
