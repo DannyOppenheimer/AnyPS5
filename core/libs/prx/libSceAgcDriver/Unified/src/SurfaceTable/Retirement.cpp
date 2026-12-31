@@ -101,8 +101,7 @@ std::shared_ptr<Surface> SurfaceTable::Seed(const std::shared_ptr<Surface>& surf
         counts.stale++;
     }
     if (surface->state == State::Pending && !surface->gpuNewer) {
-        work.push_back(surface);
-        hasWork.store(true, std::memory_order_release);
+        queueWorkLocked(surface);
     }
     return surface;
 }

@@ -65,8 +65,7 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
         if (!surface->mirrorStale && surface->state == State::Ready && (shared.ChangedSince(key.address, key.bytes, surface->stamp, Events::ImageSetOwner) || gpuWrites.ChangedSince(key.address, key.bytes, surface->imageStamp))) {
             if (watchesLife()) watchLife("lookup refills from memory", *surface, changeOf(*surface));
             surface->state = State::Stale;
-            work.push_back(surface);
-            hasWork.store(true, std::memory_order_release);
+            queueWorkLocked(surface);
             counts.stale++;
         }
         if (surface->state == State::Ready) counts.ready++;
@@ -95,8 +94,7 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
     surfaces.emplace(key, surface);
     indexSurface(surface);
     heldBytes += key.bytes;
-    work.push_back(surface);
-    hasWork.store(true, std::memory_order_release);
+    queueWorkLocked(surface);
     watchLife("created for a lookup", *surface);
     counts.created++;
     counts.pending++;
