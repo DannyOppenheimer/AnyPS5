@@ -151,6 +151,7 @@ struct Surface {
     std::uint64_t handedToWriteSerial = 0;
     std::uint64_t mirrorUse = 0;
     bool refreshing = false;
+    bool queued = false;
     std::uint64_t generation = 0;
     std::uint64_t targetGeneration = 0;
     std::uint64_t readyGeneration = 0;
@@ -473,6 +474,7 @@ private:
     std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<Surface>>> addressBuckets;
     std::vector<std::shared_ptr<Surface>> large;
     Occupancy occupancy;
+    void queueWorkLocked(const std::shared_ptr<Surface>& surface);
     std::vector<std::shared_ptr<Surface>> work;
     std::atomic<bool> hasWork{false};
     std::vector<std::shared_ptr<Surface>> evictedHold;

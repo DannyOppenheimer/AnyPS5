@@ -187,10 +187,18 @@ void SurfaceTable::relievePendingLocked() {
     }
 }
 
+void SurfaceTable::queueWorkLocked(const std::shared_ptr<Surface>& surface) {
+    if (surface->queued) return;
+    surface->queued = true;
+    work.push_back(surface);
+    hasWork.store(true, std::memory_order_release);
+}
+
 std::vector<std::shared_ptr<Surface>> SurfaceTable::TakeWork() {
     std::lock_guard lock(mutex);
     std::vector<std::shared_ptr<Surface>> taken;
     taken.swap(work);
+    for (const auto& surface : taken) surface->queued = false;
     hasWork.store(false, std::memory_order_release);
     std::erase_if(taken, [](const std::shared_ptr<Surface>& surface) { return surface->retired || surface->gpuNewer; });
     return taken;

@@ -270,8 +270,7 @@ bool SurfaceTable::RefreshIfChanged(const std::shared_ptr<Surface>& surface) {
     if (watchesLife()) watchLife("refresh refills from memory", *surface, changeOf(*surface));
     surface->state = State::Pending;
     surface->refreshing = true;
-    work.push_back(surface);
-    hasWork.store(true, std::memory_order_release);
+    queueWorkLocked(surface);
     counts.stale++;
     return true;
 }
