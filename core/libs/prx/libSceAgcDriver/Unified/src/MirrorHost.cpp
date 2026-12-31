@@ -335,13 +335,14 @@ void flushLinearTarget(std::uint64_t address, std::size_t bytes) {
     auto* image = dynamic_cast<Images::VulkanSurface*>(record.device.get());
     if (!image || image->DeviceContext().device != context.device || !packedColour(*image, key)) return;
     const auto heldImage = record.device;
+    auto& core = MemoryCore::Get();
     const auto generation = record.generation;
     const auto stamp = record.stamp;
     const auto imageStamp = record.imageStamp;
     const auto current = [&] {
-        auto& core = MemoryCore::Get();
         return Images::Current(record, generation) && record.device == heldImage && record.stamp == stamp && record.imageStamp == imageStamp &&
-               record.gpuNewer && record.mirrorStale && !table->ChangedSinceWrite(record) && sameMapping(record) &&
+               record.gpuNewer && record.mirrorStale && sameMapping(record) &&
+               (!table->ChangedSinceWrite(record) || (record.guestAtFlush.size() == key.bytes && table->ChangedOnlyByCpuSinceWrite(record))) &&
                !core.Written().Any(first, last - first) && core.Pages().NoGpuOwnedIn(first, last - first);
     };
     if (!current()) return;
@@ -359,10 +360,28 @@ void flushLinearTarget(std::uint64_t address, std::size_t bytes) {
     buffer.Invalidate();
     const auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(first, true);
     if (pin && pin->address < last && (pin->address > first || !pin->writable || last - pin->address > pin->bytes)) return;
+    std::vector<std::byte> guest;
+    if (last - first < key.bytes && record.guestAtFlush.empty() && !core.Written().Any(key.address, key.bytes) && core.Pages().NoGpuOwnedIn(key.address, key.bytes)) {
+        if (const auto* whole = static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(key.address, key.bytes)); whole != nullptr && GuestMemory::Accessible(whole, key.bytes)) guest.assign(whole, whole + key.bytes);
+    }
     if (!current() || target != GuestMemory::OwnStoreTarget(first, last - first) || !GuestMemory::Accessible(target, last - first, true)) return;
+    if (!guest.empty()) record.guestAtFlush = std::move(guest);
     const Events::StoreOwner owner(Images::OwnerOf(record));
+    const auto* memory = static_cast<const std::byte*>(target);
     const auto publish = [&](std::uint64_t begin, std::uint64_t end) {
-        if (begin < end) GuestMemory::StoreOwnBytes(begin, buffer.Bytes().subspan(begin - key.address, end - begin));
+        if (begin >= end) return;
+        auto& before = record.guestAtFlush;
+        const auto unchanged = [&](std::uint64_t at) { return before.empty() || memory[at - first] == before[at - key.address]; };
+        while (begin < end) {
+            while (begin < end && !unchanged(begin)) ++begin;
+            auto stop = before.empty() ? end : begin;
+            while (stop < end && unchanged(stop)) ++stop;
+            if (begin == stop) return;
+            const auto landed = buffer.Bytes().subspan(begin - key.address, stop - begin);
+            GuestMemory::StoreOwnBytes(begin, landed);
+            if (!before.empty()) std::ranges::copy(landed, before.begin() + static_cast<std::ptrdiff_t>(begin - key.address));
+            begin = stop;
+        }
     };
     auto cursor = first;
     auto begin = first;
@@ -378,6 +397,7 @@ void flushLinearTarget(std::uint64_t address, std::size_t bytes) {
     }
     publish(cursor, last);
     record.published.emplace(it, begin, end);
+    if (begin <= key.address && end >= key.address + key.bytes) record.guestAtFlush = {};
 }
 
 std::shared_ptr<Graphics::Buffer>& writeBackStaging() {
