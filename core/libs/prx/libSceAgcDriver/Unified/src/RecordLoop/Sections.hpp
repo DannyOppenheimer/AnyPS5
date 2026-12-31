@@ -27,8 +27,8 @@ struct GpuSection {
 };
 
 struct GpuSections {
-    std::mutex mutex;
-    std::condition_variable changed;
+    SrwMutex mutex;
+    SrwCondVar changed;
     GpuSection* pending = nullptr;
     std::atomic<bool> waiting{false};
     std::uint64_t onLoop = 0;

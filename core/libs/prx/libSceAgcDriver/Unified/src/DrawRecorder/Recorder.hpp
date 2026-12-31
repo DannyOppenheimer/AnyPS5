@@ -1187,6 +1187,7 @@ private:
     [[nodiscard]] bool followOnSetup(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::span<const RunDraw> rest, bool opens, bool otherState, Follow& follow);
     void endRun(const Context& context, Graphics::Recorder& recorder, const Follow& follow, const Pm4::DrawParameters& parameters, std::size_t count);
     void passStores(const RunDraw& next, std::size_t index, RunSteps& steps, Follow& follow);
+    [[nodiscard]] bool seenInBlocks(const Hand& hand, std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool storePasses(std::uint64_t address, std::uint64_t bytes, std::uint32_t count);
     std::size_t followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, RunSteps& steps);
     void finishChained(Hand& hand, const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
@@ -1677,6 +1678,12 @@ private:
     PassDepth passDepth;
     std::uint64_t openPassKey = 0;
     std::uint64_t openPassGeneration = 0;
+    struct CleanStorePage {
+        std::uint64_t page = ~std::uint64_t{0};
+        std::uint64_t surfaceCreations = 0;
+        std::uint64_t depthGeneration = 0;
+    };
+    std::array<CleanStorePage, 16> cleanStorePages{};
     RecordTargetMemo recordTargetMemo;
     std::uint64_t lastNotedPassRecorder = 0;
     std::uint64_t lastNotedPassGen = 0;

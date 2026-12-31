@@ -721,6 +721,16 @@ void DepthRecords::overlapping(std::uint64_t address, std::uint64_t bytes, std::
 }
 
 bool DepthRecords::Overlaps(std::uint64_t address, std::uint64_t bytes, bool includeHtile) const {
+    if (bytes == 0u) return false;
+    if (!includeHtile) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> single{{{address, bytes}}};
+        if (extentFilter.DefinitivelyEmptyFor(single)) return false;
+        if (extentBoundsValid.load(std::memory_order_acquire)) {
+            const auto lo = extentMin.load(std::memory_order_acquire);
+            const auto hi = extentMax.load(std::memory_order_acquire);
+            if (lo >= hi || address >= hi || address + bytes <= lo) return false;
+        }
+    }
     std::lock_guard lock(mutex);
     indexExtents();
     if (includeHtile && bytes != 0u && address < maxHtile && minHtile < address + bytes) {
