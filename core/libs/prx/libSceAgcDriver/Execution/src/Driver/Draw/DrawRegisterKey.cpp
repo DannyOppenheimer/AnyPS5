@@ -49,6 +49,10 @@ void forEachKeyedUserWord(const QueueState& queue, bool allUserWords, TVisit&& v
 
 }
 
+std::uint64_t DrawKeyFingerprint(const Registers& registers, Graphics::RegisterBank bank) {
+    return registers.Fingerprint(registerMasks()[static_cast<std::size_t>(bank)]);
+}
+
 RegisterFingerprints DrawKeyFingerprints(const QueueState& queue) {
     const auto& masks = registerMasks();
     return {

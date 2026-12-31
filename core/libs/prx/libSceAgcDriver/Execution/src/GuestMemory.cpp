@@ -1176,7 +1176,6 @@ template <class Emit>
 bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
     auto& pages = Pages();
     pages.initialize();
-    const auto publication = GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix();
     const auto end = address + bytes;
     auto cursor = address;
     while (cursor < end) {
@@ -1189,10 +1188,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                 continue;
             }
         }
+        const auto publication = GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix();
 #ifdef _WIN32
         const TimedAccess timed(CounterQuery, 0);
         MEMORY_BASIC_INFORMATION memory{};
-        const auto queryStart = std::chrono::steady_clock::now();
+        static const bool traceQuery = std::getenv("APS5_TRACE_QUERY") != nullptr;
+        const auto queryStart = traceQuery ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // A mutation that changes these pages while they are being queried bumps the generation
         // before it invalidates, so a generation change across the query and the store below means
         // the stored pages may describe the old state and are forgotten again.
@@ -1204,8 +1205,6 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         }
         if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) return false;
         if (memory.State != MEM_COMMIT) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(cursor, &memory));
-        // Debug aid: APS5_TRACE_QUERY prints every 16th page query with its cost.
-        static const bool traceQuery = std::getenv("APS5_TRACE_QUERY") != nullptr;
         if (traceQuery) {
             static std::atomic<std::uint32_t> queries{0};
             if (queries.fetch_add(1) % 16 == 0) {
@@ -1452,6 +1451,7 @@ void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, b
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     require(address != 0 && address % alignment == 0, "null or misaligned address");
     require(bytes <= std::numeric_limits<std::uintptr_t>::max() - address, "address range overflow");
+    if (checkAccess(address, bytes, writable, nullptr, true)) return;
     const auto reason = verify(address, bytes, writable);
     if (!reason.empty()) {
         // Debug aid: APS5_TRACE_UNREADABLE names the code that checked an inaccessible range.

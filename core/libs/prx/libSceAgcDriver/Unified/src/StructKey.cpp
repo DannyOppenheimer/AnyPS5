@@ -102,7 +102,8 @@ void pushWindow(std::vector<PatchWord>& words, const Registers& registers, std::
 }
 
 std::uint64_t present(const Registers& registers, std::uint32_t offset) {
-    return registers.contains(offset) ? (std::uint64_t{1} << 32u) | registers.at(offset) : 0u;
+    const auto it = registers.find(offset);
+    return it != registers.end() ? (std::uint64_t{1} << 32u) | it->second : 0u;
 }
 
 std::uint64_t wideAt(const Registers& registers, std::uint32_t low, std::uint32_t high) {
@@ -188,11 +189,12 @@ void StructKeys::refresh(BankPart& bank, std::uint64_t version, const QueueState
 void StructKeys::contextPart(const QueueState& queue) {
     context.words.clear();
     const auto& registers = queue.context;
-    auto part = DriverDetail::DrawKeyFingerprints(queue).context;
+    auto part = DriverDetail::DrawKeyFingerprint(registers, Graphics::RegisterBank::Context);
     std::uint64_t layout = 0x636f6e74657874ull;
     for (const auto offset : targetAddresses) {
-        if (!registers.contains(offset)) continue;
-        const auto value = registers.at(offset);
+        const auto it = registers.find(offset);
+        if (it == registers.end()) continue;
+        const auto value = it->second;
         part ^= contribution(offset, value);
         layout = mix(layout, offset);
         context.words.push_back({PatchFrom(PatchSource::Context, offset), value});
@@ -200,8 +202,9 @@ void StructKeys::contextPart(const QueueState& queue) {
     for (std::uint32_t slot = 0; slot < StructKey::ColourSlotCount; ++slot) {
         for (std::uint32_t word = 0; word < 2u; ++word) {
             const auto offset = StructKey::ClearWordBase + word + slot * StructKey::ColourRegisterStride;
-            if (!registers.contains(offset)) continue;
-            const auto value = registers.at(offset);
+            const auto it = registers.find(offset);
+            if (it == registers.end()) continue;
+            const auto value = it->second;
             part ^= contribution(offset, value);
             layout = mix(layout, offset);
             context.words.push_back({PatchFrom(PatchSource::Context, offset), value});
@@ -225,7 +228,7 @@ void StructKeys::contextPart(const QueueState& queue) {
 void StructKeys::drawShaderPart(const QueueState& queue) {
     drawShader.words.clear();
     const auto& registers = queue.shader;
-    drawShader.part = DriverDetail::DrawKeyFingerprints(queue).shader;
+    drawShader.part = DriverDetail::DrawKeyFingerprint(registers, Graphics::RegisterBank::Shader);
     std::uint64_t program = 0x70726f6772616dull;
     for (const auto offset : drawPrograms) program = mix(program, present(registers, offset));
     drawShader.program = program;
@@ -260,10 +263,10 @@ void StructKeys::dispatchShaderPart(const QueueState& queue) {
 
 void StructKeys::userConfigPart(const QueueState& queue) {
     userConfig.words.clear();
-    userConfig.part = DriverDetail::DrawKeyFingerprints(queue).userConfig;
-    const bool offset = queue.userConfig.contains(0x24au);
-    userConfig.layout = mix(0x636f6e666967ull, offset ? 1u : 0u);
-    if (offset) userConfig.words.push_back({PatchFrom(PatchSource::UserConfig, 0x24au), queue.userConfig.at(0x24au)});
+    userConfig.part = DriverDetail::DrawKeyFingerprint(queue.userConfig, Graphics::RegisterBank::UserConfig);
+    const auto it = queue.userConfig.find(0x24au);
+    userConfig.layout = mix(0x636f6e666967ull, it != queue.userConfig.end() ? 1u : 0u);
+    if (it != queue.userConfig.end()) userConfig.words.push_back({PatchFrom(PatchSource::UserConfig, 0x24au), it->second});
 }
 
 void StructKeys::Draw(Operation& operation, std::span<const std::uint32_t> packet, const QueueState& queue, const BankVersions& versions) {

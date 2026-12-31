@@ -117,6 +117,8 @@ private:
     std::array<SharedBanks, LaneQueues> sharedBanks;
     std::array<std::uint64_t, LaneQueues> tableAwaited{};
     std::array<std::uint64_t, LaneQueues> tableMissed{};
+    std::array<std::uint64_t, LaneQueues> noColorMetaContext{};
+    std::array<std::uint64_t, LaneQueues> noDepthExpandContext{};
     std::array<std::optional<std::pair<std::uint64_t, std::uint32_t>>, LaneQueues> orderingWaits{};
 
     static std::shared_ptr<const DriverDetail::ShaderSnapshot> lookupProgram(const void* registry, std::uint64_t address, std::uint8_t type) {

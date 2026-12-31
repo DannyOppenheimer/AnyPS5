@@ -95,7 +95,9 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
         return;
     }
     if (operation.resolved) {
-        if (const auto metadata = Graphics::DecodeColorMetadataPass(state.Live())) {
+        const auto contextVersion = operation.queue < LaneQueues ? state.versions.context : 0u;
+        const bool skipColorMeta = contextVersion != 0u && noColorMetaContext[operation.queue] == contextVersion;
+        if (const auto metadata = skipColorMeta ? std::optional<Graphics::ColorMetadataPass>{} : Graphics::DecodeColorMetadataPass(state.Live())) {
             if (poolsReplays(operation.queue)) {
                 auto item = loopItem(operation, nullptr, state);
                 item->colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
@@ -109,8 +111,11 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
             Loop::QueueFor(operation.queue).Push(std::move(item));
             notePushed(operation);
             return;
-        } else if (operation.kind == OpKind::Draw) {
-            if (auto expand = depthExpandOf(state.Live())) {
+        }
+        if (contextVersion != 0u && !skipColorMeta) noColorMetaContext[operation.queue] = contextVersion;
+        if (operation.kind == OpKind::Draw) {
+            const bool skipDepthExpand = contextVersion != 0u && noDepthExpandContext[operation.queue] == contextVersion;
+            if (auto expand = skipDepthExpand ? std::optional<Graphics::DepthExpandPass>{} : depthExpandOf(state.Live())) {
                 if (poolsReplays(operation.queue)) {
                     auto item = loopItem(operation, nullptr, state);
                     item->depthExpandPass = std::make_shared<Graphics::DepthExpandPass>(*expand);
@@ -125,6 +130,7 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
                 notePushed(operation);
                 return;
             }
+            if (contextVersion != 0u && !skipDepthExpand) noDepthExpandContext[operation.queue] = contextVersion;
         }
     }
     if (operation.resolved && canResolve(state)) {

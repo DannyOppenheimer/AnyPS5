@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 
 namespace AgcDriver::DriverDetail {
 
@@ -19,6 +20,7 @@ struct RegisterFingerprints {
     bool operator==(const RegisterFingerprints&) const = default;
 };
 
+std::uint64_t DrawKeyFingerprint(const Registers& registers, Graphics::RegisterBank bank);
 RegisterFingerprints DrawKeyFingerprints(const QueueState& queue);
 std::uint64_t RegisterStateKey(const QueueState& queue, bool allUserWords = false, bool incremental = true, std::uint64_t* shapeKey = nullptr, RegisterStateKeyParts* parts = nullptr);
 std::uint64_t DrawShaderSetKey(const QueueState& queue, const ShaderRegistry& registry);

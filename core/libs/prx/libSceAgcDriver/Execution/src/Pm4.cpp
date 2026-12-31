@@ -1254,7 +1254,8 @@ void ExecuteIndirectRegisters(std::span<const std::uint32_t> packet, std::span<c
     const auto opcode = (packet[0] >> 8u) & 0xffu;
     require(packet.size() == 5 && IndirectRegisterOpcode(opcode), "expected indirect register packet");
     require(pairs.size() == static_cast<std::size_t>(packet[4]) * 2, "indirect register list does not match its packet");
-    const auto usable = [&](std::uint32_t value) { return !skipInvalid || IndirectRegistersValid(std::span(&value, 1)); };
+    const auto validWord = [](std::uint32_t value) { return value != 0xffffffffu && (value & ~0x70000000u) <= 0xffffu; };
+    const auto usable = [&](std::uint32_t value) { return !skipInvalid || validWord(value); };
     for (std::size_t i = 0; i < pairs.size(); i += 2) {
         if (usable(pairs[i])) (void)registerOffset(pairs[i]);
     }
