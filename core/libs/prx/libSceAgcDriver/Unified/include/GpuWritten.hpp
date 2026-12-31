@@ -46,6 +46,7 @@ public:
     std::uint64_t TakeNoted(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);
     [[nodiscard]] std::uint64_t Pending(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool Empty() const { return !hasPieces.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint64_t Sequence() const { return nextSequence.load(std::memory_order_acquire); }
     [[nodiscard]] bool Any(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<WrittenRange> In(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<WrittenRange> InAfter(std::uint64_t address, std::uint64_t size, std::uint64_t afterSequence) const;
@@ -111,7 +112,7 @@ private:
     Filter<18u, 4096u> regions;
     Filter<14u, 65536u> blocks;
     std::atomic<std::uint32_t> widePieces{0};
-    std::uint64_t nextSequence = 0;
+    std::atomic<std::uint64_t> nextSequence{0};
     std::uint64_t heldBytes = 0;
     GpuWrittenCounts counts;
 };

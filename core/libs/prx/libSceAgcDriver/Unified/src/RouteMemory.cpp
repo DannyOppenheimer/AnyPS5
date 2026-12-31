@@ -170,7 +170,7 @@ ConsumePublishes::Cover recordingCover() {
 
 constexpr std::size_t ConsumeSlicePages = 32;
 
-std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk) {
+std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk, std::vector<ProtectionChange>& hashChanges) {
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
     {
@@ -200,7 +200,8 @@ std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk) {
         }
         ResidencyService::Get().NoteDirtyUnlessWrittenAfter(upload, publish.writtenSeq);
     }
-    MemoryCore::Get().FinishConsume(deferred);
+    MemoryCore::Get().NotifyConsume(deferred);
+    if (!deferred.changes.empty()) hashChanges.insert(hashChanges.end(), deferred.changes.begin(), deferred.changes.end());
     return ranges;
 }
 
@@ -216,15 +217,17 @@ void consumeMemory(std::size_t pagesPerSlice) {
     auto& totals = Counts();
     MemoryCore::ConsumeWalk walk;
     walk.slice.most = pagesPerSlice;
+    std::vector<ProtectionChange> hashChanges;
     std::uint64_t bytes = 0;
     std::uint64_t found = 0;
     for (;;) {
-        const auto ranges = consumeSlice(walk);
+        const auto ranges = consumeSlice(walk, hashChanges);
         for (const auto& range : ranges) bytes += range.size;
         found += ranges.size();
         if (!walk.slice.more) break;
         MemoryCore::Get().LetWaitersPass();
     }
+    if (!hashChanges.empty()) MemoryCore::Get().StoreHashes(hashChanges);
     MemoryCore::Get().Pages().ForgetLeft();
     MemoryCore::Get().NoteCollected(through, startStamp);
     Loop::Wake();

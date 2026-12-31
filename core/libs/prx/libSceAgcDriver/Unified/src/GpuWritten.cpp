@@ -77,13 +77,15 @@ std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::u
     const auto end = endOf(address, size);
     std::lock_guard lock(mutex);
     if (policy == WritePolicy::SettleBeforeHostWrite) tracksHostWrites.store(true, std::memory_order_release);
-    auto sequence = ++nextSequence;
+    const auto seq = nextSequence.load(std::memory_order_relaxed) + 1u;
+    auto sequence = seq;
     if (const auto exact = pieces.find(address); exact != pieces.end() && exact->second.end == end) {
         if (hadEarlierWrite != nullptr) *hadEarlierWrite = true;
         exact->second.serial = serial;
         exact->second.sequence = sequence;
         exact->second.lastNote = sequence;
         exact->second.policy = policy;
+        nextSequence.store(seq, std::memory_order_release);
         ++counts.noted;
         counts.notedBytes += size;
         return sequence;
@@ -119,8 +121,9 @@ std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::u
         pieces.erase(next);
         sequence = 0;
     }
-    pieces.emplace(begin, Piece{last, serial, nextSequence, sequence, policy});
+    pieces.emplace(begin, Piece{last, serial, seq, sequence, policy});
     markRange(begin, last, 1);
+    nextSequence.store(seq, std::memory_order_release);
     hasPieces.store(true, std::memory_order_release);
     if (hasPrev) markRange(prevBegin, prevEnd, -1);
     if (hasNext) markRange(nextBegin, nextEnd, -1);
@@ -143,7 +146,7 @@ std::uint64_t GpuWritten::TakeNoted(std::uint64_t address, std::uint64_t size, s
 
 GpuWritten::Snapshot GpuWritten::Capture(std::uint64_t completed) const {
     std::shared_lock lock(mutex);
-    return {completed, nextSequence};
+    return {completed, nextSequence.load(std::memory_order_relaxed)};
 }
 
 std::unique_lock<SrwMutex> GpuWritten::TakeForRead(std::uint64_t address, std::uint64_t size, Snapshot snapshot) {
@@ -190,7 +193,7 @@ std::vector<WrittenRange> GpuWritten::In(std::uint64_t address, std::uint64_t si
 
 std::vector<WrittenRange> GpuWritten::InAfter(std::uint64_t address, std::uint64_t size, std::uint64_t afterSequence) const {
     std::vector<WrittenRange> ranges;
-    if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return ranges;
+    if (size == 0 || !hasPieces.load(std::memory_order_acquire) || nextSequence.load(std::memory_order_acquire) <= afterSequence) return ranges;
     const auto end = endOf(address, size);
     if (!mayOverlap(address, end)) return ranges;
     std::shared_lock lock(mutex);

@@ -308,7 +308,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     return narrowed;
 }
 
-void MemoryCore::FinishConsume(const DeferredConsumeWork& deferred) {
+void MemoryCore::NotifyConsume(const DeferredConsumeWork& deferred) {
     if (!deferred.notifyRanges.empty()) {
         const char* label = deferred.watchLabel != nullptr ? deferred.watchLabel : "a CPU change found on consume";
         for (const auto& range : deferred.notifyRanges) {
@@ -316,9 +316,15 @@ void MemoryCore::FinishConsume(const DeferredConsumeWork& deferred) {
             Events::Shared().NoteCpuFound(range.address, range.size, "CPU dirty ranges");
         }
     }
-    if (!deferred.changes.empty()) {
-        storeHashes(deferred.changes);
-    }
+}
+
+void MemoryCore::StoreHashes(std::span<const ProtectionChange> changes) {
+    if (!changes.empty()) storeHashes(changes);
+}
+
+void MemoryCore::FinishConsume(const DeferredConsumeWork& deferred) {
+    NotifyConsume(deferred);
+    StoreHashes(deferred.changes);
 }
 
 void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {

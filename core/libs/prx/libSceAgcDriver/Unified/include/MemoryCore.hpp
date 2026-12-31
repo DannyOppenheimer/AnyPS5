@@ -301,6 +301,8 @@ public:
     std::vector<DirtyRange> ConsumeDirtyQuick();
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr, std::uint64_t busyFloor = 0u, const ConsumeHooks& hooks = {}, bool* lockTaken = nullptr);
     void FinishConsume(const DeferredConsumeWork& deferred);
+    void NotifyConsume(const DeferredConsumeWork& deferred);
+    void StoreHashes(std::span<const ProtectionChange> changes);
     std::uint64_t BumpCheckEpoch() {
         consumeEpoch.fetch_add(1, std::memory_order_release);
         return busyCheckEpoch.fetch_add(1, std::memory_order_acq_rel) + 1u;

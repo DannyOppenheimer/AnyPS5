@@ -79,6 +79,9 @@ std::atomic<std::uint32_t> allocCalls{0};
 std::atomic<std::uint32_t> sparseCalls{0};
 std::atomic<std::uint32_t> fenceWaits{0};
 std::atomic<std::uint32_t> destroyCalls{0};
+std::atomic<std::uint32_t> presentCalls{0};
+std::atomic<std::uint32_t> submitCalls{0};
+std::atomic<std::uint32_t> foreignRecordCalls{0};
 std::atomic<bool> blockWork{false};
 std::atomic<bool> workEntered{false};
 
@@ -116,6 +119,42 @@ VKAPI_ATTR void VKAPI_CALL takeDestroyBuffer(VkDevice, VkBuffer, const VkAllocat
     destroyCalls.fetch_add(1u, std::memory_order_acq_rel);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL takePresent(VkQueue, const VkPresentInfoKHR*) {
+    presentCalls.fetch_add(1u, std::memory_order_acq_rel);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL takeSubmit(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence) {
+    submitCalls.fetch_add(1u, std::memory_order_acq_rel);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL takeResetCmd(VkCommandBuffer, VkCommandBufferResetFlags) {
+    foreignRecordCalls.fetch_add(1u, std::memory_order_acq_rel);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL takeBeginCmd(VkCommandBuffer, const VkCommandBufferBeginInfo*) {
+    foreignRecordCalls.fetch_add(1u, std::memory_order_acq_rel);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL takeEndCmd(VkCommandBuffer) {
+    foreignRecordCalls.fetch_add(1u, std::memory_order_acq_rel);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL takeAllocCmd(VkDevice, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* out) {
+    for (std::uint32_t i = 0; i < info->commandBufferCount; ++i) {
+        out[i] = reinterpret_cast<VkCommandBuffer>(std::uintptr_t{0x31} + i);
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL takeDraw(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+    foreignRecordCalls.fetch_add(1u, std::memory_order_acq_rel);
+}
+
 VKAPI_ATTR void VKAPI_CALL takePushDescriptorSet(VkCommandBuffer commands, VkPipelineBindPoint, VkPipelineLayout layout, std::uint32_t set, std::uint32_t count, const VkWriteDescriptorSet* writes) {
     for (std::uint32_t i = 0; i < count; ++i) {
         PushSeen entry;
@@ -148,6 +187,13 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL deviceProc(VkDevice, const char* name) 
     if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeWaitFences);
     if (std::strcmp(name, "vkDestroyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeDestroyBuffer);
     if (std::strcmp(name, "vkCmdPushDescriptorSetKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takePushDescriptorSet);
+    if (std::strcmp(name, "vkQueuePresentKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takePresent);
+    if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeSubmit);
+    if (std::strcmp(name, "vkResetCommandBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeResetCmd);
+    if (std::strcmp(name, "vkAllocateCommandBuffers") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeAllocCmd);
+    if (std::strcmp(name, "vkBeginCommandBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeBeginCmd);
+    if (std::strcmp(name, "vkEndCommandBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeEndCmd);
+    if (std::strcmp(name, "vkCmdDraw") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&takeDraw);
     return nullptr;
 }
 
@@ -372,6 +418,23 @@ int main() {
         const auto sparseFn = reinterpret_cast<PFN_vkQueueBindSparse>(encoded(device, "vkQueueBindSparse"));
         const auto waitFencesFn = reinterpret_cast<PFN_vkWaitForFences>(encoded(device, "vkWaitForFences"));
         const auto destroyBufFn = reinterpret_cast<PFN_vkDestroyBuffer>(encoded(device, "vkDestroyBuffer"));
+        const auto presentFn = reinterpret_cast<PFN_vkQueuePresentKHR>(encoded(device, "vkQueuePresentKHR"));
+        const auto submitFn = reinterpret_cast<PFN_vkQueueSubmit>(encoded(device, "vkQueueSubmit"));
+        const auto resetCmdFn = reinterpret_cast<PFN_vkResetCommandBuffer>(encoded(device, "vkResetCommandBuffer"));
+        const auto allocCmdFn = reinterpret_cast<PFN_vkAllocateCommandBuffers>(encoded(device, "vkAllocateCommandBuffers"));
+        const auto beginCmdFn = reinterpret_cast<PFN_vkBeginCommandBuffer>(encoded(device, "vkBeginCommandBuffer"));
+        const auto endCmdFn = reinterpret_cast<PFN_vkEndCommandBuffer>(encoded(device, "vkEndCommandBuffer"));
+        const auto drawFn = reinterpret_cast<PFN_vkCmdDraw>(encoded(device, "vkCmdDraw"));
+        const auto presentQueue = reinterpret_cast<VkQueue>(std::uintptr_t{0x42});
+        const auto settleQueue = reinterpret_cast<VkQueue>(std::uintptr_t{0x43});
+        const auto indepPool = reinterpret_cast<VkCommandPool>(std::uintptr_t{0x11});
+        CommandEncoder::RegisterIndependentPool(indepPool);
+        VkCommandBuffer foreignCmd = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cmdAlloc.commandPool = indepPool;
+        cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cmdAlloc.commandBufferCount = 1u;
+        Expect(allocCmdFn(device, &cmdAlloc, &foreignCmd) == VK_SUCCESS && foreignCmd != VK_NULL_HANDLE, "independent pool allocates command buffer");
         VkSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, sem, 11u, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u};
         VkCommandBufferSubmitInfo cmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, commands, 0u};
         VkSemaphoreSubmitInfo signalInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, sem, 22u, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u};
@@ -389,16 +452,28 @@ int main() {
         VkDeviceMemory mem = VK_NULL_HANDLE;
         VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         VkBindSparseInfo bindInfo{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+        VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VkSubmitInfo foreignSubmit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        foreignSubmit.commandBufferCount = 1u;
+        foreignSubmit.pCommandBuffers = &foreignCmd;
+        VkPresentInfoKHR presentInfo{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         std::thread other([&] {
             Expect(allocFn(device, &allocInfo, nullptr, &mem) == VK_SUCCESS, "vkAllocateMemory runs without draining");
             Expect(sparseFn(sparseQueue, 1u, &bindInfo, VK_NULL_HANDLE) == VK_SUCCESS, "dedicated sparse queue runs without draining");
             Expect(waitFencesFn(device, 1u, &fence, VK_TRUE, 1000u) == VK_SUCCESS, "vkWaitForFences does not drain when no submit is queued");
             destroyBufFn(device, buffer, nullptr);
+            Expect(resetCmdFn(foreignCmd, 0u) == VK_SUCCESS, "foreign vkResetCommandBuffer runs without draining");
+            Expect(beginCmdFn(foreignCmd, &beginInfo) == VK_SUCCESS, "foreign vkBeginCommandBuffer runs without draining");
+            drawFn(foreignCmd, 3u, 1u, 0u, 0u);
+            Expect(endCmdFn(foreignCmd) == VK_SUCCESS, "foreign vkEndCommandBuffer runs without draining");
+            Expect(submitFn(settleQueue, 1u, &foreignSubmit, VK_NULL_HANDLE) == VK_SUCCESS, "dedicated settle queue submit runs without draining");
+            Expect(submitFn(gfxQueue, 1u, &foreignSubmit, VK_NULL_HANDLE) == VK_SUCCESS, "foreign buffer graphics queue submit runs without draining when no deferred submit is pending");
+            Expect(presentFn(presentQueue, &presentInfo) == VK_SUCCESS, "dedicated present queue runs without draining");
         });
         other.join();
-        Expect(allocCalls.load() == 1u && sparseCalls.load() == 1u && destroyCalls.load() == 1u, "non-draining calls all executed while encoder was busy");
+        Expect(allocCalls.load() == 1u && sparseCalls.load() == 1u && destroyCalls.load() == 1u && presentCalls.load() == 1u && submitCalls.load() == 2u && foreignRecordCalls.load() == 4u, "non-draining calls all executed while encoder was busy");
         const auto summary = CommandEncoder::Line();
-        Expect(says(summary, "drains 0") && says(summary, "direct 1"), "cross-thread alloc, sparse bind, fence wait, and destroy never drained the encoder");
+        Expect(says(summary, "drains 0") && says(summary, "direct 1"), "cross-thread foreign recording, present, settle submit, alloc, sparse bind, fence wait, and destroy never drained the encoder");
         blockWork.store(false, std::memory_order_release);
         CommandEncoder::Drain();
         static_cast<void>(CommandEncoder::Line());

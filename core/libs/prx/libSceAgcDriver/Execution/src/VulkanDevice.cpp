@@ -1141,6 +1141,7 @@ struct VulkanDevice::State {
     VkQueue settleQueue = VK_NULL_HANDLE;
     std::uint32_t settleFamily = 0;
     VkCommandPool settlePool = VK_NULL_HANDLE;
+    VkCommandPool presentPool = VK_NULL_HANDLE;
     std::mutex settleQueueMutex;
     VkQueue presentQueue = VK_NULL_HANDLE;
     std::mutex presentQueueMutex;
@@ -1816,6 +1817,7 @@ struct VulkanDevice::State {
                 destroyPool(device, pool, nullptr);
             }
             if (settlePool != VK_NULL_HANDLE) destroyPool(device, settlePool, nullptr);
+            if (presentPool != VK_NULL_HANDLE) destroyPool(device, presentPool, nullptr);
             Graphics::DestroyRecordingPools(context);
             Graphics::DestroyDeferredObjects(device);
             Graphics::MemoryAccounting::ForgetDevice(device);
@@ -3609,10 +3611,17 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     poolInfo.queueFamilyIndex = family;
     check(state->DeviceFunction<PFN_vkCreateCommandPool>("vkCreateCommandPool")(state->device, &poolInfo, nullptr, &state->pool), "vkCreateCommandPool");
+    check(state->DeviceFunction<PFN_vkCreateCommandPool>("vkCreateCommandPool")(state->device, &poolInfo, nullptr, &state->presentPool), "vkCreateCommandPool present");
+#if ANYPS5_UNIFIED
+    Unified::CommandEncoder::RegisterIndependentPool(state->presentPool);
+#endif
     if (state->settleQueue != VK_NULL_HANDLE) {
         VkCommandPoolCreateInfo settlePoolInfo = poolInfo;
         settlePoolInfo.queueFamilyIndex = state->settleFamily;
         check(state->DeviceFunction<PFN_vkCreateCommandPool>("vkCreateCommandPool")(state->device, &settlePoolInfo, nullptr, &state->settlePool), "vkCreateCommandPool settle");
+#if ANYPS5_UNIFIED
+        Unified::CommandEncoder::RegisterIndependentPool(state->settlePool);
+#endif
     }
     static const bool procTable = std::getenv("APS5_NO_PROC_TABLE") == nullptr;
     if (procTable) {
@@ -3750,7 +3759,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->images.resize(imageCount);
         state->rendered.resize(imageCount, VK_NULL_HANDLE);
         VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        allocation.commandPool = state->pool;
+        allocation.commandPool = state->presentPool;
         allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         allocation.commandBufferCount = 1;
         state->presentSlots.resize(FlipInFlight() + 1);
