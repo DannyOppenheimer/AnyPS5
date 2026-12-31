@@ -289,6 +289,17 @@ void SubmittedCoverage(std::uint32_t primitive, bool indirect, bool timed) {
         Require(initial[i] == Seed, "GPU grey seed failed at texel " + std::to_string(i) + " got " + std::to_string(initial[i]));
     }
     std::cerr << "verified opaque grey on all " << initial.size() << " texels before measurement\n";
+    if (indirect && !timed) {
+        constexpr int FreshPages = 200;
+        int missing = 0;
+        for (int page = 0; page < FreshPages; ++page) {
+            static_cast<void>(DrawCoverage(plane, greyPixel.data(), 4u, CoverageStep::SeedPlane, false));
+            const auto drawn = DrawCoverage(plane, redPixel.data(), primitive, CoverageStep::Measure, true);
+            missing += std::ranges::find(drawn, Red) == drawn.end() ? 1 : 0;
+        }
+        static_cast<void>(DrawCoverage(plane, greyPixel.data(), 4u, CoverageStep::SeedPlane, false));
+        Require(missing == 0, std::to_string(missing) + " of " + std::to_string(FreshPages) + " indirect draws with arguments on a new page drew nothing");
+    }
     const auto pixels = DrawCoverage(plane, redPixel.data(), primitive, timed ? CoverageStep::MeasureTimed : CoverageStep::Measure, indirect);
     std::size_t beyond = 0;
     for (std::uint32_t y = 0; y < Height; ++y) {
