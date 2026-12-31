@@ -137,6 +137,7 @@ void startEncoder() {
     encoderDraw = reinterpret_cast<PFN_vkCmdDraw>(proc(device, "vkCmdDraw"));
     Expect(encoderDraw != nullptr && encoderDraw != &fakeDraw, "the encoder wraps vkCmdDraw");
     CommandEncoder::AttachThisThread();
+    CommandEncoder::SetModeForTest("1");
 }
 
 void testEncoderDeliversEveryCommandInOrder() {
