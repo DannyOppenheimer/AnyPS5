@@ -205,6 +205,10 @@ bool KeepsRecorder() {
     return RouteOn();
 }
 
+bool LabelPending(std::uint64_t address, std::uint64_t bytes) {
+    return LabelsPending(address, bytes);
+}
+
 void RequestSubmit(std::uint64_t serial) {
     if (ResidencyService::Get().BindFailure() != VK_SUCCESS) return;
     auto& requested = submitRequest();

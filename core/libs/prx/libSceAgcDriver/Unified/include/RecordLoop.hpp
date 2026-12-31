@@ -43,6 +43,7 @@ void SetParkedStallHook(void (*hook)(bool stalled));
 void NoteRefreshedSegment(std::uint32_t queue, std::uint64_t submission, std::size_t offset);
 void Ensure(std::uint32_t queue);
 [[nodiscard]] bool Passed(std::uint32_t queue, std::uint64_t submission, std::uint32_t packetOffset);
+[[nodiscard]] bool LabelPending(std::uint64_t address, std::uint64_t bytes);
 bool WaitPassed(std::uint32_t queue, std::uint64_t submission, std::uint32_t packetOffset, std::chrono::milliseconds limit);
 bool WaitCaughtUp(std::chrono::milliseconds limit);
 [[nodiscard]] LoopCounts Counts();

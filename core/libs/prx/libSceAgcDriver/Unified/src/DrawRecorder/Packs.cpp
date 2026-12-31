@@ -440,7 +440,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
             if (use.renews
                 && (pack.copiedUnquiet[at / 64u] >> (at % 64u) & 1u) == 0u
                 && corePages.QuietIn(pack.pages[at].address, pack.pages[at].bytes)
-                && !Events::Shared().ChangedSince(pack.pages[at].address, pack.pages[at].bytes, pack.stamp)) {
+                && !Events::Shared().ChangedSincePrecise(pack.pages[at].address, pack.pages[at].bytes, pack.stamp, 0u)) {
                 use.quietRenewPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
             }
             continue;

@@ -58,12 +58,23 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
     }
     if (!IsDraw(operation.kind)) {
         if (holdMarker(operation, state)) return;
+        if (operation.kind == OpKind::LabelStore && operation.queue == 0u && operation.address != 0u && operation.size != 0u) {
+            laneLabelStores[static_cast<std::size_t>((operation.address >> 3u) & (LaneLabelStoreSlots - 1u))] = {
+                operation.address, operation.size, operation.submission, operation.packetOffset};
+        }
         Operation stamped = operation;
         if (stamped.kind == OpKind::Wait && stamped.queue == 0u && stamped.address != 0u && (stamped.size == 4u || stamped.size == 8u) && stamped.function != 0u) {
             const auto bytes = static_cast<std::size_t>(stamped.size);
-            const auto latest = Labels::Table().Latest(stamped.address, bytes);
-            if (GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(stamped.address)), bytes)
+            const auto& laneStore = laneLabelStores[static_cast<std::size_t>((stamped.address >> 3u) & (LaneLabelStoreSlots - 1u))];
+            const bool laneStorePending = laneStore.submission != 0u
+                && laneStore.address < stamped.address + bytes
+                && stamped.address < laneStore.address + laneStore.bytes
+                && !Loop::Passed(0u, laneStore.submission, laneStore.offset);
+            if (!laneStorePending
+                && !Loop::LabelPending(stamped.address, bytes)
+                && GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(stamped.address)), bytes)
                 && MemoryCore::Get().WriterAwaited(stamped.address) == 0u) {
+                const auto latest = Labels::Table().Latest(stamped.address, bytes);
                 const auto guest = Pm4::LoadLabel(stamped.address, bytes);
                 if (Pm4::WaitCompares(stamped.function, stamped.value, stamped.mask, guest)) {
                     stamped.earlyWaitValue = guest;

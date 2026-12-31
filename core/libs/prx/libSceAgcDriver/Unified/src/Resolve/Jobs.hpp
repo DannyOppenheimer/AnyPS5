@@ -54,7 +54,7 @@ struct SharedBank {
 };
 
 struct SharedBases {
-    static constexpr std::size_t Slots = 256;
+    static constexpr std::size_t Slots = 2048;
     struct Slot {
         std::uint64_t content = 0;
         std::shared_ptr<const Registers> registers;
@@ -152,7 +152,7 @@ private:
     bool splitPrepare = false;
 };
 
-constexpr std::size_t PendingLimit = 6144;
+constexpr std::size_t PendingLimit = 12288;
 
 std::size_t poolWorkers() {
     static const std::size_t workers = [] {

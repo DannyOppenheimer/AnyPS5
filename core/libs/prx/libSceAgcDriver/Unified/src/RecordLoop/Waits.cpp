@@ -98,7 +98,7 @@ inline std::optional<Runner::Answer> Runner::findAnswer(const Operation& operati
             && !waitBlocked
             && guest == operation.earlyWaitValue
             && (!latest || latest->stamp <= operation.earlyWaitLabelStamp)
-            && !Events::Shared().ChangedSince(operation.address, bytes, operation.earlyWaitSharedStamp);
+            && !Events::Shared().ChangedSincePrecise(operation.address, bytes, operation.earlyWaitSharedStamp, 0u);
         const auto floor = earlyValid ? operation.earlyWaitFloor : MemoryCore::Get().BumpCheckEpoch();
         return Answer{floor, guest, 'g'};
     }

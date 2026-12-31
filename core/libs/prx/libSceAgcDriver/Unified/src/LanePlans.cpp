@@ -423,13 +423,42 @@ void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& patter
     const auto& uses = draw.uses;
     const auto begin = std::min(draw.targetBegin, uses.size());
     const auto end = std::clamp(draw.targetEnd, begin, uses.size());
+    if (begin == end) return;
+    std::uint64_t minTarget = ~std::uint64_t{0};
+    std::uint64_t maxTarget = 0u;
     for (auto target = begin; target < end; ++target) {
-        for (std::size_t other = 0; other < uses.size(); ++other) {
-            if (other == target || (other >= begin && other < target) || !overlaps(uses[target], uses[other])) continue;
-            const auto region = other < begin ? 0u : other < end ? 1u : 2u;
-            const auto index = other < begin ? other : other < end ? other - begin : other - end;
-            const bool same = uses[target].address == uses[other].address && uses[target].size == uses[other].size;
-            pattern.push_back((static_cast<std::uint32_t>(target - begin) << 24u) | (region << 22u) | ((static_cast<std::uint32_t>(index) & 0xfffffu) << 2u) | (same ? 1u : 2u));
+        const auto& u = uses[target];
+        if (u.address == 0u || u.size == 0u) continue;
+        minTarget = std::min(minTarget, u.address);
+        maxTarget = std::max(maxTarget, u.address + u.size);
+    }
+    if (minTarget >= maxTarget) return;
+    std::array<std::size_t, 64> candidates{};
+    std::size_t candidateCount = 0;
+    bool overflow = false;
+    for (std::size_t other = 0; other < uses.size(); ++other) {
+        const auto& u = uses[other];
+        if (u.address == 0u || u.size == 0u || u.address >= maxTarget || u.address + u.size <= minTarget) continue;
+        if (candidateCount < candidates.size()) candidates[candidateCount++] = other;
+        else {
+            overflow = true;
+            break;
+        }
+    }
+    const auto emitOverlap = [&](std::size_t target, std::size_t other) {
+        if (other == target || (other >= begin && other < target) || !overlaps(uses[target], uses[other])) return;
+        const auto region = other < begin ? 0u : other < end ? 1u : 2u;
+        const auto index = other < begin ? other : other < end ? other - begin : other - end;
+        const bool same = uses[target].address == uses[other].address && uses[target].size == uses[other].size;
+        pattern.push_back((static_cast<std::uint32_t>(target - begin) << 24u) | (region << 22u) | ((static_cast<std::uint32_t>(index) & 0xfffffu) << 2u) | (same ? 1u : 2u));
+    };
+    if (!overflow) {
+        for (auto target = begin; target < end; ++target) {
+            for (std::size_t ci = 0; ci < candidateCount; ++ci) emitOverlap(target, candidates[ci]);
+        }
+    } else {
+        for (auto target = begin; target < end; ++target) {
+            for (std::size_t other = 0; other < uses.size(); ++other) emitOverlap(target, other);
         }
     }
 }
@@ -1001,7 +1030,8 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
             }
         }
         std::string reason;
-        if (!PatchSlots(*resolved.program.result, resolved.slots, resolved.program.words, reason)) return fail(Check::Slots);
+        const auto shaderDataBinding = resolved.program.shape != nullptr ? resolved.program.shape->shaderData : ShaderRecompiler::ResultTemplate::NoBinding;
+        if (!PatchSlots(*resolved.program.result, resolved.slots, resolved.program.words, reason, shaderDataBinding)) return fail(Check::Slots);
         imageCount += learn.imageUses.size();
         tableUseCount += learn.tableUses.size();
     }

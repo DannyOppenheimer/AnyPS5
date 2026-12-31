@@ -137,7 +137,7 @@ private:
         const bool conditional = cursor < conditionalUntil || predicatedPacket;
         current = {cursor, opcode, conditional, packet};
         if (!ranges.empty()) std::erase_if(ranges, [cursor](const OperationGuard& guard) { return guard.end <= cursor; });
-        state.guards.assign(ranges.begin(), ranges.end());
+        if (!ranges.empty() || !state.guards.empty()) state.guards.assign(ranges.begin(), ranges.end());
         if (predicatedPacket) state.guards.push_back(predicationGuard(cursor, cursor + packet.size()));
         if (!leavesDispatchesUnordered(packet, opcode)) startBarrierEpoch();
 

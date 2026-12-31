@@ -36,7 +36,7 @@ void RefillWords(const ShaderRecompiler::ResultTemplate& entry, const ShaderReco
     out.poisonedSrtReads = static_cast<std::uint32_t>(snapshot.srtPoison.size()) + snapshot.nullRootReads;
 }
 
-bool PatchSlots(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> slots, ShaderRecompiler::TemplateWords& words, std::string& reason) {
+bool PatchSlots(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> slots, ShaderRecompiler::TemplateWords& words, std::string& reason, std::uint32_t shaderDataBinding) {
     if (!result.directHeap) {
         if (slots.empty()) return true;
         reason = "slots for a stage without a descriptor heap";
@@ -47,7 +47,12 @@ bool PatchSlots(const ShaderRecompiler::RecompileResult& result, std::span<const
         return false;
     }
     const auto end = static_cast<std::size_t>(result.directSlotDword) + slots.size();
-    const auto shaderData = std::ranges::find_if(result.bindings, [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ShaderData; });
+    auto shaderData = result.bindings.end();
+    if (shaderDataBinding < result.bindings.size() && result.bindings[shaderDataBinding].role == ShaderRecompiler::DescriptorRole::ShaderData) {
+        shaderData = result.bindings.begin() + static_cast<std::ptrdiff_t>(shaderDataBinding);
+    } else {
+        shaderData = std::ranges::find_if(result.bindings, [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ShaderData; });
+    }
     if (shaderData != result.bindings.end()) {
         const auto index = static_cast<std::uint32_t>(shaderData - result.bindings.begin());
         auto refilled = std::ranges::find_if(words.bindings, [&](const auto& pair) { return pair.first == index; });

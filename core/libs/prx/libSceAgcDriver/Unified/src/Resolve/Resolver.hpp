@@ -263,6 +263,14 @@ private:
     std::map<std::string, std::uint64_t> surfaceReasons;
     std::atomic<bool> firstBuilt{false};
     bool firstImage = false;
+    struct LaneLabelStore {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t submission = 0;
+        std::uint32_t offset = 0;
+    };
+    static constexpr std::size_t LaneLabelStoreSlots = 256;
+    std::array<LaneLabelStore, LaneLabelStoreSlots> laneLabelStores{};
 };
 
 }
