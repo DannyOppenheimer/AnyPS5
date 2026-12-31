@@ -409,10 +409,12 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
 }
 
 void MemoryCore::NoteSubmissionEpoch(std::uint64_t submission) {
+    const auto stamp = Events::Shared().SettledSerial();
     const auto epoch = busyCheckEpoch.fetch_add(1, std::memory_order_acq_rel) + 1u;
     auto& slot = submissionEpochs[submission % SubmissionEpochSlots];
     slot.submission.store(0u, std::memory_order_release);
     slot.epoch.store(epoch, std::memory_order_release);
+    slot.sharedStamp.store(stamp, std::memory_order_release);
     slot.submission.store(submission, std::memory_order_release);
 }
 
@@ -421,6 +423,40 @@ std::uint64_t MemoryCore::SubmissionEpochOf(std::uint64_t submission) const {
     if (submission == 0u || slot.submission.load(std::memory_order_acquire) != submission) return 0u;
     const auto epoch = slot.epoch.load(std::memory_order_acquire);
     return slot.submission.load(std::memory_order_acquire) == submission ? epoch : 0u;
+}
+
+std::uint64_t MemoryCore::QuietWaitFloor(std::uint64_t submission, std::uint64_t address, std::size_t bytes, std::uint64_t labelFloor, bool allowSubmission) const {
+    if (address == 0u || bytes == 0u || !pages.RegisteredIn(address, bytes) || !pages.QuietIn(address, bytes)) return 0u;
+    if (allowSubmission && submission != 0u) {
+        const auto& slot = submissionEpochs[submission % SubmissionEpochSlots];
+        if (slot.submission.load(std::memory_order_acquire) == submission) {
+            const auto subEpoch = slot.epoch.load(std::memory_order_acquire);
+            const auto subStamp = slot.sharedStamp.load(std::memory_order_acquire);
+            if (slot.submission.load(std::memory_order_acquire) == submission
+                && subEpoch != 0u
+                && labelFloor <= subEpoch
+                && !Events::Shared().ChangedSincePrecise(address, bytes, subStamp, 0u)
+                && pages.QuietIn(address, bytes)) {
+                return subEpoch;
+            }
+        }
+    }
+    for (int tries = 0; tries < 4; ++tries) {
+        const auto seq1 = collectedStampSeq.load(std::memory_order_acquire);
+        if ((seq1 & 1u) != 0u) continue;
+        const auto colEpoch = collectedStampEpoch.load(std::memory_order_relaxed);
+        const auto colStamp = collectedSharedStamp.load(std::memory_order_relaxed);
+        if (collectedStampSeq.load(std::memory_order_acquire) != seq1) continue;
+        if (colEpoch != 0u
+            && colStamp != 0u
+            && labelFloor <= colEpoch
+            && !Events::Shared().ChangedSincePrecise(address, bytes, colStamp, 0u)
+            && pages.QuietIn(address, bytes)) {
+            return colEpoch;
+        }
+        break;
+    }
+    return 0u;
 }
 
 MemoryCore::RecordingSubmission::RecordingSubmission(std::uint64_t submission, std::uint64_t handedFloor) {

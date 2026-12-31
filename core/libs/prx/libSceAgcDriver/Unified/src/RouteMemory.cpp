@@ -178,8 +178,9 @@ std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk) {
 
 void consumeMemory(std::size_t pagesPerSlice) {
     const auto through = MemoryCore::Get().BusyCheckEpoch();
+    const auto startStamp = Events::Shared().SettledSerial();
     if (!Installed()) {
-        MemoryCore::Get().NoteCollected(through);
+        MemoryCore::Get().NoteCollected(through, startStamp);
         return;
     }
     const auto start = std::chrono::steady_clock::now();
@@ -196,7 +197,7 @@ void consumeMemory(std::size_t pagesPerSlice) {
         MemoryCore::Get().LetWaitersPass();
     }
     MemoryCore::Get().Pages().ForgetLeft();
-    MemoryCore::Get().NoteCollected(through);
+    MemoryCore::Get().NoteCollected(through, startStamp);
     Loop::Wake();
     MemoryCore::Get().LandAhead();
     MemoryCore::Get().LandOpened();

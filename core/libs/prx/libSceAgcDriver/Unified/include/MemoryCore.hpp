@@ -311,7 +311,17 @@ public:
     }
     void NoteSubmissionEpoch(std::uint64_t submission);
     [[nodiscard]] std::uint64_t SubmissionEpochOf(std::uint64_t submission) const;
-    void NoteCollected(std::uint64_t epoch) {
+    [[nodiscard]] std::uint64_t QuietWaitFloor(std::uint64_t submission, std::uint64_t address, std::size_t bytes, std::uint64_t labelFloor, bool allowSubmission = true) const;
+    void NoteCollected(std::uint64_t epoch, std::uint64_t sharedStamp = 0) {
+        if (sharedStamp != 0u) {
+            std::lock_guard lock(collectedStampMutex);
+            if (epoch > collectedStampEpoch.load(std::memory_order_relaxed)) {
+                collectedStampSeq.fetch_add(1u, std::memory_order_release);
+                collectedStampEpoch.store(epoch, std::memory_order_relaxed);
+                collectedSharedStamp.store(sharedStamp, std::memory_order_relaxed);
+                collectedStampSeq.fetch_add(1u, std::memory_order_release);
+            }
+        }
         for (auto held = collectedEpoch.load(std::memory_order_relaxed); held < epoch && !collectedEpoch.compare_exchange_weak(held, epoch, std::memory_order_release, std::memory_order_relaxed);) {
         }
     }
@@ -556,11 +566,16 @@ private:
     struct SubmissionEpoch {
         std::atomic<std::uint64_t> submission{0};
         std::atomic<std::uint64_t> epoch{0};
+        std::atomic<std::uint64_t> sharedStamp{0};
     };
     static constexpr std::size_t SubmissionEpochSlots = 4096u;
     std::atomic<std::uint64_t> busyCheckEpoch{1};
     std::atomic<std::uint64_t> busyFloorEpoch{1};
     std::atomic<std::uint64_t> collectedEpoch{0};
+    mutable SrwMutex collectedStampMutex;
+    std::atomic<std::uint64_t> collectedStampSeq{0};
+    std::atomic<std::uint64_t> collectedStampEpoch{0};
+    std::atomic<std::uint64_t> collectedSharedStamp{0};
     static FastTlsScalar& recordingEpoch();
     [[nodiscard]] std::uint64_t firstWriteEpoch() const;
     std::array<SubmissionEpoch, SubmissionEpochSlots> submissionEpochs{};

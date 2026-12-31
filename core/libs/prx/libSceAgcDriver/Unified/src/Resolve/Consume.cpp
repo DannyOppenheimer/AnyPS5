@@ -80,8 +80,9 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
                     stamped.earlyWaitValue = guest;
                     stamped.earlyWaitLabelStamp = latest ? latest->stamp : 0u;
                     stamped.earlyWaitSharedStamp = Events::Shared().SettledSerial();
-                    stamped.earlyWaitFloor = MemoryCore::Get().BumpCheckEpoch();
-                    static_cast<void>(Intake::CollectedFor(stamped.earlyWaitFloor));
+                    const auto quietFloor = MemoryCore::Get().QuietWaitFloor(stamped.submission, stamped.address, bytes, latest ? latest->floor : 0u, true);
+                    stamped.earlyWaitFloor = quietFloor != 0u ? quietFloor : MemoryCore::Get().BumpCheckEpoch();
+                    if (quietFloor == 0u) static_cast<void>(Intake::CollectedFor(stamped.earlyWaitFloor));
                 }
             }
         }

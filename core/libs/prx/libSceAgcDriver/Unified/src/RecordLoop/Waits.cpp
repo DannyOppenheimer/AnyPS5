@@ -99,7 +99,9 @@ inline std::optional<Runner::Answer> Runner::findAnswer(const Operation& operati
             && guest == operation.earlyWaitValue
             && (!latest || latest->stamp <= operation.earlyWaitLabelStamp)
             && !Events::Shared().ChangedSincePrecise(operation.address, bytes, operation.earlyWaitSharedStamp, 0u);
-        const auto floor = earlyValid ? operation.earlyWaitFloor : MemoryCore::Get().BumpCheckEpoch();
+        std::uint64_t floor = earlyValid ? operation.earlyWaitFloor : 0u;
+        if (floor == 0u) floor = MemoryCore::Get().QuietWaitFloor(operation.submission, operation.address, bytes, latest ? latest->floor : 0u, !waitBlocked);
+        if (floor == 0u) floor = MemoryCore::Get().BumpCheckEpoch();
         return Answer{floor, guest, 'g'};
     }
     totals().waitsFromOwnStores.fetch_add(1, std::memory_order_relaxed);
