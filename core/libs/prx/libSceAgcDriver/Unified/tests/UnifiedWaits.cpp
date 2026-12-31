@@ -162,7 +162,7 @@ void testEncoderDeliversEveryCommandInOrder() {
     go.store(true, std::memory_order_release);
     for (std::uint32_t sequence = 0; sequence < Commands; ++sequence) {
         encoderDraw(OwnerCommands, sequence, 0u, 0u, 0u);
-        if (sequence % 100000u == 0u) pauseFor(std::chrono::microseconds(300));
+        if (sequence % 100000u == 0u) pauseFor(std::chrono::microseconds(700));
     }
     for (auto& thread : others) thread.join();
     CommandEncoder::Drain();

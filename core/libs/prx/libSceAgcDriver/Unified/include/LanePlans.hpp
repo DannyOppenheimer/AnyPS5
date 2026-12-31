@@ -422,11 +422,11 @@ public:
 private:
     static constexpr std::size_t LeastKept = 64;
     static constexpr std::size_t MostPassed = 4;
-    static constexpr std::uint32_t ShrinkEveryWraps = 64;
+    static constexpr std::uint32_t ShrinkEveryWraps = 16;
 
     void shrink() {
         const auto size = kept.size();
-        if (size <= LeastKept * 4u) return;
+        if (size <= LeastKept) return;
         const auto begin = size / 2u;
         const auto count = size / 4u;
         std::size_t idleCount = 0;
