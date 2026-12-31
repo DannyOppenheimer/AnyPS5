@@ -1773,24 +1773,30 @@ void Pipeline::setViewports(CommandState& recording, const State& state) const {
     recording.SetViewports(context, std::span(viewports.data(), ViewportCount(state)), state.viewportScissors);
 }
 
-void Pipeline::Continue(CommandState& recording, const State& state, const State* masked) const {
-    if (optimized != nullptr) optimized->Schedule();
-    const auto best = optimized != nullptr ? optimized->handle.load() : VK_NULL_HANDLE;
-    recording.BindPipeline(context, best != VK_NULL_HANDLE ? best : pipeline, dynamicSlots);
+void Pipeline::Continue(CommandState& recording, const State& state, const State* masked, const std::shared_ptr<const void>& stateOwner) const {
+    const auto best = optimized != nullptr ? optimized->handle.load(std::memory_order_acquire) : VK_NULL_HANDLE;
+    if (best == VK_NULL_HANDLE && optimized != nullptr) optimized->Schedule();
+    const auto handle = best != VK_NULL_HANDLE ? best : pipeline;
+    const bool cacheable = masked == nullptr && stateOwner != nullptr && state.extraViewports.empty();
+    if (cacheable && recording.MatchesContinued(this, handle, &state)) return;
+    recording.BindPipeline(context, handle, dynamicSlots);
     setViewports(recording, state);
     setColorWriteMasks(recording, state, masked, false);
     if (state.stencilReplayReference && !staticDiscard) recording.SetStencilReference(context, VK_STENCIL_FACE_FRONT_AND_BACK, *state.stencilReplayReference);
     if (libraries) {
         setLibraryState(recording, state);
+        if (cacheable) recording.NoteContinued(this, handle, &state, stateOwner);
         return;
     }
     if (depthBias) {
         const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant);
         recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.depthBiasSlope, constant.representation);
     }
-    if (!depthBounds) return;
-    const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
-    recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
+    if (depthBounds) {
+        const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
+        recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
+    }
+    if (cacheable) recording.NoteContinued(this, handle, &state, stateOwner);
 }
 
 void Pipeline::setLibraryState(CommandState& recording, const State& state) const {

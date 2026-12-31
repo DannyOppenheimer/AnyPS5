@@ -82,6 +82,16 @@ public:
     VkCommandBuffer Commands() const { return commands; }
     bool Known(Slot slot) const { return (valid & Mask(slot)) != 0; }
     VkPipeline BoundPipeline() const { return pipelineKnown ? pipeline : VK_NULL_HANDLE; }
+    [[nodiscard]] bool MatchesContinued(const void* pipelineObj, VkPipeline handle, const void* statePtr) const noexcept {
+        return trackable != 0u && continuedPipelineObj == pipelineObj && continuedHandle == handle && continuedState == statePtr && continuedMutation == mutation;
+    }
+    void NoteContinued(const void* pipelineObj, VkPipeline handle, const void* statePtr, const std::shared_ptr<const void>& owner) noexcept {
+        continuedPipelineObj = pipelineObj;
+        continuedHandle = handle;
+        continuedState = statePtr;
+        continuedStateOwner = owner;
+        continuedMutation = mutation;
+    }
     void BindPipeline(const Context& context, VkPipeline pipeline, std::uint32_t dynamicSlots);
     void ExecuteCommands(const Context& context, std::uint32_t count, const VkCommandBuffer* buffers);
     void SetViewport(const Context& context, const VkViewport& viewport);
@@ -119,7 +129,7 @@ private:
         std::array<float, 3> factors;
         VkDepthBiasRepresentationEXT representation;
     };
-    void wrote(std::uint32_t slots) { valid |= slots & trackable; overwritten |= slots; }
+    void wrote(std::uint32_t slots) { valid |= slots & trackable; overwritten |= slots; ++mutation; }
     template<typename TValue, typename TEqual, typename TEmit>
     void apply(Slot slot, TValue CommandState::*field, const TValue& value, TEqual equal, TEmit emit);
     template<typename TValue, typename TEmit>
@@ -149,6 +159,12 @@ private:
     std::array<std::uint32_t, 2> references{};
     ColorWriteMasks colorWriteMasks{};
     VkBool32 depthBiasEnable = 0;
+    std::uint64_t mutation = 0;
+    const void* continuedPipelineObj = nullptr;
+    VkPipeline continuedHandle = VK_NULL_HANDLE;
+    const void* continuedState = nullptr;
+    std::shared_ptr<const void> continuedStateOwner;
+    std::uint64_t continuedMutation = ~std::uint64_t{0};
 };
 
 // Accumulates GPU work across guest commands so the CPU does not wait for each one. Dispatches and the

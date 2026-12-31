@@ -145,9 +145,13 @@ inline void DrawRecorder::sendBlock(Hand& hand, const Context& context, Graphics
     chain.bound = false;
     if (EncodedDraws::Chosen() == EncodedDraws::Mode::Compare) block.compared = sendExpected(hand, context, draws, recorder.CompletedThrough());
     if (!std::exchange(chain.encoded, true)) sendSetup(hand);
-    chain.pipeline->Continue(recorder.GraphicsState(), *draw.state, chain.masked.has_value() ? &*chain.masked : nullptr);
-    const auto bind = cmdBindDescriptorSetsFn != nullptr ? cmdBindDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
-    bindChainSet(hand, bind, commands, ShaderRecompiler::RuntimeAbi::DirectHeapSet, chain.heap->Set(), {});
+    chain.pipeline->Continue(recorder.GraphicsState(), *draw.state, chain.masked.has_value() ? &*chain.masked : nullptr, draw.state);
+    const auto layout = chain.pipeline->Layout();
+    const auto heapSet = chain.heap->Set();
+    if (commands != lastGraphicsHeapCmd || chain.serial != lastGraphicsHeapSerial || layout != lastGraphicsHeapLayout || heapSet != lastGraphicsHeapSet) {
+        const auto bind = cmdBindDescriptorSetsFn != nullptr ? cmdBindDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
+        bindChainSet(hand, bind, commands, ShaderRecompiler::RuntimeAbi::DirectHeapSet, heapSet, {});
+    }
     for (; use.chunks < pack.draws[draws.back().packDraw].chunksEnd; ++use.chunks) recorder.Keep(std::const_pointer_cast<DrawPacks::Chunk>(pack.chunks[use.chunks]));
     if (!block.compared && pack.draws[draws.front().packDraw].writtenBegin != pack.draws[draws.back().packDraw].writtenEnd) {
         for (const auto& item : draws) {

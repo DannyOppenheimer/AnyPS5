@@ -867,7 +867,7 @@ inline void DrawRecorder::emitChain(Hand& hand, const Context& context, Graphics
     const auto& last = hand.chain->Last();
     const bool bound = hand.chain->bound && hand.chain->commands == commands;
     hand.chain->bound = false;
-    hand.chain->pipeline->Continue(recorder.GraphicsState(), *draw.state, hand.chain->masked.has_value() ? &*hand.chain->masked : nullptr);
+    hand.chain->pipeline->Continue(recorder.GraphicsState(), *draw.state, hand.chain->masked.has_value() ? &*hand.chain->masked : nullptr, draw.state);
     const auto bind = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
     for (std::uint32_t set = 0; set < (hand.chain->split ? 2u : 1u); ++set) {
         const auto offsets = std::span<const std::uint32_t>(next.offsets[set].data(), hand.chain->wordCounts[set]);

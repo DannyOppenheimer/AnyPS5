@@ -80,7 +80,7 @@ public:
 #endif
     // The same inside a render pass another pipeline of the same attachments began (compatible by
     // construction: the attachment formats alone decide).
-    void Continue(CommandState& recording, const State& state, const State* masked = nullptr) const;
+    void Continue(CommandState& recording, const State& state, const State* masked = nullptr, const std::shared_ptr<const void>& stateOwner = {}) const;
     bool SplitsFaces() const { return backFaces != VK_NULL_HANDLE; }
     bool Optimized() const { return optimized != nullptr && optimized->handle.load() != VK_NULL_HANDLE; }
     void ContinueBackFaces(CommandState& recording, const State& state, const State* masked = nullptr) const;

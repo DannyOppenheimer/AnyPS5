@@ -2099,6 +2099,11 @@ void CommandState::Invalidate() noexcept {
     dynamicSlots = 0;
     pipeline = VK_NULL_HANDLE;
     pipelineKnown = false;
+    ++mutation;
+    continuedPipelineObj = nullptr;
+    continuedHandle = VK_NULL_HANDLE;
+    continuedState = nullptr;
+    continuedStateOwner.reset();
 }
 
 template<typename TValue, typename TEqual, typename TEmit>
@@ -2134,6 +2139,7 @@ void CommandState::BindPipeline(const Context& context, VkPipeline bound, std::u
     dynamicSlots = slots;
     valid &= slots;
     overwritten = 0;
+    ++mutation;
 }
 
 void CommandState::SetViewport(const Context& context, const VkViewport& value) {
