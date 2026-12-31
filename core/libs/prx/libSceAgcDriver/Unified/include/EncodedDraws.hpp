@@ -74,7 +74,7 @@ class Expander {
 public:
     void Open(std::uint32_t at, const Setup& facts, std::span<const std::uint32_t> slots);
     void Take(std::uint32_t at, std::shared_ptr<const DrawPacks::Pack> pack);
-    void Put(std::uint32_t at, std::span<const Place> places, std::span<const Input> inputs);
+    void Put(std::uint32_t at, std::span<const Place> places, std::span<const Input> inputs, std::span<const Place> written = {});
     void Expect(const Drawn& drawn, std::span<const std::byte> words);
     void Draw(const Block& block, const CommandEncoder::DrawCalls& calls);
     [[nodiscard]] std::uint64_t Compared() const { return compared.load(std::memory_order_relaxed); }
@@ -100,8 +100,10 @@ private:
         std::uint64_t stamp = 0;
         std::array<HeldPlace, DrawPacks::Pack::Constants> places{};
         std::array<HeldInput, DrawPacks::Pack::Spans> inputs{};
+        std::array<HeldPlace, DrawPacks::Pack::Writes> written{};
 
         [[nodiscard]] std::uint64_t DeviceOf(std::uint32_t constant) const { return places[constant].stamp == stamp ? places[constant].device : pack->places[constant]; }
+        [[nodiscard]] std::uint64_t WrittenOf(std::uint32_t at) const { return written[at].stamp == stamp ? written[at].device : 0u; }
         [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> PlaceOf(std::uint32_t span) const {
             if (inputs[span].stamp == stamp) return {inputs[span].handle, inputs[span].offset};
             return {pack->served[span].handle, pack->served[span].offset};
@@ -128,7 +130,7 @@ private:
 
 void SendSetup(std::uint32_t at, const Setup& setup, std::span<const std::vector<std::uint32_t>> slots);
 void SendPack(std::uint32_t at, const std::shared_ptr<const DrawPacks::Pack>& pack);
-void SendPlaces(std::uint32_t at, std::span<const Place> places, std::span<const Input> inputs);
+void SendPlaces(std::uint32_t at, std::span<const Place> places, std::span<const Input> inputs, std::span<const Place> written = {});
 void SendExpected(const Drawn& drawn, std::span<const std::byte> words);
 void Send(const Block& block);
 

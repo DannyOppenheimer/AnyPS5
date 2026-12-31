@@ -1052,7 +1052,8 @@ bool Writer::NoteCall(const Reference& reference, const std::shared_ptr<const Re
     call = {parameters.indexCount, parameters.instanceCount, parameters.firstVertex, parameters.firstInstance, parameters.indexed ? parameters.indexSize : 0u, facts.position, facts.run, facts.Present() ? facts.key : reinterpret_cast<std::uintptr_t>(draw->lanePlan.get())};
     if (draw->state == nullptr || draw->state->stages.mesh.has_value() || draw->state->stages.tessellation.has_value() || draw->aheadPipeline.Get() == nullptr) return false;
     call.plain = !parameters.indirect.has_value() && entry.writesBegin == entry.writesEnd && entry.writtenBegin == entry.writtenEnd;
-    if (!call.plain || before == nullptr || last + 1u != reference.index || !pack->calls[last].plain) return false;
+    call.writtenPlain = !parameters.indirect.has_value() && !call.plain;
+    if ((!call.plain && !call.writtenPlain) || before == nullptr || last + 1u != reference.index || (!pack->calls[last].plain && !pack->calls[last].writtenPlain)) return false;
     const auto& first = pack->draws[last];
     call.follows = first.step == entry.step && first.layout == entry.layout && first.decodes == entry.decodes && DrawChain::DiffersInData(*before, *draw);
     return call.follows;

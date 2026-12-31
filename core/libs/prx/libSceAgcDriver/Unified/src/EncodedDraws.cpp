@@ -38,6 +38,7 @@ struct PlacesMessage {
     std::uint32_t at = 0;
     std::uint32_t places = 0;
     std::uint32_t inputs = 0;
+    std::uint32_t written = 0;
 };
 
 struct ExpectedMessage {
@@ -65,7 +66,8 @@ void putPlaces(std::byte* payload) {
     const auto& message = at<PlacesMessage>(payload);
     const auto* const places = payload + aligned(sizeof(PlacesMessage));
     const auto* const inputs = places + aligned(message.places * sizeof(Place));
-    expander().Put(message.at, {reinterpret_cast<const Place*>(places), message.places}, {reinterpret_cast<const Input*>(inputs), message.inputs});
+    const auto* const written = inputs + aligned(message.inputs * sizeof(Input));
+    expander().Put(message.at, {reinterpret_cast<const Place*>(places), message.places}, {reinterpret_cast<const Input*>(inputs), message.inputs}, {reinterpret_cast<const Place*>(written), message.written});
 }
 
 void expectDraw(std::byte* payload) {
@@ -102,10 +104,11 @@ void Expander::Take(std::uint32_t at, std::shared_ptr<const DrawPacks::Pack> pac
     ++held.stamp;
 }
 
-void Expander::Put(std::uint32_t at, std::span<const Place> places, std::span<const Input> inputs) {
+void Expander::Put(std::uint32_t at, std::span<const Place> places, std::span<const Input> inputs, std::span<const Place> written) {
     auto& held = packs[at];
     for (const auto& place : places) held.places[place.constant] = {place.device, held.stamp};
     for (const auto& input : inputs) held.inputs[input.span] = {input.handle, input.offset, held.stamp};
+    for (const auto& target : written) held.written[target.constant] = {target.device, held.stamp};
 }
 
 void Expander::Expect(const Drawn& drawn, std::span<const std::byte> words) {
@@ -128,6 +131,17 @@ void Expander::fill(const HeldSetup& setup, const HeldPack& held, const DrawPack
         const auto device = held.DeviceOf(word.constant);
         if (device != 0u) std::memcpy(bytes.data() + word.at, &device, sizeof(device));
         else if (at < entry.copiedBegin) noteUnplaced(held, "constant", word.constant);
+    }
+    for (std::size_t at = entry.writtenBegin; at < entry.writtenEnd; ++at) {
+        const auto& target = pack.written[at];
+        const auto device = held.WrittenOf(static_cast<std::uint32_t>(at));
+        if (device == 0u) {
+            noteUnplaced(held, "written", static_cast<std::uint32_t>(at));
+            continue;
+        }
+        for (const auto place : target.at) {
+            if (place != DrawPacks::NoPlace) std::memcpy(bytes.data() + place, &device, sizeof(device));
+        }
     }
 }
 
@@ -236,14 +250,16 @@ void SendPack(std::uint32_t at, const std::shared_ptr<const DrawPacks::Pack>& pa
     CommandEncoder::EndWork();
 }
 
-void SendPlaces(std::uint32_t at, std::span<const Place> places, std::span<const Input> inputs) {
-    if (places.empty() && inputs.empty()) return;
+void SendPlaces(std::uint32_t at, std::span<const Place> places, std::span<const Input> inputs, std::span<const Place> written) {
+    if (places.empty() && inputs.empty() && written.empty()) return;
     const auto first = aligned(sizeof(PlacesMessage));
     const auto second = first + aligned(places.size_bytes());
-    auto* const payload = CommandEncoder::BeginWork(&putPlaces, second + inputs.size_bytes());
-    std::construct_at(reinterpret_cast<PlacesMessage*>(payload), at, static_cast<std::uint32_t>(places.size()), static_cast<std::uint32_t>(inputs.size()));
+    const auto third = second + aligned(inputs.size_bytes());
+    auto* const payload = CommandEncoder::BeginWork(&putPlaces, third + written.size_bytes());
+    std::construct_at(reinterpret_cast<PlacesMessage*>(payload), at, static_cast<std::uint32_t>(places.size()), static_cast<std::uint32_t>(inputs.size()), static_cast<std::uint32_t>(written.size()));
     if (!places.empty()) std::memcpy(payload + first, places.data(), places.size_bytes());
     if (!inputs.empty()) std::memcpy(payload + second, inputs.data(), inputs.size_bytes());
+    if (!written.empty()) std::memcpy(payload + third, written.data(), written.size_bytes());
     CommandEncoder::EndWork();
 }
 

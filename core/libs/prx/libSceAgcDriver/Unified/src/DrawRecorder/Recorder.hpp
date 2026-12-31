@@ -719,6 +719,7 @@ private:
         bool alone = false;
         bool mixed = false;
         bool failed = false;
+        std::uint64_t sentWritten = 0;
         bool sent = false;
         bool unsendable = false;
         std::array<std::uint64_t, DrawPacks::Pack::Pages / 64> changedPages{};
@@ -807,6 +808,7 @@ private:
     bool encoding = false;
     std::vector<EncodedDraws::Place> encodedPlaces;
     std::vector<EncodedDraws::Input> encodedInputs;
+    std::vector<EncodedDraws::Place> encodedWritten;
 
     struct ComputeSetup {
         Chain chain;
@@ -1145,8 +1147,9 @@ private:
     void settleTargetMemo();
     static void followPlan(const Resolve::ResolvedDraw& draw);
     [[nodiscard]] static bool encodesDraws();
-    void sendPlaces(Hand& hand, const Context& context, const PackedDraw& source);
-    [[nodiscard]] std::uint32_t encodedDraws(const Hand& hand, std::span<const RunDraw> rest) const;
+    void sendPlaces(Hand& hand, const Context& context, const PackedDraw& source, std::uint32_t last);
+    [[nodiscard]] bool ensureEncodedWritten(Hand& hand, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry);
+    [[nodiscard]] std::uint32_t encodedDraws(Hand& hand, std::span<const RunDraw> rest);
     [[nodiscard]] std::optional<EncodedDraws::Block> placeBlock(Hand& hand, const RunDraw& first, std::uint32_t count, std::uint64_t completed);
     [[nodiscard]] bool sendExpected(Hand& hand, const Context& context, std::span<const RunDraw> draws, std::uint64_t completed);
     void sendSetup(const Hand& hand);

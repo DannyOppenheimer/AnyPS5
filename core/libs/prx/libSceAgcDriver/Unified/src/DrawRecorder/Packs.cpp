@@ -452,13 +452,13 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     use.pages = std::max(use.pages, to.pagesEnd);
     if (use.renews) renewPack(hand, pack, to.constantsEnd);
     if (answered && askAnswered(hand, context, recorder, source, last, pagesFrom, answered->staleSettled)) {
-        if (!hand.computes) sendPlaces(hand, context, source);
+        if (!hand.computes) sendPlaces(hand, context, source, last);
         return;
     }
     use.mixed = true;
     for (auto at = pagesFrom; at < use.pages; ++at) hand.chainRanges.See(pack.pages[at].address, pack.pages[at].bytes);
     if (!answered && DrawPacks::ChecksBlocks() && !use.failed && askBlock(hand, context, recorder, pack, index, last)) {
-        if (!hand.computes) sendPlaces(hand, context, source);
+        if (!hand.computes) sendPlaces(hand, context, source, last);
         hand.chainPairs.clear();
         return;
     }
@@ -542,7 +542,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
             if (!hand.chainRanges.Holds(read.address, read.bytes, read.level)) use.failedReads[word] |= bits & (~bits + 1u);
         }
     }
-    if (!hand.computes) sendPlaces(hand, context, source);
+    if (!hand.computes) sendPlaces(hand, context, source, last);
     hand.chainAsks.clear();
     hand.chainWanted.clear();
     hand.chainWantedPages.Clear();
@@ -640,6 +640,7 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         use.mixed = false;
         use.sent = false;
         use.unsendable = false;
+        use.sentWritten = 0;
         use.changed = false;
         use.changedPages = {};
         use.quietRenewPages = {};

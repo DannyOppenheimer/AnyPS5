@@ -225,6 +225,7 @@ struct Call {
     std::uint64_t key = 0;
     bool plain = false;
     bool follows = false;
+    bool writtenPlain = false;
 };
 
 using GuestRange = std::pair<std::uint64_t, std::uint64_t>;

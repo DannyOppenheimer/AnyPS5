@@ -9,15 +9,16 @@ inline bool DrawRecorder::encodesDraws() {
     return plain && CommandEncoder::OnRecordThread();
 }
 
-inline void DrawRecorder::sendPlaces(Hand& hand, const Context& context, const PackedDraw& source) {
+inline void DrawRecorder::sendPlaces(Hand& hand, const Context& context, const PackedDraw& source, std::uint32_t last) {
     static_assert(EncodedDraws::Packs == std::tuple_size_v<decltype(hand.packUses)>);
     auto& use = *hand.packUse;
     if (use.unsendable) return;
-    use.unsendable = !encoding || source.owner == nullptr || use.failed || !hand.chainReusesCopies;
+    use.unsendable = !encoding || source.owner == nullptr || use.failed;
     if (use.unsendable) return;
     const auto& pack = *source.pack;
     encodedPlaces.clear();
     encodedInputs.clear();
+    encodedWritten.clear();
     for (const auto constant : hand.packConstants) {
         const auto device = placePackConstant(hand, context, pack.constants[constant], use.places[constant], context.recorder->CompletedThrough());
         if (device == 0u) {
@@ -28,19 +29,53 @@ inline void DrawRecorder::sendPlaces(Hand& hand, const Context& context, const P
     }
     for (const auto span : hand.packSpans) encodedInputs.push_back({span, use.served[span].handle, use.served[span].offset});
     for (const auto span : hand.packCopies) encodedInputs.push_back({span, use.served[span].handle, use.served[span].offset});
+    for (auto draw = source.index; draw <= last; ++draw) {
+        const auto& entry = pack.draws[draw];
+        for (std::size_t at = entry.writtenBegin; at < entry.writtenEnd; ++at) {
+            const auto bit = std::uint64_t{1} << at;
+            if ((use.sentWritten & bit) != 0u) continue;
+            const auto& target = pack.written[at];
+            const auto device = mirroredWrite(target.address, target.bytes, hand.chain->removals);
+            if (device == 0u) continue;
+            encodedWritten.push_back({static_cast<std::uint32_t>(at), device});
+            use.sentWritten |= bit;
+        }
+    }
     const auto at = static_cast<std::uint32_t>(&use - hand.packUses.data());
     if (!std::exchange(use.sent, true)) EncodedDraws::SendPack(at, *source.owner);
-    EncodedDraws::SendPlaces(at, encodedPlaces, encodedInputs);
+    EncodedDraws::SendPlaces(at, encodedPlaces, encodedInputs, encodedWritten);
 }
 
-inline std::uint32_t DrawRecorder::encodedDraws(const Hand& hand, std::span<const RunDraw> rest) const {
+inline bool DrawRecorder::ensureEncodedWritten(Hand& hand, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry) {
+    if (entry.writtenBegin == entry.writtenEnd) return true;
+    auto& use = *hand.packUse;
+    encodedWritten.clear();
+    for (std::size_t at = entry.writtenBegin; at < entry.writtenEnd; ++at) {
+        const auto bit = std::uint64_t{1} << at;
+        if ((use.sentWritten & bit) != 0u) continue;
+        const auto& target = pack.written[at];
+        const auto device = mirroredWrite(target.address, target.bytes, hand.chain->removals);
+        if (device == 0u) return false;
+        encodedWritten.push_back({static_cast<std::uint32_t>(at), device});
+        use.sentWritten |= bit;
+    }
+    if (!encodedWritten.empty()) EncodedDraws::SendPlaces(static_cast<std::uint32_t>(&use - hand.packUses.data()), {}, {}, encodedWritten);
+    return true;
+}
+
+inline std::uint32_t DrawRecorder::encodedDraws(Hand& hand, std::span<const RunDraw> rest) {
     const auto& use = *hand.packUse;
     const auto& first = rest.front();
-    if (!encoding || !use.sent || use.unsendable || use.failed || !hand.chain->encodes || !hand.chainReusesCopies || chainReadsUnnamed(hand) || !first.pack->calls[first.packDraw].plain) return 0u;
+    const auto& firstCall = first.pack->calls[first.packDraw];
+    if (!encoding || !use.sent || use.unsendable || use.failed || !hand.chain->encodes || chainReadsUnnamed(hand) || (!firstCall.plain && !firstCall.writtenPlain)) return 0u;
+    if (!ensureEncodedWritten(hand, *first.pack, first.pack->draws[first.packDraw])) return 0u;
     std::uint32_t count = 1;
     for (; count < rest.size(); ++count) {
         const auto& next = rest[count];
         if (next.apart || next.pack != first.pack || next.packDraw != first.packDraw + count || !first.pack->calls[next.packDraw].follows || !use.Asked(next.packDraw)) break;
+        const auto& nextEntry = first.pack->draws[next.packDraw];
+        if (!ensureEncodedWritten(hand, *first.pack, nextEntry)) break;
+        if (nextEntry.writesBegin != nextEntry.writesEnd && !notePackWrites(hand, *first.pack, nextEntry)) break;
     }
     return count;
 }
@@ -108,6 +143,12 @@ inline void DrawRecorder::sendBlock(Hand& hand, const Context& context, Graphics
     const auto bind = cmdBindDescriptorSetsFn != nullptr ? cmdBindDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
     bindChainSet(hand, bind, commands, ShaderRecompiler::RuntimeAbi::DirectHeapSet, chain.heap->Set(), {});
     for (; use.chunks < pack.draws[draws.back().packDraw].chunksEnd; ++use.chunks) recorder.Keep(std::const_pointer_cast<DrawPacks::Chunk>(pack.chunks[use.chunks]));
+    if (!block.compared) {
+        for (const auto& item : draws) {
+            const auto& entry = pack.draws[item.packDraw];
+            for (std::size_t at = entry.writtenBegin; at < entry.writtenEnd; ++at) countSkippedWrite(pack.written[at].bytes);
+        }
+    }
     recorder.NoteSampledDraw(commands);
     const auto timing = recorder.BeginInPassGpuTiming(DrawTimingKey | (std::uint64_t{0x7ec} << 48u) | (chain.timedProgram & 0xffffffffffffull));
     block.commands = commands;
