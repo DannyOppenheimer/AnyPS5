@@ -13,9 +13,14 @@ inline bool DrawRecorder::prepatchPagesSafe(std::uint64_t address, std::uint64_t
     const auto end = address + bytes;
     for (auto page = first; page < end; page += PageBytes) {
         const auto state = pages.StateOf(page);
-        if (state == PageState::CpuDirty || state == PageState::Reserved) return false;
+        if (state == PageState::CpuDirty || state == PageState::Reserved || state == PageState::Untracked) return false;
     }
     return true;
+}
+
+inline bool DrawRecorder::uploadsPendingOver(std::uint64_t address, std::uint64_t bytes) {
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, address + bytes}}};
+    return RouteMemory::UploadsPendingNowOverlappingRanges(span);
 }
 
 inline std::array<std::uint32_t, 10> DrawRecorder::meshRuleWords(const Graphics::MeshArgumentRules& rules) {
@@ -189,7 +194,7 @@ inline void DrawRecorder::PrepatchIndirectArguments(const Context& context, std:
         if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end() && found->second.serial == serial) continue;
         if (!mirrorPart("args")) continue;
         const auto argumentInput = mirrorInput(args.arguments, bytes);
-        if (!argumentInput) continue;
+        if (!argumentInput || uploadsPendingOver(args.arguments, bytes)) continue;
         if (isMesh) {
             const auto held = ResidencyService::Get().MirrorSpan(args.arguments, bytes);
             if (!held.has_value() || held->handle == 0u || held->address == 0u) continue;
@@ -340,7 +345,7 @@ inline void DrawRecorder::checkArgumentsAhead(const Context& context, Graphics::
     for (const auto address : wanted) {
         if (!prepatchPagesSafe(address, bytes)) continue;
         const auto span = ResidencyService::Get().MirrorSpan(address, bytes);
-        if (!span || argumentChecks.Find(address, span->address, RefusedIndirectDispatchGroups) != nullptr) continue;
+        if (!span || uploadsPendingOver(address, bytes) || argumentChecks.Find(address, span->address, RefusedIndirectDispatchGroups) != nullptr) continue;
         if (!check({address, span->address, RefusedIndirectDispatchGroups, 0u, 0u, true})) break;
         totals.argumentChecksAhead++;
     }

@@ -50,6 +50,7 @@ public:
     bool DrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw, bool prioritize = false);
     bool drawPipeline(const Context& context, const Resolve::ResolvedDraw& draw, bool deferred, bool prioritize = false);
     static bool prepatchPagesSafe(std::uint64_t address, std::uint64_t bytes);
+    static bool uploadsPendingOver(std::uint64_t address, std::uint64_t bytes);
     [[nodiscard]] static std::array<std::uint32_t, 10> meshRuleWords(const Graphics::MeshArgumentRules& rules);
     [[nodiscard]] bool indicesReadable(const Graphics::Recorder& recorder, std::uint64_t address, std::size_t bytes);
     struct RestartTable {
