@@ -53,6 +53,10 @@ inline void Resolver::handOver(std::uint32_t queue, std::vector<Loop::ItemPtr>& 
 
 inline void Resolver::commitBatch(std::uint32_t queue, CommitBatch& batch) {
     for (auto& job : batch.jobs) {
+        if (!job->usedForWork) {
+            batch.items.push_back(std::move(job->held));
+            continue;
+        }
         if (!job->passthrough) handOver(queue, batch.items);
         try {
             commitJob(*job);

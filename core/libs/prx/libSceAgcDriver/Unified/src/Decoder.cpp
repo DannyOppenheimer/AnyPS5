@@ -474,6 +474,40 @@ private:
 
     void labelStore(std::span<const std::uint32_t> packet, bool carriesFlip = false) {
         const std::uint8_t flipCarrier = carriesFlip ? 1u : 0u;
+        if (current.opcode == 0x49u && packet.size() >= 7u) {
+            const auto dataSelect = packet[2] >> 29u;
+            const auto destination = join(packet[3], packet[4]);
+            if ((dataSelect == 3u || dataSelect == 4u) && destination != 0u) {
+                emit(OpKind::Copy, destination, 8u, 0u, {}, ~std::uint64_t{0}, flipCarrier);
+                return;
+            }
+            if ((dataSelect == 1u || dataSelect == 2u) && destination != 0u) {
+                const std::uint64_t value = dataSelect == 1u ? static_cast<std::uint64_t>(packet[5]) : join(packet[5], packet[6]);
+                const std::uint64_t size = dataSelect == 1u ? 4u : 8u;
+                pendingPlainRelease = plainRelease(packet);
+                const auto interrupt = (packet[2] >> 24u) & 7u;
+                pendingRowLabel = !carriesFlip && (interrupt == 0u || interrupt == 3u);
+                emit(OpKind::LabelStore, destination, size, value, {}, ~std::uint64_t{0}, flipCarrier);
+                return;
+            }
+            const auto interrupt = (packet[2] >> 24u) & 7u;
+            if (!carriesFlip && packet.size() >= 8u && interrupt != 0u && interrupt != 3u) emit(OpKind::LabelStore, 0, 0, 0);
+            return;
+        }
+        if (current.opcode == 0x37u && packet.size() > 4u) {
+            const auto destinationSelect = (packet[1] >> 8u) & 0xfu;
+            if (destinationSelect == 0u || destinationSelect == 4u || destinationSelect > 5u) return;
+            const auto destination = join(packet[2], packet[3]);
+            if (destination == 0u) return;
+            const bool writeOne = (packet[1] & 0x10000u) != 0u;
+            const std::size_t wordCount = writeOne ? 1u : packet.size() - 4u;
+            if (wordCount <= 2u) {
+                const std::uint64_t value = writeOne ? static_cast<std::uint64_t>(packet.back()) : (wordCount == 1u ? static_cast<std::uint64_t>(packet[4]) : join(packet[4], packet[5]));
+                pendingRowLabel = !carriesFlip;
+                emit(OpKind::LabelStore, destination, wordCount * 4u, value, {}, ~std::uint64_t{0}, flipCarrier);
+                return;
+            }
+        }
         if (current.opcode != 0x37u) {
             if (const auto stamp = Pm4::DecodeTimestampWrite(packet)) {
                 emit(OpKind::Copy, stamp->address, stamp->bytes, 0, {}, ~std::uint64_t{0}, flipCarrier);

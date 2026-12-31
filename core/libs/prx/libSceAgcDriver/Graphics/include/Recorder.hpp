@@ -416,6 +416,7 @@ public:
         std::uint64_t previousProgram;
         bool previousIndirect;
     };
+    bool HasPendingWrites() const;
     bool PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
     // Whether no unfinished batch writes the range any more: no open-batch overlap, and every

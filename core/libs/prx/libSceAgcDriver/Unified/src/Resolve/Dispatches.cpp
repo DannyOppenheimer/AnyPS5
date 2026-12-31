@@ -48,6 +48,12 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::newJob(std::uint32_t queue) {
     return job;
 }
 
+inline std::shared_ptr<BuiltDrawJob> Resolver::newPassthroughJob(std::uint32_t queue) {
+    auto job = queue < LaneQueues ? laneJobs[queue].Take() : std::make_shared<BuiltDrawJob>();
+    job->RenewPassthrough();
+    return job;
+}
+
 inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& operation, const ResolveInput& state, bool allocateItem, BatchPin* pin) {
     auto job = newJob(operation.queue);
     const auto patch = state.Patch();
@@ -135,10 +141,8 @@ inline void Resolver::holdDraw(const Operation& operation, const ResolveInput& s
 
 inline bool Resolver::holdMarker(const Operation& operation, const ResolveInput& state) {
     if (!StaysAmongDraws(operation) || operation.queue >= LaneQueues || heldDraws[operation.queue].Empty()) return false;
-    auto job = newJob(operation.queue);
-    job->passthrough = true;
+    auto job = newPassthroughJob(operation.queue);
     job->held = loopItem(operation, nullptr, state);
-    job->done.store(true, std::memory_order_release);
     auto& held = heldDraws[operation.queue];
     held.Hold(std::move(job), false);
     if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
@@ -146,10 +150,8 @@ inline bool Resolver::holdMarker(const Operation& operation, const ResolveInput&
 }
 
 inline void Resolver::pushBehindBuilds(const Operation& operation, Loop::ItemPtr item) {
-    auto job = newJob(operation.queue);
-    job->passthrough = true;
+    auto job = newPassthroughJob(operation.queue);
     job->held = std::move(item);
-    job->done.store(true, std::memory_order_release);
     if (auto& held = heldDraws[operation.queue]; !held.Empty()) {
         held.Hold(std::move(job), false);
         if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);

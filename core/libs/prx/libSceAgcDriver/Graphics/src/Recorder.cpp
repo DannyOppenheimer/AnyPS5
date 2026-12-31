@@ -6387,6 +6387,14 @@ bool Recorder::overlaps(const Batch& batch, std::uint64_t address, std::uint64_t
     return false;
 }
 
+bool Recorder::HasPendingWrites() const {
+    if (open != nullptr && !open->writes.empty()) return true;
+    for (const auto& batch : inFlight) {
+        if (!batch->writes.empty()) return true;
+    }
+    return false;
+}
+
 bool Recorder::PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const {
     if (bytes == 0) return false;
     if (published != nullptr && !SnapshotOverlaps(published.get(), address, bytes)) return false;

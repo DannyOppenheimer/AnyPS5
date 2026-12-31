@@ -40,10 +40,10 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
     if (wrote) std::atomic_thread_fence(std::memory_order_release);
 }
 
-inline bool DrawRecorder::packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp) {
+inline bool DrawRecorder::packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp, bool checkPendingWrites, bool checkEvents) {
     const auto& pages = MemoryCore::Get().Pages();
-    return !gpuPending(page.address, page.bytes) && !recorder.PendingWriteOverlaps(page.address, static_cast<std::size_t>(page.bytes)) && pages.NoGpuOwnedOrWrittenIn(page.address, page.bytes) &&
-        !Events::Shared().StoredSince(page.address, page.bytes, stamp);
+    return !gpuPending(page.address, page.bytes) && (!checkPendingWrites || !recorder.PendingWriteOverlaps(page.address, static_cast<std::size_t>(page.bytes))) && pages.NoGpuOwnedOrWrittenIn(page.address, page.bytes) &&
+        (!checkEvents || !Events::Shared().StoredSince(page.address, page.bytes, stamp));
 }
 
 inline bool DrawRecorder::packCopyHolds(const Hand& hand, const DrawPacks::Pack& pack, const DrawPacks::Constant& constant) const {
@@ -169,8 +169,8 @@ inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphi
     }
     use.askedSpans = seen.spans;
     use.askedConstants = seen.constants;
-    noteInputCopies(hand, pack, recorder);
     hand.chainSpans.clear();
+    noteInputCopies(hand, pack, recorder, false);
     for (auto at = from.spansEnd; at < to.spansEnd; ++at) {
         if (!answersSpan(use, pack, at)) continue;
         const auto& span = pack.spans[at];
@@ -379,14 +379,17 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, con
     return std::nullopt;
 }
 
-inline void DrawRecorder::noteInputCopies(Hand& hand, const DrawPacks::Pack& pack, Graphics::Recorder& recorder) {
+inline void DrawRecorder::noteInputCopies(Hand& hand, const DrawPacks::Pack& pack, Graphics::Recorder& recorder, bool flushReads) {
     constexpr auto Page = DrawPacks::Page;
     auto& use = *hand.packUse;
+    if (flushReads) hand.chainSpans.clear();
     for (const auto place : hand.packSpans) {
         const auto& span = pack.spans[place];
         const auto first = span.address & ~(Page - 1u);
-        recorder.NotePendingRead(first, static_cast<std::size_t>(((span.address + span.bytes + Page - 1u) & ~(Page - 1u)) - first), Graphics::Recorder::ReadKind::DrawInput);
+        const auto end = (span.address + span.bytes + Page - 1u) & ~(Page - 1u);
+        hand.chainSpans.emplace_back(first, end);
     }
+    if (flushReads && !hand.chainSpans.empty()) recorder.NotePendingReads(hand.chainSpans, Graphics::Recorder::ReadKind::DrawInput);
     for (const auto place : hand.packCopies) {
         const auto copy = copyChangedInput(hand, pack.spans[place].address, pack.spans[place].bytes, recorder.CompletedThrough());
         use.served[place] = copy.value_or(DrawChain::Served{});
@@ -440,8 +443,10 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     const auto& to = pack.draws[last];
     const auto pagesFrom = use.pages;
     const auto& corePages = MemoryCore::Get().Pages();
+    const bool checkPendingWrites = use.pages < to.pagesEnd && (!use.older || use.renews) && recorder.HasPendingWrites();
+    const bool checkEvents = use.pages < to.pagesEnd && (!use.older || use.renews) && Events::Shared().StoredSerial() > pack.stamp;
     for (auto at = use.pages; at < to.pagesEnd; ++at) {
-        if ((!use.older || use.renews) && packPageCurrent(recorder, pack.pages[at], pack.stamp)) {
+        if ((!use.older || use.renews) && packPageCurrent(recorder, pack.pages[at], pack.stamp, checkPendingWrites, checkEvents)) {
             if (use.renews
                 && (pack.copiedUnquiet[at / 64u] >> (at % 64u) & 1u) == 0u
                 && corePages.QuietIn(pack.pages[at].address, pack.pages[at].bytes)

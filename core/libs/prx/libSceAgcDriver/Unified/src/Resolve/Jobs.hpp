@@ -88,6 +88,8 @@ struct SharedBanks {
 struct BatchPin {
     std::vector<std::shared_ptr<const Registers>> banks;
     std::vector<std::shared_ptr<const DriverDetail::Submission>> submissions;
+    std::array<const Registers*, 64> rawSeen{};
+    std::size_t rawCount = 0;
     const Registers* lastContext = nullptr;
     const Registers* lastUserConfig = nullptr;
     const Registers* lastShaderFull = nullptr;
@@ -98,10 +100,10 @@ struct BatchPin {
         const auto* raw = ptr.get();
         if (raw != last) {
             last = raw;
-            const auto start = banks.size() > 4u ? banks.size() - 4u : std::size_t{0};
-            for (std::size_t i = start; i < banks.size(); ++i) {
-                if (banks[i].get() == raw) return raw;
+            for (std::size_t i = 0; i < rawCount; ++i) {
+                if (rawSeen[i] == raw) return raw;
             }
+            if (rawCount < rawSeen.size()) rawSeen[rawCount++] = raw;
             if (banks.capacity() == 0u) banks.reserve(32u);
             banks.push_back(ptr);
         }
@@ -123,6 +125,7 @@ struct BatchPin {
     }
 
     void MoveInto(std::vector<std::shared_ptr<const Registers>>& dstBanks, std::vector<std::shared_ptr<const DriverDetail::Submission>>& dstSubmissions) {
+        rawCount = 0;
         lastContext = nullptr;
         lastUserConfig = nullptr;
         lastShaderFull = nullptr;
@@ -141,6 +144,7 @@ struct BatchPin {
     }
 
     void Clear() {
+        rawCount = 0;
         lastContext = nullptr;
         lastUserConfig = nullptr;
         lastShaderFull = nullptr;
@@ -376,6 +380,7 @@ struct JobFacts {
     bool replayed = false;
     bool learn = false;
     bool built = false;
+    bool usedForWork = true;
 };
 
 struct BuiltDrawJob : JobFacts {
@@ -391,7 +396,18 @@ struct BuiltDrawJob : JobFacts {
     BuiltDrawJob(const BuiltDrawJob&) = delete;
     BuiltDrawJob& operator=(const BuiltDrawJob&) = delete;
 
+    void RenewPassthrough() {
+        if (usedForWork) {
+            Renew();
+            usedForWork = false;
+        }
+        passthrough = true;
+        replayed = false;
+        done.store(true, std::memory_order_release);
+    }
+
     void Renew() {
+        usedForWork = true;
         submission = nullptr;
         targets = nullptr;
         if (early != nullptr) early.reset();

@@ -1091,7 +1091,7 @@ private:
     [[nodiscard]] bool placeChainMesh(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
     DrawChain::Miss buildChain(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed);
     static bool takePackBit(std::span<std::uint64_t> bits, std::uint32_t index);
-    static bool packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp);
+    static bool packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp, bool checkPendingWrites = true, bool checkEvents = true);
     void renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end);
 
     [[nodiscard]] std::uint32_t packKnownEnd(const Hand& hand, const DrawPacks::Draw& entry) const { return hand.packUse->changed ? entry.knownEnd : entry.copiedBegin; }
@@ -1128,7 +1128,7 @@ private:
     void takeChangedRuns(Hand& hand);
     [[nodiscard]] std::optional<DrawPacks::BlockStop> placeInputs(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t first, std::uint32_t end, std::span<std::uint64_t> asked);
     [[nodiscard]] bool placeConstants(Hand& hand, const Context& context, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, std::span<std::uint64_t> asked);
-    void noteInputCopies(Hand& hand, const DrawPacks::Pack& pack, Graphics::Recorder& recorder);
+    void noteInputCopies(Hand& hand, const DrawPacks::Pack& pack, Graphics::Recorder& recorder, bool flushReads = true);
     [[nodiscard]] std::optional<DrawPacks::BlockStop> askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen& seen, bool staleSettled);
     [[nodiscard]] bool askAnswered(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, std::uint32_t pagesFrom, bool staleSettled);
     void seeBlock(Hand& hand, const PackedDraw& source, const SeenBlock& block);

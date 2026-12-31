@@ -101,6 +101,7 @@ public:
     void AskAbout(const PageTable* pages) noexcept { sleepers.store(pages, std::memory_order_release); }
     void Watch(std::uint64_t address, std::uint64_t bytes) const noexcept;
     [[nodiscard]] std::uint64_t Serial() const { return state.load(std::memory_order_acquire) >> WriterBits; }
+    [[nodiscard]] std::uint64_t StoredSerial() const noexcept { return storedSerial.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t SettledSerial() const;
     std::uint64_t Note(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner = 0, const char* source = nullptr);
     [[nodiscard]] const char* SourceWithoutOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
