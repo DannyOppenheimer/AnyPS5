@@ -9,4 +9,5 @@ configure_windows_unwind(agc_unified_waits_tests)
 
 if(BUILD_TESTING)
     agc_add_default_test(agc_unified_waits_tests)
+    set_property(TEST agc_unified_waits APPEND PROPERTY ENVIRONMENT APS5_RECODE_MULTI_ENCODER=1)
 endif()
