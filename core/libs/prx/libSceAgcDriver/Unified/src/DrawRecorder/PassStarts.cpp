@@ -197,6 +197,14 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
         if (!recorder->RenderPassOpen() || std::ranges::any_of(startWritesScratch, [&](const auto& range) { return !isRegisteredWrite(range, recorder->OpenBatchSerial()); })) {
             recorder->OpenBatch();
             if (!registerBufferWrites(context, draw, recorder->OpenBatchSerial(), startWritesScratch, true)) return refusesStart(PassStartMiss::BufferWrites);
+        } else {
+            Events::NoteRanges(startWritesScratch, 0, "draw buffer writes");
+            bool evicted = false;
+            for (const auto& [begin, end] : startWritesScratch) {
+                evicted |= main.chainRanges.Remove(begin, end - begin);
+                evicted |= std::erase_if(main.chainVertices, [&](const VertexRange& held) { return held.address < end && begin < held.address + held.bytes; }) != 0u;
+            }
+            if (evicted) ++main.chainRangesEpoch;
         }
     }
     if (wish == PassWish::None) {

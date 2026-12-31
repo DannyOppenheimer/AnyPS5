@@ -644,20 +644,30 @@ std::pair<std::uint64_t, std::uint64_t> CheckedRanges::Unchecked(std::uint64_t a
     return {first, last - first};
 }
 
-void CheckedRanges::Remove(std::uint64_t address, std::uint64_t bytes) {
-    if (bytes == 0u) return;
+bool CheckedRanges::Remove(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return false;
     const auto first = address & ~(Page - 1u);
     const auto last = (address + bytes + Page - 1u) & ~(Page - 1u);
-    if ((last - first) / Page >= Slots) return Clear();
+    if ((last - first) / Page >= Slots) {
+        Clear();
+        return true;
+    }
+    bool removed = false;
     for (auto page = first; page < last; page += Page) {
         auto& slot = pages[slotOf(page)];
-        if (slot.stamp == stamp && slot.page == page) slot.stamp = 0;
+        if (slot.stamp == stamp && slot.page == page) {
+            slot.stamp = 0;
+            removed = true;
+        }
     }
     for (std::size_t index = 0; index < largeCount;) {
-        if (first < large[index].last && large[index].first < last) large[index] = large[--largeCount];
-        else ++index;
+        if (first < large[index].last && large[index].first < last) {
+            large[index] = large[--largeCount];
+            removed = true;
+        } else ++index;
     }
-    largeNext = 0;
+    if (removed) largeNext = 0;
+    return removed;
 }
 
 void CheckedRanges::Add(std::uint64_t address, std::uint64_t bytes, Level level, const Served& at) {

@@ -695,9 +695,10 @@ private:
         std::uint64_t creations = 0;
         std::uint64_t depths = 0;
         std::uint64_t serial = 0;
+        std::uint64_t removals = 0;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
 
-        [[nodiscard]] bool SameTime(const RegisteredWrites& other) const { return allocations == other.allocations && creations == other.creations && depths == other.depths && serial == other.serial; }
+        [[nodiscard]] bool SameTime(const RegisteredWrites& other) const { return allocations == other.allocations && creations == other.creations && depths == other.depths && serial == other.serial && removals == other.removals; }
     };
 
     struct PackUse {

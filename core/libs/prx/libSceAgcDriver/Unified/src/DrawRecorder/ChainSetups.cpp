@@ -11,12 +11,13 @@ inline bool DrawRecorder::chainAllowed() {
 
 inline void DrawRecorder::registerWrites(std::uint64_t serial, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes) {
     const auto* table = Resolve::Surfaces();
-    const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::Depths().Generation(), serial, {}};
+    const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::Depths().Generation(), serial, ResidencyService::Get().Removals(), {}};
     if (!registeredWrites.SameTime(now)) {
         registeredWrites.allocations = now.allocations;
         registeredWrites.creations = now.creations;
         registeredWrites.depths = now.depths;
         registeredWrites.serial = now.serial;
+        registeredWrites.removals = now.removals;
         registeredWrites.ranges.clear();
     }
     for (const auto& range : writes) {
@@ -27,8 +28,10 @@ inline void DrawRecorder::registerWrites(std::uint64_t serial, std::span<const s
 inline bool DrawRecorder::isRegisteredWrite(const std::pair<std::uint64_t, std::uint64_t>& range, std::uint64_t serial) const {
     if (registeredWrites.ranges.empty()) return false;
     const auto* table = Resolve::Surfaces();
-    const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::Depths().Generation(), serial, {}};
-    return registeredWrites.SameTime(now) && std::ranges::find(registeredWrites.ranges, range) != registeredWrites.ranges.end();
+    const auto now = RegisteredWrites{GuestAllocations::GuestAllocationsGeneration_nid_postfix(), table != nullptr ? table->Creations() : 0u, Images::Depths().Generation(), serial, ResidencyService::Get().Removals(), {}};
+    return registeredWrites.SameTime(now)
+        && std::ranges::find(registeredWrites.ranges, range) != registeredWrites.ranges.end()
+        && MemoryCore::Get().Pages().NoFaultsIn(range.first, range.second - range.first);
 }
 
 inline bool DrawRecorder::registerBufferWrites(const Context& context, const Resolve::ResolvedDraw& draw, std::uint64_t serial, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, bool allowsUpload) {
@@ -85,7 +88,7 @@ inline bool DrawRecorder::registerBufferWrites(const Context& context, const Res
             scheduleLandings(context);
         }
     }
-    RouteMemory::NoteGpuWrites(writes);
+    Events::NoteRanges(writes, 0, "draw buffer writes");
     for (const auto& [begin, end] : writes) {
         main.chainRanges.Remove(begin, end - begin);
         std::erase_if(main.chainVertices, [&](const VertexRange& held) { return held.address < end && begin < held.address + held.bytes; });

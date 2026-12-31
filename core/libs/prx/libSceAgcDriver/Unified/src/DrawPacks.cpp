@@ -793,7 +793,9 @@ std::uint32_t Writer::constantFor(std::uint64_t address, std::uint32_t bytes, bo
         const std::uint64_t faultBefore = memory.faultEpoch != nullptr ? memory.faultEpoch() : 0u;
         const bool wasQuiet = memory.quiet != nullptr && memory.quiet(address, bytes);
         device = copy(address, bytes);
-        if (device != 0u && (!wasQuiet || memory.faultEpoch == nullptr || memory.faultEpoch() != faultBefore)) {
+        if (device != 0u && memory.faultEpoch != nullptr && memory.faultEpoch() != faultBefore) {
+            device = 0u;
+        } else if (device != 0u && (!wasQuiet || memory.faultEpoch == nullptr)) {
             for (std::uint8_t i = 0; i < refsCount; ++i) {
                 const auto place = pack->constantPages[refsBegin + i];
                 pack->copiedUnquiet[place / 64u] |= std::uint64_t{1} << (place % 64u);

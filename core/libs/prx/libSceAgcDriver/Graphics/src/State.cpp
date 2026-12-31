@@ -3216,6 +3216,7 @@ std::optional<ColorMetadataPass> DecodeColorMetadataPass(const QueueState& queue
     const auto control = find(cx, 0x202);
     if (control == cx.end()) return std::nullopt;
     const auto mode = (control->second >> 4u) & 7u;
+    if (mode != 2u && mode != 3u && mode != 5u && mode != 6u) return std::nullopt;
     const auto aaConfig = find(cx, 0x2f8);
     const bool rasterizerSamples = aaConfig != cx.end() && (aaConfig->second & 7u) != 0;
     const auto sourceAttrib = find(cx, 0x31d);

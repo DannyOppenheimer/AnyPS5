@@ -49,6 +49,7 @@ bool runGpuSectionOnLoop(void (*run)(void*), void* context) {
 }
 
 std::mutex runnersMutex;
+std::array<std::atomic<std::uint64_t>, 4> ensuredQueues{};
 
 }
 
@@ -106,12 +107,16 @@ void NoteRefreshedSegment(std::uint32_t queue, std::uint64_t submission, std::si
 }
 
 void Ensure(std::uint32_t queue) {
+    if (queue < 256u && ((ensuredQueues[queue >> 6u].load(std::memory_order_acquire) >> (queue & 63u)) & 1u) != 0u) return;
     std::lock_guard lock(runnersMutex);
-    if (runners.contains(queue)) return;
+    if (runners.contains(queue)) {
+        if (queue < 256u) ensuredQueues[queue >> 6u].fetch_or(std::uint64_t{1} << (queue & 63u), std::memory_order_release);
+        return;
+    }
     runners.emplace(queue, std::thread());
     ensureShared(queue);
     GuestMemory::SetGpuSectionRunner(&runGpuSectionOnLoop);
-    return;
+    if (queue < 256u) ensuredQueues[queue >> 6u].fetch_or(std::uint64_t{1} << (queue & 63u), std::memory_order_release);
 }
 
 bool Takes(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue) {

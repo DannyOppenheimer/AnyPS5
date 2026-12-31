@@ -155,7 +155,7 @@ private:
             }
             return;
         }
-        if (submission.renderingWaits.contains(cursor)) {
+        if (!submission.renderingWaits.empty() && submission.renderingWaits.contains(cursor)) {
             ++state.counts.waits;
             emit(OpKind::RenderingWait, 0, 0, 0);
             return;
@@ -165,7 +165,7 @@ private:
             emit(OpKind::Wait, 0, 0, 0);
             return;
         }
-        if (submission.flips.contains(cursor)) {
+        if (!submission.flips.empty() && submission.flips.contains(cursor)) {
             if (opcode == 0x49) labelStore(packet, true);
             ++state.counts.flips;
             emit(OpKind::Flip, 0, 0, submission.flipHandles.contains(cursor) ? submission.flipHandles.at(cursor) : 0);
@@ -443,9 +443,11 @@ private:
 
     void labelStore(std::span<const std::uint32_t> packet, bool carriesFlip = false) {
         const std::uint8_t flipCarrier = carriesFlip ? 1u : 0u;
-        if (const auto stamp = Pm4::DecodeTimestampWrite(packet)) {
-            emit(OpKind::Copy, stamp->address, stamp->bytes, 0, {}, ~std::uint64_t{0}, flipCarrier);
-            return;
+        if (current.opcode != 0x37u) {
+            if (const auto stamp = Pm4::DecodeTimestampWrite(packet)) {
+                emit(OpKind::Copy, stamp->address, stamp->bytes, 0, {}, ~std::uint64_t{0}, flipCarrier);
+                return;
+            }
         }
         const auto label = Pm4::DecodeLabelWrite(packet);
         if (!label.has_value()) {
