@@ -45,7 +45,7 @@ constexpr std::size_t RingBytes = std::size_t{16} << 20;
 constexpr std::uint32_t DeferredSubmitLimit = 8u;
 constexpr std::uint32_t WrapKind = 0xffffffffu;
 constexpr std::uint32_t WorkKind = 0xfffffffeu;
-constexpr std::uint64_t PublishBytes = 262144u;
+constexpr std::uint64_t PublishBytes = 65536u;
 
 constexpr std::size_t align16(std::size_t value) {
     return (value + 15u) & ~std::size_t{15};
@@ -371,7 +371,7 @@ void publishHead(Ring& queue) {
 void sleepEncoder(Ring& queue) {
     const auto tail = queue.tail.load(std::memory_order_relaxed);
     if (MultiEncoder::ShouldSpin(CpuCacheProfile::Current())) {
-        const auto spinUntil = Waits::Now() + 200000;
+        const auto spinUntil = Waits::Now() + 500000;
         for (;;) {
             for (int round = 0; round < 16; ++round) {
                 if (queue.head.load(std::memory_order_acquire) != tail) {
@@ -2027,7 +2027,7 @@ void drainSubmits(std::uint64_t target) {
     const auto started = TickClock::now();
     if (queue.encoder.Asleep()) notifyEncoder(queue);
     if (MultiEncoder::ShouldSpin(CpuCacheProfile::Current())) {
-        if (Waits::SpinUntil(Waits::Now() + 100000, [&] { return submitsReplayed.load(std::memory_order_acquire) >= target; })) {
+        if (Waits::SpinUntil(Waits::Now() + 300000, [&] { return submitsReplayed.load(std::memory_order_acquire) >= target; })) {
             stats().drainNanoseconds.fetch_add(static_cast<std::uint64_t>((TickClock::now() - started).count()), std::memory_order_relaxed);
             return;
         }
@@ -2059,7 +2059,7 @@ void Drain() {
     const auto started = TickClock::now();
     if (queue.encoder.Asleep()) notifyEncoder(queue);
     if (MultiEncoder::ShouldSpin(CpuCacheProfile::Current())) {
-        if (Waits::SpinUntil(Waits::Now() + 100000, [&] { return queue.tail.load(std::memory_order_acquire) >= head; })) {
+        if (Waits::SpinUntil(Waits::Now() + 300000, [&] { return queue.tail.load(std::memory_order_acquire) >= head; })) {
             stats().drainNanoseconds.fetch_add(static_cast<std::uint64_t>((TickClock::now() - started).count()), std::memory_order_relaxed);
             return;
         }

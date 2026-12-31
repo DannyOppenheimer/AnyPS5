@@ -4,7 +4,7 @@ namespace AgcDriver::Unified::Loop {
 
 namespace {
 
-constexpr auto EarlierWorkLimit = std::chrono::microseconds(1000);
+constexpr auto EarlierWorkLimit = std::chrono::microseconds(100);
 
 template<class Run>
 void runRecordWorker(Run run) {
@@ -292,7 +292,7 @@ void runSharedThread() {
             CommandEncoder::Flush();
             releaseToken();
             const auto heldAt = FrameTimeline::Tracing() ? FrameTimeline::SteadyNow() : std::int64_t{0};
-            static_cast<void>(Waits::Spin(Waits::Kind::Record, [&] { return WakeSerial() != wakeSeen; }));
+            if (Waits::SpinUntil(Waits::Now() + 50000, [&] { return WakeSerial() != wakeSeen; })) Waits::NoteSpinHit(Waits::Kind::Record);
             if (heldAt != 0) FrameTimeline::Trace(FrameTimeline::Event::HeldForEarlier, static_cast<std::uint64_t>(FrameTimeline::SteadyNow() - heldAt), lowest);
             continue;
         }
