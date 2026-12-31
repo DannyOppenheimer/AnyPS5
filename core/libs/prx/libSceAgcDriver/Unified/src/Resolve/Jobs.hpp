@@ -42,8 +42,7 @@ struct SharedBank {
 
     [[nodiscard]] bool Matches(std::uint64_t now) const { return now != 0u && registers != nullptr && version == now; }
 
-    [[nodiscard]] std::shared_ptr<const Registers> Of(const Registers& live, std::uint64_t now) {
-        if (now == 0u) return std::make_shared<const Registers>(live);
+    [[nodiscard]] const std::shared_ptr<const Registers>& Ref(const Registers& live, std::uint64_t now) {
         if (registers == nullptr || version != now) {
             registers.reset();
             auto copy = copies.Take();
@@ -52,6 +51,11 @@ struct SharedBank {
             version = now;
         }
         return registers;
+    }
+
+    [[nodiscard]] std::shared_ptr<const Registers> Of(const Registers& live, std::uint64_t now) {
+        if (now == 0u) return std::make_shared<const Registers>(live);
+        return Ref(live, now);
     }
 };
 
@@ -63,10 +67,14 @@ struct SharedBases {
     };
     std::vector<Slot> slots = std::vector<Slot>(Slots);
 
-    [[nodiscard]] std::shared_ptr<const Registers> Of(const Registers& live, std::uint64_t content) {
+    [[nodiscard]] const std::shared_ptr<const Registers>& Ref(const Registers& live, std::uint64_t content) {
         auto& slot = slots[static_cast<std::size_t>((content >> 1u) ^ (content >> 33u)) & (Slots - 1u)];
         if (slot.content != content || slot.registers == nullptr) slot = {content, std::make_shared<const Registers>(live)};
         return slot.registers;
+    }
+
+    [[nodiscard]] std::shared_ptr<const Registers> Of(const Registers& live, std::uint64_t content) {
+        return Ref(live, content);
     }
 };
 
@@ -77,26 +85,120 @@ struct SharedBanks {
     SharedBases shader;
 };
 
+struct BatchPin {
+    std::vector<std::shared_ptr<const Registers>> banks;
+    std::vector<std::shared_ptr<const DriverDetail::Submission>> submissions;
+    const Registers* lastContext = nullptr;
+    const Registers* lastUserConfig = nullptr;
+    const Registers* lastShaderFull = nullptr;
+    const Registers* lastShaderBase = nullptr;
+    const DriverDetail::Submission* lastSubmission = nullptr;
+
+    [[nodiscard]] const Registers* Pin(const std::shared_ptr<const Registers>& ptr, const Registers*& last) {
+        const auto* raw = ptr.get();
+        if (raw != last) {
+            last = raw;
+            banks.push_back(ptr);
+        }
+        return raw;
+    }
+
+    void PinSubmission(const std::shared_ptr<const DriverDetail::Submission>& ptr) {
+        const auto* raw = ptr.get();
+        if (raw != nullptr && raw != lastSubmission) {
+            lastSubmission = raw;
+            submissions.push_back(ptr);
+        }
+    }
+
+    [[nodiscard]] const Registers* Own(std::shared_ptr<const Registers> ptr) {
+        const auto* raw = ptr.get();
+        banks.push_back(std::move(ptr));
+        return raw;
+    }
+
+    void MoveInto(std::vector<std::shared_ptr<const Registers>>& dstBanks, std::vector<std::shared_ptr<const DriverDetail::Submission>>& dstSubmissions) {
+        lastContext = nullptr;
+        lastUserConfig = nullptr;
+        lastShaderFull = nullptr;
+        lastShaderBase = nullptr;
+        lastSubmission = nullptr;
+        if (!banks.empty()) {
+            dstBanks.clear();
+            dstBanks.insert(dstBanks.end(), std::make_move_iterator(banks.begin()), std::make_move_iterator(banks.end()));
+            banks.clear();
+        }
+        if (!submissions.empty()) {
+            dstSubmissions.clear();
+            dstSubmissions.insert(dstSubmissions.end(), std::make_move_iterator(submissions.begin()), std::make_move_iterator(submissions.end()));
+            submissions.clear();
+        }
+    }
+
+    void Clear() {
+        lastContext = nullptr;
+        lastUserConfig = nullptr;
+        lastShaderFull = nullptr;
+        lastShaderBase = nullptr;
+        lastSubmission = nullptr;
+        if (!banks.empty()) banks.clear();
+        if (!submissions.empty()) submissions.clear();
+    }
+};
+
 class JobState {
 public:
-    void Take(const QueueState& live, const BankVersions& versions, SharedBanks& shared, std::uint64_t base = 0u) {
+    void Take(const QueueState& live, const BankVersions& versions, SharedBanks& shared, std::uint64_t base = 0u, BatchPin* pin = nullptr) {
         if (whole != nullptr) whole.reset();
-        if (shared.shaderFull.Matches(versions.shader)) {
-            shaderFull = shared.shaderFull.Of(live.shader, versions.shader);
-            if (shaderBase != nullptr) shaderBase.reset();
-        } else if (base != 0u) {
+        if (pin != nullptr) {
             if (shaderFull != nullptr) shaderFull.reset();
-            shaderBase = shared.shader.Of(live.shader, base);
-        } else if (versions.shader != 0u) {
-            shaderFull = shared.shaderFull.Of(live.shader, versions.shader);
             if (shaderBase != nullptr) shaderBase.reset();
+            if (context != nullptr) context.reset();
+            if (userConfig != nullptr) userConfig.reset();
+            if (shared.shaderFull.Matches(versions.shader)) {
+                shaderFullPtr = pin->Pin(shared.shaderFull.Ref(live.shader, versions.shader), pin->lastShaderFull);
+                shaderBasePtr = nullptr;
+            } else if (base != 0u) {
+                shaderFullPtr = nullptr;
+                shaderBasePtr = pin->Pin(shared.shader.Ref(live.shader, base), pin->lastShaderBase);
+            } else if (versions.shader != 0u) {
+                shaderFullPtr = pin->Pin(shared.shaderFull.Ref(live.shader, versions.shader), pin->lastShaderFull);
+                shaderBasePtr = nullptr;
+            } else {
+                shaderFullPtr = nullptr;
+                shaderBasePtr = nullptr;
+                shader.CopyValues(live.shader);
+            }
+            contextPtr = versions.context != 0u ? pin->Pin(shared.context.Ref(live.context, versions.context), pin->lastContext) : pin->Own(std::make_shared<const Registers>(live.context));
+            userConfigPtr = versions.userConfig != 0u ? pin->Pin(shared.userConfig.Ref(live.userConfig, versions.userConfig), pin->lastUserConfig) : pin->Own(std::make_shared<const Registers>(live.userConfig));
         } else {
-            if (shaderFull != nullptr) shaderFull.reset();
-            if (shaderBase != nullptr) shaderBase.reset();
-            shader.CopyValues(live.shader);
+            if (shared.shaderFull.Matches(versions.shader)) {
+                shaderFull = shared.shaderFull.Of(live.shader, versions.shader);
+                shaderFullPtr = shaderFull.get();
+                if (shaderBase != nullptr) shaderBase.reset();
+                shaderBasePtr = nullptr;
+            } else if (base != 0u) {
+                if (shaderFull != nullptr) shaderFull.reset();
+                shaderFullPtr = nullptr;
+                shaderBase = shared.shader.Of(live.shader, base);
+                shaderBasePtr = shaderBase.get();
+            } else if (versions.shader != 0u) {
+                shaderFull = shared.shaderFull.Of(live.shader, versions.shader);
+                shaderFullPtr = shaderFull.get();
+                if (shaderBase != nullptr) shaderBase.reset();
+                shaderBasePtr = nullptr;
+            } else {
+                if (shaderFull != nullptr) shaderFull.reset();
+                if (shaderBase != nullptr) shaderBase.reset();
+                shaderFullPtr = nullptr;
+                shaderBasePtr = nullptr;
+                shader.CopyValues(live.shader);
+            }
+            context = shared.context.Of(live.context, versions.context);
+            contextPtr = context.get();
+            userConfig = shared.userConfig.Of(live.userConfig, versions.userConfig);
+            userConfigPtr = userConfig.get();
         }
-        context = shared.context.Of(live.context, versions.context);
-        userConfig = shared.userConfig.Of(live.userConfig, versions.userConfig);
         indexBase = live.indexBase;
         drawIndirectBase = live.drawIndirectBase;
         dispatchIndirectBase = live.dispatchIndirectBase;
@@ -110,18 +212,23 @@ public:
     }
 
     void Release() {
-        context.reset();
-        userConfig.reset();
-        shaderFull.reset();
-        shaderBase.reset();
-        whole.reset();
+        contextPtr = nullptr;
+        userConfigPtr = nullptr;
+        shaderFullPtr = nullptr;
+        shaderBasePtr = nullptr;
+        if (context != nullptr) context.reset();
+        if (userConfig != nullptr) userConfig.reset();
+        if (shaderFull != nullptr) shaderFull.reset();
+        if (shaderBase != nullptr) shaderBase.reset();
+        if (whole != nullptr) whole.reset();
     }
 
     [[nodiscard]] const Registers& Shader(std::span<const PatchWord> patch) {
-        if (shaderFull != nullptr) return *shaderFull;
-        if (shaderBase == nullptr) return shader;
-        shader.CopyValues(*shaderBase);
-        shaderBase.reset();
+        if (shaderFullPtr != nullptr) return *shaderFullPtr;
+        if (shaderBasePtr == nullptr) return shader;
+        shader.CopyValues(*shaderBasePtr);
+        shaderBasePtr = nullptr;
+        if (shaderBase != nullptr) shaderBase.reset();
         for (const auto& [first, count] : {std::pair{0x00cu, 32u}, std::pair{0x04cu, 16u}, std::pair{0x082u, 2u}, std::pair{0x08cu, 32u}, std::pair{0x102u, 2u}, std::pair{0x10cu, 32u}}) {
             for (std::uint32_t index = 0; index < count; ++index) shader.erase(first + index);
         }
@@ -136,8 +243,8 @@ public:
         whole = std::make_unique<QueueState>();
         auto& into = *whole;
         into.shader = Shader(patch);
-        into.context = *context;
-        into.userConfig = *userConfig;
+        into.context = *contextPtr;
+        into.userConfig = *userConfigPtr;
         into.indexBase = indexBase;
         into.drawIndirectBase = drawIndirectBase;
         into.dispatchIndirectBase = dispatchIndirectBase;
@@ -153,6 +260,10 @@ public:
 
 private:
     Registers shader;
+    const Registers* shaderFullPtr = nullptr;
+    const Registers* shaderBasePtr = nullptr;
+    const Registers* contextPtr = nullptr;
+    const Registers* userConfigPtr = nullptr;
     std::shared_ptr<const Registers> shaderFull;
     std::shared_ptr<const Registers> shaderBase;
     std::shared_ptr<const Registers> context;
@@ -247,6 +358,8 @@ struct JobFacts {
     void (*finish)(void*, BuiltDrawJob&) = nullptr;
     void* resolver = nullptr;
     std::vector<std::shared_ptr<BuiltDrawJob>> followers;
+    std::vector<std::shared_ptr<const Registers>> pinnedBanks;
+    std::vector<std::shared_ptr<const DriverDetail::Submission>> pinnedSubmissions;
     std::vector<Plans::StageLearn> learned;
     std::unique_ptr<ProgramSet> programSet;
     std::string reason;
@@ -282,6 +395,8 @@ struct BuiltDrawJob : JobFacts {
         finish = nullptr;
         resolver = nullptr;
         if (!followers.empty()) followers.clear();
+        if (!pinnedBanks.empty()) pinnedBanks.clear();
+        if (!pinnedSubmissions.empty()) pinnedSubmissions.clear();
         if (!learned.empty()) learned.clear();
         if (programSet != nullptr) programSet.reset();
         if (!reason.empty()) reason.clear();

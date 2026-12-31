@@ -62,6 +62,8 @@ inline void Resolver::commitBatch(std::uint32_t queue, CommitBatch& batch) {
         }
         batch.items.push_back(std::move(job->held));
         job->Release();
+        if (!job->pinnedBanks.empty()) job->pinnedBanks.clear();
+        if (!job->pinnedSubmissions.empty()) job->pinnedSubmissions.clear();
     }
     handOver(queue, batch.items);
     batch.jobs.clear();

@@ -48,18 +48,20 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::newJob(std::uint32_t queue) {
     return job;
 }
 
-inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& operation, const ResolveInput& state, bool allocateItem) {
+inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& operation, const ResolveInput& state, bool allocateItem, BatchPin* pin) {
     auto job = newJob(operation.queue);
     const auto patch = state.Patch();
     job->patch.assign(patch.begin(), patch.end());
-    job->state.Take(state.Live(), state.versions, banksFor(operation.queue), patch.empty() || patch.size() >= StructKeys::PatchLimit ? 0u : state.shaderBase);
+    job->state.Take(state.Live(), state.versions, banksFor(operation.queue), patch.empty() || patch.size() >= StructKeys::PatchLimit ? 0u : state.shaderBase, pin);
     job->submission = state.CurrentSubmission();
     if (allocateItem) {
         job->held = Loop::NewItem();
         job->Op() = operation;
-        job->Item().submission = state.Held();
+        if (pin != nullptr) pin->PinSubmission(state.Held());
+        else job->Item().submission = state.Held();
     } else {
-        job->held = loopItem(operation, nullptr, state);
+        if (pin != nullptr) pin->PinSubmission(state.Held());
+        job->held = loopItem(operation, nullptr, state, pin == nullptr);
     }
     job->targets = buildTargets.load(std::memory_order_acquire);
     job->memoryTicket = state.memoryTicket;
@@ -69,13 +71,14 @@ inline std::shared_ptr<BuiltDrawJob> Resolver::dispatchJob(const Operation& oper
     return job;
 }
 
-inline std::shared_ptr<BuiltDrawJob> Resolver::drawJob(const Operation& operation, const ResolveInput& state) {
+inline std::shared_ptr<BuiltDrawJob> Resolver::drawJob(const Operation& operation, const ResolveInput& state, BatchPin* pin) {
     auto job = newJob(operation.queue);
     const auto patch = state.Patch();
     job->patch.assign(patch.begin(), patch.end());
-    job->state.Take(state.Live(), state.versions, banksFor(operation.queue), patch.empty() || patch.size() >= StructKeys::PatchLimit ? 0u : state.shaderBase);
+    job->state.Take(state.Live(), state.versions, banksFor(operation.queue), patch.empty() || patch.size() >= StructKeys::PatchLimit ? 0u : state.shaderBase, pin);
     job->submission = state.CurrentSubmission();
-    job->held = loopItem(operation, nullptr, state);
+    if (pin != nullptr) pin->PinSubmission(state.Held());
+    job->held = loopItem(operation, nullptr, state, pin == nullptr);
     job->targets = buildTargets.load(std::memory_order_acquire);
     job->memoryTicket = state.memoryTicket;
     job->finish = &Resolver::finishJob;
@@ -93,7 +96,7 @@ inline void Resolver::holdDispatch(const Operation& operation, const ResolveInpu
     auto& held = heldDraws[operation.queue];
     const std::uint64_t groupKey = operation.barrierEpoch != 0u ? operation.barrierEpoch : operation.submission;
     if (PassUnits::Enabled() && !held.Empty() && !held.SameGroup(true, groupKey)) sendHeldDraws(operation.queue);
-    auto job = dispatchJob(operation, state, false);
+    auto job = dispatchJob(operation, state, false, &heldPins[operation.queue]);
     job->replay = &Resolver::replayDispatch;
     held.Hold(std::move(job), true, true, groupKey);
     if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
@@ -124,7 +127,7 @@ inline void Resolver::holdDraw(const Operation& operation, const ResolveInput& s
     auto& held = heldDraws[operation.queue];
     const std::uint64_t groupKey = operation.submission;
     if (PassUnits::Enabled() && !held.Empty() && !held.SameGroup(false, groupKey)) sendHeldDraws(operation.queue);
-    auto job = drawJob(operation, state);
+    auto job = drawJob(operation, state, &heldPins[operation.queue]);
     job->replay = &Resolver::replayHeld;
     held.Hold(std::move(job), true, false, groupKey);
     if (held.Full(pooledReplayBatch())) sendHeldDraws(operation.queue);
@@ -162,6 +165,8 @@ inline void Resolver::pushBehindBuilds(const Operation& operation, Loop::ItemPtr
 inline void Resolver::sendHeldDraws(std::uint32_t queue) {
     if (queue >= LaneQueues || heldDraws[queue].Empty()) return;
     auto taken = heldDraws[queue].Take();
+    if (!taken.work.empty()) heldPins[queue].MoveInto(taken.work.back()->pinnedBanks, taken.work.back()->pinnedSubmissions);
+    else heldPins[queue].Clear();
     {
         std::lock_guard pendingLock(pendingMutex);
         for (auto& job : taken.ordered) pushPendingLocked(queue, std::move(job));

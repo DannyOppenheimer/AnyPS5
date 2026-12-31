@@ -13,7 +13,7 @@ public:
     void Attach(const std::shared_ptr<VulkanDevice>& device);
     static DrawOffsets frontOffsets(const ProgramSet& programs);
     static std::optional<Graphics::DepthExpandPass> depthExpandOf(const QueueState& state);
-    static Loop::ItemPtr loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state);
+    static Loop::ItemPtr loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state, bool holdSubmission = true);
     void applyTableUpdate(const Operation& operation, const ResolveInput& state);
 
     struct PlanAttempt {
@@ -25,8 +25,8 @@ public:
     void awaitTurn(std::uint32_t queue);
     [[nodiscard]] SharedBanks& banksFor(std::uint32_t queue);
     [[nodiscard]] std::shared_ptr<BuiltDrawJob> newJob(std::uint32_t queue);
-    std::shared_ptr<BuiltDrawJob> dispatchJob(const Operation& operation, const ResolveInput& state, bool allocateItem = true);
-    std::shared_ptr<BuiltDrawJob> drawJob(const Operation& operation, const ResolveInput& state);
+    std::shared_ptr<BuiltDrawJob> dispatchJob(const Operation& operation, const ResolveInput& state, bool allocateItem = true, BatchPin* pin = nullptr);
+    std::shared_ptr<BuiltDrawJob> drawJob(const Operation& operation, const ResolveInput& state, BatchPin* pin = nullptr);
 
     static bool poolsReplays(std::uint32_t queue) {
         return queue == 0u && pooledReplayBatch() != 0u && Plans::Enabled();
@@ -113,6 +113,7 @@ private:
     std::shared_ptr<const ResolvedDraw> finishBuiltDraw(BuiltDrawJob& job, std::vector<Plans::StageLearn>* learned = nullptr);
 
     std::array<Plans::HeldBatch<BuiltDrawJob>, LaneQueues> heldDraws;
+    std::array<BatchPin, LaneQueues> heldPins;
     std::array<Plans::Recycled<BuiltDrawJob, 2u * PendingLimit>, LaneQueues> laneJobs;
     std::array<SharedBanks, LaneQueues> sharedBanks;
     std::array<std::uint64_t, LaneQueues> tableAwaited{};

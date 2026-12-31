@@ -193,8 +193,12 @@ inline void Runner::draw(VulkanDevice& device, const Item& item) {
 
 inline void Runner::sealPassWrites(VulkanDevice& device) {
     if (queue != 0u || !std::exchange(drawnSinceSeal, false)) return;
-    std::lock_guard lock(RecordMutex());
-    device.SealPassWriteOnly();
+    if (inRow) {
+        if (auto* const recorder = device.graphicsContextRef().recorder; recorder != nullptr) recorder->SealPassWriteOnly();
+    } else {
+        std::lock_guard lock(RecordMutex());
+        device.SealPassWriteOnly();
+    }
     totals().seals.fetch_add(1, std::memory_order_relaxed);
 }
 

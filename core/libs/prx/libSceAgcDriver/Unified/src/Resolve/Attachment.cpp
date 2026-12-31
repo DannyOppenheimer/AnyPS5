@@ -109,13 +109,13 @@ inline std::optional<Graphics::DepthExpandPass> Resolver::depthExpandOf(const Qu
     }
 }
 
-inline Loop::ItemPtr Resolver::loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state) {
+inline Loop::ItemPtr Resolver::loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state, bool holdSubmission) {
     Loop::Ensure(operation.queue);
     auto made = Loop::NewItem();
     auto& item = *made;
     item.operation = operation;
     item.resolved = std::move(resolved);
-    item.submission = state.Held();
+    if (holdSubmission && (IsDraw(operation.kind) || IsDispatch(operation.kind) || operation.kind == OpKind::RenderingWait)) item.submission = state.Held();
     if (!state.Guards().empty()) item.guards = state.Guards();
     item.sampleDumpBlocks = state.Live().sampleDumpBlocks;
     const auto* submission = state.CurrentSubmission();

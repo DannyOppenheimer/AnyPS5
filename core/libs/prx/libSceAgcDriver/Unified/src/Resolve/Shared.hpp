@@ -180,8 +180,8 @@ struct Totals {
 struct BuiltDrawJob;
 
 struct ResolveInput {
-    std::shared_ptr<const QueueState> state;
-    std::shared_ptr<const DriverDetail::Submission> held;
+    const QueueState* state = nullptr;
+    const std::shared_ptr<const DriverDetail::Submission>* held = nullptr;
     const DriverDetail::Submission* submission = nullptr;
     const std::vector<OperationGuard>* guards = nullptr;
     std::span<const PatchWord> patch;
@@ -194,7 +194,10 @@ struct ResolveInput {
     [[nodiscard]] const QueueState& Live() const { return *state; }
     [[nodiscard]] const Registers& Shader() const;
     [[nodiscard]] const DriverDetail::Submission* CurrentSubmission() const { return submission; }
-    [[nodiscard]] const std::shared_ptr<const DriverDetail::Submission>& Held() const { return held; }
+    [[nodiscard]] const std::shared_ptr<const DriverDetail::Submission>& Held() const {
+        static const std::shared_ptr<const DriverDetail::Submission> empty;
+        return held != nullptr ? *held : empty;
+    }
     [[nodiscard]] const std::vector<OperationGuard>& Guards() const { return *guards; }
     [[nodiscard]] std::span<const PatchWord> Patch() const { return patch; }
     [[nodiscard]] const Pm4::DrawParameters* DecodedDraw() const { return decodedDraw; }

@@ -6,10 +6,10 @@ namespace {
 
 ResolveInput viewOf(const DecodeState& state, const Operation& operation) {
     ResolveInput input;
-    input.state = std::shared_ptr<const QueueState>(std::shared_ptr<const QueueState>{}, &state.Live());
+    input.state = &state.Live();
     input.versions = state.Versions();
     input.shaderBase = IsDraw(operation.kind) ? state.DrawShaderBase() : 0u;
-    input.held = state.Held();
+    input.held = &state.Held();
     input.submission = state.CurrentSubmission();
     input.guards = &state.Guards();
     input.memoryTicket = state.MemoryTicket();

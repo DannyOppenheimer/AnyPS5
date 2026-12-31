@@ -285,6 +285,52 @@ bool PageTable::NoGpuOwnedIn(std::uint64_t address, std::uint64_t bytes) const {
     return true;
 }
 
+bool PageTable::NoGpuOwnedOrWrittenIn(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0u) return true;
+    const bool checkOwned = gpuOwnedCount.load(std::memory_order_acquire) != 0u;
+    const bool checkWritten = anyGpuWritten.load(std::memory_order_acquire);
+    if (!checkOwned && !checkWritten) return true;
+    const auto end = endPage(address, bytes);
+    if ((end - 1u) / RegionPages >= LeafCount * LeafRegions) return !checkOwned && !GpuWrittenIn(address, bytes);
+    static_assert(sizeof(std::atomic<std::uint64_t>) == sizeof(std::uint64_t));
+    for (auto page = firstPage(address); page < end;) {
+        const auto* region = tracked(page);
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        page += stop - slot;
+        if (region == nullptr) continue;
+        if (checkOwned && region->gpuOwnedPages.load(std::memory_order_acquire) != 0u) {
+            for (auto at = slot; at < stop; ++at) {
+                if (region->states[at].load(std::memory_order_acquire) == PageState::GpuOwned) return false;
+            }
+        }
+        if (checkWritten && region->gpuWrittenPages.load(std::memory_order_acquire) != 0u) {
+            auto at = slot;
+            if (at < stop && (at % 64u != 0u || stop - at < 64u)) {
+                const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+                const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+                if ((region->gpuWritten[at / 64u].load(std::memory_order_acquire) & mask) != 0u) return false;
+                at += span;
+            }
+            const auto fullWords = (stop - at) / 64u;
+            if (fullWords >= 4u) {
+                if (CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->gpuWritten[at / 64u]), fullWords)) return false;
+            } else {
+                for (std::size_t w = 0; w < fullWords; ++w) {
+                    if (region->gpuWritten[at / 64u + w].load(std::memory_order_acquire) != 0u) return false;
+                }
+            }
+            at += fullWords * 64u;
+            if (at < stop) {
+                const auto span = stop - at;
+                const auto mask = (std::uint64_t{1} << span) - 1u;
+                if ((region->gpuWritten[at / 64u].load(std::memory_order_acquire) & mask) != 0u) return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool PageTable::CpuDirtyTrackedIn(std::uint64_t address, std::uint64_t bytes) const {
     if (bytes == 0u) return false;
     const auto end = endPage(address, bytes);

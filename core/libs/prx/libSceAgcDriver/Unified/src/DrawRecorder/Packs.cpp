@@ -42,7 +42,7 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
 
 inline bool DrawRecorder::packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp) {
     const auto& pages = MemoryCore::Get().Pages();
-    return !gpuPending(page.address, page.bytes) && !recorder.PendingWriteOverlaps(page.address, static_cast<std::size_t>(page.bytes)) && pages.NoGpuOwnedIn(page.address, page.bytes) && !pages.GpuWrittenIn(page.address, page.bytes) &&
+    return !gpuPending(page.address, page.bytes) && !recorder.PendingWriteOverlaps(page.address, static_cast<std::size_t>(page.bytes)) && pages.NoGpuOwnedOrWrittenIn(page.address, page.bytes) &&
         !Events::Shared().StoredSince(page.address, page.bytes, stamp);
 }
 
@@ -83,8 +83,10 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::holdBlock(Hand& hand, c
         for (const auto& [begin, end] : ranges) hand.chainSpans.emplace_back(begin, end - begin);
         if (pendingGhostsOverlap(hand.chainSpans)) return BlockStop::Ghosts;
     }
-    refreshTapeDepth();
-    if (!reads.empty() && !RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, reads, {}) && readsUnsaved(reads)) return BlockStop::Records;
+    if (!reads.empty()) {
+        refreshTapeDepth();
+        if (!RecordPlans::PreClear(*Resolve::Surfaces(), tapeRun.depth, reads, {}) && readsUnsaved(reads)) return BlockStop::Records;
+    }
     if (RouteMemory::PublishesInFlight()) RouteMemory::AwaitPublishesOver(ranges);
     if (RouteMemory::UploadsPendingNowOverlappingRanges(ranges)) return BlockStop::Uploads;
     if (queuedStoresTouch(recorder, ranges)) return BlockStop::Stores;
@@ -186,7 +188,7 @@ inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphi
 
 inline bool DrawRecorder::holdsGpuResults(const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) const {
     const auto& pages = MemoryCore::Get().Pages();
-    return !pages.NoGpuOwnedIn(address, bytes) || pages.GpuWrittenIn(address, bytes) || gpuPending(address, bytes) || recorder.PendingWriteOverlaps(address, static_cast<std::size_t>(bytes));
+    return !pages.NoGpuOwnedOrWrittenIn(address, bytes) || gpuPending(address, bytes) || recorder.PendingWriteOverlaps(address, static_cast<std::size_t>(bytes));
 }
 
 inline std::optional<DrawPacks::BlockStop> DrawRecorder::askRun(Hand& hand, const Graphics::Recorder& recorder, const DrawPacks::Run& run) {

@@ -139,6 +139,18 @@ public:
         changeFingerprint(offset, value);
         return {const_iterator{this, offset}, true};
     }
+    bool Write(std::uint32_t offset, std::uint32_t value) {
+        if (contains(offset)) {
+            if (values[offset] == value) return false;
+            changeFingerprint(offset, values[offset]);
+            values[offset] = value;
+            changeFingerprint(offset, value);
+            return true;
+        }
+        mark(offset) = value;
+        changeFingerprint(offset, value);
+        return true;
+    }
     Reference operator[](std::uint32_t offset) {
         if (!contains(offset)) emplace(offset, 0);
         return {*this, offset};
