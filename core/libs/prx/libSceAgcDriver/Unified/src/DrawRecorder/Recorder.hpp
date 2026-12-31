@@ -89,6 +89,7 @@ public:
     bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
     void PrepatchIndirectArguments(const Context& context, std::span<const IndirectPrepatchItem> items);
     bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source);
+    bool recordChainedLocked(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source);
     [[nodiscard]] std::uint64_t ShortDispatchesRecorded();
     [[nodiscard]] std::uint64_t FollowedDraws();
     [[nodiscard]] std::uint64_t StoresPassed();

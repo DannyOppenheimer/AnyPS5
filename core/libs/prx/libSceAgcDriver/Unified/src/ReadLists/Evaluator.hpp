@@ -200,7 +200,10 @@ struct Entry {
 struct Table {
     static constexpr std::size_t Sets = 4096;
     static constexpr std::size_t Stripes = 64;
-    std::array<SrwMutex, Stripes> stripes;
+    struct alignas(64) Stripe {
+        SrwMutex mutex;
+    };
+    std::array<Stripe, Stripes> stripes;
     std::array<std::vector<Entry>, Sets> sets{};
     std::atomic<std::uint64_t> clock{1};
 };

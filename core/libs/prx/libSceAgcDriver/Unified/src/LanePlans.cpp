@@ -29,7 +29,7 @@ namespace {
 
 constexpr std::size_t Shards = 16;
 
-struct Shard {
+struct alignas(64) Shard {
     SrwMutex mutex;
     std::unordered_map<std::uint64_t, std::shared_ptr<const KeyPlans>> entries;
 };

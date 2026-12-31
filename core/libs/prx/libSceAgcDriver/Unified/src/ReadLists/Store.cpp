@@ -171,7 +171,7 @@ void Lookup(const StageKey& key, std::span<const std::uint32_t> userData, Found&
     const auto hash = key.Hash();
     const auto set = static_cast<std::size_t>(hash % Table::Sets);
     {
-        std::shared_lock lock(held.stripes[set % Table::Stripes]);
+        std::shared_lock lock(held.stripes[set % Table::Stripes].mutex);
         for (const auto& entry : held.sets[set]) {
             if (entry.list == nullptr || !(entry.key == key)) continue;
             if (entry.list->shape == nullptr) found.refused = true;
@@ -192,7 +192,7 @@ void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {
     auto& held = table();
     const auto hash = key.Hash();
     const auto set = static_cast<std::size_t>(hash % Table::Sets);
-    std::lock_guard lock(held.stripes[set % Table::Stripes]);
+    std::lock_guard lock(held.stripes[set % Table::Stripes].mutex);
     auto& ways = held.sets[set];
     Entry* target = nullptr;
     if (list->shape == nullptr) {

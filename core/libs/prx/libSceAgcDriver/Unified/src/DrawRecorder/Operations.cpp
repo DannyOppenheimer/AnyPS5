@@ -228,6 +228,10 @@ inline bool DrawRecorder::findNonTargetWrite(const Resolve::ResolvedDraw& draw) 
 
 inline bool DrawRecorder::RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source) {
     std::lock_guard lock(mutex);
+    return recordChainedLocked(context, offer, parameters, source);
+}
+
+inline bool DrawRecorder::recordChainedLocked(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source) {
     if (offer->aheadPipeline.Get() == nullptr) static_cast<void>(findPipeline(context, *offer));
     const auto& draw = *offer;
     const auto started = TickClock::now();
@@ -326,14 +330,13 @@ inline std::size_t DrawRecorder::RecordChainedRun(const Context& context, std::s
     const auto& first = run.front();
     const bool follows = first.pack != nullptr && followsRuns();
     encoding = encodesDraws();
+    std::lock_guard lock(mutex);
     if (follows && !first.parameters->indirect.has_value()) {
-        std::lock_guard lock(mutex);
         const bool stoppedHere = std::exchange(runStopped, nullptr) == first.draw->get();
         if (const auto done = stoppedHere ? std::size_t{0} : followRun(main, context, first.pack->draws[first.packDraw].step, run, 0u, steps); done != 0u) return done;
     }
-    if (!RecordChained(context, *first.draw, *first.parameters, {first.pack, first.packDraw, first.owner})) return 0u;
+    if (!recordChainedLocked(context, *first.draw, *first.parameters, {first.pack, first.packDraw, first.owner})) return 0u;
     if (run.size() < 2u || !follows) return 1u;
-    std::lock_guard lock(mutex);
     return 1u + followRun(main, context, first.pack->draws[first.packDraw].step, run.subspan(1u), 1u, steps);
 }
 

@@ -120,6 +120,8 @@ private:
 
     mutable SrwMutex mutex;
     std::atomic<std::uint64_t> generation{0};
+    std::atomic<std::uint64_t> factsAlignment{0};
+    std::atomic<std::uint64_t> factsZero{0};
     std::vector<std::shared_ptr<Seat>> seats;
     Facts facts;
     std::shared_ptr<void> held;

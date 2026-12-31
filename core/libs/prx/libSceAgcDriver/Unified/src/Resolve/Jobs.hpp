@@ -256,7 +256,25 @@ struct BuiltDrawJob : JobFacts {
     BuiltDrawJob& operator=(const BuiltDrawJob&) = delete;
 
     void Renew() {
-        static_cast<JobFacts&>(*this) = JobFacts{};
+        submission = nullptr;
+        targets = nullptr;
+        early.reset();
+        renew = nullptr;
+        replay = nullptr;
+        finish = nullptr;
+        resolver = nullptr;
+        followers.clear();
+        learned.clear();
+        programSet.reset();
+        reason.clear();
+        buildNanoseconds = 0;
+        memoryTicket = 0;
+        submittedAt = 0;
+        dispatch = false;
+        passthrough = false;
+        replayed = false;
+        learn = false;
+        built = false;
         patch.clear();
         done.store(false, std::memory_order_relaxed);
         doneWaiters.store(0u, std::memory_order_relaxed);

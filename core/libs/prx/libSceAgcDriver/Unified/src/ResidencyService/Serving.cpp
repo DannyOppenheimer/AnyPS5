@@ -188,9 +188,11 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPages(std::uint64_t address
 
 void ResidencyService::renewMappedPagesLocked() const {
     const auto curDetaches = detaches.load(std::memory_order_acquire);
-    if (curDetaches != mappedCacheDetaches.load(std::memory_order_relaxed)) mappedPages.Clear();
+    if (curDetaches != mappedCacheDetaches.load(std::memory_order_acquire)) {
+        mappedPages.Clear();
+        mappedCacheDetaches.store(curDetaches, std::memory_order_release);
+    }
     mappedPages.Renew();
-    mappedCacheDetaches.store(curDetaches, std::memory_order_release);
 }
 
 bool ResidencyService::learnMappedLocked(std::uint64_t chunk) const {
@@ -211,10 +213,10 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std
         });
         if (allHit && !bindBlocked.load(std::memory_order_acquire)) return missing;
     }
-    std::vector<std::uint64_t> toLearn;
     {
         std::shared_lock lock(mutex);
         if (ledger == nullptr) return missing;
+        bool renewed = false;
         for (const auto& [address, size] : ranges) {
             if (address == 0 || size == 0) continue;
             for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
@@ -223,18 +225,13 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std
                     continue;
                 }
                 if (ledger->Translate(page, ChunkBytes)) {
-                    if (!mappedPages.HoldsWhole(page)) toLearn.push_back(page);
+                    if (!mappedPages.HoldsWhole(page)) {
+                        if (!std::exchange(renewed, true)) renewMappedPagesLocked();
+                        static_cast<void>(learnMappedLocked(page));
+                    }
                     continue;
                 }
                 if (std::ranges::find(missing, page) == missing.end()) missing.push_back(page);
-            }
-        }
-    }
-    if (!toLearn.empty()) {
-        if (std::unique_lock learnLock(mutex, std::try_to_lock); learnLock.owns_lock() && ledger != nullptr && !bindBlocked.load(std::memory_order_acquire)) {
-            renewMappedPagesLocked();
-            for (const auto page : toLearn) {
-                if (!mappedPages.HoldsWhole(page)) static_cast<void>(learnMappedLocked(page));
             }
         }
     }

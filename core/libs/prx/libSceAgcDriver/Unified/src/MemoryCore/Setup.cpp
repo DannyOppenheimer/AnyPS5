@@ -130,9 +130,11 @@ void MemoryCore::Uninstall() {
 }
 
 void MemoryCore::Register(std::uint64_t address, std::uint64_t size) {
+    if (size == 0u || pages.RegisteredIn(address, size)) return;
     MemoryCoreHold lock(mutex);
     const CleaningScope cleaning(*this);
     auto changes = pages.Register(address, size);
+    if (changes.empty()) return;
     tryPromoteToWatch(changes);
     protector.Apply(changes);
     consumeEpoch.fetch_add(1, std::memory_order_release);

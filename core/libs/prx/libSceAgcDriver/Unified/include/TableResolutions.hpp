@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <list>
@@ -82,8 +83,8 @@ private:
         std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> resolved;
         std::shared_ptr<PreparedTables> prepared;
         std::size_t bytes = 0;
-        std::uint64_t used = 0;
-        std::uint64_t found = 0;
+        std::atomic<std::uint64_t> used{0};
+        std::atomic<std::uint64_t> found{0};
         bool held = false;
         typename Order::iterator at;
     };
@@ -96,16 +97,21 @@ private:
 
     static constexpr std::size_t ContentLocks = 256;
 
-    std::array<SrwMutex, ContentLocks> contentLocks;
-    mutable SrwMutex mutex;
+    struct alignas(64) ContentLock {
+        SrwMutex mutex;
+    };
+
+    std::array<ContentLock, ContentLocks> contentLocks;
+    alignas(64) mutable SrwMutex mutex;
     std::size_t budget;
     bool comparesContent;
     std::uint64_t idleFinds;
-    std::uint64_t finds = 0;
+    alignas(64) std::atomic<std::uint64_t> finds{0};
+    std::atomic<std::uint64_t> clock{0};
+    std::atomic<std::uint64_t> fastHits{0};
     Order order;
     std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<Entry>>> byKey;
     std::size_t bytes = 0;
-    std::uint64_t clock = 0;
     ResolutionCounts counts;
 };
 

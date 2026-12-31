@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <shared_mutex>
 #include <string>
 
 namespace AgcDriver::Unified::Tables {
@@ -167,16 +168,45 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
     std::vector<ShaderRecompiler::DescriptorValue> samplers;
     fillDirectSamplers(info, snapshot, samplers);
     const auto content = contentOf(snapshot.tables.tables, snapshot.tables.nested);
+    {
+        std::shared_lock lock(mutex);
+        const auto nextFinds = finds.load(std::memory_order_relaxed) + 1u;
+        const auto tailFound = order.empty() ? 0u : order.back()->found.load(std::memory_order_relaxed);
+        const bool needsIdleEvict = idleFinds != 0u && order.size() > 1u && nextFinds > tailFound && nextFinds - tailFound > idleFinds;
+        if (!needsIdleEvict) {
+            if (const auto found = byKey.find(memoKey); found != byKey.end()) {
+                for (const auto& entry : found->second) {
+                    if (entry->content != content || entry->samplers != samplers) continue;
+                    bool usedContent = false;
+                    if (!sameColumnsOnePass(entry->columns->tables, snapshot.tables.tables, false, usedContent)
+                        || !sameColumnsOnePass(entry->columns->nested, snapshot.tables.nested, false, usedContent)) continue;
+                    const auto entryFound = entry->found.load(std::memory_order_relaxed);
+                    const bool needsSplice = entry->held && entry->at != order.begin()
+                        && (entry->at == std::prev(order.end()) || (nextFinds > entryFound && nextFinds - entryFound >= 16u));
+                    if (!needsSplice) {
+                        const auto f = finds.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                        const auto c = clock.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                        entry->used.store(c, std::memory_order_relaxed);
+                        entry->found.store(f, std::memory_order_relaxed);
+                        fastHits.fetch_add(1u, std::memory_order_relaxed);
+                        return {entry->resolved, entry->prepared};
+                    }
+                    break;
+                }
+            }
+        }
+    }
     Dropped dropped;
-    std::lock_guard contentLock(contentLocks[static_cast<std::size_t>(((memoKey ^ content) * 0x9e3779b97f4a7c15ull) >> 56u) % ContentLocks]);
+    std::lock_guard contentLock(contentLocks[static_cast<std::size_t>(((memoKey ^ content) * 0x9e3779b97f4a7c15ull) >> 56u) % ContentLocks].mutex);
     std::vector<std::pair<std::shared_ptr<Entry>, std::shared_ptr<const Columns>>> matches;
     std::shared_ptr<const Columns> otherSamplers;
     std::shared_ptr<Entry> latest;
     std::shared_ptr<const Columns> latestColumns;
     bool known = false;
+    std::uint64_t curFinds = 0;
     {
         std::lock_guard lock(mutex);
-        ++finds;
+        curFinds = finds.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (idleFinds != 0u && order.size() > 1u) evictIdle(dropped);
         if (const auto found = byKey.find(memoKey); found != byKey.end()) {
             known = !found->second.empty();
@@ -186,7 +216,7 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
                     continue;
                 }
                 if (entry->content == content) matches.emplace_back(entry, entry->columns);
-                if (latest == nullptr || entry->used > latest->used) latest = entry;
+                if (latest == nullptr || entry->used.load(std::memory_order_relaxed) > latest->used.load(std::memory_order_relaxed)) latest = entry;
             }
         }
         if (latest != nullptr) latestColumns = latest->columns;
@@ -198,8 +228,8 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
         std::lock_guard lock(mutex);
         if (renewed != nullptr) entry->columns.swap(renewed);
         if (entry->held && entry->at != order.begin()) order.splice(order.begin(), order, entry->at);
-        entry->used = ++clock;
-        entry->found = finds;
+        entry->used.store(clock.fetch_add(1u, std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+        entry->found.store(curFinds, std::memory_order_relaxed);
         (usedContent ? counts.contentHits : counts.hits)++;
         return {entry->resolved, entry->prepared};
     }
@@ -247,8 +277,8 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
     addCounts(counts, noted);
     if (noted.patchRefused != 0u) counts.refusals[refusal]++;
     (samplersOnly ? counts.samplersChanged : known ? counts.changed : counts.fresh)++;
-    entry->used = ++clock;
-    entry->found = finds;
+    entry->used.store(clock.fetch_add(1u, std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+    entry->found.store(curFinds, std::memory_order_relaxed);
     if (entry->bytes <= budget) insert(entry, dropped);
     return {resolved, entry->prepared};
 }
@@ -259,7 +289,7 @@ void TableResolutions::insert(const std::shared_ptr<Entry>& entry, Dropped& drop
     for (const auto& held : keyed) keyedBytes += held->bytes;
     const auto keyBudget = budget / 4u;
     while (!keyed.empty() && (keyed.size() >= ResolutionKeyEntries || (keyed.size() >= 4u && keyBudget != 0u && keyedBytes + entry->bytes > keyBudget))) {
-        const auto oldest = std::ranges::min_element(keyed, {}, [](const auto& held) { return held->used; });
+        const auto oldest = std::ranges::min_element(keyed, {}, [](const auto& held) { return held->used.load(std::memory_order_relaxed); });
         keyedBytes -= (*oldest)->bytes;
         bytes -= (*oldest)->bytes;
         (*oldest)->held = false;
@@ -289,16 +319,19 @@ void TableResolutions::evictEntry(const std::shared_ptr<Entry>& target, Dropped&
 }
 
 void TableResolutions::evictIdle(Dropped& dropped) {
+    const auto curFinds = finds.load(std::memory_order_relaxed);
     const auto& entry = order.back();
-    if (finds - entry->found <= idleFinds) return;
+    const auto entryFound = entry->found.load(std::memory_order_relaxed);
+    if (curFinds <= entryFound || curFinds - entryFound <= idleFinds) return;
     if (entry->resolved.use_count() == 1) return evictEntry(entry, dropped);
-    entry->found = finds;
+    entry->found.store(curFinds, std::memory_order_relaxed);
     order.splice(order.begin(), order, entry->at);
 }
 
 ResolutionCounts TableResolutions::Counts() const {
     std::lock_guard lock(mutex);
     auto out = counts;
+    out.hits += fastHits.load(std::memory_order_relaxed);
     out.held = order.size();
     out.bytes = bytes;
     return out;

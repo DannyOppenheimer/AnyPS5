@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_MAPPEDPAGES_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_MAPPEDPAGES_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace AgcDriver::Unified {
@@ -29,8 +31,10 @@ public:
 
     void Renew() {
         const auto unbinds = Residency::Unbinds();
+        if (learnedAt.load(std::memory_order_acquire) == unbinds) return;
+        std::lock_guard lock(leafMutex);
         if (learnedAt.load(std::memory_order_relaxed) == unbinds) return;
-        Clear();
+        clearLocked();
         learnedAt.store(unbinds, std::memory_order_release);
     }
 
@@ -60,10 +64,14 @@ public:
             held |= pagesOf(begin / ChunkBytes, at, stop);
             at = stop;
         }
-        auto* place = leaves[leaf].load(std::memory_order_relaxed);
+        auto* place = leaves[leaf].load(std::memory_order_acquire);
         if (place == nullptr) {
-            place = owned.emplace_back(std::make_unique<Leaf>()).get();
-            leaves[leaf].store(place, std::memory_order_release);
+            std::lock_guard lock(leafMutex);
+            place = leaves[leaf].load(std::memory_order_relaxed);
+            if (place == nullptr) {
+                place = owned.emplace_back(std::make_unique<Leaf>()).get();
+                leaves[leaf].store(place, std::memory_order_release);
+            }
         }
         (*place)[(begin - start) / ChunkBytes % LeafChunks].store(static_cast<std::uint16_t>(held), std::memory_order_release);
         return held == Whole;
@@ -74,13 +82,17 @@ public:
     }
 
     void Clear() {
+        std::lock_guard lock(leafMutex);
+        clearLocked();
+    }
+
+private:
+    void clearLocked() {
         for (auto& span : spans) span.store(0u, std::memory_order_relaxed);
         for (const auto& leaf : owned) {
             for (auto& held : *leaf) held.store(0u, std::memory_order_relaxed);
         }
     }
-
-private:
     static constexpr std::size_t SpanPlaces = 16384;
     static constexpr std::size_t LeafChunks = 1024;
     static constexpr std::uint64_t LeafBytes = LeafChunks * ChunkBytes;
@@ -110,6 +122,7 @@ private:
         return leaf != nullptr ? (*leaf)[at % LeafChunks].load(std::memory_order_acquire) : std::uint32_t{0};
     }
 
+    mutable SrwMutex leafMutex;
     std::atomic<std::uint64_t> learnedAt{0};
     std::uint64_t start = 0;
     std::size_t leafCount = 0;

@@ -378,6 +378,8 @@ void Arena::Attach(std::shared_ptr<void> owner, std::span<std::byte> bytes, std:
     room = bytes;
     base = device;
     facts = {++generations, alignment, zero};
+    factsAlignment.store(alignment, std::memory_order_relaxed);
+    factsZero.store(zero, std::memory_order_relaxed);
     generation.store(facts.generation, std::memory_order_seq_cst);
     spare.resize(count);
     for (std::size_t index = 0; index < count; ++index) spare[index] = static_cast<std::uint32_t>(count - 1u - index);
@@ -390,6 +392,8 @@ void Arena::Detach() {
     {
         std::lock_guard lock(mutex);
         generation.store(0u, std::memory_order_seq_cst);
+        factsAlignment.store(0u, std::memory_order_relaxed);
+        factsZero.store(0u, std::memory_order_relaxed);
         dropped = std::move(held);
         writers = seats;
         facts = {};
@@ -416,8 +420,13 @@ void Arena::Leave(const std::shared_ptr<Seat>& seat) {
 }
 
 Arena::Facts Arena::Current() const {
-    std::shared_lock lock(mutex);
-    return facts;
+    for (;;) {
+        const auto gen = generation.load(std::memory_order_acquire);
+        if (gen == 0u) return {};
+        const auto alignment = factsAlignment.load(std::memory_order_relaxed);
+        const auto zero = factsZero.load(std::memory_order_relaxed);
+        if (generation.load(std::memory_order_acquire) == gen) return {gen, alignment, zero};
+    }
 }
 
 std::shared_ptr<const Chunk> Arena::Take() {

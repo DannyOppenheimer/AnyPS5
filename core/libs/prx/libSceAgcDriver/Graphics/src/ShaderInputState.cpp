@@ -251,35 +251,90 @@ bool PixelEarlyZ(std::uint32_t shaderControl) {
 
 ShaderRecompiler::ShaderVertexStageInfo DecodeVertexStageInfo(std::span<const std::byte> header, std::uint64_t headerAddress, std::span<const std::uint32_t> userData, std::vector<DecodeRead>* reads, bool staticAbi, std::uint32_t hiddenUserWords) {
     if (header.empty()) return {};
-    if (header.size() < sizeof(Shader)) throw std::runtime_error("AGC graphics: shader header is smaller than the fixed AGC header");
-    Shader shader;
-    std::memcpy(&shader, header.data(), sizeof(Shader));
-    ShaderRecompiler::ShaderVertexStageInfo info{};
-    if (shader.user_data == nullptr) throw std::runtime_error("AGC graphics: missing AGC user-data header");
-    constexpr auto userDataBytes = offsetof(ShaderUserData, sharp_resource_count) + sizeof(ShaderUserData{}.sharp_resource_count);
-    const auto userDataHeader = _readHeaderPod<ShaderUserData>(header, headerAddress, shader.user_data, userDataBytes);
-    if (userDataHeader.direct_resource_count > ShaderRegs::AGC_DIRECT_RESOURCE_TYPE_COUNT) throw std::runtime_error("AGC graphics: AGC direct-resource count exceeds the known resource domain");
-    std::array<std::uint16_t, ShaderRegs::AGC_DIRECT_RESOURCE_TYPE_COUNT> directOffsets{};
-    directOffsets.fill(ShaderRegs::AGC_ILLEGAL_DIRECT_OFFSET);
-    if (userDataHeader.direct_resource_count != 0) _readHeaderArray(header, headerAddress, userDataHeader.direct_resource_offset, userDataHeader.direct_resource_count, directOffsets.data());
-    std::int32_t vertexBufferReg = -1;
-    std::int32_t vertexAttribReg = -1;
-    for (std::uint32_t type = 0; type < userDataHeader.direct_resource_count; ++type) {
-        const auto reg = directOffsets[type];
-        if (reg == ShaderRegs::AGC_ILLEGAL_DIRECT_OFFSET) continue;
-        if (type == static_cast<std::uint32_t>(ShaderRegs::AgcDirectResourceType::PtrVertexBufferTable)) vertexBufferReg = reg;
-        if (type == static_cast<std::uint32_t>(ShaderRegs::AgcDirectResourceType::PtrVertexAttribDescTable)) vertexAttribReg = reg;
+    const auto hashHeader = [](std::span<const std::byte> bytes) {
+        std::uint64_t h = 0xcbf29ce484222325ull ^ bytes.size();
+        std::size_t off = 0;
+        for (; off + 8u <= bytes.size(); off += 8u) {
+            std::uint64_t w = 0;
+            std::memcpy(&w, bytes.data() + off, sizeof(w));
+            h = (h ^ w) * 0x100000001b3ull;
+        }
+        if (off < bytes.size()) {
+            std::uint64_t tail = 0;
+            std::memcpy(&tail, bytes.data() + off, bytes.size() - off);
+            h = (h ^ tail) * 0x100000001b3ull;
+        }
+        return h ^ (h >> 33u);
+    };
+    struct ParsedVertexHeader {
+        const std::byte* data = nullptr;
+        std::size_t size = 0;
+        std::uint64_t address = 0;
+        std::uint64_t hash = 0;
+        std::int32_t vertexBufferReg = -1;
+        std::int32_t vertexAttribReg = -1;
+        std::uint32_t numSemantics = 0;
+        std::uint32_t firstSemantic = 0;
+        std::uint32_t lastSemantic = 0;
+        std::array<ShaderSemantic, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> semantics{};
+    };
+    struct HeaderCacheStorage {};
+    auto& cache = HostThreadLocal<std::array<ParsedVertexHeader, 64>, HeaderCacheStorage>();
+    const auto slot = (reinterpret_cast<std::uintptr_t>(header.data()) ^ (headerAddress >> 4u)) & 63u;
+    auto* parsed = &cache[slot];
+    const auto h = hashHeader(header);
+    if (parsed->data != header.data() || parsed->size != header.size() || parsed->address != headerAddress || parsed->hash != h) {
+        if (header.size() < sizeof(Shader)) throw std::runtime_error("AGC graphics: shader header is smaller than the fixed AGC header");
+        Shader shader;
+        std::memcpy(&shader, header.data(), sizeof(Shader));
+        if (shader.user_data == nullptr) throw std::runtime_error("AGC graphics: missing AGC user-data header");
+        constexpr auto userDataBytes = offsetof(ShaderUserData, sharp_resource_count) + sizeof(ShaderUserData{}.sharp_resource_count);
+        const auto userDataHeader = _readHeaderPod<ShaderUserData>(header, headerAddress, shader.user_data, userDataBytes);
+        if (userDataHeader.direct_resource_count > ShaderRegs::AGC_DIRECT_RESOURCE_TYPE_COUNT) throw std::runtime_error("AGC graphics: AGC direct-resource count exceeds the known resource domain");
+        std::array<std::uint16_t, ShaderRegs::AGC_DIRECT_RESOURCE_TYPE_COUNT> directOffsets{};
+        directOffsets.fill(ShaderRegs::AGC_ILLEGAL_DIRECT_OFFSET);
+        if (userDataHeader.direct_resource_count != 0) _readHeaderArray(header, headerAddress, userDataHeader.direct_resource_offset, userDataHeader.direct_resource_count, directOffsets.data());
+        std::int32_t vbReg = -1;
+        std::int32_t vaReg = -1;
+        for (std::uint32_t type = 0; type < userDataHeader.direct_resource_count; ++type) {
+            const auto reg = directOffsets[type];
+            if (reg == ShaderRegs::AGC_ILLEGAL_DIRECT_OFFSET) continue;
+            if (type == static_cast<std::uint32_t>(ShaderRegs::AgcDirectResourceType::PtrVertexBufferTable)) vbReg = reg;
+            if (type == static_cast<std::uint32_t>(ShaderRegs::AgcDirectResourceType::PtrVertexAttribDescTable)) vaReg = reg;
+        }
+        ParsedVertexHeader next{};
+        next.data = header.data();
+        next.size = header.size();
+        next.address = headerAddress;
+        next.hash = h;
+        next.vertexBufferReg = vbReg;
+        next.vertexAttribReg = vaReg;
+        if (vaReg >= 0) {
+            if (vbReg < 0) throw std::runtime_error("AGC graphics: vertex attribute table requires a vertex buffer table");
+            if (shader.num_input_semantics == 0 || shader.num_input_semantics > ShaderRecompiler::ShaderVertexStageInfo::MaxResources) throw std::runtime_error("AGC graphics: vertex semantic count is outside the supported domain");
+            if (shader.input_semantics == nullptr) throw std::runtime_error("AGC graphics: missing vertex input semantics");
+            next.numSemantics = shader.num_input_semantics;
+            _readHeaderArray(header, headerAddress, shader.input_semantics, next.numSemantics, next.semantics.data());
+            std::uint32_t firstSem = ~0u, lastSem = 0;
+            for (std::uint32_t i = 0; i < next.numSemantics; ++i) {
+                firstSem = std::min<std::uint32_t>(firstSem, next.semantics[i].semantic);
+                lastSem = std::max<std::uint32_t>(lastSem, next.semantics[i].semantic);
+            }
+            next.firstSemantic = firstSem;
+            next.lastSemantic = lastSem;
+        }
+        *parsed = next;
     }
+    ShaderRecompiler::ShaderVertexStageInfo info{};
+    const auto vertexAttribReg = parsed->vertexAttribReg;
     if (vertexAttribReg < 0) return info;
-    if (vertexBufferReg < 0) throw std::runtime_error("AGC graphics: vertex attribute table requires a vertex buffer table");
+    const auto vertexBufferReg = parsed->vertexBufferReg;
     const auto bufferWord = static_cast<std::uint32_t>(vertexBufferReg) + hiddenUserWords;
     const auto attribWord = static_cast<std::uint32_t>(vertexAttribReg) + hiddenUserWords;
     if (bufferWord + 1u >= userData.size()) throw std::runtime_error("AGC graphics: vertex buffer table pointer exceeds the user-SGPR domain");
     if (attribWord + 1u >= userData.size()) throw std::runtime_error("AGC graphics: vertex attribute table pointer exceeds the user-SGPR domain");
-    if (shader.num_input_semantics == 0 || shader.num_input_semantics > ShaderRecompiler::ShaderVertexStageInfo::MaxResources) throw std::runtime_error("AGC graphics: vertex semantic count is outside the supported domain");
-    if (shader.input_semantics == nullptr) throw std::runtime_error("AGC graphics: missing vertex input semantics");
-    std::array<ShaderSemantic, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> semantics{};
-    _readHeaderArray(header, headerAddress, shader.input_semantics, shader.num_input_semantics, semantics.data());
+    const auto numInputSemantics = parsed->numSemantics;
+    const auto& semantics = parsed->semantics;
     const auto attribTableAddr = static_cast<std::uint64_t>(userData[attribWord]) | (static_cast<std::uint64_t>(userData[attribWord + 1u]) << 32u);
     const auto bufferTableAddr = static_cast<std::uint64_t>(userData[bufferWord]) | (static_cast<std::uint64_t>(userData[bufferWord + 1u]) << 32u);
     if (!staticAbi && attribTableAddr == 0) throw std::runtime_error("AGC graphics: null vertex attribute table address");
@@ -295,15 +350,12 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeVertexStageInfo(std::span<const st
         read.size = static_cast<std::uint32_t>(bytes.size());
         read.word = word;
     };
-    if (reads != nullptr) reads->reserve(reads->size() + 2u * shader.num_input_semantics);
+    if (reads != nullptr) reads->reserve(reads->size() + 2u * numInputSemantics);
     std::array<std::uint32_t, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> attribWords{};
     std::array<std::array<std::uint32_t, 4>, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> sharpWords{};
     if (!staticAbi) {
-        std::uint32_t firstSemantic = ~0u, lastSemantic = 0;
-        for (std::uint32_t i = 0; i < shader.num_input_semantics; ++i) {
-            firstSemantic = std::min<std::uint32_t>(firstSemantic, semantics[i].semantic);
-            lastSemantic = std::max<std::uint32_t>(lastSemantic, semantics[i].semantic);
-        }
+        const auto firstSemantic = parsed->firstSemantic;
+        const auto lastSemantic = parsed->lastSemantic;
         const auto readWords = [](std::uint64_t base, std::uint32_t stride, std::uint32_t first, std::uint32_t last, std::vector<std::uint32_t>& words, auto&& wanted) {
             const auto wordsPer = stride / 4u;
             words.assign(static_cast<std::size_t>(last - first + 1u) * wordsPer, 0u);
@@ -319,26 +371,26 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeVertexStageInfo(std::span<const st
         };
         struct TableStorage {};
         auto& table = HostThreadLocal<std::vector<std::uint32_t>, TableStorage>();
-        readWords(attribTableAddr, 4u, firstSemantic, lastSemantic, table, [&](std::uint32_t semantic) { return std::any_of(semantics.begin(), semantics.begin() + shader.num_input_semantics, [&](const ShaderSemantic& candidate) { return candidate.semantic == semantic; }); });
+        readWords(attribTableAddr, 4u, firstSemantic, lastSemantic, table, [&](std::uint32_t semantic) { return std::any_of(semantics.begin(), semantics.begin() + numInputSemantics, [&](const ShaderSemantic& candidate) { return candidate.semantic == semantic; }); });
         std::uint32_t firstIndex = ~0u, lastIndex = 0;
-        for (std::uint32_t i = 0; i < shader.num_input_semantics; ++i) {
+        for (std::uint32_t i = 0; i < numInputSemantics; ++i) {
             attribWords[i] = table[semantics[i].semantic - firstSemantic];
             const auto index = attribWords[i] & 0x1fu;
             if (index >= ShaderRecompiler::ShaderVertexStageInfo::MaxResources) throw std::runtime_error("AGC graphics: vertex buffer index exceeds the supported domain");
             firstIndex = std::min(firstIndex, index);
             lastIndex = std::max(lastIndex, index);
         }
-        if (shader.num_input_semantics != 0) {
+        if (numInputSemantics != 0) {
             struct SharpsStorage {};
             auto& sharps = HostThreadLocal<std::vector<std::uint32_t>, SharpsStorage>();
-            readWords(bufferTableAddr, 16u, firstIndex, lastIndex, sharps, [&](std::uint32_t index) { return std::any_of(attribWords.begin(), attribWords.begin() + shader.num_input_semantics, [&](std::uint32_t word) { return (word & 0x1fu) == index; }); });
-            for (std::uint32_t i = 0; i < shader.num_input_semantics; ++i) {
+            readWords(bufferTableAddr, 16u, firstIndex, lastIndex, sharps, [&](std::uint32_t index) { return std::any_of(attribWords.begin(), attribWords.begin() + numInputSemantics, [&](std::uint32_t word) { return (word & 0x1fu) == index; }); });
+            for (std::uint32_t i = 0; i < numInputSemantics; ++i) {
                 const auto index = attribWords[i] & 0x1fu;
                 std::copy_n(sharps.begin() + static_cast<std::ptrdiff_t>((index - firstIndex) * 4u), 4, sharpWords[i].begin());
             }
         }
     }
-    for (std::uint32_t i = 0; i < shader.num_input_semantics; ++i) {
+    for (std::uint32_t i = 0; i < numInputSemantics; ++i) {
         const auto& semantic = semantics[i];
         if (semantic.static_vb_index == 1 || semantic.static_attribute == 1) throw std::runtime_error("AGC graphics: statically bound vertex attributes are not implemented");
         if (staticAbi) {
