@@ -3,12 +3,18 @@ if(TARGET agc_driver_unified_draw_offsets_tests)
     set_tests_properties(agc_driver_unified_draw_offsets PROPERTIES TIMEOUT 90)
 endif()
 if(TARGET agc_driver_unified_draw_offsets_tests)
-    add_test(NAME agc_driver_unified_draw_offsets_pair_first COMMAND agc_driver_unified_draw_offsets_tests)
-    set_tests_properties(agc_driver_unified_draw_offsets_pair_first PROPERTIES
-        TIMEOUT 90 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1;APS5_TEST_PAIR_FIRST=1")
-    if(WIN32)
-        set_tests_properties(agc_driver_unified_draw_offsets_pair_first PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-    endif()
+    foreach(variant IN ITEMS "pair_first APS5_TEST_PAIR_FIRST=1" "single APS5_RECODE_DRAW_PACK=0")
+        separate_arguments(variant)
+        list(GET variant 0 suffix)
+        list(GET variant 1 setting)
+        set(name agc_driver_unified_draw_offsets_${suffix})
+        add_test(NAME ${name} COMMAND agc_driver_unified_draw_offsets_tests)
+        set_tests_properties(${name} PROPERTIES
+            TIMEOUT 90 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1;${setting}")
+        if(WIN32)
+            set_tests_properties(${name} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
 endif()

@@ -235,7 +235,7 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::placeInputs(Hand& hand,
         const auto& span = pack.spans[place];
         if (span.aliased) return BlockStop::Aliased;
         if (span.bytes <= DrawInputs::InputCopyLimitBytes && !chainClean(span.address, span.bytes, true)) {
-            if (holdsGpuResults(recorder, span.address, span.bytes)) return BlockStop::Input;
+            if (holdsGpuResults(recorder, span.address, span.bytes) || !rangeReadableCached(span.address, span.bytes)) return BlockStop::Input;
             hand.packCopies.push_back(place);
             continue;
         }
