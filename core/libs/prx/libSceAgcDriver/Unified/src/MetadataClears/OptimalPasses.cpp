@@ -171,6 +171,66 @@ bool MetadataClears::applyCmaskOptimal(Graphics::Recorder& recorder, const Targe
     return true;
 }
 
+void MetadataClears::ExpandSingleIfPending(Graphics::Recorder& recorder, std::uint64_t address, const VulkanSurface& surface) {
+    if (surface.Compressed()) return;
+    const auto elementBytes = Graphics::BytesPerElement(surface.Resource().format);
+    if (elementBytes != 1u && elementBytes != 2u && elementBytes != 4u && elementBytes != 8u && elementBytes != 16u) return;
+    Target target;
+    {
+        std::shared_lock lock(mutex);
+        const auto found = targets.find(address);
+        if (found == targets.end() || !found->second.dccPending || found->second.dcc == 0u || found->second.dccKeys == 0u || found->second.bytes < 256u) return;
+        target = found->second;
+    }
+    const auto blockCount = std::min<std::uint64_t>(target.dccKeys, target.bytes / 256u);
+    if (blockCount == 0u) return;
+    const auto surfaceBytes = blockCount * 256u;
+    RouteMemory::OwnedSpan dccSpan;
+    if (!RouteMemory::ServeOwned(context, target.dcc, target.dccKeys, &dccSpan) || dccSpan.handle == 0u || target.dcc < dccSpan.origin) return;
+    RouteMemory::OwnedSpan surfSpan;
+    if (!RouteMemory::ServeOwned(context, address, surfaceBytes, &surfSpan) || surfSpan.handle == 0u || address < surfSpan.origin) return;
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
+    const auto dccOffset = target.dcc - dccSpan.origin;
+    const auto dccDescOff = dccOffset - dccOffset % alignment;
+    const auto dccBase = dccOffset - dccDescOff;
+    const auto surfOffset = address - surfSpan.origin;
+    const auto surfDescOff = surfOffset - surfOffset % alignment;
+    const auto surfBase = surfOffset - surfDescOff;
+    if ((surfBase & 3u) != 0u) return;
+    if (dccOptSetLayout == VK_NULL_HANDLE) createOptimalShared();
+    std::string reason;
+    const auto set = allocateOptimalSet(recorder, dccOptSetLayout, reason);
+    if (set == VK_NULL_HANDLE) return;
+    const VkDescriptorBufferInfo keyInfo{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(dccSpan.handle)), dccDescOff, (dccBase + target.dccKeys + 3u) & ~std::uint64_t{3u}};
+    const VkDescriptorBufferInfo surfInfo{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(surfSpan.handle)), surfDescOff, (surfBase + surfaceBytes + 3u) & ~std::uint64_t{3u}};
+    std::array<VkWriteDescriptorSet, 2> writes{};
+    for (std::uint32_t index = 0; index < writes.size(); ++index) {
+        writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[index].dstSet = set;
+        writes[index].dstBinding = index;
+        writes[index].descriptorCount = 1;
+        writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    }
+    writes[0].pBufferInfo = &keyInfo;
+    writes[1].pBufferInfo = &surfInfo;
+    context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    const auto commands = recorder.Commands();
+    if (RouteMemory::UploadsPendingNow()) {
+        std::vector<std::shared_ptr<void>> kept;
+        static_cast<void>(RouteMemory::RecordUploads(commands, kept));
+        for (auto& object : kept) recorder.Keep(std::move(object));
+    }
+    Sync2::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    context.BindComputePipeline(commands, dccSinglePipeline);
+    context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, dccSingleLayout, 0, 1, &set, 0, nullptr);
+    const DccSingleExpandPush push{static_cast<std::uint32_t>(dccBase), static_cast<std::uint32_t>(blockCount), static_cast<std::uint32_t>(surfBase >> 2u), elementBytes};
+    context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, dccSingleLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    const auto x = static_cast<std::uint32_t>(std::min<std::uint64_t>(blockCount, MaxGroups));
+    const auto y = static_cast<std::uint32_t>((blockCount + x - 1u) / x);
+    context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, x, y, 1);
+    Sync2::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+}
+
 bool MetadataClears::applyDccOptimal(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason) {
     const auto& resource = surface.Resource();
     const auto elementBytes = Graphics::BytesPerElement(resource.format);

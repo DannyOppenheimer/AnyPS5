@@ -1226,7 +1226,7 @@ private:
     void noteChainStep(Graphics::Recorder* recorder, const char* step);
     bool recordWithSlots(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, const Pm4::DrawParameters& parameters, std::string& reason);
     void rememberPass(Graphics::Recorder& recorder, bool onPass, std::optional<std::uint64_t> seeded, RecordPlans::PassCheck result, std::uint64_t keyShape, std::uint64_t key, std::uintptr_t pipelineHandle, std::uint64_t framebufferExtent, const std::shared_ptr<Graphics::Framebuffer>& framebuffer);
-    [[nodiscard]] static bool writtenByCard(const Images::SurfaceKey& key);
+    [[nodiscard]] bool writtenByCard(const Images::SurfaceKey& key) const;
     std::shared_ptr<Images::Surface> targetRecord(const Context& context, const Graphics::ColorTarget& color, VkImageView& view);
 
     static bool layered(std::uint32_t dimension) {

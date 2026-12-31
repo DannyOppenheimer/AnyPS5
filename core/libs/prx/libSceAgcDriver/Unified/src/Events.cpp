@@ -524,6 +524,21 @@ bool ChangeLog::ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t by
     return sleptIn(address, bytes) || isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return mark.bucket.epochWithoutOwner.load(std::memory_order_acquire) > stamp; });
 }
 
+bool ChangeLog::LatestHasOwnerlessWrite(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0) return false;
+    if (sleptIn(address, bytes) || isWide(address, bytes)) return true;
+    Seen block;
+    return anyIn(address, bytes, 0u, [&](const Mark& mark) {
+        const auto seen = read(mark.bucket);
+        if (mark.isBlock) {
+            block = seen;
+            return false;
+        }
+        const auto latest = block.epoch > seen.epoch ? block : seen;
+        return latest.epoch != 0u && latest.owner == 0u;
+    });
+}
+
 std::uint64_t ChangeLog::NoteCpu(std::uint64_t address, std::uint64_t bytes, const char* source) {
     return noteImpl(address, bytes, 0, source, true);
 }

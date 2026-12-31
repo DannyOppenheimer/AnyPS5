@@ -98,7 +98,9 @@ inline void DrawRecorder::drainSurfaces(const Context& context, Graphics::Record
     }
 }
 
-inline bool DrawRecorder::writtenByCard(const Images::SurfaceKey& key) {
+inline bool DrawRecorder::writtenByCard(const Images::SurfaceKey& key) const {
+    if (runNotes.Pending() && runNotes.Touches(key.address, key.bytes)) return false;
+    if (Events::Shared().LatestHasOwnerlessWrite(key.address, key.bytes)) return false;
     return Events::GpuWrites().ChangedSincePrecise(key.address, key.bytes, 0u, Events::TargetOwner);
 }
 

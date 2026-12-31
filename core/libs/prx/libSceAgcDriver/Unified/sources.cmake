@@ -16,6 +16,7 @@ if(ANYPS5_GPU_BACKEND STREQUAL "unified")
         "DccClear.comp|DccClear|DCC_CLEAR_SPV"
         "DccClearVolume.comp|DccClearVolume|DCC_CLEAR_VOLUME_SPV"
         "DccScan.comp|DccScan|DCC_SCAN_SPV"
+        "DccSingleExpand.comp|DccSingleExpand|DCC_SINGLE_EXPAND_SPV"
         "DccColorClear.vert|DccColorClearVert|DCC_COLOR_CLEAR_VERT_SPV"
         "DccColorClearFloat.frag|DccColorClearFloatFrag|DCC_COLOR_CLEAR_FLOAT_FRAG_SPV"
         "DccColorClearUint.frag|DccColorClearUintFrag|DCC_COLOR_CLEAR_UINT_FRAG_SPV"

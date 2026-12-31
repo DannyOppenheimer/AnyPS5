@@ -363,7 +363,36 @@ void testAThreadKnowsWhatItNoted() {
     Expect(!ThreadNotesSince(full, ranges), "a thread that noted more than it keeps says so");
 }
 
+void testLatestHasOwnerlessWrite() {
+    ChangeLog log;
+    const std::uintptr_t record = 0x1001;
+    const auto blockBytes = BucketBytes * BucketsPerBlock;
+    const auto area = Base + 0x10000000ull;
+    Expect(!log.LatestHasOwnerlessWrite(area, BucketBytes), "untouched memory has no latest ownerless write");
+    static_cast<void>(log.Note(area, 0x1000, record));
+    Expect(!log.LatestHasOwnerlessWrite(area, 0x1000), "an owned write alone is not ownerless");
+    static_cast<void>(log.Note(area, 0x1000, 0u));
+    Expect(log.LatestHasOwnerlessWrite(area, 0x1000), "an ownerless write after an owned write makes raw memory newest");
+    static_cast<void>(log.Note(area, 0x1000, record));
+    Expect(!log.LatestHasOwnerlessWrite(area, 0x1000), "a later owned write supersedes the earlier ownerless write");
+
+    const auto wide = area + 4u * blockBytes;
+    static_cast<void>(log.Note(wide, 2u * blockBytes, record));
+    Expect(!log.LatestHasOwnerlessWrite(wide, 2u * blockBytes), "a block-wide owned write is not ownerless");
+    static_cast<void>(log.Note(wide, 2u * blockBytes, 0u));
+    Expect(log.LatestHasOwnerlessWrite(wide, 2u * blockBytes), "a block-wide ownerless write (such as DMA_FILL) supersedes the owned block write");
+    static_cast<void>(log.Note(wide + BucketBytes * 3u, BucketBytes, record));
+    Expect(!log.LatestHasOwnerlessWrite(wide + BucketBytes * 3u, BucketBytes), "a later bucket owned write supersedes an older block ownerless write on that bucket");
+    Expect(log.LatestHasOwnerlessWrite(wide + BucketBytes * 4u, BucketBytes), "sibling buckets inside the block still see the block ownerless write");
+    static_cast<void>(log.Note(wide, 2u * blockBytes, record));
+    Expect(!log.LatestHasOwnerlessWrite(wide, 2u * blockBytes), "a later block-wide owned write supersedes the block ownerless write");
+    static_cast<void>(log.Note(wide + BucketBytes * 5u, BucketBytes, 0u));
+    Expect(log.LatestHasOwnerlessWrite(wide, 2u * blockBytes), "a later bucket ownerless write inside an owned block is detected");
+    Expect(!log.LatestHasOwnerlessWrite(wide, 0u), "zero bytes returns false");
+}
+
 int main() {
+    testLatestHasOwnerlessWrite();
     testALookNeverPassesANote();
     testPartsAnswerLikeAllNotes();
     testStoredPagesAnswerLikeAllNotes();

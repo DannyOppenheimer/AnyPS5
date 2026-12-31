@@ -90,6 +90,7 @@ public:
     [[nodiscard]] std::uint64_t PendingGeneration() const noexcept { return pendingGeneration.load(std::memory_order_acquire); }
     [[nodiscard]] bool Pending(std::uint64_t target, std::uint64_t bytes) const;
     [[nodiscard]] bool CanApplyOptimal(std::uint64_t target, const VulkanSurface& surface) const;
+    void ExpandSingleIfPending(Graphics::Recorder& recorder, std::uint64_t target, const VulkanSurface& surface);
     bool Apply(Graphics::Recorder& recorder, std::uint64_t target, VulkanSurface& surface, std::string& reason);
     [[nodiscard]] MetadataCounts TakeCounts();
     [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeExpanded();
@@ -196,9 +197,11 @@ private:
     VkDescriptorSetLayout dccOptSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout cmaskOptSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout dccScanLayout = VK_NULL_HANDLE;
+    VkPipelineLayout dccSingleLayout = VK_NULL_HANDLE;
     VkPipelineLayout dccOptClearLayout = VK_NULL_HANDLE;
     VkPipelineLayout cmaskOptClearLayout = VK_NULL_HANDLE;
     VkPipeline dccScanPipeline = VK_NULL_HANDLE;
+    VkPipeline dccSinglePipeline = VK_NULL_HANDLE;
     VkShaderModule dccOptVert = VK_NULL_HANDLE;
     std::array<VkShaderModule, 3> dccOptFrags{};
     VkShaderModule cmaskOptVert = VK_NULL_HANDLE;

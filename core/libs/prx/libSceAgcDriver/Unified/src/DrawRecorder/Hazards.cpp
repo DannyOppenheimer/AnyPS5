@@ -57,6 +57,7 @@ inline void DrawRecorder::applyMetadataClear(const Context& context, const std::
         if (vulkan == nullptr) return;
     }
     if (vulkan->PendingClear()) vulkan->FlushPendingClear(context.recorder->Commands());
+    if (record->state != Images::State::Ready || record->refreshing) metadataClears->ExpandSingleIfPending(*context.recorder, record->key.address, *vulkan);
     drainSurfaces(context, *context.recorder);
     std::string reason;
     const bool applied = metadataClears->Apply(*context.recorder, record->key.address, *vulkan, reason);

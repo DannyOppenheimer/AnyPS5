@@ -28,6 +28,7 @@ MetadataClears::~MetadataClears() {
         if (pass.renderPass != VK_NULL_HANDLE) destroyRenderPass(context.device, pass.renderPass, nullptr);
     }
     if (dccScanPipeline != VK_NULL_HANDLE) destroyPipeline(context.device, dccScanPipeline, nullptr);
+    if (dccSinglePipeline != VK_NULL_HANDLE) destroyPipeline(context.device, dccSinglePipeline, nullptr);
     if (dccOptVert != VK_NULL_HANDLE) destroyShaderModule(context.device, dccOptVert, nullptr);
     for (auto& mod : dccOptFrags) {
         if (mod != VK_NULL_HANDLE) destroyShaderModule(context.device, mod, nullptr);
@@ -37,6 +38,7 @@ MetadataClears::~MetadataClears() {
         if (mod != VK_NULL_HANDLE) destroyShaderModule(context.device, mod, nullptr);
     }
     if (dccScanLayout != VK_NULL_HANDLE) destroyPipelineLayout(context.device, dccScanLayout, nullptr);
+    if (dccSingleLayout != VK_NULL_HANDLE) destroyPipelineLayout(context.device, dccSingleLayout, nullptr);
     if (dccOptClearLayout != VK_NULL_HANDLE) destroyPipelineLayout(context.device, dccOptClearLayout, nullptr);
     if (cmaskOptClearLayout != VK_NULL_HANDLE) destroyPipelineLayout(context.device, cmaskOptClearLayout, nullptr);
     if (dccOptSetLayout != VK_NULL_HANDLE) destroySetLayout(context.device, dccOptSetLayout, nullptr);

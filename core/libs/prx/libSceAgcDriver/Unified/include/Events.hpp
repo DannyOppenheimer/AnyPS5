@@ -111,6 +111,7 @@ public:
     [[nodiscard]] ChangeLogCounts Counts() const;
     [[nodiscard]] std::uintptr_t ChangedOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
+    [[nodiscard]] bool LatestHasOwnerlessWrite(std::uint64_t address, std::uint64_t bytes) const;
     std::uint64_t NoteCpu(std::uint64_t address, std::uint64_t bytes, const char* source);
     std::uint64_t NoteCpuFound(std::uint64_t address, std::uint64_t bytes, const char* source);
     [[nodiscard]] bool StoredSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;

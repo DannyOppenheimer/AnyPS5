@@ -70,6 +70,9 @@ void MetadataClears::createOptimalShared() {
     plInfo.pushConstantRangeCount = 1;
     plInfo.pPushConstantRanges = &scanRange;
     Graphics::Check(createPipelineLayout(context.device, &plInfo, nullptr, &dccScanLayout), "vkCreatePipelineLayout recode optimal DCC scan");
+    const VkPushConstantRange singleRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DccSingleExpandPush)};
+    plInfo.pPushConstantRanges = &singleRange;
+    Graphics::Check(createPipelineLayout(context.device, &plInfo, nullptr, &dccSingleLayout), "vkCreatePipelineLayout recode DCC single expand");
     const VkPushConstantRange dccClearRange{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(DccOptPush)};
     plInfo.pPushConstantRanges = &dccClearRange;
     Graphics::Check(createPipelineLayout(context.device, &plInfo, nullptr, &dccOptClearLayout), "vkCreatePipelineLayout recode optimal DCC clear");
@@ -91,6 +94,15 @@ void MetadataClears::createOptimalShared() {
     }
     context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, scanMod, nullptr);
     Graphics::Check(created, "vkCreateComputePipelines recode optimal DCC scan");
+    const auto singleMod = Graphics::CreateShaderModule(context, DCC_SINGLE_EXPAND_SPV, sizeof(DCC_SINGLE_EXPAND_SPV), "vkCreateShaderModule recode DCC single expand");
+    scanPipeInfo.stage.module = singleMod;
+    scanPipeInfo.layout = dccSingleLayout;
+    {
+        auto pipelineCacheLock = context.LockPipelineCacheForUse();
+        created = context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, context.pipelineCache, 1, &scanPipeInfo, nullptr, &dccSinglePipeline);
+    }
+    context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, singleMod, nullptr);
+    Graphics::Check(created, "vkCreateComputePipelines recode DCC single expand");
     dccOptVert = Graphics::CreateShaderModule(context, DCC_COLOR_CLEAR_VERT_SPV, sizeof(DCC_COLOR_CLEAR_VERT_SPV), "vkCreateShaderModule recode optimal DCC vert");
     dccOptFrags[0] = Graphics::CreateShaderModule(context, DCC_COLOR_CLEAR_FLOAT_FRAG_SPV, sizeof(DCC_COLOR_CLEAR_FLOAT_FRAG_SPV), "vkCreateShaderModule recode optimal DCC float frag");
     dccOptFrags[1] = Graphics::CreateShaderModule(context, DCC_COLOR_CLEAR_UINT_FRAG_SPV, sizeof(DCC_COLOR_CLEAR_UINT_FRAG_SPV), "vkCreateShaderModule recode optimal DCC uint frag");

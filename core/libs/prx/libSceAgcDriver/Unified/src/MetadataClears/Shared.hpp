@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ShaderStages.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Sync2.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include "prx/libSceAgcDriver/Unified/shaders/CmaskColorClearFloatFrag_spv.h"
 #include "prx/libSceAgcDriver/Unified/shaders/CmaskColorClearSintFrag_spv.h"
@@ -24,6 +25,7 @@
 #include "prx/libSceAgcDriver/Unified/shaders/DccColorClearUintFrag_spv.h"
 #include "prx/libSceAgcDriver/Unified/shaders/DccColorClearVert_spv.h"
 #include "prx/libSceAgcDriver/Unified/shaders/DccScan_spv.h"
+#include "prx/libSceAgcDriver/Unified/shaders/DccSingleExpand_spv.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +59,13 @@ struct DccScanPush {
     std::uint32_t count = 0;
     std::uint32_t overExpanded = 0;
     std::uint32_t diag = 0;
+};
+
+struct DccSingleExpandPush {
+    std::uint32_t dccBase = 0;
+    std::uint32_t blockCount = 0;
+    std::uint32_t surfaceWordBase = 0;
+    std::uint32_t elementBytes = 0;
 };
 
 struct DccOptPush {

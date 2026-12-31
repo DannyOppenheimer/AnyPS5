@@ -1,0 +1,44 @@
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Keys { uint words[]; } keys;
+layout(set = 0, binding = 1, std430) buffer Surface { uint words[]; } surface;
+
+layout(push_constant) uniform Push {
+    uint dccBase;
+    uint blockCount;
+    uint surfaceWordBase;
+    uint elementBytes;
+} push;
+
+uint keyAt(uint index) {
+    uint byteAddress = push.dccBase + index;
+    return (keys.words[byteAddress >> 2u] >> ((byteAddress & 3u) * 8u)) & 0xffu;
+}
+
+void main() {
+    uint block = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (block >= push.blockCount) return;
+    if (keyAt(block) != 0x10u) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint blockWordBase = push.surfaceWordBase + block * 64u;
+    uint value;
+    if (push.elementBytes == 1u) {
+        uint b0 = surface.words[blockWordBase] & 0xffu;
+        value = b0 * 0x01010101u;
+    } else if (push.elementBytes == 2u) {
+        uint h0 = surface.words[blockWordBase] & 0xffffu;
+        value = h0 | (h0 << 16u);
+    } else if (push.elementBytes == 4u) {
+        value = surface.words[blockWordBase];
+    } else if (push.elementBytes == 8u) {
+        value = surface.words[blockWordBase + (lane & 1u)];
+    } else {
+        value = surface.words[blockWordBase + (lane & 3u)];
+    }
+    barrier();
+    if (push.elementBytes < 4u || lane >= (push.elementBytes >> 2u)) {
+        surface.words[blockWordBase + lane] = value;
+    }
+}
