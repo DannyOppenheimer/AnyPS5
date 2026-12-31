@@ -1492,9 +1492,17 @@ extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes
 #ifdef _WIN32
         MEMORY_BASIC_INFORMATION memory{};
         if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
-            (memory.Protect & PAGE_GUARD) != 0 ||
-            (memory.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
-        address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+            (memory.Protect & PAGE_GUARD) != 0) return false;
+        const auto regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        if ((memory.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+            std::uintptr_t armedEnd = 0;
+            bool armedReadable = false;
+            bool armedWritable = false;
+            if (!GuestArena::GuestArenaArmedProtection_nid_no_patch(address, &armedEnd, &armedReadable, &armedWritable) || !armedReadable) return false;
+            address = std::min(regionEnd, armedEnd);
+        } else {
+            address = regionEnd;
+        }
 #elif defined(__linux__)
         const auto mapping = HostMapping::Find(address, "GuestReadable");
         if (!mapping) return false;
@@ -1542,6 +1550,13 @@ static bool WatchedWritable(std::uintptr_t address, std::uintptr_t* end) {
     if (GuestArena::GuestArenaProtection_nid_postfix(address, &protection)) {
         *end = std::min(*end, (address & ~(page - 1)) + page);
         return (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+    }
+    std::uintptr_t armedEnd = 0;
+    bool armedReadable = false;
+    bool armedWritable = false;
+    if (GuestArena::GuestArenaArmedProtection_nid_no_patch(address, &armedEnd, &armedReadable, &armedWritable)) {
+        *end = std::min(*end, armedEnd);
+        return armedWritable;
     }
 #elif defined(__linux__)
     std::uintptr_t armedEnd = 0;

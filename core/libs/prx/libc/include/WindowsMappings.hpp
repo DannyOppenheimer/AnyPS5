@@ -795,6 +795,45 @@ public:
         return true;
     }
 
+    bool ArmedProtection(std::uintptr_t address, std::uintptr_t* end, bool* readable, bool* writable) {
+        const auto page = address & ~(subpageBytes - 1);
+        if (coreCaps.At(page) == CapNone) {
+            if (end != nullptr) *end = coreCaps.RunEnd(page, UINTPTR_MAX);
+            return false;
+        }
+        std::shared_lock lock(mutex);
+        const auto cap = coreCaps.At(page);
+        if (cap == CapNone) {
+            if (end != nullptr) *end = coreCaps.RunEnd(page, UINTPTR_MAX);
+            return false;
+        }
+        const auto base = page & ~(pageBytes - 1);
+        const auto found = views.find(base);
+        if (found != views.end()) {
+            const auto prot = found->second.protection & 0xffu;
+            const bool isReadable = prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY;
+            const bool isWritable = isReadable && (prot == PAGE_READWRITE || prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
+            if (readable != nullptr) *readable = isReadable;
+            if (writable != nullptr) *writable = isWritable;
+            if (end != nullptr) *end = std::min(base + pageBytes, coreCaps.RunEnd(page, base + pageBytes));
+            return true;
+        }
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(page), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT || (memory.Protect & PAGE_GUARD) != 0 || (memory.Protect & 0xffu) != capped(PAGE_READWRITE, cap)) {
+            if (end != nullptr) *end = page + subpageBytes;
+            return false;
+        }
+        if (readable != nullptr) *readable = true;
+        if (writable != nullptr) *writable = true;
+        if (end != nullptr) {
+            auto limit = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+            const auto nextView = views.lower_bound(base + pageBytes);
+            if (nextView != views.end() && nextView->first < limit) limit = nextView->first;
+            *end = coreCaps.RunEnd(page, limit);
+        }
+        return true;
+    }
+
 #ifdef APS5_COUNT_MAPPING_QUERIES
     void CollectWork(std::uint64_t* systemCalls, std::uint64_t* pieces) {
         std::lock_guard lock(mutex);
@@ -2821,6 +2860,7 @@ private:
 
     void reset(std::uintptr_t address, std::size_t bytes) {
         mutex.Replace();
+        if (bytes != 0) coreCaps.Set(address & ~(subpageBytes - 1), (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1), CapNone);
         disown(address, address + bytes);
         forgetOwnedPending(address, address + bytes);
         forgetZero(address, address + bytes);

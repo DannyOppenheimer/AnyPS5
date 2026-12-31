@@ -858,6 +858,7 @@ struct PageStates {
     std::once_flag once;
     std::atomic<bool> ready{false};
     PageSpan arena;
+    PageSpan overflow;
     PageSpan image;
     PageSpan window;
 
@@ -866,12 +867,14 @@ struct PageStates {
     PageSpan* spanOf(std::uintptr_t address) {
         if (image.covers(address)) return &image;
         if (arena.covers(address)) return &arena;
+        if (overflow.covers(address)) return &overflow;
         if (window.covers(address)) return &window;
         return nullptr;
     }
 
     void forget(std::uintptr_t address, std::size_t bytes) {
         arena.forget(address, bytes);
+        overflow.forget(address, bytes);
         image.forget(address, bytes);
         window.forget(address, bytes);
     }
@@ -879,13 +882,13 @@ struct PageStates {
     std::atomic<std::uint64_t> accessSerial{0};
 
     void record(std::uintptr_t base, std::uintptr_t regionEnd, bool readable, bool writable, std::uint64_t generation, std::uint64_t access, std::uint64_t publication) {
-        for (PageSpan* span : {&arena, &image, &window}) {
+        for (PageSpan* span : {&arena, &overflow, &image, &window}) {
             if (span->size == 0 || regionEnd <= span->base || base >= span->base + span->size) continue;
             const std::uint8_t value = readable ? static_cast<std::uint8_t>(PageReadable | (writable ? PageWritable : 0u)) : PageInaccessible;
             const auto first = std::max(base, span->base);
             const auto last = std::min(regionEnd, span->base + span->size);
 #ifdef _WIN32
-            if (span == &arena && GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, static_cast<std::size_t>(last - first))) continue;
+            if ((span == &arena || span == &overflow) && GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, static_cast<std::size_t>(last - first))) continue;
 #endif
             span->store(first, last, value);
             if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation || accessSerial.load(std::memory_order_acquire) != access ||
@@ -896,7 +899,7 @@ struct PageStates {
     }
 
     void forgetInaccessible(std::uintptr_t address, std::size_t bytes) {
-        for (PageSpan* span : {&arena, &image, &window}) {
+        for (PageSpan* span : {&arena, &overflow, &image, &window}) {
             if (span->size == 0 || bytes == 0 || address >= span->base + span->size || address + bytes <= span->base) continue;
             const auto last = std::min(address + bytes, span->base + span->size);
             for (auto at = std::max(address, span->base) & ~static_cast<std::uintptr_t>(PageBytes - 1); at < last; at += PageBytes) {
@@ -998,8 +1001,11 @@ void PageStates::initialize() {
         GuestArena::GuestArenaRange_nid_postfix(&arena.base, &arena.size);
 #ifdef _WIN32
         const bool arenaCached = arena.allocate(true);
+        GuestArena::GuestArenaOverflowRange_nid_no_patch(&overflow.base, &overflow.size);
+        const bool overflowCached = overflow.allocate(true);
 #else
         const bool arenaCached = arena.allocate(false);
+        const bool overflowCached = false;
 #endif
         bool imageCached = false;
 #ifdef _WIN32
@@ -1028,11 +1034,11 @@ void PageStates::initialize() {
         int windowError = 0;
         GuestArena::GuestArenaMapperWindow_nid_no_patch(&window.base, &window.size, &windowError);
         const auto overlaps = [&](const PageSpan& other) { return other.size != 0 && window.base < other.base + other.size && other.base < window.base + window.size; };
-        if (overlaps(arena) || overlaps(image)) window = {};
+        if (overlaps(arena) || overlaps(overflow) || overlaps(image)) window = {};
         const bool windowCached = window.allocate(true);
         GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&invalidateAllocatedMemory);
         forgetTracked.store(true, std::memory_order_release);
-        if (arenaCached || imageCached || windowCached) {
+        if (arenaCached || overflowCached || imageCached || windowCached) {
             GuestWriteWatch::GuestWriteWatchSetPublicationInvalidator_nid_postfix(&ForgetPublicationRange);
             GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
         }
@@ -1155,6 +1161,13 @@ bool readTrappedAccessible(std::uintptr_t begin, std::uintptr_t end) {
         MEMORY_BASIC_INFORMATION memory{};
         if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return false;
         if (memory.Protect == PAGE_NOACCESS) {
+            std::uintptr_t armedEnd = 0;
+            bool armedReadable = false;
+            bool armedWritable = false;
+            if (GuestArena::GuestArenaArmedProtection_nid_no_patch(cursor, &armedEnd, &armedReadable, &armedWritable) && armedReadable) {
+                cursor = std::min(end, armedEnd);
+                continue;
+            }
             const auto [installedBegin, installedEnd] = firstTrappedRun(cursor, end);
             if (installedBegin > cursor) return false;
             cursor = installedEnd;
@@ -1215,6 +1228,20 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const auto base = reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
         if (memory.RegionSize > std::numeric_limits<std::uintptr_t>::max() - base || base + memory.RegionSize <= cursor) return false;
         const auto regionEnd = base + memory.RegionSize;
+        if (memory.State == MEM_COMMIT && (memory.Protect & PAGE_GUARD) == 0) {
+            std::uintptr_t armedEnd = 0;
+            bool armedReadable = false;
+            bool armedWritable = false;
+            if (GuestArena::GuestArenaArmedProtection_nid_no_patch(cursor, &armedEnd, &armedReadable, &armedWritable)) {
+                const auto runEnd = std::min(regionEnd, armedEnd);
+                const auto next = std::min(end, runEnd);
+                constexpr auto mask = static_cast<std::uintptr_t>(PageBytes - 1);
+                pages.record(cursor & ~mask, (runEnd + mask) & ~mask, armedReadable, armedReadable && armedWritable, generation, access, publication);
+                if (!emit(PageRun{cursor, next, armedReadable, armedReadable && armedWritable})) return true;
+                cursor = next;
+                continue;
+            }
+        }
         std::uint32_t logicalProtection = memory.Protect;
         GuestArena::GuestArenaProtection_nid_postfix(cursor, &logicalProtection);
         const auto protection = logicalProtection & 0xffu;
@@ -1749,6 +1776,13 @@ struct WriteTracker {
         if (!watched) return;
         const bool summarize = std::getenv("APS5_NO_COVERAGE_SUMMARY") == nullptr;
         coverage.Initialize(base, size, summarize);
+        std::uintptr_t overflowBase = 0;
+        std::size_t overflowBytes = 0;
+        GuestArena::GuestArenaOverflowRange_nid_no_patch(&overflowBase, &overflowBytes);
+        if (overflowBytes != 0) {
+            coverage.AddWindow(overflowBase, overflowBytes, summarize);
+            size = std::max(size, overflowBase + overflowBytes - base);
+        }
         static_assert(GuestArena::MapperWindowStart % WriteBlockBytes == 0 && GuestArena::MapperWindowBytes % WriteBlockBytes == 0);
         std::uintptr_t windowBase = 0;
         std::size_t windowBytes = 0;
@@ -1756,7 +1790,7 @@ struct WriteTracker {
         GuestArena::GuestArenaMapperWindow_nid_no_patch(&windowBase, &windowBytes, &windowError);
         if (windowBytes != 0) {
             coverage.AddWindow(windowBase, windowBytes, summarize);
-            size = windowBase + windowBytes - base;
+            size = std::max(size, windowBase + windowBytes - base);
         }
         leaves.resize((size / WriteBlockBytes + LeafBlocks) / LeafBlocks);
         pages.resize(1u << 16);

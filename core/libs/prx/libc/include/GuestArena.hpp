@@ -74,6 +74,7 @@ void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes);
 // The reserved range, and whether it was reserved with page write watching (Windows MEM_WRITE_WATCH).
 void GuestArenaRange_nid_postfix(std::uintptr_t* base, std::size_t* bytes);
+void GuestArenaOverflowRange_nid_no_patch(std::uintptr_t* base, std::size_t* bytes);
 bool GuestArenaWriteWatched_nid_postfix();
 void GuestArenaMapperWindow_nid_no_patch(std::uintptr_t* base, std::size_t* bytes, int* error);
 bool GuestArenaMapperOnly_nid_no_patch(const void* pointer, std::size_t bytes);
@@ -93,6 +94,7 @@ bool GuestArenaSetGpuFaultHandler_nid_no_patch(bool (*handler)(std::uintptr_t ad
 bool GuestArenaHandleGpuFault_nid_no_patch(_EXCEPTION_POINTERS* exception);
 void GuestArenaSetGpuFaultSiteHook_nid_no_patch(void (*hook)(std::uintptr_t site));
 bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held);
+bool GuestArenaArmedProtection_nid_no_patch(std::uintptr_t address, std::uintptr_t* end, bool* readable, bool* writable);
 bool GuestArenaCoreWatchReset_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaCoreWatchPoll_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear);
 bool GuestArenaQuerySettled_nid_no_patch(std::uintptr_t address, _MEMORY_BASIC_INFORMATION* memory);

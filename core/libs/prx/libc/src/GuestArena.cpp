@@ -782,6 +782,12 @@ void GuestArenaRange_nid_postfix(std::uintptr_t* base, std::size_t* bytes) {
     *bytes = Arena::Get().Size();
 }
 
+void GuestArenaOverflowRange_nid_no_patch(std::uintptr_t* base, std::size_t* bytes) {
+    const auto& arena = Arena::Get();
+    *base = arena.OverflowBase();
+    *bytes = arena.OverflowEnd() > arena.OverflowBase() ? arena.OverflowEnd() - arena.OverflowBase() : 0;
+}
+
 void GuestArenaMapperWindow_nid_no_patch(std::uintptr_t* base, std::size_t* bytes, int* error) {
     *base = Arena::Get().MapperBase();
     *bytes = Arena::Get().MapperSize();
@@ -1358,6 +1364,10 @@ bool GuestArenaHandleGpuFault_nid_no_patch(EXCEPTION_POINTERS* exception) {
 bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held) {
     if (protection > WindowsMappings::CapNoAccess) return false;
     return WindowsMappings::Get().TrackProtect(address, bytes, static_cast<std::uint8_t>(protection), held);
+}
+
+bool GuestArenaArmedProtection_nid_no_patch(std::uintptr_t address, std::uintptr_t* end, bool* readable, bool* writable) {
+    return WindowsMappings::Get().ArmedProtection(address, end, readable, writable);
 }
 
 bool GuestArenaCoreWatchReset_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
