@@ -182,6 +182,7 @@ inline void DrawRecorder::noteDrawWritten(const Context& context, Graphics::Reco
                     record->targetGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
                     Images::NoteLinearTarget();
                     record->published.clear();
+                    record->guestAtFlush.clear();
                 }
             }
             if (diagnosticsOn) {

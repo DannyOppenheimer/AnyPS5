@@ -155,6 +155,7 @@ struct Surface {
     std::uint64_t targetGeneration = 0;
     std::uint64_t readyGeneration = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> published{};
+    std::vector<std::byte> guestAtFlush{};
 
     [[nodiscard]] std::shared_ptr<void> SlotOwner() const {
         while (slotLeaseLock.test_and_set(std::memory_order_acquire)) {
@@ -352,6 +353,7 @@ public:
     [[nodiscard]] bool ChangedSinceWrite(const Surface& surface) const;
     [[nodiscard]] bool ChangedWithoutOwnerSinceWrite(const Surface& surface) const;
     [[nodiscard]] bool ChangedOnlyByLiveRecords(const Surface& surface) const;
+    [[nodiscard]] bool ChangedOnlyByCpuSinceWrite(const Surface& surface) const;
     [[nodiscard]] std::string ChangeOf(const Surface& surface) const;
     bool RefreshIfChanged(const std::shared_ptr<Surface>& surface);
     void Touch(Surface& surface);

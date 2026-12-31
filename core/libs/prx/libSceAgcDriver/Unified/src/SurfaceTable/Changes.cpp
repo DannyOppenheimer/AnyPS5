@@ -222,6 +222,15 @@ bool SurfaceTable::ChangedSinceWrite(const Surface& surface) const {
     return writer != Events::TargetOwner;
 }
 
+bool SurfaceTable::ChangedOnlyByCpuSinceWrite(const Surface& surface) const {
+    std::lock_guard lock(mutex);
+    const auto owner = OwnerOf(surface);
+    std::uintptr_t writer = 0;
+    if (shared.ChangedSincePrecise(surface.key.address, surface.key.bytes, surface.stamp, owner, &writer) && writer != 0u && writer != owner) return false;
+    writer = 0;
+    return !gpuWrites.ChangedSincePrecise(surface.key.address, surface.key.bytes, surface.imageStamp, owner, &writer) || writer == Events::TargetOwner;
+}
+
 bool SurfaceTable::ChangedOnlyByLiveRecords(const Surface& surface) const {
     std::lock_guard lock(mutex);
     if (shared.ChangedWithoutOwnerSince(surface.key.address, surface.key.bytes, surface.stamp) || gpuWrites.ChangedWithoutOwnerSince(surface.key.address, surface.key.bytes, surface.imageStamp)) return false;
