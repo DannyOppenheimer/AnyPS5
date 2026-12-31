@@ -1080,15 +1080,19 @@ private:
         if (answersSpan(use, pack, span)) return pack.served[span];
         return holdsPackBit(use.askedSpans, span) ? use.served[span] : DrawChain::Served{};
     }
-    [[nodiscard]] std::optional<std::uint32_t> answeredThrough(const Hand& hand, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last);
+    struct AnsweredRange {
+        std::uint32_t last = 0;
+        bool staleSettled = false;
+    };
+    [[nodiscard]] std::optional<AnsweredRange> answeredThrough(const Hand& hand, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last);
     [[nodiscard]] static DrawChain::Served mirrorPlaceOf(const Context& context, std::uint64_t address, std::uint64_t bytes);
     [[nodiscard]] std::optional<DrawPacks::BlockStop> askRun(Hand& hand, const Graphics::Recorder& recorder, const DrawPacks::Run& run);
     void takeChangedRuns(Hand& hand);
     [[nodiscard]] std::optional<DrawPacks::BlockStop> placeInputs(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t first, std::uint32_t end, std::span<std::uint64_t> asked);
     [[nodiscard]] bool placeConstants(Hand& hand, const Context& context, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, std::span<std::uint64_t> asked);
     void noteInputCopies(Hand& hand, const DrawPacks::Pack& pack, Graphics::Recorder& recorder);
-    [[nodiscard]] std::optional<DrawPacks::BlockStop> askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen& seen);
-    [[nodiscard]] bool askAnswered(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, std::uint32_t pagesFrom);
+    [[nodiscard]] std::optional<DrawPacks::BlockStop> askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen& seen, bool staleSettled);
+    [[nodiscard]] bool askAnswered(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, std::uint32_t pagesFrom, bool staleSettled);
     void seeBlock(Hand& hand, const PackedDraw& source, const SeenBlock& block);
     static void settleSeen(Hand& hand);
     [[nodiscard]] bool askBlock(Hand& hand, const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last);

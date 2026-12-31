@@ -88,9 +88,9 @@ inline void DrawRecorder::setPackBits(std::span<std::uint64_t> bits, std::uint32
     }
 }
 
-inline std::optional<std::uint32_t> DrawRecorder::answeredThrough(const Hand& hand, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last) {
+inline std::optional<DrawRecorder::AnsweredRange> DrawRecorder::answeredThrough(const Hand& hand, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last) {
     const auto& use = *hand.packUse;
-    if (use.mixed || use.failed || use.older || use.runDraws > index || !DrawPacks::AnswersBlocks()) return std::nullopt;
+    if (use.mixed || use.failed || (use.older && !use.renews) || use.runDraws > index || !DrawPacks::AnswersBlocks()) return std::nullopt;
     const auto answered = pack.answered.load(std::memory_order_acquire);
     const auto floor = MemoryCore::Get().BusyCheckFloor();
     if ((answered >> index & 1u) == 0u) {
@@ -101,13 +101,16 @@ inline std::optional<std::uint32_t> DrawRecorder::answeredThrough(const Hand& ha
         ++packCounts.answersOutdated;
         return std::nullopt;
     }
+    bool staleSettled = use.older;
     for (auto draw = use.runDraws; draw <= last; ++draw) {
-        if ((answered >> draw & 1u) != 0u && pack.answers[draw].settled >= floor) continue;
-        if (draw > index) return draw - 1u;
-        ++packCounts.answersOutdated;
-        return std::nullopt;
+        if ((answered >> draw & 1u) == 0u) {
+            if (draw > index) return AnsweredRange{draw - 1u, staleSettled};
+            ++packCounts.unanswered;
+            return std::nullopt;
+        }
+        if (pack.answers[draw].settled < floor) staleSettled = true;
     }
-    return last;
+    return AnsweredRange{last, staleSettled};
 }
 
 inline void DrawRecorder::seeBlock(Hand& hand, const PackedDraw& source, const SeenBlock& block) {
@@ -126,7 +129,7 @@ inline void DrawRecorder::settleSeen(Hand& hand) {
     hand.seenBlocks.clear();
 }
 
-inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, std::uint32_t pagesFrom) {
+inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, std::uint32_t pagesFrom, bool staleSettled) {
     constexpr auto Page = DrawPacks::Page;
     static constexpr DrawPacks::Draw None{};
     const auto& pack = *source.pack;
@@ -142,7 +145,7 @@ inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphi
     BlockSeen seen{use.askedSpans, use.askedConstants};
     setPackBits(use.answeredSpans, from.spansEnd, to.spansEnd);
     setPackBits(use.answeredConstants, from.constantsEnd, to.constantsEnd);
-    auto stop = askOpen(hand, context, recorder, source, last, seen);
+    auto stop = askOpen(hand, context, recorder, source, last, seen, staleSettled);
     if (!stop) stop = holdBlock(hand, recorder, ranges, reads);
     if (!stop && !hand.blockDecodes.empty() && !ResidencyService::Get().UnmappedPagesIn(hand.blockDecodes).empty()) stop = DrawPacks::BlockStop::Unmapped;
     if (stop) {
@@ -155,7 +158,7 @@ inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphi
     use.askedConstants = seen.constants;
     noteInputCopies(hand, pack, recorder);
     for (auto at = from.spansEnd; at < to.spansEnd; ++at) {
-        if (pack.served[at].handle == 0u) continue;
+        if (!answersSpan(use, pack, at)) continue;
         const auto& span = pack.spans[at];
         const auto first = span.address & ~(Page - 1u);
         recorder.NotePendingRead(first, static_cast<std::size_t>(((span.address + span.bytes + Page - 1u) & ~(Page - 1u)) - first), Graphics::Recorder::ReadKind::DrawInput);
@@ -261,25 +264,66 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::placeBlockMemory(Hand& 
     return std::nullopt;
 }
 
-inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen& seen) {
+inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen& seen, bool staleSettled) {
+    static constexpr DrawPacks::Draw None{};
     const auto& pack = *source.pack;
-    const auto& use = *hand.packUse;
+    auto& use = *hand.packUse;
     hand.blockDecodes.clear();
     hand.blockChanged.clear();
     const auto openFrom = use.runDraws != 0u ? pack.answers[use.runDraws - 1u].openRunsEnd : 0u;
     const auto openEnd = pack.answers[last].openRunsEnd;
-    for (auto at = openFrom; at < openEnd; ++at) {
-        if (const auto stop = askRun(hand, recorder, pack.runs[pack.openRuns[at]])) return stop;
+    if (staleSettled) {
+        const auto& from = use.runDraws != 0u ? pack.draws[use.runDraws - 1u] : None;
+        const auto& to = pack.draws[last];
+        for (auto at = from.runsEnd; at < to.runsEnd; ++at) {
+            const auto& run = pack.runs[at];
+            if (!run.settles) continue;
+            const auto bytes = run.end - run.begin;
+            if (!chainClean(run.begin, bytes, true)) {
+                if (holdsGpuResults(recorder, run.begin, bytes)) return run.reads ? DrawPacks::BlockStop::Changed : DrawPacks::BlockStop::Input;
+                hand.blockChanged.emplace_back(run.begin, bytes);
+            }
+        }
+        for (auto at = openFrom; at < openEnd; ++at) {
+            const auto& run = pack.runs[pack.openRuns[at]];
+            if (run.decodes) hand.blockDecodes.emplace_back(run.begin, run.end - run.begin);
+        }
+        takeChangedRuns(hand);
+        packCounts.openRuns += to.runsEnd - from.runsEnd;
+    } else {
+        for (auto at = openFrom; at < openEnd; ++at) {
+            if (const auto stop = askRun(hand, recorder, pack.runs[pack.openRuns[at]])) return stop;
+        }
+        takeChangedRuns(hand);
+        packCounts.openRuns += openEnd - openFrom;
     }
-    takeChangedRuns(hand);
-    packCounts.openRuns += openEnd - openFrom;
     for (auto draw = source.index; draw <= last; ++draw) {
         const auto& entry = pack.draws[draw];
         const auto& answer = pack.answers[draw];
-        if (answer.leavesInputs) {
+        if (staleSettled && answer.hasSmallPlacedInputs) {
+            for (auto at = entry.inputsBegin; at < entry.inputsBegin + entry.vertexCount + (entry.indexed ? 1u : 0u); ++at) {
+                const auto place = pack.inputs[at].span;
+                if (!answersSpan(use, pack, place)) continue;
+                const auto& span = pack.spans[place];
+                if (span.bytes <= DrawInputs::InputCopyLimitBytes && !chainClean(span.address, span.bytes, true)) {
+                    use.answeredSpans[place / 64u] &= ~(std::uint64_t{1} << (place % 64u));
+                }
+            }
+        }
+        if (answer.leavesInputs || (staleSettled && answer.hasSmallPlacedInputs)) {
             if (const auto stop = placeInputs(hand, context, recorder, pack, entry.inputsBegin, entry.inputsBegin + entry.vertexCount + (entry.indexed ? 1u : 0u), seen.spans)) return stop;
         }
-        if ((use.changed || answer.leavesConstants) && !placeConstants(hand, context, pack, entry, seen.constants)) return DrawPacks::BlockStop::Place;
+        if (staleSettled && answer.hasSmallPlacedConstants) {
+            for (auto at = entry.knownBegin; at < entry.copiedBegin; ++at) {
+                const auto place = pack.known[at].constant;
+                if (!answersConstant(use, pack, place)) continue;
+                const auto& constant = pack.constants[place];
+                if (constant.bytes <= DrawInputs::KnownCopyLimitBytes && !constantClean(constant.address, constant.bytes)) {
+                    use.answeredConstants[place / 64u] &= ~(std::uint64_t{1} << (place % 64u));
+                }
+            }
+        }
+        if ((use.changed || answer.leavesConstants || (staleSettled && answer.hasSmallPlacedConstants)) && !placeConstants(hand, context, pack, entry, seen.constants)) return DrawPacks::BlockStop::Place;
     }
     return std::nullopt;
 }
@@ -341,7 +385,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     while (!use.alone && last + 1u < ready && !use.Asked(last + 1u) && (!steps || pack.draws[last + 1u].step == pack.draws[index].step)) ++last;
     ++packCounts.checks;
     const auto answered = answeredThrough(hand, pack, index, last);
-    if (answered) last = *answered;
+    if (answered) last = answered->last;
     const auto& to = pack.draws[last];
     const auto pagesFrom = use.pages;
     const auto& corePages = MemoryCore::Get().Pages();
@@ -361,7 +405,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     }
     use.pages = std::max(use.pages, to.pagesEnd);
     if (use.renews) renewPack(hand, pack, to.constantsEnd);
-    if (answered && askAnswered(hand, context, recorder, source, last, pagesFrom)) {
+    if (answered && askAnswered(hand, context, recorder, source, last, pagesFrom, answered->staleSettled)) {
         if (!hand.computes) sendPlaces(hand, context, source);
         return;
     }

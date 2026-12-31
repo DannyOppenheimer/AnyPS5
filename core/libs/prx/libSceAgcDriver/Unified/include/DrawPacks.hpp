@@ -230,6 +230,8 @@ struct Answer {
     std::uint32_t openRunsEnd = 0;
     bool leavesInputs = false;
     bool leavesConstants = false;
+    bool hasSmallPlacedInputs = false;
+    bool hasSmallPlacedConstants = false;
 };
 
 struct Pack {

@@ -841,10 +841,13 @@ std::optional<Unanswered> Writer::answer(const Draw& before, const Draw& entry, 
         const auto span = pack->inputs[at].span;
         const auto& place = span < before.spansEnd ? pack->served[span] : placedSpans[span - before.spansEnd];
         out.leavesInputs = out.leavesInputs || place.handle == 0u;
+        if (place.handle != 0u && pack->spans[span].bytes <= DrawInputs::InputCopyLimitBytes) out.hasSmallPlacedInputs = true;
     }
     for (auto at = entry.knownBegin; at < entry.copiedBegin; ++at) {
         const auto constant = pack->known[at].constant;
-        out.leavesConstants = out.leavesConstants || (constant < before.constantsEnd ? pack->places[constant] : placedConstants[constant - before.constantsEnd]) == 0u;
+        const auto device = constant < before.constantsEnd ? pack->places[constant] : placedConstants[constant - before.constantsEnd];
+        out.leavesConstants = out.leavesConstants || device == 0u;
+        if (device != 0u && pack->constants[constant].bytes <= DrawInputs::KnownCopyLimitBytes) out.hasSmallPlacedConstants = true;
     }
     return std::nullopt;
 }
