@@ -152,6 +152,7 @@ private:
     std::uint64_t lastSubmission = 0;
     std::uint64_t handedFloor = 0;
     std::optional<Answer> answer;
+    bool waitBlocked = false;
     const char* stageName = "idle";
     std::uint64_t tracedSubmission = ~std::uint64_t{0};
     const Item* reached = nullptr;

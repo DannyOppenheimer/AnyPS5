@@ -109,7 +109,7 @@ inline bool DrawRecorder::followDraw(Hand& hand, const Context& context, Graphic
     auto* const base = hand.chain;
     const bool opens = shape != Miss::None;
     if (opens && !openInRun(hand, context, item, shape)) return endsRun(follow, RunEnd::Items, runMiss == Miss::None ? shape : runMiss);
-    if (!opens && !hand.chain->prepared) return endsRun(follow, RunEnd::Unprepared);
+    if (!opens && !hand.chain->prepared && !prepareChain(hand, context)) return endsRun(follow, RunEnd::Unprepared);
     if (!opens && !shareDepth(passStepOf(draw), hand.chain->samplesDepth, follow.written != 0u)) return endsRun(follow, RunEnd::DepthTurn);
     if (followOnSetup(hand, context, recorder, rest, opens, otherState, follow)) return true;
     if (opens) closeDirect(hand, base);

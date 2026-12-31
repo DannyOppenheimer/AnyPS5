@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GdsMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PendingRanges.hpp"

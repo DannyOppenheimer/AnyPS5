@@ -88,11 +88,20 @@ inline std::optional<Runner::Answer> Runner::findAnswer(const Operation& operati
             totals().waitsReachedLate.fetch_add(1, std::memory_order_relaxed);
             return Answer{latest->floor, latest->value, 'l'};
         }
+        waitBlocked = true;
         waitSources.Blocked(operation.address, guest, latest);
         return std::nullopt;
     }
     totals().waitsFromGuest.fetch_add(1, std::memory_order_relaxed);
-    if (!waitSources.OwnStore(operation.address, guest, latest)) return Answer{MemoryCore::Get().BumpCheckEpoch(), guest, 'g'};
+    if (!waitSources.OwnStore(operation.address, guest, latest)) {
+        const bool earlyValid = operation.earlyWaitFloor != 0u
+            && !waitBlocked
+            && guest == operation.earlyWaitValue
+            && (!latest || latest->stamp <= operation.earlyWaitLabelStamp)
+            && !Events::Shared().ChangedSince(operation.address, bytes, operation.earlyWaitSharedStamp);
+        const auto floor = earlyValid ? operation.earlyWaitFloor : MemoryCore::Get().BumpCheckEpoch();
+        return Answer{floor, guest, 'g'};
+    }
     totals().waitsFromOwnStores.fetch_add(1, std::memory_order_relaxed);
     return Answer{latest->floor, guest, 'o'};
 }
@@ -114,6 +123,7 @@ inline bool Runner::probeWait(const Operation& operation, TickClock::time_point 
     MemoryCore::Get().BumpStateEpoch();
     noteWait(operation, answer->source, answer->value, started);
     answer.reset();
+    waitBlocked = false;
     return true;
 }
 

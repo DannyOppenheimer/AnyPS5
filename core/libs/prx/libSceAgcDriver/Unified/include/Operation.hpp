@@ -129,6 +129,10 @@ struct Operation {
     std::uint8_t function = 0;
     bool resolved = false;
     std::uint64_t key = 0;
+    std::uint64_t earlyWaitFloor = 0;
+    std::uint64_t earlyWaitValue = 0;
+    std::uint64_t earlyWaitLabelStamp = 0;
+    std::uint64_t earlyWaitSharedStamp = 0;
     DrawFacts draw;
     DispatchFacts dispatch;
     StructureFacts structure;
