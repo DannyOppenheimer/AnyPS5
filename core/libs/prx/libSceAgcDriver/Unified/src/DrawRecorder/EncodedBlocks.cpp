@@ -63,17 +63,23 @@ inline bool DrawRecorder::ensureEncodedWritten(Hand& hand, const DrawPacks::Pack
     return true;
 }
 
-inline std::uint32_t DrawRecorder::encodedDraws(Hand& hand, std::span<const RunDraw> rest) {
+inline std::uint32_t DrawRecorder::encodedDraws(Hand& hand, const Graphics::Recorder& recorder, std::span<const RunDraw> rest, bool& crossedMarker) {
+    crossedMarker = false;
     const auto& use = *hand.packUse;
     const auto& first = rest.front();
     const auto& firstCall = first.pack->calls[first.packDraw];
     if (!encoding || !use.sent || use.unsendable || use.failed || !hand.chain->encodes || chainReadsUnnamed(hand) || (!firstCall.plain && !firstCall.writtenPlain)) return 0u;
     if (!ensureEncodedWritten(hand, *first.pack, first.pack->draws[first.packDraw])) return 0u;
+    const bool markersFree = !recorder.PassHoldsWrites() && hand.chain->writes.empty();
     std::uint32_t count = 1;
     for (; count < rest.size(); ++count) {
         const auto& next = rest[count];
-        if (next.apart || next.pack != first.pack || next.packDraw != first.packDraw + count || !first.pack->calls[next.packDraw].follows || !use.Asked(next.packDraw)) break;
+        if (next.pack != first.pack || next.packDraw != first.packDraw + count || !first.pack->calls[next.packDraw].follows || !use.Asked(next.packDraw)) break;
         const auto& nextEntry = first.pack->draws[next.packDraw];
+        if (next.apart) {
+            if (!next.onlyMarkers || !markersFree || nextEntry.writesBegin != nextEntry.writesEnd) break;
+            crossedMarker = true;
+        }
         if (!ensureEncodedWritten(hand, *first.pack, nextEntry)) break;
         if (nextEntry.writesBegin != nextEntry.writesEnd && !notePackWrites(hand, *first.pack, nextEntry)) break;
     }

@@ -103,8 +103,7 @@ std::optional<SampleLanding> RecordSampleDump(const Context& context, Graphics::
     }
     const auto& slots = freeSampleSlots(context);
     const auto offset = (slots->taken % slots->count) * SampleSlots::SlotBytes;
-    if (!recorder.DumpSamples(mirror, address, blocks)) return std::nullopt;
-    if (!recorder.DumpSamples(slots->buffer->DeviceAddress() + offset, address, blocks)) return std::nullopt;
+    if (!recorder.DumpSamplesPair(mirror, slots->buffer->DeviceAddress() + offset, address, blocks)) return std::nullopt;
     ++slots->taken;
     if (const auto serial = recorder.OpenBatchSerial(); std::exchange(slots->kept, serial) != serial) recorder.Keep(slots->buffer);
     const std::array written{std::pair{address, address + bytes}};

@@ -131,7 +131,8 @@ inline bool DrawRecorder::followOnSetup(Hand& hand, const Context& context, Grap
     if (opens && verifyDirect(hand, recorder) != Miss::None) return endsRun(follow, RunEnd::Images);
     if (verifyUnnamed(hand, recorder) != Miss::None) return endsRun(follow, RunEnd::UnnamedReads);
     std::optional<EncodedDraws::Block> block;
-    if (const auto count = encodedDraws(hand, rest); count != 0u) block = placeBlock(hand, item, count, recorder.CompletedThrough());
+    bool crossedMarker = false;
+    if (const auto count = encodedDraws(hand, recorder, rest, crossedMarker); count != 0u) block = placeBlock(hand, item, count, recorder.CompletedThrough());
     if (!block.has_value()) {
         auto& next = hand.chain->Next();
         next.arguments = VK_NULL_HANDLE;
@@ -149,8 +150,10 @@ inline bool DrawRecorder::followOnSetup(Hand& hand, const Context& context, Grap
         ++chainCounts.openedInRuns;
     }
     follow.taken = block.has_value() ? block->count : 1u;
-    if (block.has_value()) sendBlock(hand, context, recorder, follow.commands, rest.first(follow.taken), *block);
-    else emitChain(hand, context, recorder, follow.commands, draw, parameters);
+    if (block.has_value()) {
+        sendBlock(hand, context, recorder, follow.commands, rest.first(follow.taken), *block);
+        if (crossedMarker) recorder.SealPassWriteOnly();
+    } else emitChain(hand, context, recorder, follow.commands, draw, parameters);
     keepOwners(hand, recorder, draw);
     followPlan(draw);
     for (std::uint32_t at = 1; at < follow.taken; ++at) {

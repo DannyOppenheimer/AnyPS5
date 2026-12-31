@@ -37,6 +37,7 @@ public:
         runner.inRow = true;
         for (std::size_t place = behind(index); place < places[index]; ++place) runner.passInRow(device, waiting.At(place));
         runner.inRow = false;
+        if (std::exchange(runner.owesWake, false)) Wake();
         passed = places[index];
         reached = index;
     }
@@ -57,10 +58,13 @@ private:
 
     [[nodiscard]] bool collect(Record::RunDraw& next) {
         const auto from = stored;
+        bool anyNonMarker = false;
         for (std::size_t place = behind(count); place < places[count]; ++place) {
             const auto& item = waiting.At(place);
             const auto& operation = item.operation;
             next.apart = true;
+            if (operation.kind == OpKind::Marker) continue;
+            anyNonMarker = true;
             if (operation.size == 0u || operation.plainRelease || (!item.words.empty() && Pm4::PlainRelease(item.words))) continue;
             if (stored != from) {
                 auto& last = stores[stored - 1u];
@@ -75,6 +79,7 @@ private:
             if (stored == stores.size()) return false;
             stores[stored++] = {operation.address, operation.size, 1u};
         }
+        next.onlyMarkers = next.apart && !anyNonMarker;
         next.stores = std::span<const Record::RunStore>(stores).subspan(from, stored - from);
         return true;
     }

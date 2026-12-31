@@ -602,6 +602,7 @@ public:
     bool RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords result, BoundWords snapshot, BoundWords target, std::uint32_t dwords, VkBuffer counter = VK_NULL_HANDLE);
     std::uint64_t SamplesTotal();
     bool DumpSamples(VkDeviceAddress target, std::uint64_t address = 0, std::uint32_t blocks = 0xffffu);
+    bool DumpSamplesPair(VkDeviceAddress firstTarget, VkDeviceAddress secondTarget, std::uint64_t address = 0, std::uint32_t blocks = 0xffffu);
     void NoteSampledDraw(VkCommandBuffer commands, bool counted = true);
     void NoteShaderCountedDraw(VkCommandBuffer commands, std::uint64_t program = 0);
     bool CountsShaderSamples() const;

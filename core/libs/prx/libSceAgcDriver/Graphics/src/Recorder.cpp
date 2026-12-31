@@ -4821,6 +4821,47 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
     return true;
 }
 
+bool Recorder::DumpSamplesPair(VkDeviceAddress firstTarget, VkDeviceAddress secondTarget, std::uint64_t address, std::uint32_t blocks) {
+    GuestMemory::AssertGpuLockHeld("Recorder::DumpSamplesPair");
+    if (firstTarget == 0 || secondTarget == 0 || !gpuSampleCounter()) return false;
+    if (segmentMode() && address != 0 && LabelRunsPerBatch()) {
+        startCounting();
+        flushDeferredDispatch();
+        ensureOpen();
+        settleShaderSamples();
+        if (pendingSamples.size() < SegmentFoldCapacity && open->queuedDumps + 1u < DumpFoldCapacity) {
+            const auto dump0 = sampleDumps++;
+            const auto dump1 = sampleDumps++;
+            if (open->segmentActive) endSegment(*open);
+            if (TracingShaderSamples()) {
+                std::size_t first = 0;
+                for (const auto& earlier : open->run.queued) {
+                    if (earlier.dumpTarget != 0) first = earlier.dumpSegments;
+                }
+                traceShaderSamples(dump0, firstTarget, address, blocks, first);
+                traceShaderSamples(dump1, secondTarget, address, blocks, pendingSamples.size());
+            }
+            if (open->renderPass.open) dumpsQueuedInPass.fetch_add(2, std::memory_order_relaxed);
+            if (open->run.queued.empty()) storeRuns.fetch_add(1, std::memory_order_relaxed);
+            const auto segments = static_cast<std::uint32_t>(pendingSamples.size());
+            auto& q0 = open->run.queued.emplace_back();
+            q0.address = address;
+            q0.dumpTarget = firstTarget;
+            q0.dumpSegments = segments;
+            q0.dumpBlocks = blocks;
+            auto& q1 = open->run.queued.emplace_back();
+            q1.address = address;
+            q1.dumpTarget = secondTarget;
+            q1.dumpSegments = segments;
+            q1.dumpBlocks = blocks;
+            open->queuedDumps += 2u;
+            dumpsQueued.fetch_add(2, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return DumpSamples(firstTarget, address, blocks) && DumpSamples(secondTarget, address, blocks);
+}
+
 #if ANYPS5_UNIFIED
 bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules, bool ordered) {
 #else

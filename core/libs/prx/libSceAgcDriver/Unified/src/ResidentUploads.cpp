@@ -265,17 +265,50 @@ bool ResidentUploads::copy(std::byte* destination, std::uint64_t address, std::s
 }
 
 std::span<const ResidentPiece> ResidentUploads::piecesOf(std::uint64_t address, std::uint64_t size) {
-    const bool current = mapped != nullptr && mapped->LearnedAt() == Residency::Unbinds();
-    if (current && windowHandle != 0u && size != 0u && address >= MirrorGuestBase() && size <= MirrorWindowEnd() - address && mapped->Holds(address, size)) {
-        const auto offset = address - MirrorGuestBase();
-        piecesScratch.assign(1u, {address, {windowHandle, offset, windowDevice + offset, size}});
-        return piecesScratch;
+    const auto unbinds = Residency::Unbinds();
+    const bool current = mapped != nullptr && mapped->LearnedAt() == unbinds;
+    if (segmentCacheUnbinds != unbinds) {
+        segmentCache = {};
+        segmentCacheUnbinds = unbinds;
+    }
+    if (current && size != 0u && address >= MirrorGuestBase() && size <= MirrorCoverageEnd() - address) {
+        if (address + size <= MirrorWindowEnd()) {
+            if (windowHandle != 0u && mapped->Holds(address, size)) {
+                const auto offset = address - MirrorGuestBase();
+                piecesScratch.assign(1u, {address, {windowHandle, offset, windowDevice + offset, size}});
+                return piecesScratch;
+            }
+        } else {
+            const auto slot = static_cast<std::size_t>(address >> MirrorSegmentBits);
+            if (slot < SegmentCacheSlots && slot == static_cast<std::size_t>((address + size - 1u) >> MirrorSegmentBits)) {
+                const auto& cached = segmentCache[slot];
+                if (cached.handle != 0u && address >= cached.segBase && mapped->Holds(address, size)) {
+                    const auto inSeg = address - cached.segBase;
+                    piecesScratch.assign(1u, {address, {cached.handle, cached.baseOffset + inSeg, cached.baseDevice + inSeg, size}});
+                    return piecesScratch;
+                }
+            }
+        }
     }
     piecesScratch = residency.ResidentPieces(address, size);
-    if (piecesScratch.size() != 1u || piecesScratch[0].device.address == 0u || piecesScratch[0].device.offset != piecesScratch[0].guest - MirrorGuestBase() || piecesScratch[0].guest + piecesScratch[0].device.bytes > MirrorWindowEnd()) return piecesScratch;
-    windowHandle = piecesScratch[0].device.handle;
-    windowDevice = piecesScratch[0].device.address - piecesScratch[0].device.offset;
-    if (current) static_cast<void>(mapped->Learn(address, [&](std::uint64_t at, std::uint64_t bytes) { return residency.HeldPrefix(at, bytes); }));
+    if (piecesScratch.size() != 1u || piecesScratch[0].device.address == 0u) return piecesScratch;
+    const auto pieceGuest = piecesScratch[0].guest;
+    const auto pieceBytes = piecesScratch[0].device.bytes;
+    if (pieceGuest >= MirrorGuestBase() && pieceGuest + pieceBytes <= MirrorWindowEnd() && piecesScratch[0].device.offset == pieceGuest - MirrorGuestBase()) {
+        windowHandle = piecesScratch[0].device.handle;
+        windowDevice = piecesScratch[0].device.address - piecesScratch[0].device.offset;
+        if (current) static_cast<void>(mapped->Learn(address, [&](std::uint64_t at, std::uint64_t bytes) { return residency.HeldPrefix(at, bytes); }));
+    } else if (pieceGuest >= MirrorWindowEnd() && pieceGuest + pieceBytes <= MirrorCoverageEnd()) {
+        const auto slot = static_cast<std::size_t>(pieceGuest >> MirrorSegmentBits);
+        if (slot < SegmentCacheSlots && slot == static_cast<std::size_t>((pieceGuest + pieceBytes - 1u) >> MirrorSegmentBits)) {
+            const auto segBase = MirrorSegmentBase(pieceGuest);
+            const auto inSeg = pieceGuest - segBase;
+            if (piecesScratch[0].device.offset >= inSeg && piecesScratch[0].device.address >= inSeg) {
+                segmentCache[slot] = {piecesScratch[0].device.handle, segBase, piecesScratch[0].device.offset - inSeg, piecesScratch[0].device.address - inSeg};
+                if (current) static_cast<void>(mapped->Learn(address, [&](std::uint64_t at, std::uint64_t bytes) { return residency.HeldPrefix(at, bytes); }));
+            }
+        }
+    }
     return piecesScratch;
 }
 

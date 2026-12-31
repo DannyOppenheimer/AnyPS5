@@ -67,10 +67,10 @@ LabelChanges& labelChanges() {
     return held;
 }
 
-void noteLabelChange() {
+void noteLabelChange(bool wake = true) {
     auto& changes = labelChanges();
     changes.serial.fetch_add(1);
-    Wake();
+    if (wake) Wake();
     if (changes.waiters.load() == 0u) return;
     {
         std::lock_guard lock(changes.mutex);

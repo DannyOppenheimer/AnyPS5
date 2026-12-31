@@ -112,6 +112,7 @@ struct RunDraw {
     const std::shared_ptr<const DrawPacks::Pack>* owner = nullptr;
     std::span<const RunStore> stores;
     bool apart = false;
+    bool onlyMarkers = false;
 };
 class RunSteps {
 public:

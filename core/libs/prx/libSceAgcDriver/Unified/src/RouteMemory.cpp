@@ -103,6 +103,7 @@ std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, bool, RangePairHash>
 }
 
 SrwMutex markedMutex;
+std::atomic<std::uint64_t> markedGen{1};
 
 std::map<std::uint64_t, std::uint64_t>& markedRanges() {
     static auto& value = *new std::map<std::uint64_t, std::uint64_t>();
@@ -314,6 +315,7 @@ void DrainMappingChanges() {
             }
             {
                 std::lock_guard lock(markedMutex);
+                markedGen.fetch_add(1, std::memory_order_release);
                 auto& marked = markedRanges();
                 for (const auto& [first, last] : spans) {
                     auto it = marked.lower_bound(first);
@@ -830,6 +832,22 @@ void NoteGpuWrites(GuestRanges ranges) {
     }
     if (ranges.empty() || !ResidentDrawInputs() || !Installed()) return;
     DrainMappingChanges();
+    struct MarkedHit {
+        std::uint64_t page = 0;
+        std::uint64_t gen = 0;
+    };
+    static FastTls<std::array<MarkedHit, 512>> markedTls;
+    std::uint64_t singlePage = 0;
+    const auto gen = markedGen.load(std::memory_order_acquire);
+    if (ranges.size() == 1u && ranges[0].second > ranges[0].first) {
+        const auto first = ranges[0].first & ~(PageBytes - 1);
+        const auto end = (ranges[0].second + PageBytes - 1) & ~(PageBytes - 1);
+        if (end == first + PageBytes) {
+            singlePage = first;
+            const auto& slot = markedTls.Get()[static_cast<std::size_t>((first * 0x9e3779b97f4a7c15ull) >> 55u)];
+            if (slot.gen == gen && slot.page == first) return;
+        }
+    }
     auto& marked = markedRanges();
     {
         std::shared_lock sharedLock(markedMutex);
@@ -844,7 +862,12 @@ void NoteGpuWrites(GuestRanges ranges) {
                 break;
             }
         }
-        if (allMarked) return;
+        if (allMarked) {
+            if (singlePage != 0u) {
+                markedTls.Get()[static_cast<std::size_t>((singlePage * 0x9e3779b97f4a7c15ull) >> 55u)] = {singlePage, markedGen.load(std::memory_order_acquire)};
+            }
+            return;
+        }
     }
     std::lock_guard lock(markedMutex);
     for (auto [begin, end] : ranges) {
@@ -867,6 +890,9 @@ void NoteGpuWrites(GuestRanges ranges) {
         marked.emplace(begin, end);
         MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
         if (registerRange(begin, end)) MemoryCore::Get().TrackGpuShared(begin, end - begin);
+    }
+    if (singlePage != 0u) {
+        markedTls.Get()[static_cast<std::size_t>((singlePage * 0x9e3779b97f4a7c15ull) >> 55u)] = {singlePage, markedGen.load(std::memory_order_acquire)};
     }
 }
 

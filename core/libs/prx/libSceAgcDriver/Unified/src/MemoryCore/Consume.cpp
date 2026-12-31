@@ -76,8 +76,8 @@ EarlyCheck MemoryCore::compareStored(std::uint64_t page, std::uint64_t hash) con
 }
 
 void MemoryCore::checkBusyEarly(EarlyChecks& early, bool onlyRead) {
-    constexpr std::size_t Part = 128;
-    constexpr std::size_t WorthHelp = 4;
+    constexpr std::size_t Part = 64;
+    constexpr std::size_t WorthHelp = 2;
     early.pages = pages.BusyPages(onlyRead);
     std::erase_if(early.pages, [&](std::uint64_t page) { return page == 0u || pages.StateOf(page * PageBytes) == PageState::GpuOwned; });
     early.results.assign(early.pages.size(), EarlyCheck::Unknown);
@@ -327,28 +327,57 @@ void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {
     struct StoreHashScratch {
         std::vector<std::uint64_t> addrs;
         std::vector<std::uint8_t> readable;
+        std::vector<std::uint64_t> hashes;
+        std::vector<std::uint8_t> ok;
     };
     static FastTls<StoreHashScratch> scratchTls;
     auto& scratch = scratchTls.Get();
     auto& batchAddrs = scratch.addrs;
     auto& batchReadable = scratch.readable;
+    auto& batchHashes = scratch.hashes;
+    auto& batchOk = scratch.ok;
     batchAddrs.clear();
     std::uint64_t hashedPages = 0;
     const auto flush = [&] {
         if (batchAddrs.empty()) return;
         const bool probeFirst = probesBeforeGuardedHash();
         if (probeFirst) Protector::QueryReadableBatch(batchAddrs, batchReadable);
-        const ProbeReadGuard probeGuard;
-        for (std::size_t index = 0; index < batchAddrs.size() && hashedPages < MaxPagesPerCall; ++index) {
-            if (probeFirst && batchReadable[index] == 0u) continue;
-            const auto page = batchAddrs[index] / PageBytes;
-            if (!probeFirst && pages.StateOf(batchAddrs[index]) == PageState::GpuOwned) continue;
-            std::uint64_t hash = 0;
-            if (!tryPageHash(page, hash, nullptr, true)) {
-                continue;
+        constexpr std::size_t Part = 64u;
+        const auto todo = std::min<std::size_t>(batchAddrs.size(), static_cast<std::size_t>(MaxPagesPerCall - hashedPages));
+        if (todo >= 128u && CpuCacheProfile::Current().checkHelpers >= 1u) {
+            batchHashes.assign(todo, 0u);
+            batchOk.assign(todo, 0u);
+            const auto parts = (todo + Part - 1u) / Part;
+            checkCrew().Run(parts, [&](std::size_t part) {
+                const auto first = part * Part;
+                const auto count = std::min(Part, todo - first);
+                const ProbeReadGuard probeGuard;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto idx = first + i;
+                    if (probeFirst && batchReadable[idx] == 0u) continue;
+                    const auto page = batchAddrs[idx] / PageBytes;
+                    if (!probeFirst && pages.StateOf(batchAddrs[idx]) == PageState::GpuOwned) continue;
+                    if (tryPageHash(page, batchHashes[idx], nullptr, true)) batchOk[idx] = 1u;
+                }
+            });
+            for (std::size_t idx = 0; idx < todo; ++idx) {
+                if (batchOk[idx] == 0u) continue;
+                pages.StoreHash(batchAddrs[idx] / PageBytes, batchHashes[idx]);
+                ++hashedPages;
             }
-            pages.StoreHash(page, hash);
-            ++hashedPages;
+        } else {
+            const ProbeReadGuard probeGuard;
+            for (std::size_t index = 0; index < todo; ++index) {
+                if (probeFirst && batchReadable[index] == 0u) continue;
+                const auto page = batchAddrs[index] / PageBytes;
+                if (!probeFirst && pages.StateOf(batchAddrs[index]) == PageState::GpuOwned) continue;
+                std::uint64_t hash = 0;
+                if (!tryPageHash(page, hash, nullptr, true)) {
+                    continue;
+                }
+                pages.StoreHash(page, hash);
+                ++hashedPages;
+            }
         }
         batchAddrs.clear();
     };

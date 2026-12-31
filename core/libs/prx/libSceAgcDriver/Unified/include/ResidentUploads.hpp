@@ -182,6 +182,15 @@ private:
     std::vector<ResidentPiece> partsScratch;
     std::uint64_t windowHandle = 0;
     std::uint64_t windowDevice = 0;
+    struct SegmentCache {
+        std::uint64_t handle = 0;
+        std::uint64_t segBase = 0;
+        std::uint64_t baseOffset = 0;
+        std::uint64_t baseDevice = 0;
+    };
+    static constexpr std::size_t SegmentCacheSlots = 32;
+    std::array<SegmentCache, SegmentCacheSlots> segmentCache{};
+    std::uint64_t segmentCacheUnbinds = ~std::uint64_t{0};
 };
 
 }

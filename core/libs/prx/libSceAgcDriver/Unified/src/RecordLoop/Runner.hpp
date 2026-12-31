@@ -148,6 +148,7 @@ private:
     std::uint32_t opsSinceKeep = 0;
     bool inRow = false;
     bool owesSubmit = false;
+    bool owesWake = false;
     std::uint64_t countersSerial = 0;
     std::uint64_t lastSubmission = 0;
     std::uint64_t handedFloor = 0;

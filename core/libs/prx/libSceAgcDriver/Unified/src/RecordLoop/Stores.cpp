@@ -14,7 +14,8 @@ void notePendingLabel(std::uint64_t address, std::uint64_t bytes) {
 inline void Runner::storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream, std::unique_lock<RecordMutexType>* heldLock) {
     notePendingLabel(address, bytes.size());
     const auto stamp = Labels::Table().Note(address, bytes, MemoryCore::Get().BusyCheckFloor());
-    noteLabelChange();
+    noteLabelChange(!inRow);
+    if (inRow) owesWake = true;
     if (bytes.size() >= 4u) {
         std::uint64_t value = 0;
         std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
