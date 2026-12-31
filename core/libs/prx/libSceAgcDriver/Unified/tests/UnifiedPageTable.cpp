@@ -1743,7 +1743,28 @@ void testReadsAnsweredByChecksKeepPagesAwake() {
     Expect(table.SleepingIn(BusyTable::AddressOf(4u), PageBytes), "a page nobody reads falls asleep");
 }
 
+void testUnregisterClearsGpuWrittenAndShared() {
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.Register(Base, 2 * PageBytes));
+    static_cast<void>(table.ConsumeDirty(changes));
+    table.NoteGpuWritten(Base, PageBytes);
+    static_cast<void>(table.MarkShared(Base, PageBytes));
+    const auto epochBefore = table.GpuWrittenEpoch();
+    Expect(table.GpuWrittenIn(Base, PageBytes) && table.SharedPage(Base), "page starts marked gpu-written and shared");
+    const auto reopen = table.Unregister(Base, PageBytes);
+    Expect(reopen == std::vector<ProtectionChange>{{Base, PageBytes, Protection::ReadWrite}}, "unregister reopens clean pages to read-write");
+    Expect(table.StateOf(Base) == PageState::Untracked && table.StateOf(Base + PageBytes) == PageState::CpuClean, "unregister resets only the requested span");
+    Expect(!table.GpuWrittenIn(Base, PageBytes) && !table.SharedPage(Base) && table.GpuWrittenEpoch() != epochBefore, "unregister clears gpu-written and shared bits and bumps epoch");
+    static_cast<void>(table.Register(Base, PageBytes));
+    Expect(table.StateOf(Base) == PageState::CpuDirty, "re-registering after unregister marks the page dirty for fresh upload");
+    changes.clear();
+    const auto dirty = table.ConsumeDirty(changes);
+    Expect(dirty == std::vector<DirtyRange>{{Base, PageBytes}} && table.StateOf(Base) == PageState::CpuClean, "the remapped page uploads once and rearms clean");
+}
+
 int main() {
+    testUnregisterClearsGpuWrittenAndShared();
     testUnreadPagesFallAsleep();
     testSleepingPagesWakeForReads();
     testOpenPagesLeftForTheFrame();

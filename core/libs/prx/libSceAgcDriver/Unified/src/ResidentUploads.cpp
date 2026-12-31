@@ -882,6 +882,67 @@ void ResidentUploads::PromoteDeferred() {
     promoteDeferredLocked();
 }
 
+void ResidentUploads::Discard(std::uint64_t address, std::uint64_t size) {
+    if (size == 0u) return;
+    std::lock_guard lock(mutex);
+    const auto end = address + std::min(size, std::numeric_limits<std::uint64_t>::max() - address);
+    bool changed = false;
+    if (!due.empty() && overlapsAny(due, address, end)) {
+        subtract(due, address, end);
+        changed = true;
+    }
+    if (!deferred.empty() && overlapsAny(deferred, address, end)) {
+        subtract(deferred, address, end);
+        changed = true;
+    }
+    if (!masks.empty()) {
+        bool maskChanged = false;
+        for (auto& entry : masks) {
+            if (entry.guest < end && entry.guest + PageBytes > address) {
+                entry.Unmark(address, end - address);
+                maskChanged = true;
+            }
+        }
+        if (maskChanged) {
+            std::erase_if(masks, [](const MaskedUpload& entry) { return !entry.Any(); });
+            maskPages.clear();
+            for (const auto& entry : masks) maskPages.push_back(entry.guest);
+            std::erase_if(maskHulls, [&](const auto& hull) { return hull.first < end && hull.second > address; });
+            changed = true;
+        }
+    }
+    if (!pending.empty()) {
+        std::vector<FlatUpload> kept;
+        kept.reserve(pending.size());
+        bool trimmed = false;
+        for (const auto& item : pending) {
+            const auto itemEnd = item.guest + item.dataSize;
+            if (itemEnd <= address || item.guest >= end) {
+                kept.push_back(item);
+                continue;
+            }
+            trimmed = true;
+            if (item.guest < address) {
+                const auto prefix = static_cast<std::size_t>(address - item.guest);
+                kept.push_back({item.handle, item.offset, item.guest, item.data, prefix, item.device, item.order});
+            }
+            if (itemEnd > end) {
+                const auto skip = static_cast<std::size_t>(end - item.guest);
+                kept.push_back({item.handle, item.offset + skip, end, item.data + skip, static_cast<std::size_t>(itemEnd - end), item.device + skip, item.order});
+            }
+        }
+        if (trimmed) {
+            pending.swap(kept);
+            if (pending.empty()) pendingBytes.Clear();
+            changed = true;
+        }
+    }
+    if (changed) {
+        invalidateIntervalsLocked();
+        clearFilterLocked();
+    }
+}
+
 std::vector<GuestSpan> ResidentUploads::Evict(std::uint64_t frame) {
     std::lock_guard lock(mutex);
     auto evicted = residency.Evict(frame);

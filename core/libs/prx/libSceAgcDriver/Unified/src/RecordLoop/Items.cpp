@@ -36,6 +36,7 @@ void reportGap() {
 }
 
 inline void Runner::handle(const Item& item) {
+    RouteMemory::DrainMappingChanges();
     if (item.operation.submission != tracedSubmission) {
         tracedSubmission = item.operation.submission;
         FrameTimeline::Trace(FrameTimeline::Event::RecordBegins, tracedSubmission, queue);

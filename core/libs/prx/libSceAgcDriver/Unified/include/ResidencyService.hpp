@@ -40,6 +40,7 @@ public:
     void Add(std::uint64_t address, std::uint64_t size);
     void NoteDirty(std::span<const DirtyRange> ranges);
     void NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ranges, std::uint64_t writtenSeq);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> NoteMappingChanged(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans);
     bool Prepare(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::optional<DeviceSpan> Translate(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::uint64_t TranslateMapped(std::uint64_t address, std::uint64_t size) const;
@@ -160,6 +161,7 @@ private:
     PendingFilter pendingFilter;
     std::atomic<bool> refused{false};
     std::atomic<std::uint64_t> detaches{0};
+    std::atomic<std::uint64_t> mappingInvalidations{0};
     std::uint64_t recordedUploads = 0;
     std::uint64_t recordedBytes = 0;
     std::vector<std::shared_ptr<Graphics::Buffer>> stagingPool;

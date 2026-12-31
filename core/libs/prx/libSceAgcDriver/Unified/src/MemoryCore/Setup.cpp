@@ -158,29 +158,31 @@ void MemoryCore::MakeResident(std::uint64_t address, std::uint64_t size) {
 }
 
 void MemoryCore::Unregister(std::uint64_t address, std::uint64_t size) {
+    if (size == 0u) return;
     MemoryCoreHold lock(mutex);
     readableGen.fetch_add(1, std::memory_order_release);
-    protector.Apply(pages.Unregister(address, size));
-    if (size != 0u) {
-        const auto startPage = address & ~(PageBytes - 1u);
-        const auto endPage = (address + size + PageBytes - 1u) & ~(PageBytes - 1u);
-        const auto eraseIn = [&](auto& map) {
-            if (map.empty()) return;
-            const auto pageCount = endPage > startPage ? (endPage - startPage) / PageBytes : 0u;
-            if (pageCount <= map.size()) {
-                for (auto page = startPage; page < endPage; page += PageBytes) map.erase(page);
-            } else {
-                std::erase_if(map, [&](const auto& entry) { return entry.first >= startPage && entry.first < endPage; });
-            }
-        };
-        eraseIn(landedPages);
-        eraseIn(preImages);
-        activePreImages.store(preImages.size(), std::memory_order_release);
-        eraseIn(sharedImages());
-        eraseIn(landedInShared);
-        written.Discard(startPage, endPage - startPage);
-    }
+    if (const auto changes = pages.Unregister(address, size); !changes.empty()) protector.Apply(changes);
+    const auto startPage = address & ~(PageBytes - 1u);
+    const auto endPage = (address + std::min(size, std::numeric_limits<std::uint64_t>::max() - address) + PageBytes - 1u) & ~(PageBytes - 1u);
+    const auto eraseIn = [&](auto& map) {
+        if (map.empty()) return;
+        const auto pageCount = endPage > startPage ? (endPage - startPage) / PageBytes : 0u;
+        if (pageCount <= map.size()) {
+            for (auto page = startPage; page < endPage; page += PageBytes) map.erase(page);
+        } else {
+            std::erase_if(map, [&](const auto& entry) { return entry.first >= startPage && entry.first < endPage; });
+        }
+    };
+    eraseIn(landedPages);
+    eraseIn(preImages);
+    activePreImages.store(preImages.size(), std::memory_order_release);
+    eraseIn(sharedImages());
+    eraseIn(landedInShared);
+    if (endPage > startPage) written.Discard(startPage, endPage - startPage);
     ForgetBusy(address, size);
+    consumeEpoch.fetch_add(1, std::memory_order_release);
+    writeFaultEpoch.fetch_add(1, std::memory_order_release);
+    BumpStateEpoch();
 }
 
 }

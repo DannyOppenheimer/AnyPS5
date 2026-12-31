@@ -79,7 +79,27 @@ void ResidencyService::SetKeep(Residency::Keep next) {
 }
 
 std::uint64_t ResidencyService::Removals() const {
-    return (detaches.load(std::memory_order_relaxed) << 40u) + Residency::Unbinds();
+    return (detaches.load(std::memory_order_relaxed) << 40u) + Residency::Unbinds() + mappingInvalidations.load(std::memory_order_acquire);
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> ResidencyService::NoteMappingChanged(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> resident;
+    if (!Attached() || spans.empty()) return resident;
+    BindLock lock(*this, BindLock::Work::Prepare);
+    if (!Attached()) return resident;
+    for (const auto& [first, last] : spans) {
+        if (last <= first) continue;
+        uploads->Discard(first, last - first);
+        for (const auto& piece : ledger->ResidentPieces(first, last - first)) {
+            if (piece.device.bytes == 0u) continue;
+            const auto pEnd = piece.guest + piece.device.bytes;
+            if (!resident.empty() && piece.guest <= resident.back().second) resident.back().second = std::max(resident.back().second, pEnd);
+            else resident.emplace_back(piece.guest, pEnd);
+        }
+    }
+    if (!resident.empty()) mappingInvalidations.fetch_add(1, std::memory_order_release);
+    refreshPendingLocked();
+    return resident;
 }
 
 std::uint64_t ResidencyService::ReadBackBytes() const {

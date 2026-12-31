@@ -1588,6 +1588,28 @@ void testPendingFilterKeepsARangeWhileOthersCome() {
     Expect(lost.load() == 0u, "a pending range stays named while other ranges are added");
 }
 
+void testDiscardDropsPendingAndSplitsNeighbors() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    GuestBlock guest;
+    std::memset(guest.At(0), 0x11, 3 * PageBytes);
+    residency.Add(guest.base, ChunkBytes);
+    Expect(uploads.PrepareFilled(guest.base, ChunkBytes, 1), "range is bound without initial copy");
+    uploads.NoteDirty(std::vector<DirtyRange>{{guest.base, 3 * PageBytes}});
+    uploads.Discard(guest.base + PageBytes, PageBytes);
+    const auto taken = uploads.Take();
+    Expect(taken.size() == 2 && taken[0].guest == guest.base && taken[0].bytes.size() == PageBytes &&
+               taken[1].guest == guest.base + 2 * PageBytes && taken[1].bytes.size() == PageBytes,
+           "discard removes the remapped middle page from pending uploads while preserving both surviving neighbors");
+    std::memset(guest.At(PageBytes), 0x77, PageBytes);
+    uploads.NoteDirty(std::vector<DirtyRange>{{guest.base + PageBytes, PageBytes}});
+    const auto remapped = uploads.Take();
+    Expect(remapped.size() == 1 && remapped[0].guest == guest.base + PageBytes && remapped[0].bytes.size() == PageBytes &&
+               remapped[0].bytes[0] == std::byte{0x77},
+           "a subsequent dirty note after discard uploads fresh bytes into the already-bound mirror chunk");
+}
+
 }
 
 int main() {
@@ -1640,6 +1662,7 @@ int main() {
     testSpansAcrossAdjacentRangesTranslate();
     testCoverFillsTheGapsBetweenRanges();
     testSpansOverSeveralRangesAreMadeResidentTogether();
+    testDiscardDropsPendingAndSplitsNeighbors();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

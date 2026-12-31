@@ -71,6 +71,8 @@ void RegisterUses(std::span<const GuestUse> uses);
 [[nodiscard]] bool SleepsUnread();
 void WakeFor(std::uint64_t address, std::uint64_t bytes);
 void RegisterMapping(const GuestAllocations::Mapped& ranges);
+void NoteMappingChanged(std::uint64_t address, std::uint64_t bytes);
+void DrainMappingChanges();
 void RegisterAccess(GuestRanges reads, GuestRanges writes, bool unknown);
 bool ServesOwned();
 bool FindServed(std::uint64_t address, std::uint64_t size, OwnedSpan* span);

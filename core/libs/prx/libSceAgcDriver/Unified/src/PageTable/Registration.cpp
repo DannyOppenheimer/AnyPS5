@@ -123,22 +123,43 @@ bool PageTable::BusyHashDue() const {
 }
 
 std::vector<ProtectionChange> PageTable::Unregister(std::uint64_t address, std::uint64_t size) {
+    if (size == 0u) return {};
     std::lock_guard lock(mutex);
     std::vector<ProtectionChange> changes;
-    for (auto page = firstPage(address); page < endPage(address, size); ++page) {
+    const auto end = endPage(address, size);
+    bool clearedGpuWritten = false;
+    bool mutated = false;
+    for (auto page = firstPage(address); page < end; ++page) {
         auto* region = regionOf(page, false);
-        if (region == nullptr) continue;
+        if (region == nullptr || (region->untrackedPages.load(std::memory_order_relaxed) == RegionPages && region->gpuWrittenPages.load(std::memory_order_relaxed) == 0u)) {
+            page |= RegionPages - 1;
+            continue;
+        }
         const auto slot = slotOf(page);
-        const auto clearMask = ~(std::uint64_t{1} << (slot % 64));
-        region->unchangedOpen[slot / 64].fetch_and(clearMask, std::memory_order_acq_rel);
-        region->whole[slot / 64].fetch_and(clearMask, std::memory_order_acq_rel);
+        const auto word = slot / 64u;
+        const auto bit = std::uint64_t{1} << (slot % 64u);
+        const auto clearMask = ~bit;
+        region->unchangedOpen[word].fetch_and(clearMask, std::memory_order_acq_rel);
+        region->whole[word].fetch_and(clearMask, std::memory_order_acq_rel);
+        region->shared[word].fetch_and(clearMask, std::memory_order_acq_rel);
+        region->mirrorAhead[word].fetch_and(clearMask, std::memory_order_acq_rel);
+        region->unproven[word].fetch_and(clearMask, std::memory_order_acq_rel);
+        region->writeProof[word].fetch_and(clearMask, std::memory_order_acq_rel);
+        if ((region->gpuWritten[word].fetch_and(clearMask, std::memory_order_acq_rel) & bit) != 0u) {
+            region->gpuWrittenPages.fetch_sub(1, std::memory_order_release);
+            clearedGpuWritten = true;
+        }
+        region->streak[slot] = 0u;
         const auto state = region->states[slot].load(std::memory_order_acquire);
         if (state == PageState::Untracked) continue;
         if (protectionOf(state) != Protection::ReadWrite) appendChange(changes, page, Protection::ReadWrite);
         unlist(page);
         setBusy(*region, slot, 0u);
         setState(page, PageState::Untracked);
+        mutated = true;
     }
+    if (clearedGpuWritten) gpuWrittenEpoch.fetch_add(1, std::memory_order_release);
+    if (mutated) dirtyMutationEpoch.fetch_add(1, std::memory_order_release);
     return changes;
 }
 

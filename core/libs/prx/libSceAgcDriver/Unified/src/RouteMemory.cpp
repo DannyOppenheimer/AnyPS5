@@ -30,6 +30,7 @@
 #include <map>
 #include <set>
 #include <algorithm>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 #include <span>
@@ -93,24 +94,50 @@ struct RangePairHash {
     }
 };
 
+SrwMutex seenMutex;
+std::atomic<std::uint64_t> seenGen{1};
+
+std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, bool, RangePairHash>& seenRanges() {
+    static auto& value = *new std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, bool, RangePairHash>();
+    return value;
+}
+
+SrwMutex markedMutex;
+
+std::map<std::uint64_t, std::uint64_t>& markedRanges() {
+    static auto& value = *new std::map<std::uint64_t, std::uint64_t>();
+    return value;
+}
+
+SrwMutex mappingChangesMutex;
+SrwMutex mappingDrainMutex;
+std::atomic<std::uint64_t> mappingQueuedGen{0};
+std::atomic<std::uint64_t> mappingDrainedGen{0};
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>>& mappingChangesQueue() {
+    static auto& value = *new std::vector<std::pair<std::uint64_t, std::uint64_t>>();
+    return value;
+}
+
 bool registerRange(std::uint64_t begin, std::uint64_t end) {
     if (begin == 0 || end <= begin) return false;
-    static SrwMutex seenMutex;
-    static auto& seen = *new std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, bool, RangePairHash>();
+    auto& seen = seenRanges();
     const auto first = begin & ~(PageBytes - 1);
     const auto last = (end + PageBytes - 1) & ~(PageBytes - 1);
     const std::pair key{first, last};
+    const auto gen = seenGen.load(std::memory_order_acquire);
     struct Known {
         std::pair<std::uint64_t, std::uint64_t> range{};
+        std::uint64_t gen = 0;
         bool inside = false;
     };
     static FastTls<std::array<Known, 2048>> knownTls;
     auto& known = knownTls.Get()[static_cast<std::size_t>(((first * 0x9e3779b97f4a7c15ull) ^ (last * 0xc2b2ae3d27d4eb4full)) >> 53u)];
-    if (known.range == key) return known.inside;
+    if (known.gen == gen && known.range == key) return known.inside;
     {
         std::shared_lock lock(seenMutex);
         if (const auto found = seen.find(key); found != seen.end()) {
-            known = {key, found->second};
+            known = {key, seenGen.load(std::memory_order_acquire), found->second};
             return found->second;
         }
     }
@@ -177,6 +204,7 @@ std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk) {
 }
 
 void consumeMemory(std::size_t pagesPerSlice) {
+    DrainMappingChanges();
     const auto through = MemoryCore::Get().BusyCheckEpoch();
     const auto startStamp = Events::Shared().SettledSerial();
     if (!Installed()) {
@@ -219,6 +247,7 @@ bool SleepsUnread() {
 }
 
 void WakeFor(std::uint64_t address, std::uint64_t bytes) {
+    DrainMappingChanges();
     if (!MemoryCore::Get().Pages().SleepingIn(address, bytes)) return;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
     static_cast<void>(ConsumeIn(span));
@@ -226,6 +255,7 @@ void WakeFor(std::uint64_t address, std::uint64_t bytes) {
 
 void RegisterUses(std::span<const GuestUse> uses) {
     if (!Installed()) return;
+    DrainMappingChanges();
     for (const auto& use : uses) registerRange(use.address, use.address + use.size);
 }
 
@@ -233,8 +263,96 @@ bool Active() {
     return RouteOn();
 }
 
+void NoteMappingChanged(std::uint64_t address, std::uint64_t bytes) {
+    if (!Active() || bytes == 0u) return;
+    const auto maxAddr = std::numeric_limits<std::uint64_t>::max();
+    const auto clamped = std::min(bytes, maxAddr - address);
+    const auto first = address & ~(PageBytes - 1u);
+    const auto end = address + clamped;
+    const auto last = end > maxAddr - (PageBytes - 1u) ? (maxAddr & ~(PageBytes - 1u)) : ((end + PageBytes - 1u) & ~(PageBytes - 1u));
+    if (last <= first) return;
+    static_cast<void>(Events::Shared().NoteCpu(first, last - first, "mapping changed"));
+    std::lock_guard lock(mappingChangesMutex);
+    mappingChangesQueue().emplace_back(first, last);
+    mappingQueuedGen.fetch_add(1, std::memory_order_release);
+}
+
+void DrainMappingChanges() {
+    const auto target = mappingQueuedGen.load(std::memory_order_acquire);
+    if (mappingDrainedGen.load(std::memory_order_acquire) >= target) return;
+    std::lock_guard drainLock(mappingDrainMutex);
+    for (;;) {
+        std::uint64_t batchGen = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        {
+            std::lock_guard lock(mappingChangesMutex);
+            batchGen = mappingQueuedGen.load(std::memory_order_relaxed);
+            auto& queue = mappingChangesQueue();
+            if (queue.empty()) {
+                mappingDrainedGen.store(batchGen, std::memory_order_release);
+                return;
+            }
+            spans.swap(queue);
+        }
+        std::ranges::sort(spans);
+        std::size_t out = 0;
+        for (const auto& span : spans) {
+            if (span.second <= span.first) continue;
+            if (out != 0u && span.first <= spans[out - 1u].second) spans[out - 1u].second = std::max(spans[out - 1u].second, span.second);
+            else spans[out++] = span;
+        }
+        spans.resize(out);
+        if (!spans.empty()) {
+            {
+                std::lock_guard lock(seenMutex);
+                seenGen.fetch_add(1, std::memory_order_release);
+                std::erase_if(seenRanges(), [&](const auto& entry) {
+                    const auto [sFirst, sLast] = entry.first;
+                    const auto it = std::lower_bound(spans.begin(), spans.end(), sFirst, [](const auto& span, std::uint64_t value) { return span.second <= value; });
+                    return it != spans.end() && it->first < sLast;
+                });
+            }
+            {
+                std::lock_guard lock(markedMutex);
+                auto& marked = markedRanges();
+                for (const auto& [first, last] : spans) {
+                    auto it = marked.lower_bound(first);
+                    if (it != marked.begin() && std::prev(it)->second > first) --it;
+                    while (it != marked.end() && it->first < last) {
+                        const auto [mFirst, mLast] = *it;
+                        it = marked.erase(it);
+                        if (mFirst < first) marked.emplace(mFirst, first);
+                        if (mLast > last) marked.emplace(last, mLast);
+                    }
+                }
+            }
+            std::vector<DirtyRange> depthRanges;
+            depthRanges.reserve(spans.size());
+            for (const auto& [first, last] : spans) depthRanges.push_back({first, last - first});
+            Images::Depths().NoteCpuWrites(depthRanges);
+            const bool installed = Installed();
+            if (installed) {
+                auto& core = MemoryCore::Get();
+                for (const auto& [first, last] : spans) core.Unregister(first, last - first);
+            }
+            const auto resident = ResidencyService::Get().NoteMappingChanged(spans);
+            if (installed && !resident.empty()) {
+                auto& core = MemoryCore::Get();
+                for (const auto& [rFirst, rLast] : resident) {
+                    for (const auto& [cFirst, cLast] : GuestMemory::CommittedRanges(rFirst, static_cast<std::size_t>(rLast - rFirst))) {
+                        if (cLast > cFirst) core.Register(cFirst, cLast - cFirst);
+                    }
+                }
+            }
+        }
+        mappingDrainedGen.store(batchGen, std::memory_order_release);
+        if (mappingQueuedGen.load(std::memory_order_acquire) == batchGen) return;
+    }
+}
+
 void RegisterAccess(GuestRanges reads, GuestRanges writes, bool unknown) {
     if (!DrawScope() || !Installed()) return;
+    DrainMappingChanges();
     auto& totals = Counts();
     totals.accesses.fetch_add(1, std::memory_order_relaxed);
     if (unknown) totals.unknownAccesses.fetch_add(1, std::memory_order_relaxed);
@@ -243,7 +361,9 @@ void RegisterAccess(GuestRanges reads, GuestRanges writes, bool unknown) {
 }
 
 void RegisterMapping(const GuestAllocations::Mapped& ranges) {
-    if (!Active() || DrawScope() || !Installed()) return;
+    if (!Active()) return;
+    DrainMappingChanges();
+    if (DrawScope() || !Installed()) return;
     auto& totals = Counts();
     for (const auto& weak : ranges) {
         const auto range = weak.lock();
@@ -457,18 +577,21 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> OwnedServedSince(std::uint6
     return spans;
 }
 
+static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex, std::uint64_t busyFloor, bool* written, bool* lockTaken = nullptr, bool drain = true);
+
 namespace {
 
 void takeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
     auto& core = MemoryCore::Get();
     if (core.Pages().NoDirtyIn(spans, 32768u)) return;
-    static_cast<void>(ConsumeIn(spans, nullptr, core.BusyCheckFloor()));
+    static_cast<void>(consumeIn(spans, nullptr, core.BusyCheckFloor(), nullptr, nullptr, false));
 }
 
 }
 
 bool FindServed(std::uint64_t address, std::uint64_t size, OwnedSpan* span) {
     if (size == 0 || span == nullptr || !ServesOwned()) return false;
+    DrainMappingChanges();
     auto& service = ResidencyService::Get();
     if (!service.Attached()) return false;
     const auto first = address & ~(PageBytes - 1);
@@ -505,6 +628,7 @@ bool FindServed(std::uint64_t address, std::uint64_t size, OwnedSpan* span) {
 
 bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::uint64_t size, OwnedSpan* span) {
     if (size == 0 || !ServesOwned()) return false;
+    DrainMappingChanges();
     auto& service = ResidencyService::Get();
     if (!service.Attach(context)) return false;
     const auto first = address & ~(PageBytes - 1);
@@ -613,6 +737,7 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
 
 void ServeFaultPages(std::span<const std::uint64_t> pages) {
     if (pages.empty() || !ServesOwned()) return;
+    DrainMappingChanges();
     auto& service = ResidencyService::Get();
     if (!service.Attached()) return;
     struct FaultPage {
@@ -704,8 +829,8 @@ void NoteGpuWrites(GuestRanges ranges) {
         }
     }
     if (ranges.empty() || !ResidentDrawInputs() || !Installed()) return;
-    static SrwMutex markedMutex;
-    static auto& marked = *new std::map<std::uint64_t, std::uint64_t>();
+    DrainMappingChanges();
+    auto& marked = markedRanges();
     {
         std::shared_lock sharedLock(markedMutex);
         bool allMarked = true;
@@ -753,8 +878,9 @@ void ConsumeInSlices() {
     consumeMemory(ConsumeSlicePages);
 }
 
-static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex, std::uint64_t busyFloor, bool* written, bool* lockTaken = nullptr) {
+static std::size_t consumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, VertexPageHashes* vertex, std::uint64_t busyFloor, bool* written, bool* lockTaken, bool drain) {
     if (!Installed()) return 0;
+    if (drain) DrainMappingChanges();
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
     {
@@ -809,6 +935,7 @@ bool TakeCpuWritesIn(std::uint64_t address, std::uint64_t bytes) {
 
 void StartGpuContent(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
     if (!Installed()) return;
+    DrainMappingChanges();
     for (const auto& [address, size] : spans) {
         if (size != 0u) registerRange(address, address + size);
     }
@@ -871,6 +998,7 @@ std::size_t RecordUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<
 
 std::size_t RecordPendingUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
     if (!ServesOwned()) return 0;
+    DrainMappingChanges();
     const auto start = std::chrono::steady_clock::now();
     auto& service = ResidencyService::Get();
     const auto result = service.Record(commands, kept, true);

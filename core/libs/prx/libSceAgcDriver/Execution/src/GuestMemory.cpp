@@ -50,6 +50,7 @@
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #endif
 #include <system_error>
 #include <thread>
@@ -943,6 +944,9 @@ void ForgetPages(std::uintptr_t address, std::size_t bytes);
 void invalidateAllocatedMemory(std::uintptr_t address, std::size_t bytes) {
     clearExplicitUnwatchPages(address, bytes);
     ForgetPages(address, bytes);
+#if ANYPS5_UNIFIED
+    Unified::RouteMemory::NoteMappingChanged(address, bytes);
+#endif
 }
 
 void ForgetPages(std::uintptr_t address, std::size_t bytes) {
