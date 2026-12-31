@@ -41,7 +41,7 @@ inline void Runner::handle(const Item& item) {
         tracedSubmission = item.operation.submission;
         FrameTimeline::Trace(FrameTimeline::Event::RecordBegins, tracedSubmission, queue);
     }
-    if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker && !(item.operation.function == 0u && Pm4::PlainRelease(item.words))) {
+    if (item.operation.kind != OpKind::Draw && item.operation.kind != OpKind::DrawIndirect && item.operation.kind != OpKind::Marker && !(item.operation.function == 0u && (item.operation.plainRelease || (!item.words.empty() && Pm4::PlainRelease(item.words))))) {
         const bool stores = item.operation.kind == OpKind::SampleDump || (item.operation.kind == OpKind::LabelStore && item.operation.function == 0u && item.operation.size != 0u);
         if (!stores || !Record::StorePassesChains(item.operation.address, item.operation.size)) Record::BreakDrawChain();
         if (!IsDispatch(item.operation.kind)) Record::BreakDispatchChain();

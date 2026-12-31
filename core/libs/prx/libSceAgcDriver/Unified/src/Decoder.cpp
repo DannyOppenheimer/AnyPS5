@@ -74,8 +74,13 @@ bool executesWithoutMemory(std::span<const std::uint32_t> packet, std::uint32_t 
     }
 }
 
+bool plainRelease(std::span<const std::uint32_t> packet) {
+    constexpr std::uint32_t CacheActions = 0x01fff000u;
+    return packet.size() >= 7u && ((packet[0] >> 8u) & 0xffu) == 0x49u && (packet[1] & CacheActions) == 0u;
+}
+
 bool endsWithoutOrdering(std::span<const std::uint32_t> packet) {
-    if (!Pm4::PlainRelease(packet)) return false;
+    if (!plainRelease(packet)) return false;
     const auto event = packet[1] & 0x3fu;
     return event == 0x28u || event == 0x2fu || event == 0x30u;
 }
@@ -300,6 +305,8 @@ private:
         operation.value = value;
         operation.mask = mask;
         operation.function = function;
+        operation.plainRelease = std::exchange(pendingPlainRelease, false);
+        operation.rowLabel = std::exchange(pendingRowLabel, false);
         if (resolvedKey.has_value()) {
             operation.resolved = true;
             operation.key = *resolvedKey;
@@ -482,6 +489,9 @@ private:
         const auto bytes = label->Bytes();
         std::uint64_t value = 0;
         std::memcpy(&value, bytes.data(), std::min(bytes.size(), sizeof(value)));
+        pendingPlainRelease = current.opcode == 0x49u && plainRelease(packet);
+        const auto interrupt = packet.size() >= 3u ? ((packet[2] >> 24u) & 7u) : 0u;
+        pendingRowLabel = !carriesFlip && !bytes.empty() && bytes.size() <= sizeof(value) && (current.opcode == 0x37u || (current.opcode == 0x49u && packet.size() >= 3u && (interrupt == 0u || interrupt == 3u)));
         emit(OpKind::LabelStore, label->address, bytes.size(), value, {}, ~std::uint64_t{0}, flipCarrier);
     }
 
@@ -540,6 +550,8 @@ private:
     std::vector<OperationGuard> ranges;
     Current current;
     std::optional<std::uint64_t> resolvedKey;
+    bool pendingPlainRelease = false;
+    bool pendingRowLabel = false;
     DispatchFacts pendingDispatch;
     DrawFacts resolvedDraw;
 };

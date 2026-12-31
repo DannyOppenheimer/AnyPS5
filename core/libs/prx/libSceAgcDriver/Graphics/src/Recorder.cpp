@@ -6558,8 +6558,10 @@ void Recorder::NoteGpuCopyAliases(std::uint64_t serial) {
 void Recorder::NotePendingReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, ReadKind kind) {
     if (ranges.empty() || !ReadTrackingEnabled()) return;
     ensureOpen();
+    const bool trace = CaptureTrace::Enabled();
+    open->reads.reserve(open->reads.size() + ranges.size());
     for (const auto& [begin, end] : ranges) {
-        CaptureTrace::Log("buffer-read batch=%llu address=%llx bytes=%llu kind=%d", static_cast<unsigned long long>(submissions + 1), static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), static_cast<int>(kind));
+        if (trace) CaptureTrace::Log("buffer-read batch=%llu address=%llx bytes=%llu kind=%d", static_cast<unsigned long long>(submissions + 1), static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), static_cast<int>(kind));
         if (end > begin) open->reads.push_back({begin, end, kind});
     }
     readsNoted.Add(ranges.size());

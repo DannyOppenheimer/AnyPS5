@@ -222,6 +222,7 @@ private:
     std::array<std::atomic<Window*>, WindowCount> windows{};
     std::mutex makingWindows;
     std::atomic<std::uint64_t> widest{0};
+    alignas(64) std::atomic<std::uint64_t> storedSerial{0};
     std::unique_ptr<std::atomic<std::uint64_t>[]> regions;
     struct alignas(64) Recent {
         std::atomic<std::uint64_t> sequence{0};

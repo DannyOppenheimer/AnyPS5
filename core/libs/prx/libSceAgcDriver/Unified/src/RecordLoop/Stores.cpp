@@ -19,7 +19,7 @@ inline void Runner::storeBytes(const Graphics::Context& context, std::uint64_t a
         std::uint64_t value = 0;
         std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
         recent[recentNext++ % recent.size()] = {address, std::min<std::size_t>(bytes.size(), 8u), value};
-        FrameTimeline::Trace(FrameTimeline::Event::LabelRecorded, address, value);
+        if (FrameTimeline::Tracing()) FrameTimeline::Trace(FrameTimeline::Event::LabelRecorded, address, value);
     }
     totals().labels.fetch_add(1, std::memory_order_relaxed);
     if (inStream && bytes.size() <= GpuStoreLimit && address % 4u == 0u && bytes.size() % 4u == 0u && !bytes.empty()) {
@@ -244,6 +244,39 @@ inline void Runner::raise(const Graphics::Context& context, std::uint32_t interr
 }
 
 inline void Runner::store(VulkanDevice& device, const Item& item) {
+    if (item.operation.kind == OpKind::LabelStore && item.operation.rowLabel) {
+        storeOpcode = item.operation.opcode;
+        std::unique_lock<RecordMutexType> lock(RecordMutex(), std::defer_lock);
+        if (!inRow) lock.lock();
+        const auto& context = device.graphicsContextRef();
+        if (Record::CapturesLoopEvents()) {
+            captureLoopEvent("label store", item.operation, item.operation.address, item.operation.value, 's');
+        }
+        storeBytes(context, item.operation.address, std::as_bytes(std::span(&item.operation.value, 1u)).first(static_cast<std::size_t>(item.operation.size)));
+        submitSoon(*context.recorder);
+        return;
+    }
+    if (item.operation.kind == OpKind::SampleDump) {
+        storeOpcode = item.operation.opcode;
+        std::unique_lock<RecordMutexType> lock(RecordMutex(), std::defer_lock);
+        if (!inRow) lock.lock();
+        const auto& context = device.graphicsContextRef();
+        totals().sampleDumps.fetch_add(1, std::memory_order_relaxed);
+        const auto address = item.operation.address;
+        if (const auto landing = Record::RecordSampleDump(context, *context.recorder, address, Pm4::SampleDumpBytes, item.sampleDumpBlocks)) {
+            auto* list = landingList(context, Joining::Samples);
+            if (!list->TakesSamples(*landing)) {
+                openList.reset();
+                list = landingList(context, Joining::Samples);
+            }
+            list->AddSamples(address, *landing, item.sampleDumpBlocks);
+            countersSerial = context.recorder->OpenBatchSerial();
+            return;
+        }
+        totals().refused.fetch_add(1, std::memory_order_relaxed);
+        Record::RefuseUnrecorded("loop sample dump", 0, "the occlusion counter dump was not recorded");
+        return;
+    }
     if (item.words.empty()) return;
     const auto opcode = (item.words[0] >> 8u) & 0xffu;
     storeOpcode = opcode;

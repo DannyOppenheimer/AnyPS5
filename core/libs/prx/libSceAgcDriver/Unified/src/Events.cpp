@@ -371,6 +371,7 @@ std::uint64_t ChangeLog::noteImpl(std::uint64_t address, std::uint64_t bytes, st
     if (slot == WriterSlots - 1u) late.lock();
     writing[slot].store(Serial() + 1u, std::memory_order_relaxed);
     const auto epoch = (state.fetch_add(OneNote + 1u, std::memory_order_acq_rel) >> WriterBits) + 1u;
+    if (!found) raise(storedSerial, epoch);
     notes.Add();
     auto& noted = threadNotedTls.Get();
     noted.ranges[noted.count++ % ThreadNotesKept] = {address, address + bytes};
@@ -564,7 +565,9 @@ bool ChangeLog::storedIn(const Mark& mark, const Wanted& wanted, std::uint64_t s
 
 bool ChangeLog::StoredSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
     if (bytes == 0 || stamp >= Serial()) return false;
-    return isWide(address, bytes) || anyIn(address, bytes, stamp, [&](const Mark& mark) { return storedIn(mark, wantedIn(mark.index, address, address + bytes, 0u), stamp); });
+    if (isWide(address, bytes)) return true;
+    if (stamp >= storedSerial.load(std::memory_order_acquire)) return false;
+    return anyIn(address, bytes, stamp, [&](const Mark& mark) { return storedIn(mark, wantedIn(mark.index, address, address + bytes, 0u), stamp); });
 }
 
 bool ChangeLog::ChangedByCpuSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {

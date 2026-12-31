@@ -61,7 +61,7 @@ private:
             const auto& item = waiting.At(place);
             const auto& operation = item.operation;
             next.apart = true;
-            if (operation.size == 0u || Pm4::PlainRelease(item.words)) continue;
+            if (operation.size == 0u || operation.plainRelease || (!item.words.empty() && Pm4::PlainRelease(item.words))) continue;
             if (stored != from) {
                 auto& last = stores[stored - 1u];
                 if (operation.address <= last.address + last.bytes && last.address <= operation.address + operation.size) {

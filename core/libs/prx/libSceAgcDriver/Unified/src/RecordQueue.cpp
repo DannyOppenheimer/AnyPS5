@@ -260,6 +260,7 @@ bool RecordQueue::StaysInRow(const Item& item) {
     const auto& operation = item.operation;
     if (operation.predicated || !item.guards.empty()) return false;
     if (operation.kind == OpKind::Marker || operation.kind == OpKind::SampleDump) return true;
+    if (operation.kind == OpKind::LabelStore && operation.rowLabel) return true;
     if (operation.kind != OpKind::LabelStore || operation.function != 0u || operation.size == 0u || item.words.size() < 3u) return false;
     const auto interrupt = (item.words[2] >> 24u) & 7u;
     return operation.opcode == 0x37u || (operation.opcode == 0x49u && (interrupt == 0u || interrupt == 3u));

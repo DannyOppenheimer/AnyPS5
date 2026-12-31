@@ -150,10 +150,11 @@ inline void DrawRecorder::sendBlock(Hand& hand, const Context& context, Graphics
         }
     }
     recorder.NoteSampledDraw(commands);
-    const auto timing = recorder.BeginInPassGpuTiming(DrawTimingKey | (std::uint64_t{0x7ec} << 48u) | (chain.timedProgram & 0xffffffffffffull));
+    static const bool gpuTiming = Graphics::Recorder::GpuTimingEnabled();
+    const auto timing = gpuTiming ? recorder.BeginInPassGpuTiming(DrawTimingKey | (std::uint64_t{0x7ec} << 48u) | (chain.timedProgram & 0xffffffffffffull)) : Graphics::Recorder::NoTiming;
     block.commands = commands;
     EncodedDraws::Send(block);
-    recorder.EndGpuTiming(timing);
+    if (gpuTiming) recorder.EndGpuTiming(timing);
     packCounts.packed += draws.size();
     packCounts.blocks += 1u;
     packCounts.blockDraws += draws.size();

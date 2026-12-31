@@ -96,7 +96,7 @@ inline void Runner::passInRow(VulkanDevice& device, const Item& item) {
         sealPassWrites(device);
         return;
     }
-    if (!Pm4::PlainRelease(item.words)) Record::BreakDispatchChain();
+    if (!item.operation.plainRelease && (item.words.empty() || !Pm4::PlainRelease(item.words))) Record::BreakDispatchChain();
     try {
         store(device, item);
     } catch (const std::exception& error) {

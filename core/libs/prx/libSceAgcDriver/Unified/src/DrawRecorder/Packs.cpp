@@ -170,12 +170,15 @@ inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphi
     use.askedSpans = seen.spans;
     use.askedConstants = seen.constants;
     noteInputCopies(hand, pack, recorder);
+    hand.chainSpans.clear();
     for (auto at = from.spansEnd; at < to.spansEnd; ++at) {
         if (!answersSpan(use, pack, at)) continue;
         const auto& span = pack.spans[at];
         const auto first = span.address & ~(Page - 1u);
-        recorder.NotePendingRead(first, static_cast<std::size_t>(((span.address + span.bytes + Page - 1u) & ~(Page - 1u)) - first), Graphics::Recorder::ReadKind::DrawInput);
+        const auto end = (span.address + span.bytes + Page - 1u) & ~(Page - 1u);
+        hand.chainSpans.emplace_back(first, end);
     }
+    if (!hand.chainSpans.empty()) recorder.NotePendingReads(hand.chainSpans, Graphics::Recorder::ReadKind::DrawInput);
     seeBlock(hand, source, {nullptr, from.runsEnd, to.runsEnd, pagesFrom, use.pages});
     hand.chainOwed.insert(hand.chainOwed.end(), ranges.begin(), ranges.end());
     use.runs = to.runsEnd;
