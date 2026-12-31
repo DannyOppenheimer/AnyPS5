@@ -95,7 +95,10 @@ Front::Lane& Front::laneFor(std::uint32_t queue) {
             std::snprintf(name, sizeof(name), "rc lane %x", static_cast<unsigned>(queue));
             AgcDriver::DriverDetail::NameDriverThread(name);
             HostStall::MarkGuestBlockingThread();
-            if (queue == 0u) CpuCacheProfile::PinStageThread(CpuCacheProfile::StageThread::Lane, name);
+            if (queue == 0u) {
+                CpuCacheProfile::PinStageThread(CpuCacheProfile::StageThread::Lane, name);
+                if (CpuCacheProfile::RecordCoreReserved()) Waits::MarkOwnCore();
+            }
             StartLaneSampler(queue);
             run(created);
         });

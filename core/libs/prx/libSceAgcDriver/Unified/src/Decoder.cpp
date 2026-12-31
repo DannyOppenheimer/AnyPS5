@@ -117,6 +117,8 @@ public:
 
     void Run() {
         const auto& commands = submission.commands;
+        const bool hasWaitsOrFlips = !submission.renderingWaits.empty() || !submission.flips.empty();
+        static const bool traceContextState = std::getenv("APS5_TRACE_CONTEXT_STATE") != nullptr;
         startBarrierEpoch();
         for (std::size_t cursor = 0; cursor < commands.size();) {
             const auto header = commands[cursor];
@@ -128,6 +130,32 @@ public:
             if (count > commands.size() - cursor) {
                 ++state.counts.truncated;
                 return;
+            }
+            if ((header & 0xc00000fdu) == 0xc0000000u && count >= 2u && !hasWaitsOrFlips && ranges.empty() && state.guards.empty() && cursor >= conditionalUntil) {
+                const auto opcode = (header >> 8u) & 0xffu;
+                if (opcode == 0x76u) {
+                    const auto regWord = commands[cursor + 1u];
+                    if (regWord != 0xffffffffu) {
+                        const auto offset = regWord & ~0x70000000u;
+                        const auto regCount = count - 2u;
+                        if (offset <= 0xffffu && regCount <= 0x10000u - offset) {
+                            if (state.state.shader.WriteRange(offset, commands.data() + cursor + 2u, regCount)) state.shaderDirty = true;
+                            cursor += count;
+                            continue;
+                        }
+                    }
+                } else if (opcode == 0x69u && !traceContextState && state.queueId == 0u) {
+                    const auto regWord = commands[cursor + 1u];
+                    if (regWord != 0xffffffffu) {
+                        const auto offset = regWord & ~0x70000000u;
+                        const auto regCount = count - 2u;
+                        if (offset <= 0xffffu && regCount <= 0x10000u - offset) {
+                            if (state.state.context.WriteRange(offset, commands.data() + cursor + 2u, regCount)) state.contextDirty = true;
+                            cursor += count;
+                            continue;
+                        }
+                    }
+                }
             }
             decodePacket(std::span(commands).subspan(cursor, count), cursor);
             cursor += count;
@@ -185,9 +213,7 @@ private:
                 if (packet.size() >= 2u && (header & 0xc00000fcu) == 0xc0000000u && packet[1] != 0xffffffffu) {
                     const auto offset = packet[1] & ~0x70000000u;
                     if (offset <= 0xffffu && packet.size() - 2u <= 0x10000u - offset) {
-                        bool changed = false;
-                        for (std::size_t i = 2u; i < packet.size(); ++i) changed |= state.state.shader.Write(offset + static_cast<std::uint32_t>(i - 2u), packet[i]);
-                        if (changed) state.shaderDirty = true;
+                        if (state.state.shader.WriteRange(offset, packet.data() + 2u, packet.size() - 2u)) state.shaderDirty = true;
                         return;
                     }
                 }
@@ -197,9 +223,7 @@ private:
                 if (!traceContextState && state.queueId == 0u && packet.size() >= 2u && (header & 0xc00000fcu) == 0xc0000000u && packet[1] != 0xffffffffu) {
                     const auto offset = packet[1] & ~0x70000000u;
                     if (offset <= 0xffffu && packet.size() - 2u <= 0x10000u - offset) {
-                        bool changed = false;
-                        for (std::size_t i = 2u; i < packet.size(); ++i) changed |= state.state.context.Write(offset + static_cast<std::uint32_t>(i - 2u), packet[i]);
-                        if (changed) state.contextDirty = true;
+                        if (state.state.context.WriteRange(offset, packet.data() + 2u, packet.size() - 2u)) state.contextDirty = true;
                         return;
                     }
                 }

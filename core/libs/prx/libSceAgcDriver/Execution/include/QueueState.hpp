@@ -151,6 +151,44 @@ public:
         changeFingerprint(offset, value);
         return true;
     }
+#if ANYPS5_UNIFIED
+    bool WriteRange(std::uint32_t offset, const std::uint32_t* words, std::size_t count) {
+        if (count == 0u) return false;
+        if (count <= 64u && static_cast<std::size_t>(offset) + count <= values.size()) {
+            const auto allMask = count == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << count) - 1u;
+            if (PresentIn(offset, static_cast<std::uint32_t>(count)) == allMask) {
+                bool changed = false;
+                auto* const dst = values.data() + offset;
+                if (const auto* const selected = mask.get(); selected != nullptr) {
+                    auto fp = fingerprint;
+                    for (std::size_t i = 0u; i < count; ++i) {
+                        const auto v = words[i];
+                        const auto old = dst[i];
+                        if (old != v) {
+                            dst[i] = v;
+                            changed = true;
+                            const auto reg = offset + static_cast<std::uint32_t>(i);
+                            if (selected->Contains(reg)) fp ^= contribution(reg, old) ^ contribution(reg, v);
+                        }
+                    }
+                    fingerprint = fp;
+                } else {
+                    for (std::size_t i = 0u; i < count; ++i) {
+                        const auto v = words[i];
+                        if (dst[i] != v) {
+                            dst[i] = v;
+                            changed = true;
+                        }
+                    }
+                }
+                return changed;
+            }
+        }
+        bool changed = false;
+        for (std::size_t i = 0u; i < count; ++i) changed |= Write(offset + static_cast<std::uint32_t>(i), words[i]);
+        return changed;
+    }
+#endif
     Reference operator[](std::uint32_t offset) {
         if (!contains(offset)) emplace(offset, 0);
         return {*this, offset};
