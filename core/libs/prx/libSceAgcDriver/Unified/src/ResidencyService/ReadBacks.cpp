@@ -112,7 +112,7 @@ std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(
                 ok = settleBeginFn(slot.commands, &begin) == VK_SUCCESS;
             }
             if (ok) {
-                Graphics::RecordMemoryBarrier(c, slot.commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_READ_BIT);
+                Graphics::RecordMemoryBarrier(c, slot.commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentWrites, VK_ACCESS_TRANSFER_READ_BIT);
                 recordReadBackCopies(slot.commands, settleCopyFn, pieces, staging->Handle());
                 Graphics::RecordMemoryBarrier(c, slot.commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
                 ok = settleEndFn(slot.commands) == VK_SUCCESS;
@@ -393,7 +393,7 @@ bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, 
     const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     bool done = settleBeginFn(commands, &begin) == VK_SUCCESS;
     if (done) {
-        Graphics::RecordMemoryBarrier(c, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_READ_BIT);
+        Graphics::RecordMemoryBarrier(c, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentWrites, VK_ACCESS_TRANSFER_READ_BIT);
         recordReadBackCopies(commands, settleCopyFn, pieces, staging);
         Graphics::RecordMemoryBarrier(c, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         done = settleEndFn(commands) == VK_SUCCESS;
