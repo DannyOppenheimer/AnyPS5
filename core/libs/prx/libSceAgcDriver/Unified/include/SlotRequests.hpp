@@ -44,8 +44,6 @@ struct SlotStatistics {
     return words[3] == 0xffffffffu && std::ranges::all_of(words, [](std::uint32_t word) { return word == 0xffffffffu; });
 }
 
-// ShaderRecompiler remaps depth-comparison reads of 1D/1DArray descriptors to 2D/2DArray views;
-// promote the descriptor's surface type to match so VulkanSurface builds a 2D image of height 1.
 inline void PromoteCompareLineWords(std::array<std::uint32_t, 8>& words) noexcept {
     const auto type = (words[3] >> 28u) & 0xfu;
     if (type == 8u) {
