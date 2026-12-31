@@ -601,7 +601,7 @@ void testMapChanges() {
     Arena arena;
     const ArenaMemory memory(arena, 4);
     const Programs programs;
-    PagesOf guest(8);
+    PagesOf guest(static_cast<std::size_t>(DrawPacks::CopyLimitBytes / Page) + 8u);
     Writer writer(arena, TestMemory);
     auto draw = makeDraw(programs);
     draw.stages[0].knownBuffers[0] = knownAt(guest.At(0), DrawPacks::CopyLimitBytes + 16u);

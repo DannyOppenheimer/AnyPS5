@@ -24,7 +24,7 @@ namespace AgcDriver::Unified::DrawPacks {
 
 inline constexpr std::uint32_t NoPlace = ~std::uint32_t{0};
 inline constexpr std::uint64_t Page = DrawChain::CheckedRanges::Page;
-inline constexpr std::uint64_t CopyLimitBytes = 4096;
+inline constexpr std::uint64_t CopyLimitBytes = 65536;
 inline constexpr std::uint64_t DirectCopyLimitBytes = 4096;
 inline constexpr std::uint32_t KnownWords = 3;
 inline constexpr std::size_t MaxStages = 4;

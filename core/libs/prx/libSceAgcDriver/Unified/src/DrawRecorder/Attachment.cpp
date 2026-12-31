@@ -5,7 +5,7 @@ namespace AgcDriver::Unified::Record {
 namespace {
 
 constexpr std::uint64_t RingZeroBytes = 65536u;
-constexpr std::uint64_t PackArenaBytes = 32ull << 20u;
+constexpr std::uint64_t PackArenaBytes = 64ull << 20u;
 
 inline void DrawRecorder::Detach(const Context& context) {
     const VkDevice replaced = context.device;
