@@ -51,6 +51,9 @@ std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuHostWriteHook{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteGate{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteFastHook{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuHostWriteDoneHook{nullptr};
+#if ANYPS5_UNIFIED
+std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuUnmapHook{nullptr};
+#endif
 constexpr std::size_t HostWriteCountKinds = static_cast<std::size_t>(HostWriteCount::Count);
 
 struct HostWriteThread;
@@ -1748,6 +1751,17 @@ void GuestArenaSetGpuHostWriteFastHook_nid_no_patch(bool (*hook)(std::uintptr_t 
 void GuestArenaSetGpuHostWriteDoneHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes)) {
     gpuHostWriteDoneHook.store(hook, std::memory_order_release);
 }
+
+#if ANYPS5_UNIFIED
+void GuestArenaSetGpuUnmapHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes)) {
+    gpuUnmapHook.store(hook, std::memory_order_release);
+}
+
+void GuestArenaBeforeUnmap_nid_no_patch(const void* pointer, std::size_t bytes) {
+    if (pointer == nullptr || bytes == 0) return;
+    if (const auto hook = gpuUnmapHook.load(std::memory_order_acquire); hook != nullptr) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+#endif
 
 bool GuestArenaFastHostWrites_nid_no_patch() {
     return fastHostWrites();

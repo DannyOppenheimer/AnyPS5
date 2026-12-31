@@ -1,0 +1,5 @@
+if(TARGET agc_driver_unified_remapped_memory_tests)
+    target_link_libraries(agc_driver_unified_remapped_memory_tests PRIVATE libkernel)
+    set_property(TEST agc_driver_unified_remapped_memory APPEND PROPERTY ENVIRONMENT "APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1")
+    set_tests_properties(agc_driver_unified_remapped_memory PROPERTIES TIMEOUT 60)
+endif()

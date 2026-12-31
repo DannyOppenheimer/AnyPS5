@@ -2141,6 +2141,12 @@ static int MapHeldDirect(GuestAllocations::Mutation& mutation, void** addr, size
     return 0;
 }
 
+#if ANYPS5_UNIFIED
+static void BeforeFixedMap(const void* addr, size_t len, int flags) {
+    if ((flags & GuestMapFixedFlag) != 0 && (flags & GuestMapNoOverwrite) == 0) GuestArena::GuestArenaBeforeUnmap_nid_no_patch(addr, len);
+}
+#endif
+
 int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, int memoryType, bool limited) {
     ValidateOutput(addr);
     ValidateAlignment(alignment);
@@ -2154,6 +2160,9 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
     if (limited && !DirectMemoryProtectionAllowed(physStart, len, prot)) return SCE_KERNEL_ERROR_EACCES;
     auto spares = memoryType == KeepMemoryType ? DirectMemoryBlocks{} : DirectMemoryRetypeSpares();
+#if ANYPS5_UNIFIED
+    BeforeFixedMap(*addr, len, flags);
+#endif
     GuestAllocations::Mutation mutation;
     const int result = MapHeldDirect(mutation, addr, len, prot, flags, physStart, alignment);
     if (result != 0 || memoryType == KeepMemoryType) return result;
@@ -2163,6 +2172,9 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
 }
 
 static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t alignment, bool exclusive, bool zero) {
+#if ANYPS5_UNIFIED
+    BeforeFixedMap(*addr, len, flags);
+#endif
     GuestAllocations::Mutation mutation;
     const auto placement = PlaceMap(mutation, *addr, len, flags, alignment, -1, exclusive);
     if (!placement) return SCE_KERNEL_ERROR_ENOMEM;
@@ -2932,6 +2944,9 @@ int DoMunmap(void* addr, size_t len) {
     Trace("unmap %p+0x%zx", addr, len);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || !addr) return SCE_KERNEL_ERROR_EINVAL;
     GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
+#if ANYPS5_UNIFIED
+    GuestArena::GuestArenaBeforeUnmap_nid_no_patch(addr, len);
+#endif
     GuestAllocations::Mutation mutation;
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     do {
@@ -2991,6 +3006,9 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool*
     constexpr int GuestMapNoCoalesce = 0x400000;
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+#if ANYPS5_UNIFIED
+    BeforeFixedMap(*addr, len, flags);
+#endif
     GuestAllocations::Mutation mutation;
     const bool fixed = *addr != nullptr && (flags & GuestMapFixedFlag) != 0;
     if (fixed) {
@@ -3329,6 +3347,9 @@ void UnmapDirectMemoryRange(int64_t start, size_t len) {
     const auto released = PhysicalViews(first, len);
     const auto mapperOnly = std::find_if(released.begin(), released.end(), [](const auto& view) { return GuestArena::GuestArenaMapperOnly_nid_no_patch(reinterpret_cast<const void*>(view.first), view.second); });
     if (mapperOnly != released.end()) GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(reinterpret_cast<const void*>(mapperOnly->first), mapperOnly->second);
+#if ANYPS5_UNIFIED
+    for (const auto& [address, bytes] : released) GuestArena::GuestArenaBeforeUnmap_nid_no_patch(reinterpret_cast<const void*>(address), bytes);
+#endif
     GuestAllocations::Mutation mutation;
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     GuestAllocations::Spans views;

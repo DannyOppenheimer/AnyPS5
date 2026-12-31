@@ -46,6 +46,10 @@ void notifyGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
     MemoryCore::Get().FinishHostWrite(address, bytes);
 }
 
+void landBeforeUnmap(std::uintptr_t address, std::size_t bytes) {
+    MemoryCore::Get().LandBeforeUnmap(address, bytes);
+}
+
 }
 
 MemoryCore& MemoryCore::Get() {
@@ -61,6 +65,7 @@ bool MemoryCore::Install() {
     Events::Shared().AskAbout(RouteMemory::SleepsUnread() ? &pages : nullptr);
     FaultSites::Install();
     LibcRegisterFailureReport_nid_no_patch(reportDeclinedFaults);
+    GuestArena::GuestArenaSetGpuUnmapHook_nid_no_patch(landBeforeUnmap);
 #ifdef _WIN32
     static_cast<void>(ensureProbeTlsSlot());
     if (!GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handleGuestFault)) return false;
@@ -119,6 +124,7 @@ void MemoryCore::AdvanceFrame() {
 }
 
 void MemoryCore::Uninstall() {
+    GuestArena::GuestArenaSetGpuUnmapHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuHostWriteDoneHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch(nullptr);
@@ -155,6 +161,12 @@ void MemoryCore::MakeResident(std::uint64_t address, std::uint64_t size) {
     protector.Apply(changes);
     consumeEpoch.fetch_add(1, std::memory_order_release);
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
+}
+
+void MemoryCore::LandBeforeUnmap(std::uint64_t address, std::uint64_t size) {
+    auto* current = host.load(std::memory_order_acquire);
+    if (current == nullptr || current->Bypass() || CoreMutex::HeldByThisThread()) return;
+    FlushGpuWrites(address, size);
 }
 
 void MemoryCore::Unregister(std::uint64_t address, std::uint64_t size) {
