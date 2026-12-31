@@ -181,8 +181,17 @@ inline bool DrawRecorder::holdsGpuResults(const Graphics::Recorder& recorder, st
 inline std::optional<DrawPacks::BlockStop> DrawRecorder::askRun(Hand& hand, const Graphics::Recorder& recorder, const DrawPacks::Run& run) {
     const auto bytes = run.end - run.begin;
     if (run.settles && !chainClean(run.begin, bytes, true)) {
-        if (holdsGpuResults(recorder, run.begin, bytes)) return run.reads ? DrawPacks::BlockStop::Changed : DrawPacks::BlockStop::Input;
-        hand.blockChanged.emplace_back(run.begin, bytes);
+        if (holdsGpuResults(recorder, run.begin, bytes)) {
+            if (run.reads) return DrawPacks::BlockStop::Changed;
+            const auto& pages = MemoryCore::Get().Pages();
+            const bool liveGpu = !pages.NoGpuOwnedIn(run.begin, bytes) || gpuPending(run.begin, bytes) || recorder.PendingWriteOverlaps(run.begin, static_cast<std::size_t>(bytes));
+            if (!liveGpu) {
+                const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{run.begin, bytes}}};
+                if (!pages.NoDirtyIn(span, CleanConsumePageLimit)) hand.blockChanged.emplace_back(run.begin, bytes);
+            }
+        } else {
+            hand.blockChanged.emplace_back(run.begin, bytes);
+        }
     }
     if (run.decodes) hand.blockDecodes.emplace_back(run.begin, bytes);
     return std::nullopt;
@@ -244,9 +253,17 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::placeInputs(Hand& hand,
         const auto& span = pack.spans[place];
         if (span.aliased) return BlockStop::Aliased;
         if (span.bytes <= DrawInputs::InputCopyLimitBytes && !chainClean(span.address, span.bytes, true)) {
-            if (holdsGpuResults(recorder, span.address, span.bytes) || !rangeReadableCached(span.address, span.bytes)) return BlockStop::Input;
-            hand.packCopies.push_back(place);
-            continue;
+            if (!holdsGpuResults(recorder, span.address, span.bytes)) {
+                if (!rangeReadableCached(span.address, span.bytes)) return BlockStop::Input;
+                hand.packCopies.push_back(place);
+                continue;
+            }
+            const auto& pages = MemoryCore::Get().Pages();
+            const bool liveGpu = !pages.NoGpuOwnedIn(span.address, span.bytes) || gpuPending(span.address, span.bytes) || recorder.PendingWriteOverlaps(span.address, static_cast<std::size_t>(span.bytes));
+            if (!liveGpu) {
+                const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{span.address, span.bytes}}};
+                if (!pages.NoDirtyIn(checkSpan, CleanConsumePageLimit)) static_cast<void>(RouteMemory::ConsumeIn(checkSpan, nullptr, MemoryCore::Get().BusyCheckFloor()));
+            }
         }
         use.served[place] = mirrorPlaceOf(context, span.address, span.bytes);
         if (use.served[place].handle == 0u) return BlockStop::Place;
@@ -280,8 +297,17 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, con
             if (!run.settles) continue;
             const auto bytes = run.end - run.begin;
             if (!chainClean(run.begin, bytes, true)) {
-                if (holdsGpuResults(recorder, run.begin, bytes)) return run.reads ? DrawPacks::BlockStop::Changed : DrawPacks::BlockStop::Input;
-                hand.blockChanged.emplace_back(run.begin, bytes);
+                if (holdsGpuResults(recorder, run.begin, bytes)) {
+                    if (run.reads) return DrawPacks::BlockStop::Changed;
+                    const auto& pages = MemoryCore::Get().Pages();
+                    const bool liveGpu = !pages.NoGpuOwnedIn(run.begin, bytes) || gpuPending(run.begin, bytes) || recorder.PendingWriteOverlaps(run.begin, static_cast<std::size_t>(bytes));
+                    if (!liveGpu) {
+                        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{run.begin, bytes}}};
+                        if (!pages.NoDirtyIn(span, CleanConsumePageLimit)) hand.blockChanged.emplace_back(run.begin, bytes);
+                    }
+                } else {
+                    hand.blockChanged.emplace_back(run.begin, bytes);
+                }
             }
         }
         for (auto at = openFrom; at < openEnd; ++at) {
@@ -306,7 +332,16 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, con
                 if (!answersSpan(use, pack, place)) continue;
                 const auto& span = pack.spans[place];
                 if (span.bytes <= DrawInputs::InputCopyLimitBytes && !chainClean(span.address, span.bytes, true)) {
-                    use.answeredSpans[place / 64u] &= ~(std::uint64_t{1} << (place % 64u));
+                    if (holdsGpuResults(recorder, span.address, span.bytes)) {
+                        const auto& pages = MemoryCore::Get().Pages();
+                        const bool liveGpu = !pages.NoGpuOwnedIn(span.address, span.bytes) || gpuPending(span.address, span.bytes) || recorder.PendingWriteOverlaps(span.address, static_cast<std::size_t>(span.bytes));
+                        if (!liveGpu) {
+                            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{span.address, span.bytes}}};
+                            if (!pages.NoDirtyIn(checkSpan, CleanConsumePageLimit)) static_cast<void>(RouteMemory::ConsumeIn(checkSpan, nullptr, MemoryCore::Get().BusyCheckFloor()));
+                        }
+                    } else {
+                        use.answeredSpans[place / 64u] &= ~(std::uint64_t{1} << (place % 64u));
+                    }
                 }
             }
         }

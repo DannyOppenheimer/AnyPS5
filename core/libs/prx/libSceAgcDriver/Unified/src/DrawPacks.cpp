@@ -177,14 +177,47 @@ std::uint64_t settledMemory(std::uint64_t address, std::uint64_t bytes, bool rea
 }
 
 bool mappedMemory(std::uint64_t address, std::uint64_t bytes) {
+    struct MappedEntry {
+        std::uint64_t first = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t removals = 0;
+        bool valid = false;
+    };
+    static FastTls<std::array<MappedEntry, 128>> cacheTls;
+    const auto first = address & ~(Page - 1u);
+    const auto spanBytes = alignUp(address + bytes, Page) - first;
+    auto& service = ResidencyService::Get();
+    const auto removals = service.Removals();
+    auto& entry = cacheTls.Get()[static_cast<std::size_t>(((first * 0x9e3779b97f4a7c15ull) ^ (spanBytes * 0xbf58476d1ce4e5b9ull)) >> 57u)];
+    if (entry.valid && entry.first == first && entry.bytes == spanBytes && entry.removals == removals) return true;
     const std::array<GuestRange, 1> span{{{address, bytes}}};
-    return ResidencyService::Get().UnmappedPagesIn(span).empty();
+    if (!service.UnmappedPagesIn(span).empty()) return false;
+    if (service.Removals() == removals) entry = {first, spanBytes, removals, true};
+    return true;
 }
 
 bool placeInMirror(std::uint64_t address, std::uint64_t bytes, DrawChain::Served& out) {
+    struct MirrorCacheEntry {
+        std::uint64_t first = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t removals = 0;
+        std::uint64_t device = 0;
+        std::uint64_t handle = 0;
+        std::uint64_t offset = 0;
+    };
+    static FastTls<std::array<MirrorCacheEntry, 128>> cacheTls;
     const auto first = address & ~(Page - 1u);
-    const auto place = ResidencyService::Get().Translate(first, alignUp(address + bytes, Page) - first);
+    const auto spanBytes = alignUp(address + bytes, Page) - first;
+    auto& service = ResidencyService::Get();
+    const auto removals = service.Removals();
+    auto& entry = cacheTls.Get()[static_cast<std::size_t>(((first * 0x9e3779b97f4a7c15ull) ^ (spanBytes * 0xbf58476d1ce4e5b9ull)) >> 57u)];
+    if (entry.handle != 0u && entry.first == first && entry.bytes == spanBytes && entry.removals == removals) {
+        out = {entry.device + (address - first), entry.handle, entry.offset + (address - first)};
+        return true;
+    }
+    const auto place = service.Translate(first, spanBytes);
     if (!place || place->address == 0u || place->handle == 0u) return false;
+    if (service.Removals() == removals) entry = {first, spanBytes, removals, place->address, place->handle, place->offset};
     out = {place->address + (address - first), place->handle, place->offset + (address - first)};
     return true;
 }
@@ -943,7 +976,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     entry.runsEnd = runs;
     entry.readRunsEnd = readRuns;
     data = static_cast<std::uint32_t>(alignUp(data + layout.Bytes(), LineBytes));
-    if (std::exchange(copied, false)) std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (std::exchange(copied, false)) std::atomic_thread_fence(std::memory_order_release);
     pack->ready.store(++draws, std::memory_order_release);
     return {pack, draws - 1u};
 }

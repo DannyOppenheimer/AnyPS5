@@ -317,9 +317,31 @@ inline DrawChain::Miss DrawRecorder::consumeChain(Hand& hand, Graphics::Recorder
     if (dirty.empty()) {
         return Miss::None;
     }
+    bool hasLiveGpuInput = false;
     for (const auto& wanted : hand.chainWanted) {
         if (!wanted.input || std::ranges::none_of(dirty, [&](const auto& range) { return range.first < wanted.first + wanted.bytes && wanted.first < range.first + range.second; })) continue;
-        if (!pages.NoGpuOwnedIn(wanted.first, wanted.bytes) || gpuPending(wanted.first, wanted.bytes) || recorder.PendingWriteOverlaps(wanted.first, static_cast<std::size_t>(wanted.bytes))) return Miss::LiveInput;
+        if (!pages.NoGpuOwnedIn(wanted.first, wanted.bytes) || gpuPending(wanted.first, wanted.bytes) || recorder.PendingWriteOverlaps(wanted.first, static_cast<std::size_t>(wanted.bytes))) {
+            if (!wanted.vertex) return Miss::LiveInput;
+            hasLiveGpuInput = true;
+        }
+    }
+    if (hasLiveGpuInput) {
+        std::erase_if(dirty, [&](const std::pair<std::uint64_t, std::uint64_t>& range) {
+            const auto rBegin = range.first;
+            const auto rEnd = range.first + range.second;
+            bool coveredByLiveVertex = false;
+            for (const auto& wanted : hand.chainWanted) {
+                if (rBegin >= wanted.first + wanted.bytes || wanted.first >= rEnd) continue;
+                if (!wanted.input || !wanted.vertex) return false;
+                if (!pages.NoGpuOwnedIn(wanted.first, wanted.bytes) || gpuPending(wanted.first, wanted.bytes) || recorder.PendingWriteOverlaps(wanted.first, static_cast<std::size_t>(wanted.bytes))) {
+                    coveredByLiveVertex = true;
+                } else {
+                    return false;
+                }
+            }
+            return coveredByLiveVertex;
+        });
+        if (dirty.empty()) return Miss::None;
     }
     chainCounts.consumed += dirty.size();
     static_cast<void>(RouteMemory::ConsumeIn(dirty, nullptr, core.BusyCheckFloor()));
