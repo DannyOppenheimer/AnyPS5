@@ -1223,9 +1223,33 @@ void testOwnerRunsMatchTheirElements() {
     Expect(built <= 2u * Runs::RunSize && matches(), "an inserted element only builds the owner run around it");
 }
 
+void testCompareLineDescriptorsPromoteToPlanes() {
+    auto line = Element(1u, static_cast<ShaderRecompiler::DescriptorBindingKind>(ShaderRecompiler::RuntimeAbi::FirstComparisonImageBinding + 2u));
+    line.words[2] = 7u | (3u << 14u);
+    line.words[3] = 0x80000facu;
+    line.words[4] = 5u | (2u << 16u);
+    auto lineArray = Element(2u, static_cast<ShaderRecompiler::DescriptorBindingKind>(ShaderRecompiler::RuntimeAbi::FirstComparisonImageBinding + 3u));
+    lineArray.words[2] = 7u | (3u << 14u);
+    lineArray.words[3] = 0xc0000facu;
+    lineArray.words[4] = 5u | (2u << 16u);
+    auto plainLine = Element(3u, static_cast<ShaderRecompiler::DescriptorBindingKind>(FirstImageKind));
+    plainLine.words[3] = 0x80000facu;
+    auto tables = std::make_shared<ShaderRecompiler::ResolvedImageTables>();
+    tables->map.assign(Abi::HeaderWords, 0u);
+    tables->elements = {line, lineArray, plainLine};
+    tables->map[Abi::HeaderElementCount] = 3u;
+    std::vector<SlotRequest> requests;
+    std::string reason;
+    Expect(Tables::ElementRequests(*tables, requests, reason) && requests.size() == 3u, "comparison 1D table elements build slot requests");
+    Expect(((requests[0].words[3] >> 28u) & 0xfu) == 9u && requests[0].words[2] == 7u && requests[0].words[4] == 0u, "comparison 1D element promotes to a 2D height-1 descriptor");
+    Expect(((requests[1].words[3] >> 28u) & 0xfu) == 13u && requests[1].words[2] == 7u && requests[1].words[4] == (5u | (2u << 16u)), "comparison 1D array element promotes to a 2D array height-1 descriptor");
+    Expect(((requests[2].words[3] >> 28u) & 0xfu) == 8u, "non-comparison 1D element keeps its 1D descriptor type");
+}
+
 }
 
 int main() {
+    testCompareLineDescriptorsPromoteToPlanes();
     testListedChangesBuildTheSameMirror();
     testEveryChainHasItsLineage();
     testVersionsKeptDependOnTheSize();

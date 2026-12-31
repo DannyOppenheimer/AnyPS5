@@ -146,6 +146,7 @@ bool BuildSlotRequests(const ShaderRecompiler::CompiledShaderInfo& compiled, con
                 requests.push_back(request);
                 continue;
             }
+            if (info.images[resource].depthCompare && !modes[mode].layerRows) PromoteCompareLineWords(request.words);
             if (modes[mode].conversionFormat != ShaderRecompiler::IrBufferFormat::Invalid || modes[mode].depthBits || info.images[resource].packed || info.images[resource].byElements != 0u) request.words[3] = (request.words[3] & ~0xfffu) | ShaderRecompiler::ShaderImageIdentitySwizzle;
             if (coordinates && provenFor(coordinates->unnormalizedImages, resource) && provenFor(coordinates->imagesAtBaseLevel, resource)) {
                 const auto baseLevel = (request.words[3] >> 12u) & 0xfu;

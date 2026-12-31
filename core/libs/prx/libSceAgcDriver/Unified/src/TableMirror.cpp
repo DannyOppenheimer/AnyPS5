@@ -32,6 +32,8 @@ bool ElementRequests(const ShaderRecompiler::ResolvedImageTables& tables, std::v
             if (element.atomic64) request.flags |= Heap::RequestFlag::Atomic64;
             else if (element.atomic) request.flags |= Heap::RequestFlag::Atomic;
             if (ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(kind)) request.flags |= Heap::RequestFlag::UintView;
+        } else if (kind >= ShaderRecompiler::RuntimeAbi::FirstComparisonImageBinding) {
+            Heap::PromoteCompareLineWords(request.words);
         }
         if (Heap::NullImageWords(element.words)) request.flags = Heap::RequestFlag::Inactive;
         requests.push_back(request);

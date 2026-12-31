@@ -402,6 +402,7 @@ bool RequestsFor(const Key& key, KeyRequests& out, std::string& refusal) {
     }
     out.image.kind = kind;
     std::copy_n(key.begin(), Abi::DescriptorWords, out.image.words.begin());
+    if (found->image.depthCompare) Heap::PromoteCompareLineWords(out.image.words);
     if (mode.conversionFormat != ShaderRecompiler::IrBufferFormat::Invalid || mode.depthBits) out.image.words[3] = (out.image.words[3] & ~0xfffu) | ShaderRecompiler::ShaderImageIdentitySwizzle;
     if (Heap::NullImageWords(out.image.words)) out.image.flags = Heap::RequestFlag::Inactive;
     const auto samplerClass = key[Abi::SamplerClassWord];
