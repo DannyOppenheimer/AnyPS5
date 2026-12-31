@@ -10,37 +10,24 @@ This is the only Linux guide for the recode. It tracks every Windows-only (`_WIN
 
 ## Build Order
 
-Work from the top. Wrong data comes before speed, and speed before diagnostics.
+Work from the top. Speed comes before diagnostics; no known open item loses data.
 
 | Order | Item | Why here |
 |---|---|---|
-| 1 | 1.1 End of a host write | The only open item that can lose data: bytes from a file or socket may never reach the GPU. Small change. |
-| 2 | 1.2 Second view for the anonymous guest heap | Speed. Lets heap pages stay on the GPU, as direct and flexible memory already do. |
-| 3 | 1.3 Page hashing without probes | Speed. Small change that removes a system call before each hash. |
-| 4 | 1.4 Write watch | Speed. Large change, needs Linux 6.7; only if a profile shows write faults as a real cost. |
-| 5 | 1.5 Streaming pipeline cache saves | Removes a memory spike while saving; no effect on frame time. |
-| 6 | 2.1 Fault sites and thread names | Diagnostics. Move it up if you need it to profile items 2 to 4. |
-| 7 | 2.2 to 2.4 | Diagnostics. `perf record -g` covers most of 2.3. |
+| 1 | 1.1 Second view for the anonymous guest heap | Speed. Lets heap pages stay on the GPU, as direct and flexible memory already do. |
+| 2 | 1.2 Page hashing without probes | Speed. Small change that removes a system call before each hash. |
+| 3 | 1.3 Write watch | Speed. Large change, needs Linux 6.7; only if a profile shows write faults as a real cost. |
+| 4 | 1.4 Streaming pipeline cache saves | Removes a memory spike while saving; no effect on frame time. |
+| 5 | 2.1 Fault sites and thread names | Diagnostics. Move it up if you need it to profile items 1 to 3. |
+| 6 | 2.2 to 2.4 | Diagnostics. `perf record -g` covers most of 2.3. |
 
-The order of items 2 to 4 is judged from the code and from Windows profiles; nobody has measured them on Linux.
+The order of items 1 to 3 is judged from the code and from Windows profiles; nobody has measured them on Linux.
 
 ---
 
 ## 1. Correctness and Performance Gaps (Windows-only today)
 
-### 1.1 End of a host write (`GuestArenaSetGpuHostWriteDoneHook`)
-
-- **Files:**
-  - `core/libs/prx/libc/src/GuestArena.cpp` (`notifyHostWriteDone`, `GuestArenaEndHostWrite_nid_postfix`)
-  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore/HostWrites.cpp` (`NoteHostWriteBegin`, `FinishHostWrite`)
-- **What Windows does:**
-  - An overlapped read lands without a fault even after a consume has re-protected its pages, so the end of the write reopens the range when a consume ran during it. On pages the GPU shares, exactly the covered bytes are sent.
-- **What Linux does today:**
-  - `Unpin` calls the older host write hook at the end, which runs `PrepareHostWrite`. That sends private pages again, but on a GPU-shared page it can save the landed bytes as the "before" copy, so the upload finds no difference and skips them.
-- **Linux equivalent needed:**
-  - Call `NoteHostWriteBegin` when the pages are pinned and `FinishHostWrite` in `Unpin`. Not built or tested on Linux.
-
-### 1.2 Second View for the Anonymous Guest Heap
+### 1.1 Second View for the Anonymous Guest Heap
 
 - **Files:**
   - `core/libs/prx/libc/src/GuestArena.cpp` (the anonymous `mmap` commits, `GuestArenaViewAddress_nid_no_patch`)
@@ -51,7 +38,7 @@ The order of items 2 to 4 is judged from the code and from Windows profiles; nob
 - **Linux equivalent needed:**
   - Commit the heap from `memfd_create` chunks, mapped `MAP_SHARED` at the guest address and once more as an always writable view, and answer for them in `GuestViewAddress_nid_no_patch`. `BackFlexibleMapping` does this for flexible memory. Give pages back with `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`. Labels then work without further changes.
 
-### 1.3 Direct SEH/VEH Guarded Page Hashing (`probesBeforeGuardedHash`)
+### 1.2 Direct SEH/VEH Guarded Page Hashing (`probesBeforeGuardedHash`)
 
 - **Files:**
   - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore/Hashes.cpp` (`readableHash`, `changedSinceHashed`), `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore/Consume.cpp` (`ConsumeDirty`, `storeHashes`, `ConsumeDirtyIn`), `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore/Shared.hpp` (`probesBeforeGuardedHash`)
@@ -62,7 +49,7 @@ The order of items 2 to 4 is judged from the code and from Windows profiles; nob
 - **Linux equivalent needed:**
   - Add a `SIGSEGV` recovery PC range around Linux SSE4.2 `pageHashCrc32` (similar to `GuestArenaRecoverRead_nid_no_patch` / `GuestFaultCopy`) if `process_vm_readv` / VMA probing becomes hot on Linux.
 
-### 1.4 `MEM_WRITE_WATCH` Core Dirty Tracking (`writeWatchEnabled`)
+### 1.3 `MEM_WRITE_WATCH` Core Dirty Tracking (`writeWatchEnabled`)
 
 - **Files:**
   - `core/libs/prx/libc/include/WindowsMappings.hpp` (`CoreWatchReset`, `CoreWatchPoll`, `coreWatchSpanEnd`)
@@ -76,7 +63,7 @@ The order of items 2 to 4 is judged from the code and from Windows profiles; nob
 - **Linux equivalent needed:**
   - Asynchronous `userfaultfd` write protection read with the `PAGEMAP_SCAN` ioctl (Linux 6.7+). `core/libs/prx/libc/src/GuestWriteWatch.cpp` already uses both for its own watch, so start from it. Keep `mprotect` as the fallback for older kernels. Profile first: this is the largest piece of work here and only pays if write faults are a visible cost.
 
-### 1.5 Streaming Pipeline Cache Saves (`MappedCacheFile`)
+### 1.4 Streaming Pipeline Cache Saves (`MappedCacheFile`)
 
 - **Files:** `core/libs/prx/libSceAgcDriver/Graphics/src/PipelineCache.cpp` (`saveToDisk`), `core/libs/prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp`
 - **What Windows does:**
@@ -137,7 +124,7 @@ The order of items 2 to 4 is judged from the code and from Windows profiles; nob
 
 These recode components already have Linux implementations or are OS-independent:
 
-- **Linux host writes and page protection** (`ProtectionOwner.hpp`, `GuestArena.cpp`, `MemoryCore/HostWrites.cpp`). The owner tracks guest permissions separately from the GPU cap. Host writes pin their pages and report a refused arm again on release. Active guest thread and fiber stacks stay writable according to their guest permissions. The fast preparation hook requires this owner.
+- **Linux host writes and page protection** (`ProtectionOwner.hpp`, `GuestArena.cpp`, `MemoryCore/HostWrites.cpp`). The owner tracks guest permissions separately from the GPU cap. Host writes pin their pages and report a refused arm again on release. The end of a host write reopens a range that a consume passed over meanwhile (`GuestArenaSetGpuHostWriteDoneHook`), so bytes that landed late reach the GPU. Active guest thread and fiber stacks stay writable according to their guest permissions. The fast preparation hook requires this owner.
 - **`Protector::Open`, `protect`, `ReadableRanges`, `ReadableSpan`, `RegionKind`, `SectionBacked`, `QueryReadableBatch`** (`Protector.cpp`): Uses `mprotect` and `#elif defined(__linux__)` `linuxQueryVma` (`/proc/self/maps` VMA-extent stepping and `ENOMEM` range splitting).
 - **`CoreMutex`** (`MemoryCore.hpp`, `MemoryCoreOwned/Mutexes.cpp`) and **`SrwMutex` / `SrwCondVar` / `FastTls` / `FastTlsScalar` / `CurrentThreadIdFast`** (`FastLock.hpp`, `FastLock.cpp`): Use native `SRWLOCK`, `CONDITION_VARIABLE`, `GetCurrentThreadId`, and Win32 TEB/FLS (`FastTls` / `FastTlsScalar`) on Windows, with portable `std::mutex`, `std::shared_mutex`, `std::condition_variable`, and `thread_local` implementations on Linux.
 - **`CommandEncoder`** (`CommandEncoder.cpp`): Uses portable `std::condition_variable` (`wakeMutex`, `headCv`, `tailCv`) and `fitsInRing` direct-submission fallback for >16 MiB command payloads.

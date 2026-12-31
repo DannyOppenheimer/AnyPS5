@@ -2023,8 +2023,11 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
     if (bytes != 0) notifyHostWriteDone(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 #endif
 #ifdef __linux__
-    if (bytes != 0 && protectionOwner().Unpin(reinterpret_cast<std::uintptr_t>(pointer), bytes)) {
-        if (const auto hook = gpuHostWriteHook.load(std::memory_order_acquire); hook != nullptr) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    if (bytes != 0) {
+        const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+        const bool refused = protectionOwner().Unpin(address, bytes);
+        if (const auto done = gpuHostWriteDoneHook.load(std::memory_order_acquire); done != nullptr) done(address, bytes);
+        if (const auto hook = gpuHostWriteHook.load(std::memory_order_acquire); refused && hook != nullptr) hook(address, bytes);
     }
 #endif
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);

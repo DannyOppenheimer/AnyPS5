@@ -294,6 +294,26 @@ void testPinnedWriteSurvivesConsume() {
     core.Unregister(base, 2 * PageBytes);
     ::munmap(memory, 2 * PageBytes);
 }
+
+void testSharedPageWriteLandingAfterAConsume(std::size_t offset, std::size_t bytes) {
+    auto& core = MemoryCore::Get();
+    auto* memory = static_cast<std::uint8_t*>(::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Expect(memory != MAP_FAILED, "map a GPU-shared page");
+    if (memory == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    core.Register(base, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.TrackGpuShared(base, PageBytes);
+    {
+        GuestArena::HostWrite write(memory + offset, bytes);
+        Expect(write.Open(), "a host write to a GPU-shared page opens");
+        static_cast<void>(core.ConsumeDirty());
+        if (write.Open()) std::memset(memory + offset, 0x5a, bytes);
+    }
+    Expect(core.ConsumeDirty() == std::vector<DirtyRange>{{base + offset, bytes}}, "bytes that land in a GPU-shared page after a consume reach the next one");
+    core.Unregister(base, PageBytes);
+    ::munmap(memory, PageBytes);
+}
 #elif defined(_WIN32)
 constexpr std::uint64_t Pages = 64;
 
@@ -817,6 +837,8 @@ int main() {
     testReadOnlyRetry(true);
     testPatchDuringLockedOpen(false);
     testPatchDuringLockedOpen(true);
+    testSharedPageWriteLandingAfterAConsume(512, 256);
+    testSharedPageWriteLandingAfterAConsume(0, PageBytes);
     core.Uninstall();
 #endif
     if (failures != 0) {
