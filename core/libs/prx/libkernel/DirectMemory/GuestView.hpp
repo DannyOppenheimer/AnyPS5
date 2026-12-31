@@ -10,10 +10,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 namespace GuestMemoryView {
+
+class SrwLock {
+public:
+    void lock() noexcept { AcquireSRWLockExclusive(&native); }
+    void unlock() noexcept { ReleaseSRWLockExclusive(&native); }
+    void lock_shared() noexcept { AcquireSRWLockShared(&native); }
+    void unlock_shared() noexcept { ReleaseSRWLockShared(&native); }
+
+private:
+    SRWLOCK native = SRWLOCK_INIT;
+};
 
 class GuestView {
 public:
@@ -35,7 +46,8 @@ public:
     void MarkUsed(std::uintptr_t guest, std::size_t bytes);
     bool Mapped(std::uintptr_t guest, std::size_t bytes) const;
     bool DirectMapped(std::uint64_t physical, std::size_t bytes) const;
-    std::uint64_t Generation() const { return generation.load(std::memory_order_acquire); }
+    std::uint64_t Generation() const { return flexibleGeneration.load(std::memory_order_acquire) + directGeneration.load(std::memory_order_acquire); }
+    std::uint64_t DirectGeneration() const { return directGeneration.load(std::memory_order_acquire); }
     void Discard(std::uintptr_t guest, std::size_t bytes);
     void MapDirect(HANDLE section, std::uint64_t physical, std::size_t bytes);
     void UnmapDirect(HANDLE section, std::uint64_t physical, std::size_t bytes);
@@ -59,8 +71,10 @@ private:
     std::vector<HANDLE> chunks;
     std::vector<std::uint64_t> used;
     std::map<std::uintptr_t, DirectPiece> directPieces;
-    std::atomic<std::uint64_t> generation{1};
-    mutable std::mutex lock;
+    std::atomic<std::uint64_t> flexibleGeneration{1};
+    std::atomic<std::uint64_t> directGeneration{1};
+    mutable SrwLock flexibleLock;
+    mutable SrwLock directLock;
 };
 
 }

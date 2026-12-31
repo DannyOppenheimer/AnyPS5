@@ -1,8 +1,10 @@
 #ifdef _WIN32
 #include "prx/libkernel/DirectMemory/GuestView.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 
@@ -53,7 +55,8 @@ GuestView::~GuestView() {
 }
 
 void GuestView::Reserve(std::uintptr_t base, std::size_t bytes, std::size_t directBytes, std::size_t chunk) {
-    std::lock_guard guard(lock);
+    std::unique_lock flexGuard(flexibleLock);
+    std::unique_lock dirGuard(directLock);
     if (view != nullptr) return;
     if (allocateFunction() == nullptr || mapFunction() == nullptr || unmapFunction() == nullptr) throw std::runtime_error("VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2 are needed for the guest memory view");
     if (chunk == 0 || chunk % PageBytes != 0) throw std::invalid_argument("the guest view chunk is not a whole number of pages");
@@ -80,7 +83,7 @@ bool GuestView::Covers(std::uintptr_t guest, std::size_t bytes) const {
 }
 
 HANDLE GuestView::Chunk(std::uintptr_t guest, std::uint64_t* offset) {
-    std::lock_guard guard(lock);
+    std::unique_lock guard(flexibleLock);
     const auto relative = guest - guestBase;
     const auto index = relative / chunkBytes;
     *offset = relative % chunkBytes;
@@ -108,16 +111,22 @@ HANDLE GuestView::Chunk(std::uintptr_t guest, std::uint64_t* offset) {
 }
 
 void GuestView::MarkUsed(std::uintptr_t guest, std::size_t bytes) {
-    std::lock_guard guard(lock);
+    std::unique_lock guard(flexibleLock);
     const auto first = (guest - guestBase) / PageBytes;
     const auto last = (guest - guestBase + bytes + PageBytes - 1) / PageBytes;
-    for (auto page = first; page < last; ++page) used[page / 64] |= std::uint64_t{1} << (page % 64);
-    generation.fetch_add(1, std::memory_order_release);
+    for (auto page = first; page < last;) {
+        const auto bit = page % 64;
+        const auto span = std::min<std::size_t>(last - page, 64 - bit);
+        const auto mask = (span == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1) << bit;
+        used[page / 64] |= mask;
+        page += span;
+    }
+    flexibleGeneration.fetch_add(1, std::memory_order_release);
 }
 
 bool GuestView::Mapped(std::uintptr_t guest, std::size_t bytes) const {
     if (bytes == 0 || !Covers(guest, bytes)) return false;
-    std::lock_guard guard(lock);
+    std::shared_lock guard(flexibleLock);
     const auto first = (guest - guestBase) / PageBytes;
     const auto last = (guest - guestBase + bytes + PageBytes - 1) / PageBytes;
     for (auto page = first; page < last;) {
@@ -132,7 +141,7 @@ bool GuestView::Mapped(std::uintptr_t guest, std::size_t bytes) const {
 
 bool GuestView::DirectMapped(std::uint64_t physical, std::size_t bytes) const {
     if (view == nullptr || bytes == 0 || physical + bytes > viewBytes - guestBytes) return false;
-    std::lock_guard guard(lock);
+    std::shared_lock guard(directLock);
     auto cursor = reinterpret_cast<std::uintptr_t>(DirectAddress(physical));
     const auto end = cursor + bytes;
     auto piece = directPieces.upper_bound(cursor);
@@ -146,17 +155,29 @@ bool GuestView::DirectMapped(std::uint64_t physical, std::size_t bytes) const {
 
 void GuestView::Discard(std::uintptr_t guest, std::size_t bytes) {
     if (bytes == 0 || !Covers(guest, bytes)) return;
-    std::lock_guard guard(lock);
+    std::unique_lock guard(flexibleLock);
     const auto first = (guest - guestBase) / PageBytes;
     const auto last = (guest - guestBase + bytes + PageBytes - 1) / PageBytes;
-    for (auto page = first; page < last; ++page) {
-        auto& word = used[page / 64];
-        const auto bit = std::uint64_t{1} << (page % 64);
-        if ((word & bit) == 0) continue;
-        std::memset(view + page * PageBytes, 0, PageBytes);
-        word &= ~bit;
+    bool cleared = false;
+    for (auto page = first; page < last;) {
+        const auto wordIndex = page / 64;
+        const auto bit = page % 64;
+        const auto span = std::min<std::size_t>(last - page, 64 - bit);
+        const auto mask = (span == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1) << bit;
+        auto& word = used[wordIndex];
+        auto active = word & mask;
+        if (active != 0) {
+            cleared = true;
+            while (active != 0) {
+                const auto tz = static_cast<std::size_t>(std::countr_zero(active));
+                std::memset(view + (wordIndex * 64 + tz) * PageBytes, 0, PageBytes);
+                active &= active - 1;
+            }
+            word &= ~mask;
+        }
+        page += span;
     }
-    generation.fetch_add(1, std::memory_order_release);
+    if (cleared) flexibleGeneration.fetch_add(1, std::memory_order_release);
 }
 
 void GuestView::coalesceDirect(std::uintptr_t start, std::uintptr_t end) {
@@ -188,7 +209,7 @@ void GuestView::MapDirect(HANDLE section, std::uint64_t physical, std::size_t by
     if (view == nullptr || bytes == 0) return;
     const auto start = reinterpret_cast<std::uintptr_t>(DirectAddress(physical));
     const auto end = start + bytes;
-    std::lock_guard guard(lock);
+    std::unique_lock guard(directLock);
     struct Kept {
         std::uintptr_t start;
         std::uintptr_t end;
@@ -215,14 +236,14 @@ void GuestView::MapDirect(HANDLE section, std::uint64_t physical, std::size_t by
     if (replaced) coalesceDirect(spanStart, spanEnd);
     for (const auto& piece : kept) placeDirect(piece.start, piece.end, piece.section, piece.offset);
     placeDirect(start, end, section, 0);
-    generation.fetch_add(1, std::memory_order_release);
+    directGeneration.fetch_add(1, std::memory_order_release);
 }
 
 void GuestView::UnmapDirect(HANDLE section, std::uint64_t physical, std::size_t bytes) {
     if (view == nullptr || bytes == 0) return;
     const auto start = reinterpret_cast<std::uintptr_t>(DirectAddress(physical));
     const auto end = start + bytes;
-    std::lock_guard guard(lock);
+    std::unique_lock guard(directLock);
     for (auto piece = directPieces.lower_bound(start); piece != directPieces.end() && piece->first < end;) {
         if (piece->second.section != section || !unmapFunction()(GetCurrentProcess(), reinterpret_cast<void*>(piece->first), MEM_PRESERVE_PLACEHOLDER)) {
             ++piece;
@@ -233,11 +254,11 @@ void GuestView::UnmapDirect(HANDLE section, std::uint64_t physical, std::size_t 
         piece = directPieces.erase(piece);
         coalesceDirect(pieceStart, pieceEnd);
     }
-    generation.fetch_add(1, std::memory_order_release);
+    directGeneration.fetch_add(1, std::memory_order_release);
 }
 
 std::size_t GuestView::DirectPieces() const {
-    std::lock_guard guard(lock);
+    std::shared_lock guard(directLock);
     return directPieces.size();
 }
 

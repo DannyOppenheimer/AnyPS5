@@ -7,6 +7,7 @@
 #include <iterator>
 #include <limits>
 #include <shared_mutex>
+#include <unordered_set>
 
 namespace AgcDriver::Unified {
 
@@ -542,6 +543,19 @@ std::vector<GuestSpan> Residency::ReleaseChunks(const std::vector<GuestSpan>& sp
         if (after != excluded.end() && after->address < chunk + ChunkBytes) return true;
         return after != excluded.begin() && chunk - std::prev(after)->address < std::prev(after)->size;
     };
+    struct PendingUnbind {
+        Range* range = nullptr;
+        std::size_t index = 0;
+        std::uint64_t chunk = 0;
+        Chunk poolChunk{};
+    };
+    struct SegmentBatch {
+        std::uint64_t handle = 0;
+        std::vector<ChunkBind> binds;
+        std::vector<PendingUnbind> items;
+    };
+    std::map<std::uint64_t, SegmentBatch> batches;
+    std::unordered_set<std::uint64_t> queuedChunks;
     for (const auto& span : spans) {
         if (span.size < ChunkBytes || span.address > std::numeric_limits<std::uint64_t>::max() - span.size) continue;
         const auto end = span.address + span.size;
@@ -554,37 +568,46 @@ std::vector<GuestSpan> Residency::ReleaseChunks(const std::vector<GuestSpan>& sp
             if (range.heldChunks == 0 || to <= from) continue;
             const auto first = static_cast<std::size_t>((from - range.origin + ChunkBytes - 1) / ChunkBytes);
             const auto last = std::min(static_cast<std::size_t>((to - range.origin) / ChunkBytes), range.held.size());
-            std::vector<ChunkBind> binds;
+            const auto segBase = segmentBase(range.origin);
+            const auto* segment = segmentOf(range.origin);
+            if (segment == nullptr) continue;
+            auto* batch = static_cast<SegmentBatch*>(nullptr);
             for (auto index = first; index < last; ++index) {
                 if (!range.held[index]) continue;
                 const auto chunk = range.origin + index * ChunkBytes;
                 if (kept(chunk)) continue;
                 const auto found = bound.find(chunk);
                 if (found == bound.end() || found->second.holders != 1u) continue;
-                binds.push_back({chunk - segmentBase(chunk), found->second.chunk, false});
-            }
-            if (binds.empty()) continue;
-            const auto* segment = segmentOf(range.origin);
-            if (segment == nullptr || !device.Bind(segment->handle, binds)) {
-                if (!released.empty()) {
-                    trimPools();
-                    unbinds.fetch_add(1, std::memory_order_acq_rel);
+                if (!queuedChunks.insert(chunk).second) continue;
+                if (batch == nullptr) {
+                    batch = &batches[segBase];
+                    batch->handle = segment->handle;
                 }
-                return released;
+                batch->binds.push_back({chunk - segBase, found->second.chunk, false});
+                batch->items.push_back({&range, index, chunk, found->second.chunk});
             }
-            for (const auto& bind : binds) {
-                const auto chunk = segmentBase(range.origin) + bind.offset;
-                range.held[(chunk - range.origin) / ChunkBytes] = false;
-                --range.heldChunks;
-                put(bind.chunk);
-                bound.erase(chunk);
-                if (!released.empty() && released.back().address + released.back().size == chunk) released.back().size += ChunkBytes;
-                else released.push_back({chunk, ChunkBytes});
-            }
-            boundBytes -= binds.size() * ChunkBytes;
         }
     }
-    if (!released.empty()) {
+    if (batches.empty()) return released;
+    std::vector<std::uint64_t> releasedChunks;
+    for (const auto& [segBase, batch] : batches) {
+        if (batch.binds.empty()) continue;
+        if (!device.Bind(batch.handle, batch.binds)) break;
+        for (const auto& item : batch.items) {
+            item.range->held[item.index] = false;
+            --item.range->heldChunks;
+            put(item.poolChunk);
+            bound.erase(item.chunk);
+            releasedChunks.push_back(item.chunk);
+        }
+        boundBytes -= batch.binds.size() * ChunkBytes;
+    }
+    if (!releasedChunks.empty()) {
+        std::sort(releasedChunks.begin(), releasedChunks.end());
+        for (const auto chunk : releasedChunks) {
+            if (!released.empty() && released.back().address + released.back().size == chunk) released.back().size += ChunkBytes;
+            else released.push_back({chunk, ChunkBytes});
+        }
         trimPools();
         unbinds.fetch_add(1, std::memory_order_acq_rel);
     }
