@@ -74,7 +74,7 @@ bool testSingleCcdX3d() {
     return expect(profile.canPinStages, "8-core X3D should pin stages") &&
            expect(profile.tier == CpuTier::HighL3, "8-core X3D is HighL3 tier") &&
            expect(profile.pCoreCount == 8u, "8-core X3D has 8 P-cores") &&
-           expect(profile.builderWorkers == 4u, "8-core X3D uses 4 builder workers") &&
+           expect(profile.builderWorkers == 6u, "8-core 16-thread X3D uses 6 builder workers") &&
            expect(profile.builderMostWatching == 2u, "8-core X3D allows 2 watching builders") &&
            expect(!profile.fuseEncoderByDefault, "8-core X3D does not fuse encoder by default") &&
            expect(!profile.nonTemporalStaging, "8-core 96 MiB X3D keeps cached staging") &&

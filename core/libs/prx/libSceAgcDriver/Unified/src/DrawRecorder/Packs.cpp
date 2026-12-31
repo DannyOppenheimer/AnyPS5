@@ -21,11 +21,18 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
     for (; use.renewed < end; ++use.renewed) {
         const auto& constant = pack.constants[use.renewed];
         if (constant.device == 0u) continue;
-        if (!packCopyHolds(hand, constant)) {
+        if (!packCopyHolds(hand, pack, constant)) {
             use.renewedWhole = false;
             continue;
         }
-        if (isQuiet(constant.pages[0]) && isQuiet(constant.pages[1])) continue;
+        bool allQuiet = constant.pageRefsCount != 0u;
+        for (std::uint8_t i = 0; i < constant.pageRefsCount; ++i) {
+            if (!isQuiet(pack.constantPages[constant.pageRefsBegin + i])) {
+                allQuiet = false;
+                break;
+            }
+        }
+        if (allQuiet) continue;
         std::memcpy(held.data() + (constant.device - ringAddress), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(constant.address)), constant.bytes);
         ++packCounts.renewed;
         wrote = true;
@@ -39,9 +46,13 @@ inline bool DrawRecorder::packPageCurrent(const Graphics::Recorder& recorder, co
         !Events::Shared().StoredSince(page.address, page.bytes, stamp);
 }
 
-inline bool DrawRecorder::packCopyHolds(const Hand& hand, const DrawPacks::Constant& constant) const {
+inline bool DrawRecorder::packCopyHolds(const Hand& hand, const DrawPacks::Pack& pack, const DrawPacks::Constant& constant) const {
+    if (constant.device == 0u) return false;
     const auto changed = [&](std::uint8_t page) { return (hand.packUse->changedPages[page / 64u] >> (page % 64u) & 1u) != 0u; };
-    return constant.device != 0u && !changed(constant.pages[0]) && !changed(constant.pages[1]);
+    for (std::uint8_t i = 0; i < constant.pageRefsCount; ++i) {
+        if (changed(pack.constantPages[constant.pageRefsBegin + i])) return false;
+    }
+    return true;
 }
 
 inline void DrawRecorder::askPackConstant(Hand& hand, const DrawPacks::Constant& constant, PackPlace& place) {
@@ -231,7 +242,7 @@ inline bool DrawRecorder::placeConstants(Hand& hand, const Context& context, con
     for (auto at = entry.knownBegin; at < packKnownEnd(hand, entry); ++at) {
         const auto place = pack.known[at].constant;
         const auto& constant = pack.constants[place];
-        if (packCopyHolds(hand, constant) || answersConstant(use, pack, place) || !takePackBit(asked, place)) continue;
+        if (packCopyHolds(hand, pack, constant) || answersConstant(use, pack, place) || !takePackBit(asked, place)) continue;
         use.places[place] = {};
         if (constant.bytes > DrawInputs::KnownCopyLimitBytes || (constant.owned && constantClean(constant.address, constant.bytes))) {
             const auto found = mirrorPlaceOf(context, constant.address, constant.bytes);
@@ -482,7 +493,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
         const auto& entry = pack.draws[draw];
         for (auto at = entry.knownBegin; at < packKnownEnd(hand, entry); ++at) {
             const auto constant = pack.known[at].constant;
-            if (packCopyHolds(hand, pack.constants[constant]) || answersConstant(use, pack, constant) || !takePackBit(use.askedConstants, constant)) continue;
+            if (packCopyHolds(hand, pack, pack.constants[constant]) || answersConstant(use, pack, constant) || !takePackBit(use.askedConstants, constant)) continue;
             askPackConstant(hand, pack.constants[constant], use.places[constant]);
             hand.packConstants.push_back(constant);
         }
@@ -557,7 +568,7 @@ inline bool DrawRecorder::packFails(Hand& hand, const DrawPacks::Pack& pack, std
     for (auto at = entry.knownBegin; at < packKnownEnd(hand, entry); ++at) {
         const auto& constant = pack.constants[pack.known[at].constant];
         auto& place = use.places[pack.known[at].constant];
-        if (packCopyHolds(hand, constant) || !place.failed) continue;
+        if (packCopyHolds(hand, pack, constant) || !place.failed) continue;
         DrawChain::Served served;
         if (place.ask == ChainNoAsk ? !hand.chainRanges.Holds(constant.address, constant.bytes, DrawChain::Level::Ordered) : !hand.chainRanges.Find(constant.address, constant.bytes, served)) return true;
         place.device = served.device;
@@ -698,7 +709,7 @@ inline DrawChain::Miss DrawRecorder::buildPacked(Hand& hand, const Context& cont
     for (auto at = entry.knownBegin; at < packKnownEnd(hand, entry); ++at) {
         const auto& word = pack.known[at];
         const auto& constant = pack.constants[word.constant];
-        if (packCopyHolds(hand, constant)) continue;
+        if (packCopyHolds(hand, pack, constant)) continue;
         const bool answered = answersConstant(use, pack, word.constant);
         if (!answered && takePackBit(use.askedConstants, word.constant)) use.places[word.constant] = {};
         const auto known = answered ? pack.places[word.constant] : placePackConstant(hand, context, constant, use.places[word.constant], completed);
@@ -799,7 +810,7 @@ inline std::string DrawRecorder::packDifference(Hand& hand, const Resolve::Resol
     }
     for (auto at = entry.copiedBegin; at < entry.knownEnd; ++at) {
         const auto& constant = pack.constants[pack.known[at].constant];
-        if (!packCopyHolds(hand, constant) || std::memcmp(held.data() + (constant.device - ringAddress), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(constant.address)), constant.bytes) == 0) continue;
+        if (!packCopyHolds(hand, pack, constant) || std::memcmp(held.data() + (constant.device - ringAddress), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(constant.address)), constant.bytes) == 0) continue;
         char text[96];
         std::snprintf(text, sizeof(text), "constants 0x%llx+0x%x changed after their copy", static_cast<unsigned long long>(constant.address), constant.bytes);
         return text;

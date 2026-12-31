@@ -163,7 +163,7 @@ std::size_t poolWorkers() {
 
 std::size_t pooledReplayBatch() {
     if (!RecordAhead::OnBuilders()) return std::size_t{0};
-    return PassUnits::Enabled() ? PassUnits::PassUnitCap : std::size_t{16};
+    return DrawPacks::Pack::Draws;
 }
 
 struct CatchUp {

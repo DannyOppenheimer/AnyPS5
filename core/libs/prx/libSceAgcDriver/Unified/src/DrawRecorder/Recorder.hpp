@@ -1058,7 +1058,7 @@ private:
 
     [[nodiscard]] std::uint32_t packKnownEnd(const Hand& hand, const DrawPacks::Draw& entry) const { return hand.packUse->changed ? entry.knownEnd : entry.copiedBegin; }
 
-    [[nodiscard]] bool packCopyHolds(const Hand& hand, const DrawPacks::Constant& constant) const;
+    [[nodiscard]] bool packCopyHolds(const Hand& hand, const DrawPacks::Pack& pack, const DrawPacks::Constant& constant) const;
     void askPackConstant(Hand& hand, const DrawPacks::Constant& constant, PackPlace& place);
     void verifyPackPart(Hand& hand, const Context& context, Graphics::Recorder& recorder, std::size_t begin, std::size_t end);
     void askPack(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source);

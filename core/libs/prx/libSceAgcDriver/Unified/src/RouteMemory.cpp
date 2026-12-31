@@ -466,6 +466,42 @@ void takeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans)
 
 }
 
+bool FindServed(std::uint64_t address, std::uint64_t size, OwnedSpan* span) {
+    if (size == 0 || span == nullptr || !ServesOwned()) return false;
+    auto& service = ResidencyService::Get();
+    if (!service.Attached()) return false;
+    const auto first = address & ~(PageBytes - 1);
+    const auto last = (address + size + PageBytes - 1) & ~(PageBytes - 1);
+    const auto removals = service.Removals();
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    std::shared_lock readLock(ownedServesMutex);
+    if (ownedServesGen != generation) return false;
+    const auto& served = ownedServes();
+    auto found = served.upper_bound(first);
+    if (found == served.begin()) return false;
+    --found;
+    const auto& kept = found->second;
+    if (first >= kept.to || kept.removals != removals || kept.generation < ownedOverflowGen) return false;
+    bool covers = last <= kept.to;
+    if (!covers) {
+        auto curTo = kept.to;
+        auto next = std::next(found);
+        while (next != served.end() && next->first == curTo && next->second.removals == removals && next->second.generation >= ownedOverflowGen && next->second.span.handle == kept.span.handle && next->second.span.address == kept.span.address + (next->first - found->first)) {
+            curTo = next->second.to;
+            if (last <= curTo) {
+                covers = true;
+                break;
+            }
+            ++next;
+        }
+    }
+    if (!covers) return false;
+    service.NoteUse(first, last - first);
+    *span = kept.span;
+    span->address += address - found->first;
+    return true;
+}
+
 bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::uint64_t size, OwnedSpan* span) {
     if (size == 0 || !ServesOwned()) return false;
     auto& service = ResidencyService::Get();

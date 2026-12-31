@@ -453,6 +453,8 @@ Profile Derive(const ProbeInput& input, bool enabled) {
         profile.builderWorkers = 2u;
     } else if (profile.tier == CpuTier::Hybrid || profile.tier == CpuTier::DualCcd) {
         profile.builderWorkers = std::clamp<std::uint32_t>(profile.pCoreCount > 3u ? profile.pCoreCount - 3u : 2u, 2u, 4u);
+    } else if (profile.tier == CpuTier::HighL3 && profile.pCoreCount >= 8u && input.logicalCores >= 16u) {
+        profile.builderWorkers = 6u;
     } else {
         profile.builderWorkers = std::clamp<std::uint32_t>(profile.pCoreCount > 4u ? profile.pCoreCount - 4u : 3u, 3u, 4u);
     }

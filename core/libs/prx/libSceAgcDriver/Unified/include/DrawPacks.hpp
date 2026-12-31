@@ -25,6 +25,7 @@ namespace AgcDriver::Unified::DrawPacks {
 inline constexpr std::uint32_t NoPlace = ~std::uint32_t{0};
 inline constexpr std::uint64_t Page = DrawChain::CheckedRanges::Page;
 inline constexpr std::uint64_t CopyLimitBytes = 4096;
+inline constexpr std::uint64_t DirectCopyLimitBytes = 4096;
 inline constexpr std::uint32_t KnownWords = 3;
 inline constexpr std::size_t MaxStages = 4;
 inline constexpr std::size_t MaxVertexBuffers = 32;
@@ -156,7 +157,8 @@ struct Constant {
     std::uint64_t device = 0;
     std::uint32_t bytes = 0;
     bool owned = false;
-    std::array<std::uint8_t, 2> pages{};
+    std::uint8_t pageRefsCount = 0;
+    std::uint16_t pageRefsBegin = 0;
 };
 
 struct Input {
@@ -239,6 +241,7 @@ struct Pack {
     static constexpr std::size_t Spans = 256;
     static constexpr std::size_t Reads = 768;
     static constexpr std::size_t Pages = 256;
+    static constexpr std::size_t ConstantPages = 2048;
     static constexpr std::size_t Constants = 768;
     static constexpr std::size_t Runs = 1024;
     static constexpr std::size_t Inputs = Draws * (MaxVertexBuffers + 1);
@@ -261,6 +264,7 @@ struct Pack {
     std::array<InputSpan, Spans> spans;
     std::array<Read, Reads> reads;
     std::array<Span, Pages> pages;
+    std::array<std::uint8_t, ConstantPages> constantPages;
     std::array<std::uint64_t, Pages / 64> copiedUnquiet{};
     std::array<Constant, Constants> constants;
     std::array<Run, Runs> runs;
@@ -358,7 +362,7 @@ private:
         std::uint32_t bytes = 0;
         std::uint32_t stamp = 0;
         std::uint32_t index = 0;
-        std::array<std::uint16_t, 2> reads{NoRead, NoRead};
+        std::uint16_t read = NoRead;
         bool owned = false;
     };
     struct LargeRead {
@@ -385,7 +389,7 @@ private:
     [[nodiscard]] Span notedPart(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::uint32_t constantFor(std::uint64_t address, std::uint32_t bytes, bool owned);
     [[nodiscard]] std::uint32_t spanFor(std::uint64_t first, std::uint64_t last, bool vertex);
-    [[nodiscard]] bool copyable(std::uint64_t address, std::uint64_t bytes, std::array<std::uint16_t, 2>& reads, std::array<std::uint8_t, 2>& places);
+    [[nodiscard]] bool copyable(std::uint64_t address, std::uint64_t bytes, std::uint16_t& read, std::uint16_t& refsBegin, std::uint8_t& refsCount);
     [[nodiscard]] std::uint64_t copy(std::uint64_t address, std::uint64_t bytes);
     [[nodiscard]] PageEntry& pageEntry(std::uint64_t page);
     [[nodiscard]] std::optional<Unanswered> answer(const Draw& before, const Draw& entry, Answer& out);
@@ -410,6 +414,7 @@ private:
     std::uint32_t reads = 0;
     std::uint32_t pages = 0;
     std::uint32_t pagesFrom = 0;
+    std::uint32_t constantPages = 0;
     std::uint32_t constants = 0;
     std::uint32_t runs = 0;
     std::uint32_t readRuns = 0;

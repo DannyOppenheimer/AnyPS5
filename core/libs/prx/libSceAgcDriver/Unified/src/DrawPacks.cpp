@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Unified/include/KnownReads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -147,11 +148,38 @@ struct ReadableEntry {
     std::uint64_t forgets = 0;
 };
 
+struct ReadableEpochCache {
+    std::uint64_t allocations = 0;
+    std::uint64_t forgets = 0;
+    bool active = false;
+};
+
+ReadableEpochCache& readableEpochCache() {
+    static FastTls<ReadableEpochCache> cache;
+    return cache.Get();
+}
+
+struct ReadableEpochScope {
+    ReadableEpochCache& cache;
+    bool previous;
+    ReadableEpochScope(std::uint64_t allocations, std::uint64_t forgets) : cache(readableEpochCache()), previous(cache.active) {
+        if (!previous) {
+            cache.allocations = allocations;
+            cache.forgets = forgets;
+            cache.active = true;
+        }
+    }
+    ~ReadableEpochScope() { cache.active = previous; }
+    ReadableEpochScope(const ReadableEpochScope&) = delete;
+    ReadableEpochScope& operator=(const ReadableEpochScope&) = delete;
+};
+
 bool readablePage(std::uint64_t address, std::uint64_t bytes) {
     static FastTls<std::array<ReadableEntry, 1024>> entries;
     auto& entry = entries.Get()[static_cast<std::size_t>((address * 0x9e3779b97f4a7c15ull) >> 54u)];
-    const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    const auto forgets = GuestMemory::ForgetSerial();
+    const auto& cached = readableEpochCache();
+    const auto allocations = cached.active ? cached.allocations : GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto forgets = cached.active ? cached.forgets : GuestMemory::ForgetSerial();
     if (entry.address == address && entry.allocations == allocations && entry.forgets == forgets) return true;
     const auto* const pointer = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address));
     if (!GuestArena::GuestArenaContains_nid_postfix(pointer, static_cast<std::size_t>(bytes)) || !GuestMemory::Accessible(pointer, static_cast<std::size_t>(bytes), false)) return false;
@@ -216,9 +244,16 @@ bool placeInMirror(std::uint64_t address, std::uint64_t bytes, DrawChain::Served
         return true;
     }
     const auto place = service.Translate(first, spanBytes);
-    if (!place || place->address == 0u || place->handle == 0u) return false;
-    if (service.Removals() == removals) entry = {first, spanBytes, removals, place->address, place->handle, place->offset};
-    out = {place->address + (address - first), place->handle, place->offset + (address - first)};
+    if (place && place->address != 0u && place->handle != 0u) {
+        if (service.Removals() == removals) entry = {first, spanBytes, removals, place->address, place->handle, place->offset};
+        out = {place->address + (address - first), place->handle, place->offset + (address - first)};
+        return true;
+    }
+    RouteMemory::OwnedSpan owned{};
+    if (!RouteMemory::FindServed(first, spanBytes, &owned) || owned.address == 0u || owned.handle == 0u) return false;
+    const auto baseOffset = first - owned.origin;
+    if (service.Removals() == removals) entry = {first, spanBytes, removals, owned.address, owned.handle, baseOffset};
+    out = {owned.address + (address - first), owned.handle, baseOffset + (address - first)};
     return true;
 }
 
@@ -555,7 +590,7 @@ void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations)
         constantEntries.fill({});
         stamp = 1u;
     }
-    draws = spans = reads = pages = pagesFrom = constants = runs = readRuns = openRuns = chunks = inputs = known = writes = written = data = 0u;
+    draws = spans = reads = pages = pagesFrom = constantPages = constants = runs = readRuns = openRuns = chunks = inputs = known = writes = written = data = 0u;
     full = false;
     largeReads.clear();
 }
@@ -672,27 +707,32 @@ std::uint16_t Writer::addRead(std::uint64_t address, std::uint64_t bytes, DrawCh
     return added;
 }
 
-bool Writer::copyable(std::uint64_t address, std::uint64_t bytes, std::array<std::uint16_t, 2>& held, std::array<std::uint8_t, 2>& places) {
-    static_assert(Pack::Pages <= 256u && CopyLimitBytes <= Page);
+bool Writer::copyable(std::uint64_t address, std::uint64_t bytes, std::uint16_t& read, std::uint16_t& refsBegin, std::uint8_t& refsCount) {
+    static_assert(Pack::Pages <= 256u);
     const auto first = address & ~(Page - 1u);
     const auto last = alignUp(address + bytes, Page);
+    const auto pageCount = static_cast<std::uint32_t>((last - first) / Page);
+    if (pages + pageCount > Pack::Pages || constantPages + pageCount > Pack::ConstantPages || reads >= Pack::Reads) return false;
     for (auto page = first; page < last; page += Page) {
         auto& entry = pageEntry(page);
         if (entry.copies == 0u) entry.copies = memory.plain(page, Page) ? 1u : 2u;
         if (entry.copies != 1u) return false;
     }
-    std::size_t at = 0;
-    for (auto page = first; page < last; page += Page, ++at) {
-        held[at] = addRead(page, Page, DrawChain::Level::Ordered, false);
+    read = addRead(first, last - first, DrawChain::Level::Ordered, false);
+    refsBegin = static_cast<std::uint16_t>(constantPages);
+    refsCount = 0u;
+    for (auto page = first; page < last; page += Page) {
         auto& entry = pageEntry(page);
         if (!std::exchange(entry.listed, true)) {
             if (pages != pagesFrom && pack->pages[pages - 1u].address + pack->pages[pages - 1u].bytes == page) pack->pages[pages - 1u].bytes += Page;
             else pack->pages[pages++] = {page, Page};
             entry.place = static_cast<std::uint8_t>(pages - 1u);
         }
-        places[at] = entry.place;
+        if (refsCount == 0u || pack->constantPages[refsBegin + refsCount - 1u] != entry.place) {
+            pack->constantPages[constantPages++] = entry.place;
+            ++refsCount;
+        }
     }
-    if (at == 1u) places[1] = places[0];
     return true;
 }
 
@@ -723,24 +763,35 @@ std::uint64_t Writer::copy(std::uint64_t address, std::uint64_t bytes) {
 std::uint32_t Writer::constantFor(std::uint64_t address, std::uint32_t bytes, bool owned) {
     auto& entry = constantEntries[static_cast<std::size_t>(((address ^ (std::uint64_t{bytes} << 40u)) * 0x9e3779b97f4a7c15ull) >> 54u)];
     if (entry.stamp == stamp && entry.address == address && entry.bytes == bytes && entry.owned == owned) {
-        for (const auto read : entry.reads) markRead(read);
+        if (entry.read != NoRead) {
+            const auto first = address & ~(Page - 1u);
+            const auto last = alignUp(address + bytes, Page);
+            if (last - first <= Page) markRead(entry.read);
+            else static_cast<void>(addRead(first, last - first, DrawChain::Level::Ordered, false));
+        }
         return entry.index;
     }
     std::uint64_t device = 0;
-    std::array<std::uint8_t, 2> places{};
-    entry = {address, bytes, stamp, constants, {NoRead, NoRead}, owned};
+    std::uint16_t refsBegin = 0;
+    std::uint8_t refsCount = 0;
+    entry = {address, bytes, stamp, constants, NoRead, owned};
+    const bool skipQuiet = bytes > DirectCopyLimitBytes && bytes <= CopyLimitBytes && owned && memory.quiet != nullptr && memory.quiet(address, bytes);
     if (bytes > CopyLimitBytes) ++large;
-    else if (!copyable(address, bytes, entry.reads, places)) ++unplain;
+    else if (skipQuiet) {
+        // Clean owned medium constants can be placed directly in the mirror during AnswerMemory.
+    } else if (!copyable(address, bytes, entry.read, refsBegin, refsCount)) ++unplain;
     else {
         const std::uint64_t faultBefore = memory.faultEpoch != nullptr ? memory.faultEpoch() : 0u;
         const bool wasQuiet = memory.quiet != nullptr && memory.quiet(address, bytes);
         device = copy(address, bytes);
         if (device != 0u && (!wasQuiet || memory.faultEpoch == nullptr || memory.faultEpoch() != faultBefore)) {
-            pack->copiedUnquiet[places[0] / 64u] |= std::uint64_t{1} << (places[0] % 64u);
-            pack->copiedUnquiet[places[1] / 64u] |= std::uint64_t{1} << (places[1] % 64u);
+            for (std::uint8_t i = 0; i < refsCount; ++i) {
+                const auto place = pack->constantPages[refsBegin + i];
+                pack->copiedUnquiet[place / 64u] |= std::uint64_t{1} << (place % 64u);
+            }
         }
     }
-    pack->constants[constants] = {address, device, bytes, owned, places};
+    pack->constants[constants] = {address, device, bytes, owned, refsCount, refsBegin};
     pack->places[constants] = 0u;
     return constants++;
 }
@@ -922,6 +973,7 @@ Reference Writer::Add(const Resolve::ResolvedDraw& draw, const Pm4::DrawParamete
     if (const auto why = writesOf(draw); why != Refusal::None) return refuse(why);
     if (!computes && !DrawChain::MeshFits(*draw.state, parameters)) return refuse(Refusal::Inputs);
     const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const ReadableEpochScope readableScope(allocations, GuestMemory::ForgetSerial());
     std::size_t many = 0;
     if (const auto why = knownOf(draw, many); why != Refusal::None) return refuse(why);
     if (const auto why = inputsOf(draw, parameters); why != Refusal::None) return refuse(why);

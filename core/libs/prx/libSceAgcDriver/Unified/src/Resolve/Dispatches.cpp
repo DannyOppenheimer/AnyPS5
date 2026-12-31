@@ -122,7 +122,7 @@ inline bool Resolver::replayDispatch(void* resolver, BuiltDrawJob& job) {
 
 inline void Resolver::holdDraw(const Operation& operation, const ResolveInput& state) {
     auto& held = heldDraws[operation.queue];
-    const std::uint64_t groupKey = state.versions.context;
+    const std::uint64_t groupKey = operation.submission;
     if (PassUnits::Enabled() && !held.Empty() && !held.SameGroup(false, groupKey)) sendHeldDraws(operation.queue);
     auto job = drawJob(operation, state);
     job->replay = &Resolver::replayHeld;

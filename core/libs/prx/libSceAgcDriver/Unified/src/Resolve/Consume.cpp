@@ -61,13 +61,13 @@ inline void Resolver::Consume(const Operation& operation, const ResolveInput& st
         Operation stamped = operation;
         if (stamped.kind == OpKind::Wait && stamped.queue == 0u && stamped.address != 0u && (stamped.size == 4u || stamped.size == 8u) && stamped.function != 0u) {
             const auto bytes = static_cast<std::size_t>(stamped.size);
-            if (!Labels::Table().Latest(stamped.address, bytes).has_value()
-                && GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(stamped.address)), bytes)
+            const auto latest = Labels::Table().Latest(stamped.address, bytes);
+            if (GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(stamped.address)), bytes)
                 && MemoryCore::Get().WriterAwaited(stamped.address) == 0u) {
                 const auto guest = Pm4::LoadLabel(stamped.address, bytes);
                 if (Pm4::WaitCompares(stamped.function, stamped.value, stamped.mask, guest)) {
                     stamped.earlyWaitValue = guest;
-                    stamped.earlyWaitLabelStamp = 0u;
+                    stamped.earlyWaitLabelStamp = latest ? latest->stamp : 0u;
                     stamped.earlyWaitSharedStamp = Events::Shared().SettledSerial();
                     stamped.earlyWaitFloor = MemoryCore::Get().BumpCheckEpoch();
                     static_cast<void>(Intake::CollectedFor(stamped.earlyWaitFloor));

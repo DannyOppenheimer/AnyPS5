@@ -346,8 +346,14 @@ void checkDraw(const Reference& reference, const Resolve::ResolvedDraw& draw, co
         const auto& constant = pack.constants[pack.known[at].constant];
         Expect(covered(constant.address, constant.bytes, Level::Ordered), "the pages of a copied constant are among the reads");
         const auto last = std::span(pack.pages).first(entry.pagesEnd);
-        const auto listed = [&](std::uint8_t place, std::uint64_t address) { return place < entry.pagesEnd && pack.pages[place].address <= address && address < pack.pages[place].address + pack.pages[place].bytes; };
-        Expect(listed(constant.pages[0], constant.address) && listed(constant.pages[1], constant.address + constant.bytes - 1u), "a copied constant names the listed pages it lies on");
+        const auto listed = [&](std::uint64_t address) {
+            for (std::uint8_t i = 0; i < constant.pageRefsCount; ++i) {
+                const auto place = pack.constantPages[constant.pageRefsBegin + i];
+                if (place < entry.pagesEnd && pack.pages[place].address <= address && address < pack.pages[place].address + pack.pages[place].bytes) return true;
+            }
+            return false;
+        };
+        Expect(constant.pageRefsCount != 0u && listed(constant.address) && listed(constant.address + constant.bytes - 1u), "a copied constant names the listed pages it lies on");
         for (auto page = constant.address & ~(Page - 1u); page < constant.address + constant.bytes; page += Page) {
             Expect(std::ranges::any_of(last, [&](const auto& held) { return held.address <= page && page < held.address + held.bytes; }), "the pages of a copied constant are listed for the check");
         }
@@ -434,14 +440,16 @@ void testLeftToRecorder() {
     Arena arena;
     const ArenaMemory memory(arena, 4);
     const Programs programs;
-    PagesOf guest(8);
+    constexpr std::size_t LargePages = static_cast<std::size_t>(DrawPacks::CopyLimitBytes / Page) + 8u;
+    PagesOf guest(LargePages);
     Writer writer(arena, TestMemory);
     auto draw = makeDraw(programs);
+    const std::size_t gpuPage = static_cast<std::size_t>(DrawPacks::CopyLimitBytes / Page) + 2u;
     draw.stages[0].knownBuffers[0] = knownAt(guest.At(0), DrawPacks::CopyLimitBytes + 16u);
-    draw.stages[0].knownBuffers[1] = knownAt(guest.At(4u * Page), 64);
-    draw.stages[1].knownBuffers[0] = knownAt(guest.At(6u * Page), 64);
+    draw.stages[0].knownBuffers[1] = knownAt(guest.At(gpuPage * Page), 64);
+    draw.stages[1].knownBuffers[0] = knownAt(guest.At((gpuPage + 2u) * Page), 64);
     setReads(draw, {});
-    gpuPages = {guest.At(4u * Page)};
+    gpuPages = {guest.At(gpuPage * Page)};
     const auto parameters = indexed();
     const auto packed = writer.Add(draw, parameters);
     gpuPages.clear();
@@ -456,12 +464,13 @@ void testRuns() {
     Arena arena;
     const ArenaMemory memory(arena, 4);
     const Programs programs;
-    PagesOf guest(16);
+    constexpr std::size_t SmallPageOffset = static_cast<std::size_t>(DrawPacks::CopyLimitBytes / Page) + 4u;
+    PagesOf guest(SmallPageOffset + 8u);
     Writer writer(arena, TestMemory);
     const auto drawOf = [&](std::size_t page) {
         auto draw = makeDraw(programs);
         draw.stages[0].knownBuffers[0] = knownAt(guest.At(page * Page), DrawPacks::CopyLimitBytes + 16u);
-        draw.stages[0].knownBuffers[1] = knownAt(guest.At((page + 4u) * Page), 64);
+        draw.stages[0].knownBuffers[1] = knownAt(guest.At((page + SmallPageOffset) * Page), 64);
         setReads(draw, {{Targets + 0x10000000u + page * Page, 100}, {Targets + 0x10000000u + (page + 1u) * Page, 100}});
         return draw;
     };
@@ -524,6 +533,10 @@ void testAnswers() {
         return draw;
     };
     const auto constantOf = [&](std::size_t page) { return guest.At((8u + page * 4u) * Page); };
+    for (std::size_t page = 0; page < 6u; ++page) {
+        gpuPages.insert(guest.At((36u + page * 2u) * Page));
+        gpuPages.insert(constantOf(page));
+    }
     settledPages = {{Wide, 9}, {Small + Step, 0}, {Wide + 2u * Step + Page, 0}, {constantOf(3), 0}};
     unmappedPages = {Decoded + 2u * Step + Page, Large + 4u * Step};
     std::vector<Reference> added;
@@ -579,6 +592,7 @@ void testAnswers() {
     writer.Close();
     Expect(answer(0).pack->removals == removals, "the next pack goes on");
     --removals;
+    gpuPages.clear();
     settledPages.clear();
     unmappedPages.clear();
 }
@@ -1092,12 +1106,14 @@ void testBlocks() {
     ArenaMemory memory(arena, 8);
     Writer writer(arena, TestMemory);
     const Programs programs;
-    PagesOf pages(24);
+    constexpr std::size_t LargeBytes = static_cast<std::size_t>(DrawPacks::CopyLimitBytes) + 64u;
+    constexpr std::size_t LargePages = static_cast<std::size_t>(DrawPacks::CopyLimitBytes / Page) + 2u;
+    PagesOf pages(16u + 2u * LargePages);
     std::vector<Added> draws;
     for (std::uint32_t index = 0; index < Count; ++index) {
         auto draw = makeDraw(programs, 1000u * std::min(index, 3u));
         for (std::uint32_t at = 0; at < VertexKnown; ++at) draw.stages[0].knownBuffers[at] = knownAt(pages.At(index * 512u + at * 256u), 200u);
-        draw.stages[1].knownBuffers[0] = knownAt(pages.At(8u * Page + (index % 2u) * 2u * Page), 2u * Page);
+        draw.stages[1].knownBuffers[0] = knownAt(pages.At((8u + (index % 2u) * LargePages) * Page), LargeBytes);
         draw.stages[1].knownBuffers[2] = knownAt(pages.At(5u * Page + index * 128u), 100u, true);
         setReads(draw, {{pages.At(0), Page}});
         auto parameters = indexed(Vertices + 0x100000u + (index / 2u) * 0x1000u, 300u + index);
@@ -1257,11 +1273,12 @@ void testPlacesOfThePack() {
     Arena arena;
     const ArenaMemory memory(arena, 4);
     const Programs programs;
-    PagesOf guest(16);
+    constexpr std::size_t LargeBytes = static_cast<std::size_t>(DrawPacks::CopyLimitBytes) + 64u;
+    PagesOf guest(static_cast<std::size_t>(DrawPacks::CopyLimitBytes / Page) + 8u);
     Writer writer(arena, TestMemory);
     auto draw = makeDraw(programs);
     draw.stages[0].knownBuffers[0] = knownAt(guest.At(0), 64);
-    draw.stages[1].knownBuffers[0] = knownAt(guest.At(4u * Page), 2u * Page);
+    draw.stages[1].knownBuffers[0] = knownAt(guest.At(4u * Page), LargeBytes);
     setReads(draw, {});
     const auto added = addNoted(writer, std::move(draw), indexed());
     Expect(added.reference && writer.AnswerMemory(added.reference), "a draw with constants in the mirror is answered");
