@@ -4,8 +4,11 @@
 #include "prx/libkernel/include/Api.hpp"
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -359,9 +362,90 @@ void sameOffset(MemoryCore& core) {
     Expect(sceKernelReleaseDirectMemory(physical, bytes) == 0, "release direct pages");
 }
 
+
+struct RaiseProbe {
+    static constexpr int Signal = 30;
+
+    MemoryCore* core = nullptr;
+    std::uintptr_t page = 0;
+    bool armed = false;
+    int raised = 0;
+    int delivered = 0;
+    int deliveredInside = 0;
+
+    static RaiseProbe& Get() {
+        static RaiseProbe probe;
+        return probe;
+    }
+
+    static void APS5_VABI Handle(int, void*) {
+        auto& probe = Get();
+        ++probe.delivered;
+        if (CoreMutex::HeldByThisThread() || probe.core->Pages().OpeningForWrite(probe.page)) ++probe.deliveredInside;
+    }
+
+    static bool Protect(std::uintptr_t, std::size_t, std::uint32_t, bool* held) {
+        auto& probe = Get();
+        if (held != nullptr) *held = false;
+        if (probe.armed) {
+            probe.armed = false;
+            if (sceKernelRaiseException(scePthreadSelf(), Signal) == 0) ++probe.raised;
+        }
+        return true;
+    }
+
+    template <class Action>
+    void Run(const char* name, Action action) {
+        raised = delivered = deliveredInside = 0;
+        armed = true;
+        action();
+        armed = false;
+        std::fprintf(stderr, "%s: raised %d, delivered %d, %d of them inside the core\n", name, raised, delivered, deliveredInside);
+        Expect(raised == 1, "the exception is raised while the protection changes");
+        Expect(delivered == 1, "the raised exception is delivered by the time the core returns");
+        Expect(deliveredInside == 0, "no exception handler runs while the thread holds the core's lock or keeps a page opening");
+    }
+};
+
+void raisedWhileOpening() {
+    const std::unique_ptr<void, decltype(&std::free)> guest(std::aligned_alloc(PageBytes, PageBytes), &std::free);
+    if (guest == nullptr) {
+        Expect(false, "allocate a page outside the program image");
+        return;
+    }
+    std::memset(guest.get(), 0, PageBytes);
+    const auto page = reinterpret_cast<std::uintptr_t>(guest.get());
+    const auto core = std::make_unique<MemoryCore>();
+    auto& probe = RaiseProbe::Get();
+    probe.core = core.get();
+    probe.page = page;
+    if (sceKernelInstallExceptionHandler(RaiseProbe::Signal, reinterpret_cast<void*>(&RaiseProbe::Handle)) != 0) {
+        Expect(false, "install the exception handler");
+        return;
+    }
+    core->Protection().Track(&RaiseProbe::Protect);
+    core->Register(page, PageBytes);
+    probe.Run("arming under the lock", [&] { static_cast<void>(core->ConsumeDirty()); });
+    Expect(core->Pages().StateOf(page) == PageState::CpuClean, "the page is armed");
+    probe.Run("write fault", [&] { Expect(core->HandleFault(page, true), "the write fault is handled"); });
+    static_cast<void>(core->ConsumeDirty());
+    probe.Run("host write", [&] { Expect(core->TryPrepareHostWrite(page, PageBytes), "the host write opens the page"); });
+    core->Unregister(page, PageBytes);
+    static_cast<void>(sceKernelRemoveExceptionHandler(RaiseProbe::Signal));
+}
+
+void* APS5_VABI raiseOnGuestThread(void*) {
+    raisedWhileOpening();
+    return nullptr;
+}
+
 }
 
 int main() {
+    Pthread thread = nullptr;
+    if (scePthreadCreate(&thread, nullptr, raiseOnGuestThread, nullptr, "raised") != 0 || scePthreadJoin(thread, nullptr) != 0) {
+        Expect(false, "run a guest thread");
+    }
     auto& core = MemoryCore::Get();
     if (!core.Install()) return 1;
     sameOffset(core);
