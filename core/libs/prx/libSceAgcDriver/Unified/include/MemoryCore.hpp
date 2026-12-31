@@ -284,6 +284,7 @@ public:
     [[nodiscard]] bool OwnedBy(std::uint64_t address, std::uint64_t size) const { return pages.OwnedBy(address, size); }
     static bool TryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes);
     void Unregister(std::uint64_t address, std::uint64_t size);
+    void LandBeforeUnmap(std::uint64_t address, std::uint64_t size);
     struct DeferredConsumeWork {
         std::vector<ProtectionChange> changes;
         std::vector<DirtyRange> notifyRanges;
