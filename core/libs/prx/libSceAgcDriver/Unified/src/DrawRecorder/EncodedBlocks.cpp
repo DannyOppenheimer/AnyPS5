@@ -105,7 +105,8 @@ inline void DrawRecorder::sendBlock(Hand& hand, const Context& context, Graphics
     if (EncodedDraws::Chosen() == EncodedDraws::Mode::Compare) block.compared = sendExpected(hand, context, draws, recorder.CompletedThrough());
     if (!std::exchange(chain.encoded, true)) sendSetup(hand);
     chain.pipeline->Continue(recorder.GraphicsState(), *draw.state, chain.masked.has_value() ? &*chain.masked : nullptr);
-    bindChainSet(hand, context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets"), commands, ShaderRecompiler::RuntimeAbi::DirectHeapSet, chain.heap->Set(), {});
+    const auto bind = cmdBindDescriptorSetsFn != nullptr ? cmdBindDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
+    bindChainSet(hand, bind, commands, ShaderRecompiler::RuntimeAbi::DirectHeapSet, chain.heap->Set(), {});
     for (; use.chunks < pack.draws[draws.back().packDraw].chunksEnd; ++use.chunks) recorder.Keep(std::const_pointer_cast<DrawPacks::Chunk>(pack.chunks[use.chunks]));
     recorder.NoteSampledDraw(commands);
     const auto timing = recorder.BeginInPassGpuTiming(DrawTimingKey | (std::uint64_t{0x7ec} << 48u) | (chain.timedProgram & 0xffffffffffffull));

@@ -24,7 +24,24 @@ inline bool DrawRecorder::prepareCompute(const Context& context, const std::shar
     setup.pipeline = builtPipelineFast(context, dispatch);
     if (setup.pipeline == nullptr) return false;
     auto& chain = setup.chain;
+    setup.hasPageTable = false;
+    setup.hasFault = false;
+    setup.pushWriteCount = 0u;
     for (const auto& binding : held->layout.bindings) {
+        if (binding.set == 0u && setup.pushWriteCount < setup.pushBindingKind.size()) {
+            if (binding.source == Bindings::Source::PageTable) {
+                setup.hasPageTable = true;
+                setup.pushBindingKind[setup.pushWriteCount] = 1u;
+                setup.pushDstBinding[setup.pushWriteCount++] = binding.binding;
+            } else if (binding.source == Bindings::Source::Fault) {
+                setup.hasFault = true;
+                setup.pushBindingKind[setup.pushWriteCount] = 2u;
+                setup.pushDstBinding[setup.pushWriteCount++] = binding.binding;
+            } else if (binding.source == Bindings::Source::Words) {
+                setup.pushBindingKind[setup.pushWriteCount] = 0u;
+                setup.pushDstBinding[setup.pushWriteCount++] = binding.binding;
+            }
+        }
         if (binding.source == Bindings::Source::PageTable || binding.source == Bindings::Source::Fault) continue;
         if (binding.set != 0u || binding.stage != 0u || !isDynamicWordsBinding(binding) || chain.wordCounts[0] == chain.words[0].size()) return true;
         chain.words[0][chain.wordCounts[0]++] = &binding;
@@ -39,14 +56,24 @@ inline bool DrawRecorder::prepareCompute(const Context& context, const std::shar
 
 inline DrawRecorder::ComputeSetup* DrawRecorder::computeSetup(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, std::uint64_t shape) {
     if (shape == 0u) return nullptr;
-    auto& place = computeSetups[static_cast<std::size_t>((shape * 0x9e3779b97f4a7c15ull) >> 53u)];
-    if (place.shape != shape) {
-        auto setup = std::make_unique<ComputeSetup>();
-        if (!prepareCompute(context, offer, *setup)) return nullptr;
-        ++computeCounts.opened;
-        place = {shape, setup->usable, std::move(setup)};
+    const auto setIndex = static_cast<std::size_t>((shape * 0x9e3779b97f4a7c15ull) >> 55u) & (ComputeSetupSets - 1u);
+    auto& set = computeSetups[setIndex];
+    for (auto& place : set) {
+        if (place.shape == shape) return place.usable ? place.setup.get() : nullptr;
     }
-    return place.usable ? place.setup.get() : nullptr;
+    auto setup = std::make_unique<ComputeSetup>();
+    if (!prepareCompute(context, offer, *setup)) return nullptr;
+    ++computeCounts.opened;
+    std::size_t victim = ComputeSetupWays;
+    for (std::size_t i = 0; i < ComputeSetupWays; ++i) {
+        if (set[i].shape == 0u) {
+            victim = i;
+            break;
+        }
+    }
+    if (victim == ComputeSetupWays) victim = computeSetupNext[setIndex]++ & (ComputeSetupWays - 1u);
+    set[victim] = {shape, setup->usable, std::move(setup)};
+    return set[victim].usable ? set[victim].setup.get() : nullptr;
 }
 
 inline void DrawRecorder::openComputeRanges(Hand& hand, const Resolve::ResolvedDraw& dispatch) {
@@ -165,15 +192,11 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     if (pushSet) {
         chain.sets[0] = VK_NULL_HANDLE;
         chain.pageTable = VK_NULL_HANDLE;
-        for (const auto& binding : dispatch.layout.bindings) {
-            if (binding.set != 0u) continue;
-            if (binding.source == Bindings::Source::PageTable) {
-                chain.pageTable = mirrorTableHandle();
-                if (chain.pageTable == VK_NULL_HANDLE) return Miss::Set;
-            } else if (binding.source == Bindings::Source::Fault) {
-                pushFault = faultFor(context, serial, completed);
-            }
+        if (setup->hasPageTable) {
+            chain.pageTable = mirrorTableHandle();
+            if (chain.pageTable == VK_NULL_HANDLE) return Miss::Set;
         }
+        if (setup->hasFault) pushFault = faultFor(context, serial, completed);
         if (setup->setSerial != serial) {
             setup->setSerial = serial;
             setup->keptSerial = 0u;
@@ -251,35 +274,33 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     }
     context.BindComputePipeline(commands, bound);
     if (std::exchange(setup->named, bound) != bound) Downgrades::NotePipeline(handleBits(bound), stage.program.codeAddress, stage.program.result->spirv.ContentHash().low);
-    const auto bind = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
+    const auto bind = cmdBindDescriptorSetsFn != nullptr ? cmdBindDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
     if (pushSet) {
         std::array<VkDescriptorBufferInfo, 8> pushInfos{};
         std::array<VkWriteDescriptorSet, 8> pushWrites{};
-        std::uint32_t pushWriteCount = 0u;
+        const std::uint32_t pushWriteCount = setup->pushWriteCount;
         std::uint32_t wordIdx = 0u;
         const VkDeviceSize ringBytes = ring->Bytes().size();
-        for (const auto& binding : dispatch.layout.bindings) {
-            if (binding.set != 0u) continue;
-            VkDescriptorBufferInfo info{};
-            if (binding.source == Bindings::Source::Words) {
+        for (std::uint32_t idx = 0u; idx < pushWriteCount; ++idx) {
+            const auto kind = setup->pushBindingKind[idx];
+            if (kind == 0u) {
                 const auto offset = offsets[wordIdx++];
-                info = {ring->Handle(), offset, std::min<VkDeviceSize>(DynamicWordsRange, ringBytes - offset)};
-            } else if (binding.source == Bindings::Source::PageTable) {
-                info = {chain.pageTable, 0u, VK_WHOLE_SIZE};
-            } else if (binding.source == Bindings::Source::Fault) {
-                info = {pushFault, 0u, VK_WHOLE_SIZE};
+                pushInfos[idx] = {ring->Handle(), offset, std::min<VkDeviceSize>(DynamicWordsRange, ringBytes - offset)};
+            } else if (kind == 1u) {
+                pushInfos[idx] = {chain.pageTable, 0u, VK_WHOLE_SIZE};
+            } else {
+                pushInfos[idx] = {pushFault, 0u, VK_WHOLE_SIZE};
             }
-            const std::uint32_t idx = pushWriteCount++;
-            pushInfos[idx] = info;
             VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            write.dstBinding = binding.binding;
+            write.dstBinding = setup->pushDstBinding[idx];
             write.descriptorCount = 1u;
             write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             write.pBufferInfo = &pushInfos[idx];
             pushWrites[idx] = write;
         }
         if (pushWriteCount != 0u) {
-            context.Resolved(&Graphics::DeviceFunctions::cmdPushDescriptorSet, "vkCmdPushDescriptorSetKHR")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, setup->pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, pushWriteCount, pushWrites.data());
+            const auto pushDesc = cmdPushDescriptorSetFn != nullptr ? cmdPushDescriptorSetFn : context.Resolved(&Graphics::DeviceFunctions::cmdPushDescriptorSet, "vkCmdPushDescriptorSetKHR");
+            pushDesc(commands, VK_PIPELINE_BIND_POINT_COMPUTE, setup->pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, pushWriteCount, pushWrites.data());
         }
     } else {
         bindComputeSet(hand, bind, commands, setup->pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, chain.sets[0], offsets);
@@ -293,10 +314,12 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     static const bool timesPrograms = std::getenv("APS5_PROFILE_GPU_DISPATCHES") != nullptr;
     const auto timing = recorder.BeginGpuTiming(timesPrograms ? (std::uint64_t{0x7ed} << 48u) | (Downgrades::ProgramHash(stage.program.codeAddress) >> 16u) : DispatchTimingKey);
     if (indirect) {
-        context.Resolved(&Graphics::DeviceFunctions::cmdDispatchIndirect, "vkCmdDispatchIndirect")(commands, arguments, argumentOffset);
+        const auto dispInd = cmdDispatchIndirectFn != nullptr ? cmdDispatchIndirectFn : context.Resolved(&Graphics::DeviceFunctions::cmdDispatchIndirect, "vkCmdDispatchIndirect");
+        dispInd(commands, arguments, argumentOffset);
         totals.indirectDispatches++;
     } else {
-        context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groups[0], groups[1], groups[2]);
+        const auto disp = cmdDispatchFn != nullptr ? cmdDispatchFn : context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch");
+        disp(commands, groups[0], groups[1], groups[2]);
     }
     recorder.EndGpuTiming(timing);
     recorder.DeferDispatchBarrier(queueKey, {}, runAccessScratch, {}, epoch);

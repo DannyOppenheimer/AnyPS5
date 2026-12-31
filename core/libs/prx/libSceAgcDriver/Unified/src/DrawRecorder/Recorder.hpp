@@ -814,6 +814,11 @@ private:
         std::uint64_t keptSerial = 0;
         std::uint32_t vain = 0;
         std::uint32_t waits = 0;
+        std::uint32_t pushWriteCount = 0;
+        std::array<std::uint8_t, 8> pushBindingKind{};
+        std::array<std::uint32_t, 8> pushDstBinding{};
+        bool hasPageTable = false;
+        bool hasFault = false;
         bool usable = false;
     };
 
@@ -851,7 +856,32 @@ private:
         std::unique_ptr<ComputeSetup> setup;
     };
 
-    std::array<ComputePlace, 2048> computeSetups;
+    static constexpr std::size_t ComputeSetupSets = 512;
+    static constexpr std::size_t ComputeSetupWays = 4;
+    std::array<std::array<ComputePlace, ComputeSetupWays>, ComputeSetupSets> computeSetups;
+    std::array<std::uint8_t, ComputeSetupSets> computeSetupNext{};
+
+    struct ChainPrepEntry {
+        std::uint64_t pipelineHash = 0;
+        std::uint64_t wordsShape = 0;
+        std::uint64_t alignment = 0;
+        std::uint32_t stageCount = 0;
+        std::uint32_t bindingCount = 0;
+        std::array<const void*, 4> stageResults{};
+        bool split = false;
+        bool meshStage = false;
+        bool valid = false;
+        bool meshWindow = false;
+        bool wordsOk = false;
+        bool packsOk = false;
+        VkShaderStageFlags pushStages = 0;
+        std::uint64_t timedProgram = 0;
+        std::uint32_t fragOutputs = 0;
+        std::array<std::uint32_t, 2> wordCounts{};
+        std::array<std::array<std::uint16_t, 8>, 2> wordIdx{};
+        DrawPacks::Layout packed;
+    };
+    std::array<ChainPrepEntry, 512> chainPrepCache;
     ComputeCounts computeCounts;
     ComputeCounts computeCountsBefore;
     ComputeExpected computeExpected;
@@ -962,6 +992,7 @@ private:
     [[nodiscard]] bool settleTargets(VkCommandBuffer commands, const Graphics::Pipeline& pipeline, const Graphics::State& state, std::span<const std::shared_ptr<Images::Surface>> targetRecords, const std::shared_ptr<Images::DepthRecord>& depthRecord, const std::array<VkImageLayout, 8>& colorLayouts, VkImageLayout depthLayout, Graphics::Pipeline::BeginOps& beginOps);
     void openChain(const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, Graphics::Recorder& recorder, const ChainStart& start);
     bool prepareChain(Hand& hand, const Context& context);
+    ChainPrepEntry* findChainPrep(const Resolve::ResolvedDraw& draw);
     DrawChain::Miss chainCurrent(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, DrawChain::Miss& shape);
     [[nodiscard]] std::size_t sampledPlace(const SampledMemoKey& key) const { return static_cast<std::size_t>((SampledMemoHash{}(key) * 11400714819323198485ull) >> 48u) & (sampledFast.size() - 1u); }
     [[nodiscard]] SampledMemo* sampledMemoFor(const Heap::DeferredImage& deferred, std::size_t slot);
@@ -1364,6 +1395,10 @@ private:
     PFN_vkUpdateDescriptorSets updateDescriptorSetsFn = nullptr;
     PFN_vkCmdPushConstants cmdPushConstantsFn = nullptr;
     PFN_vkCmdCopyBuffer cmdCopyBufferFn = nullptr;
+    PFN_vkCmdBindDescriptorSets cmdBindDescriptorSetsFn = nullptr;
+    PFN_vkCmdPushDescriptorSetKHR cmdPushDescriptorSetFn = nullptr;
+    PFN_vkCmdDispatch cmdDispatchFn = nullptr;
+    PFN_vkCmdDispatchIndirect cmdDispatchIndirectFn = nullptr;
     std::vector<VkDescriptorBufferInfo> writeSetInfos;
     std::vector<VkWriteDescriptorSet> writeSetWrites;
     std::vector<std::byte> writeSetBytes;

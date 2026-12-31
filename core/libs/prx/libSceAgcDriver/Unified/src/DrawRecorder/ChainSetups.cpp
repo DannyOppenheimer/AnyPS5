@@ -292,8 +292,103 @@ inline void DrawRecorder::openChain(const Resolve::ResolvedDraw& draw, std::span
     ++chainCounts.opened;
 }
 
+inline DrawRecorder::ChainPrepEntry* DrawRecorder::findChainPrep(const Resolve::ResolvedDraw& draw) {
+    const auto* made = draw.aheadPipeline.Get();
+    if (made == nullptr || made->hash == 0u || draw.stages.empty() || draw.stages.size() > 4u || draw.state == nullptr) return nullptr;
+    std::uint64_t wordsShape = 0xcbf29ce484222325ull ^ draw.stages.size();
+    const auto mix = [&](std::uint64_t v) {
+        wordsShape = (wordsShape ^ v) * 0x100000001b3ull;
+    };
+    for (const auto& stage : draw.stages) {
+        const auto& p = stage.program;
+        mix(reinterpret_cast<std::uintptr_t>(p.variant.get()));
+        mix((static_cast<std::uint64_t>(p.stage) << 32u) | p.pushOffset);
+        mix((static_cast<std::uint64_t>(p.words.pushConstants.size()) << 32u) | stage.slots.size());
+        mix(p.words.bindings.size());
+        for (const auto& [b, w] : p.words.bindings) mix((static_cast<std::uint64_t>(b) << 32u) | w.size());
+    }
+    for (const auto& b : draw.layout.bindings) {
+        mix((static_cast<std::uint64_t>(b.set) << 48u) | (static_cast<std::uint64_t>(b.binding) << 32u) | (static_cast<std::uint64_t>(b.stage) << 16u) | (static_cast<std::uint64_t>(b.index) << 4u) | static_cast<std::uint64_t>(b.source));
+    }
+    const auto slot = static_cast<std::size_t>(((made->hash ^ wordsShape) * 0x9e3779b97f4a7c15ull) >> 55u) & (chainPrepCache.size() - 1u);
+    auto& entry = chainPrepCache[slot];
+    const bool meshStage = draw.state->stages.mesh.has_value();
+    if (entry.valid && entry.pipelineHash == made->hash && entry.wordsShape == wordsShape && entry.alignment == alignment
+        && entry.stageCount == draw.stages.size() && entry.bindingCount == draw.layout.bindings.size()
+        && entry.split == draw.layout.split && entry.meshStage == meshStage) {
+        bool sameResults = true;
+        for (std::size_t i = 0; i < draw.stages.size(); ++i) {
+            if (entry.stageResults[i] != draw.stages[i].program.result.get()) {
+                sameResults = false;
+                break;
+            }
+        }
+        if (sameResults) return &entry;
+    }
+    entry = {};
+    entry.pipelineHash = made->hash;
+    entry.wordsShape = wordsShape;
+    entry.alignment = alignment;
+    entry.stageCount = static_cast<std::uint32_t>(draw.stages.size());
+    entry.bindingCount = static_cast<std::uint32_t>(draw.layout.bindings.size());
+    entry.split = draw.layout.split;
+    entry.meshStage = meshStage;
+    auto& shaders = shadersScratch;
+    shaders.clear();
+    for (std::size_t i = 0; i < draw.stages.size(); ++i) {
+        const auto& stage = draw.stages[i];
+        entry.stageResults[i] = stage.program.result.get();
+        shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
+        if (entry.timedProgram == 0u || stage.program.stage == ShaderRecompiler::ShaderStage::Fragment) entry.timedProgram = stage.program.codeAddress;
+    }
+    entry.pushStages = Graphics::PushConstantStages(shaders) | (meshStage ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : VkShaderStageFlags{0});
+    entry.meshWindow = Graphics::UsesMeshWindow(shaders);
+    entry.fragOutputs = fragmentOutputs(shaders);
+    entry.wordsOk = true;
+    for (std::size_t idx = 0; idx < draw.layout.bindings.size(); ++idx) {
+        const auto& binding = draw.layout.bindings[idx];
+        if (binding.count != 1u || binding.set > 1u || binding.stage >= draw.stages.size()) {
+            entry.wordsOk = false;
+            break;
+        }
+        if (binding.source == Bindings::Source::PageTable || binding.source == Bindings::Source::Fault || binding.source == Bindings::Source::TableMap) continue;
+        if (!isDynamicWordsBinding(binding) || entry.wordCounts[binding.set] == entry.wordIdx[binding.set].size()) {
+            entry.wordsOk = false;
+            break;
+        }
+        entry.wordIdx[binding.set][entry.wordCounts[binding.set]++] = static_cast<std::uint16_t>(idx);
+    }
+    entry.packsOk = entry.wordsOk && DrawPacks::LayOut(draw, alignment, entry.packed) && entry.packed.blockCount == entry.wordCounts[0] + entry.wordCounts[1];
+    entry.valid = true;
+    return &entry;
+}
+
 inline bool DrawRecorder::prepareChain(Hand& hand, const Context& context) {
     const auto& opener = *hand.chain->opener;
+    if (opener.stages.front().program.vertexAttributes.size() > ChainVertexBuffers) return false;
+    if (const auto* prep = findChainPrep(opener); prep != nullptr) {
+        if (!prep->wordsOk) return false;
+        hand.chain->wordCounts = prep->wordCounts;
+        for (std::size_t set = 0; set < 2u; ++set) {
+            for (std::uint32_t i = 0; i < prep->wordCounts[set]; ++i) {
+                hand.chain->words[set][i] = &opener.layout.bindings[prep->wordIdx[set][i]];
+            }
+        }
+        hand.chain->meshWindow = prep->meshWindow;
+        if (hand.chain->meshWindow) Graphics::PrepareMeshWindow(context);
+        hand.chain->masked = maskedOutputs(*opener.state, prep->fragOutputs);
+        hand.chain->packs = packArena != 0u && prep->packsOk;
+        if (hand.chain->packs) hand.chain->packed = prep->packed;
+        for (std::size_t stage = 0; hand.chain->packs && stage < hand.chain->slots.size(); ++stage) {
+            const auto& place = hand.chain->packed.stages[stage];
+            hand.chain->packs = hand.chain->slots[stage].empty() || (place.slots != DrawPacks::NoPlace && hand.chain->slots[stage].size() * sizeof(std::uint32_t) <= place.slotBytes);
+        }
+        const auto& stages = opener.state->stages;
+        hand.chain->encodes = hand.chain->packs && !hand.chain->meshWindow && !stages.mesh.has_value() && !stages.tessellation.has_value();
+        hand.chain->encoded = false;
+        hand.chain->prepared = true;
+        return true;
+    }
     hand.chain->wordCounts = {};
     for (const auto& binding : opener.layout.bindings) {
         if (binding.count != 1u || binding.set > 1u || binding.stage >= opener.stages.size()) return false;
@@ -301,7 +396,6 @@ inline bool DrawRecorder::prepareChain(Hand& hand, const Context& context) {
         if (!isDynamicWordsBinding(binding) || hand.chain->wordCounts[binding.set] == hand.chain->words[binding.set].size()) return false;
         hand.chain->words[binding.set][hand.chain->wordCounts[binding.set]++] = &binding;
     }
-    if (opener.stages.front().program.vertexAttributes.size() > ChainVertexBuffers) return false;
     auto& shaders = shadersScratch;
     shaders.clear();
     for (const auto& stage : opener.stages) shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
@@ -780,14 +874,19 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     held.pageTable = pageTable;
     held.sets = sets;
     held.passKey = passKey;
-    held.timedProgram = 0u;
-    auto& shaders = shadersScratch;
-    shaders.clear();
-    for (const auto& stage : draw.stages) {
-        shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
-        if (held.timedProgram == 0u || stage.program.stage == ShaderRecompiler::ShaderStage::Fragment) held.timedProgram = stage.program.codeAddress;
+    if (const auto* prep = findChainPrep(draw); prep != nullptr) {
+        held.timedProgram = prep->timedProgram;
+        held.pushStages = prep->pushStages;
+    } else {
+        held.timedProgram = 0u;
+        auto& shaders = shadersScratch;
+        shaders.clear();
+        for (const auto& stage : draw.stages) {
+            shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
+            if (held.timedProgram == 0u || stage.program.stage == ShaderRecompiler::ShaderStage::Fragment) held.timedProgram = stage.program.codeAddress;
+        }
+        held.pushStages = Graphics::PushConstantStages(shaders) | (draw.state->stages.mesh.has_value() ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : VkShaderStageFlags{0});
     }
-    held.pushStages = Graphics::PushConstantStages(shaders) | (draw.state->stages.mesh.has_value() ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : VkShaderStageFlags{0});
     held.slots.resize(draw.stages.size());
     held.tables.assign(draw.stages.size(), nullptr);
     for (std::size_t index = 0; index < draw.stages.size(); ++index) {

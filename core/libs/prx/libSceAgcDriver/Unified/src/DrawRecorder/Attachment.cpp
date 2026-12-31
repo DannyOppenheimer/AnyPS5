@@ -41,6 +41,10 @@ inline void DrawRecorder::Detach(const Context& context) {
     cachedSetSerial = 0;
     cmdPushConstantsFn = nullptr;
     cmdCopyBufferFn = nullptr;
+    cmdBindDescriptorSetsFn = nullptr;
+    cmdPushDescriptorSetFn = nullptr;
+    cmdDispatchFn = nullptr;
+    cmdDispatchIndirectFn = nullptr;
     attachedDevice.store(VK_NULL_HANDLE, std::memory_order_release);
     attachedOwner.store(nullptr, std::memory_order_release);
     ring.reset();
@@ -181,7 +185,11 @@ inline void DrawRecorder::Detach(const Context& context) {
     crossPassTargetNext = 0;
     wordsRingCache = {};
     dropBase();
-    for (auto& place : computeSetups) place = {};
+    for (auto& set : computeSetups) {
+        for (auto& place : set) place = {};
+    }
+    computeSetupNext = {};
+    for (auto& entry : chainPrepCache) entry = {};
     compute.chain = nullptr;
     compute.chainScope = {};
     clearChainRanges(compute);
@@ -218,6 +226,10 @@ inline bool DrawRecorder::attach(const Context& context, std::string& reason) {
     updateDescriptorSetsFn = context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets");
     cmdPushConstantsFn = context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants");
     cmdCopyBufferFn = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+    cmdBindDescriptorSetsFn = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
+    cmdPushDescriptorSetFn = context.functions != nullptr && context.functions->cmdPushDescriptorSet != nullptr ? context.functions->cmdPushDescriptorSet : context.Function<PFN_vkCmdPushDescriptorSetKHR>("vkCmdPushDescriptorSetKHR");
+    cmdDispatchFn = context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch");
+    cmdDispatchIndirectFn = context.Resolved(&Graphics::DeviceFunctions::cmdDispatchIndirect, "vkCmdDispatchIndirect");
     alignment = std::max<std::uint64_t>(context.limits.minStorageBufferOffsetAlignment, 16u);
     const auto packBytes = DrawPacks::Chosen() != DrawChain::Mode::Off && context.bufferDeviceAddress ? PackArenaBytes : 0u;
     const auto ringMemory = ResidencyService::ShaderReadMemory(context, RingBytes + packBytes);
