@@ -202,6 +202,10 @@ constexpr std::uintptr_t ArenaStart = GuestArenaOffset == 0 ? 0x10000ull : Defau
 constexpr std::uintptr_t SystemReservedStart = 0x00000007FFFFC000ull + GuestArenaOffset;
 constexpr std::uintptr_t SystemReservedEnd = 0x0000001000000000ull + GuestArenaOffset;
 constexpr std::uintptr_t ApplicationAreaEnd = 0x000000FC00000000ull + GuestArenaOffset;
+#ifdef _WIN32
+constexpr std::uintptr_t OverflowAreaStart = 0x0000010000000000ull + GuestArenaOffset;
+constexpr std::uintptr_t OverflowAreaEnd = 0x0000020000000000ull + GuestArenaOffset;
+#endif
 
 #ifdef __EMSCRIPTEN__
 constexpr std::size_t EmscriptenArenaAlignment = std::size_t{1} << 32;
@@ -252,11 +256,11 @@ public:
     }
 
     bool Contains(const void* pointer, std::size_t bytes) const {
-        return Within(_base, _end, pointer, bytes) || InMapperWindow(pointer, bytes);
+        return InUserWindow(pointer, bytes) || InMapperWindow(pointer, bytes);
     }
 
     bool InUserWindow(const void* pointer, std::size_t bytes) const {
-        return Within(_base, _end, pointer, bytes);
+        return Within(_base, _end, pointer, bytes) || Within(_overflowBase, _overflowEnd, pointer, bytes);
     }
 
     bool InMapperWindow(const void* pointer, std::size_t bytes) const {
@@ -281,7 +285,9 @@ public:
         RequireAllocatable(alignment);
         std::lock_guard lock(_lock);
         if (hint >= _end) throw std::runtime_error("mapping address hint is above the guest address space arena");
-        return Claim(FindAtOrAbove(hint, bytes, alignment), bytes);
+        auto candidate = FindAtOrAbove(hint, bytes, alignment);
+        if (candidate == 0) candidate = FindInOverflow(bytes, alignment);
+        return Claim(candidate, bytes);
     }
 
     void* AllocateFromHint(std::uintptr_t hint, std::size_t bytes, std::size_t alignment) {
@@ -289,6 +295,7 @@ public:
         std::lock_guard lock(_lock);
         auto candidate = hint >= _end ? 0 : InsideSealedRegion(hint) ? HighestFreeLocked(bytes, alignment, hint) : FindAtOrAbove(hint, bytes, alignment);
         if (candidate == 0 && hint > _base) candidate = FindAtOrAbove(hint < DefaultAllocationStart ? _base : DefaultAllocationStart, bytes, alignment);
+        if (candidate == 0) candidate = FindInOverflow(bytes, alignment);
         return Claim(candidate, bytes);
     }
 
@@ -370,8 +377,10 @@ public:
 #ifdef __EMSCRIPTEN__
         NoteDirtyLocked(start, end);
 #endif
-        _occupiedPrefixEnd = std::min(_occupiedPrefixEnd, std::max(_base, start));
-        _occupiedDefaultPrefixEnd = std::min(_occupiedDefaultPrefixEnd, std::max(DefaultAllocationStart, start));
+        if (start < _end) {
+            _occupiedPrefixEnd = std::min(_occupiedPrefixEnd, std::max(_base, start));
+            _occupiedDefaultPrefixEnd = std::min(_occupiedDefaultPrefixEnd, std::max(DefaultAllocationStart, start));
+        }
         auto it = _used.upper_bound(start);
         if (it != _used.begin()) --it;
         while (it != _used.end() && it->first < end) {
@@ -415,23 +424,40 @@ private:
         GetSystemInfo(&system);
         const std::uintptr_t granularity = system.dwAllocationGranularity;
         const std::uintptr_t end = ApplicationAreaEnd;
-        std::uint32_t retries = 0;
-        for (std::uintptr_t cursor = ArenaStart; cursor < end;) {
-            MEMORY_BASIC_INFORMATION info{};
-            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "query the guest arena range");
-            const auto regionEnd = std::min(end, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
-            const auto first = info.State == MEM_FREE ? std::min(regionEnd, alignUp(cursor, granularity)) : regionEnd;
-            const auto last = std::max(first, regionEnd & ~(granularity - 1));
-            if (first < last && WindowsMappings::Get().Reserve(reinterpret_cast<void*>(first), last - first) == nullptr) {
-                const auto error = GetLastError();
-                if (error == ERROR_INVALID_ADDRESS && ++retries < 64u) continue;
-                throw std::system_error(static_cast<int>(error), std::system_category(), "reserve the guest arena range");
+        const auto reserveRange = [&](std::uintptr_t begin, std::uintptr_t limit, bool required) {
+            std::uint32_t retries = 0;
+            for (std::uintptr_t cursor = begin; cursor < limit;) {
+                MEMORY_BASIC_INFORMATION info{};
+                if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0) {
+                    if (!required) {
+                        _holes.emplace_back(cursor, limit);
+                        return false;
+                    }
+                    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "query the guest arena range");
+                }
+                const auto regionEnd = std::min(limit, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
+                const auto first = info.State == MEM_FREE ? std::min(regionEnd, alignUp(cursor, granularity)) : regionEnd;
+                const auto last = std::max(first, regionEnd & ~(granularity - 1));
+                if (first < last && WindowsMappings::Get().Reserve(reinterpret_cast<void*>(first), last - first) == nullptr) {
+                    const auto error = GetLastError();
+                    if (error == ERROR_INVALID_ADDRESS && ++retries < 64u) continue;
+                    if (!required) {
+                        _holes.emplace_back(cursor, regionEnd);
+                        retries = 0;
+                        cursor = regionEnd;
+                        continue;
+                    }
+                    throw std::system_error(static_cast<int>(error), std::system_category(), "reserve the guest arena range");
+                }
+                retries = 0;
+                if (cursor < first) _holes.emplace_back(cursor, first);
+                if (last < regionEnd) _holes.emplace_back(last, regionEnd);
+                cursor = regionEnd;
             }
-            retries = 0;
-            if (cursor < first) _holes.emplace_back(cursor, first);
-            if (last < regionEnd) _holes.emplace_back(last, regionEnd);
-            cursor = regionEnd;
-        }
+            return true;
+        };
+        reserveRange(ArenaStart, end, true);
+        const bool overflowReady = reserveRange(OverflowAreaStart, OverflowAreaEnd, false);
         _hostRegions = _holes;
         if (std::getenv("APS5_NO_HOST_REGION_INDEX") == nullptr) _hostIndex.Build(_hostRegions);
         _holes.emplace_back(GuestArena::AgcDriverMemoryAddress, GuestArena::AgcDriverMemoryAddress + GuestArena::AgcDriverMemoryBytes);
@@ -439,6 +465,10 @@ private:
         for (const auto& [holeStart, holeEnd] : _holes) _used.emplace(holeStart, holeEnd);
         _base = ArenaStart;
         _end = end;
+        if (overflowReady) {
+            _overflowBase = OverflowAreaStart;
+            _overflowEnd = OverflowAreaEnd;
+        }
         const bool mapperReserved = WindowsMappings::Get().Reserve(reinterpret_cast<void*>(MapperWindowStart), MapperWindowBytes) != nullptr;
         RecordMapperWindow(mapperReserved, mapperReserved ? 0 : static_cast<int>(GetLastError()));
 #endif
@@ -612,24 +642,38 @@ private:
         if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest arena alignment");
     }
 
-    std::uintptr_t FindAtOrAbove(std::uintptr_t hint, std::size_t bytes, std::size_t alignment) {
-        const auto first = hint == 0 ? DefaultAllocationStart : std::max(_base, hint);
-        const bool reservedHint = hint >= SystemReservedStart && hint < SystemReservedEnd;
-        auto& prefixEnd = first >= DefaultAllocationStart ? _occupiedDefaultPrefixEnd : _occupiedPrefixEnd;
-        std::uintptr_t candidate = alignUp(bytes == 0 ? first : std::max(prefixEnd, first), alignment);
+    std::uintptr_t FindInBounds(std::uintptr_t first, std::uintptr_t limit, std::size_t bytes, std::size_t alignment, bool reservedHint, std::uintptr_t* prefixEnd) {
+        std::uintptr_t candidate = alignUp(bytes == 0 || prefixEnd == nullptr ? first : std::max(*prefixEnd, first), alignment);
         for (;;) {
             auto it = _used.upper_bound(candidate);
             if (it != _used.begin() && std::prev(it)->second > candidate) --it;
             for (; it != _used.end(); ++it) {
                 const auto& [start, end] = *it;
-                if (candidate <= _end && bytes <= _end - candidate && candidate + bytes <= start) break;
-                if (start <= prefixEnd) prefixEnd = std::max(prefixEnd, end);
+                if (start >= limit) break;
+                if (candidate <= limit && bytes <= limit - candidate && candidate + bytes <= start) break;
+                if (prefixEnd != nullptr && start <= *prefixEnd) *prefixEnd = std::max(*prefixEnd, end);
                 candidate = std::max(candidate, alignUp(end, alignment));
             }
             if (reservedHint || !OverlapsSystemReserved(candidate, bytes)) break;
             candidate = alignUp(SystemReservedEnd, alignment);
         }
-        if (candidate > _end || bytes > _end - candidate) return 0;
+        if (candidate > limit || bytes > limit - candidate) return 0;
+        return candidate;
+    }
+
+    std::uintptr_t FindAtOrAbove(std::uintptr_t hint, std::size_t bytes, std::size_t alignment) {
+        const auto first = hint == 0 ? DefaultAllocationStart : std::max(_base, hint);
+        const bool reservedHint = hint >= SystemReservedStart && hint < SystemReservedEnd;
+        auto& prefixEnd = first >= DefaultAllocationStart ? _occupiedDefaultPrefixEnd : _occupiedPrefixEnd;
+        return FindInBounds(first, _end, bytes, alignment, reservedHint, &prefixEnd);
+    }
+
+    std::uintptr_t FindInOverflow(std::size_t bytes, std::size_t alignment) {
+        if (_overflowBase == 0 || _overflowEnd <= _overflowBase) return 0;
+        const auto candidate = FindInBounds(_overflowBase, _overflowEnd, bytes, alignment, true, nullptr);
+        if (candidate != 0) {
+            std::fprintf(stderr, "[guest-arena] primary area fragmented; placed 0x%zx-byte allocation at overflow 0x%llx\n", bytes, static_cast<unsigned long long>(candidate));
+        }
         return candidate;
     }
 
@@ -641,6 +685,8 @@ private:
 
     std::uintptr_t _base = 0;
     std::uintptr_t _end = 0;
+    std::uintptr_t _overflowBase = 0;
+    std::uintptr_t _overflowEnd = 0;
     std::uintptr_t _mapperBase = 0;
     std::uintptr_t _mapperEnd = 0;
     int _mapperError = 0;

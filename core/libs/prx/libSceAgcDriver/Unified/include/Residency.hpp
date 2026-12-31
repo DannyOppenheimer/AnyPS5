@@ -32,7 +32,7 @@ void SetMirrorWindow(std::uint64_t bytes);
 }
 
 [[nodiscard]] inline std::uint64_t MirrorCoverageEnd() {
-    constexpr std::uint64_t GuestCoverage = std::uint64_t{0x100} << 32;
+    constexpr std::uint64_t GuestCoverage = std::uint64_t{0x200} << 32;
     const auto windowEnd = MirrorWindowEnd();
     return windowEnd > GuestCoverage ? windowEnd : GuestCoverage;
 }
