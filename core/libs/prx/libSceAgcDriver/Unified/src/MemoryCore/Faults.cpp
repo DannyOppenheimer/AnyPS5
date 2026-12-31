@@ -23,6 +23,8 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
     if (CoreMutex::HeldByThisThread()) return declined(address, write, PageState::Untracked, "while this thread already holds the memory core's lock");
     const auto entered = std::chrono::steady_clock::now();
     const auto writeEpoch = write ? firstWriteEpoch() : std::uint64_t{0};
+    std::optional<RaisesHeld> raises;
+    if (write) raises.emplace();
     if (write && pages.BeginWriteFault(address, writeEpoch)) {
         writeFaultEpoch.fetch_add(1, std::memory_order_release);
         const auto page = address & ~(PageBytes - 1);
@@ -58,6 +60,7 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
         lockFreeWrites.fetch_add(1, std::memory_order_relaxed);
         return !held || declined(address, write, PageState::CpuClean, "opened without the lock, but a mapped view holds the page read-only");
     }
+    raises.reset();
     if (write && pages.WaitOpening(address)) {
         staleFaults.fetch_add(1, std::memory_order_relaxed);
         return true;

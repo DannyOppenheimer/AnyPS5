@@ -1,4 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/src/MemoryCoreOwned/Shared.hpp"
+#ifndef _WIN32
+#include "prx/libkernel/System/include/RaiseHold.hpp"
+#endif
 
 namespace AgcDriver::Unified {
 
@@ -64,6 +67,7 @@ void CoreMutex::lock() {
     coreMutexDepthSet(coreMutexDepthGet() + 1u);
     std::atomic_signal_fence(std::memory_order_seq_cst);
 #else
+    KernelHoldRaises_nid_no_patch();
     turns.Take([this] { return native.try_lock(); }, [this] { native.lock(); });
     std::atomic_signal_fence(std::memory_order_seq_cst);
     ++coreMutexDepth;
@@ -81,11 +85,14 @@ bool CoreMutex::try_lock() {
     }
     return acquired;
 #else
+    KernelHoldRaises_nid_no_patch();
     const bool acquired = native.try_lock();
     if (acquired) {
         std::atomic_signal_fence(std::memory_order_seq_cst);
         ++coreMutexDepth;
         std::atomic_signal_fence(std::memory_order_seq_cst);
+    } else {
+        KernelReleaseRaises_nid_no_patch();
     }
     return acquired;
 #endif
@@ -102,6 +109,7 @@ void CoreMutex::unlock() {
     if (coreMutexDepth != 0u) --coreMutexDepth;
     std::atomic_signal_fence(std::memory_order_seq_cst);
     native.unlock();
+    KernelReleaseRaises_nid_no_patch();
 #endif
 }
 

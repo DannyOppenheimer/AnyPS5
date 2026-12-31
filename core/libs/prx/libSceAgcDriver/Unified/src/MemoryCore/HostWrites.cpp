@@ -152,6 +152,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
                 note(FastHostWrite::Shared);
                 return false;
             }
+            const RaisesHeld raises;
             if (!pages.BeginWriteFault(page)) continue;
             struct FinishOpening {
                 PageTable& pages;
