@@ -1129,7 +1129,7 @@ private:
     [[nodiscard]] std::optional<DrawPacks::BlockStop> placeInputs(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t first, std::uint32_t end, std::span<std::uint64_t> asked);
     [[nodiscard]] bool placeConstants(Hand& hand, const Context& context, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, std::span<std::uint64_t> asked);
     void noteInputCopies(Hand& hand, const DrawPacks::Pack& pack, Graphics::Recorder& recorder, bool flushReads = true);
-    [[nodiscard]] std::optional<DrawPacks::BlockStop> askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen& seen, bool staleSettled);
+    [[nodiscard]] std::optional<DrawPacks::BlockStop> askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen* seen, bool staleSettled);
     [[nodiscard]] bool askAnswered(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, std::uint32_t pagesFrom, bool staleSettled);
     void seeBlock(Hand& hand, const PackedDraw& source, const SeenBlock& block);
     static void settleSeen(Hand& hand);

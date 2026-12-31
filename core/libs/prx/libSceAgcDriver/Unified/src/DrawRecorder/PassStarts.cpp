@@ -22,8 +22,11 @@ inline bool DrawRecorder::settleTargets(VkCommandBuffer commands, const Graphics
     const bool clearsInPass = pipeline.DynamicRendering() && !state.rasterizerDiscard && state.renderLayers == 1u;
     const auto coversPass = [&](std::uint32_t width, std::uint32_t height) { return clearsInPass && state.renderExtent.width == width && state.renderExtent.height == height; };
     bool hasBeginOps = false;
-    for (std::size_t index = 0; index < targetRecords.size() && index < state.colors.size(); ++index) {
+    std::array<Images::VulkanSurface*, 8> surfaces{};
+    const auto colorCount = std::min({targetRecords.size(), state.colors.size(), surfaces.size()});
+    for (std::size_t index = 0; index < colorCount; ++index) {
         auto* const vulkan = dynamic_cast<Images::VulkanSurface*>(targetRecords[index]->device.get());
+        surfaces[index] = vulkan;
         if (vulkan == nullptr || !vulkan->PendingClear()) continue;
         if (state.colors[index].partialWriteMask != 0u || index >= beginOps.clearColors.size() || !coversPass(vulkan->Resource().width, vulkan->Resource().height)) {
             vulkan->FlushPendingClear(commands);
@@ -48,8 +51,8 @@ inline bool DrawRecorder::settleTargets(VkCommandBuffer commands, const Graphics
             depthRecord->FlushPendingClear(commands);
         }
     }
-    for (std::size_t index = 0; index < targetRecords.size() && index < state.colors.size() && index < colorLayouts.size(); ++index) {
-        auto* const vulkan = dynamic_cast<Images::VulkanSurface*>(targetRecords[index]->device.get());
+    for (std::size_t index = 0; index < colorCount && index < colorLayouts.size(); ++index) {
+        auto* const vulkan = surfaces[index];
         if (vulkan == nullptr) continue;
         vulkan->EnsureLayout(commands, colorLayouts[index]);
         if (colorLayouts[index] == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) noteColorInAttachmentLayout(targetRecords[index]);
@@ -220,10 +223,14 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     auto& views = viewsScratch;
     auto& owners = ownersScratch;
     auto& targetRecords = targetRecordsScratch;
-    const std::shared_ptr<void> cleared(nullptr, [&](void*) {
-        owners.clear();
-        targetRecords.clear();
-    });
+    struct ClearScratch {
+        std::vector<std::shared_ptr<void>>& owners;
+        std::vector<std::shared_ptr<Images::Surface>>& targetRecords;
+        ~ClearScratch() {
+            owners.clear();
+            targetRecords.clear();
+        }
+    } const cleared{owners, targetRecords};
     views.clear();
     owners.clear();
     targetRecords.clear();
@@ -251,8 +258,9 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     passDepth = {depthRecord, 0u, 0u};
     recorder->PrepareSampleSlot();
     if (start.barrier || !startWritesScratch.empty()) orderPass(context, start.commands);
-    std::array<VkImageLayout, 8> layouts{};
-    layouts.fill(VK_IMAGE_LAYOUT_GENERAL);
+    static constexpr std::array<VkImageLayout, 8> layouts{
+        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
     Graphics::Pipeline::BeginOps beginOps{};
     const bool hasBeginOps = settleTargets(start.commands, *pipeline, state, targetRecords, depthRecord, layouts, VK_IMAGE_LAYOUT_GENERAL, beginOps);
     auto& shaders = shadersScratch;

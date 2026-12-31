@@ -402,7 +402,18 @@ public:
     };
 
     Place Note(std::uint32_t queue, std::uint64_t run, std::uint32_t position, std::uint64_t key);
-    void Follow(std::uint32_t queue, std::uint64_t run, std::uint32_t position, std::uint64_t key);
+    void Follow(std::uint32_t queue, std::uint64_t run, std::uint32_t position, std::uint64_t key) {
+        if (lastQueue != nullptr && lastNumber == queue && lastQueue->open && run == lastQueue->run) {
+            auto prefix = lastQueue->prefix;
+            prefix = (prefix ^ (position + 0x9e3779b97f4a7c15ull + (prefix << 6u) + (prefix >> 2u))) * 0xff51afd7ed558ccdull;
+            prefix = (prefix ^ (key + 0x9e3779b97f4a7c15ull + (prefix << 6u) + (prefix >> 2u))) * 0xff51afd7ed558ccdull;
+            lastQueue->prefix = prefix;
+            ++lastQueue->work;
+            ++lastQueue->replayed;
+            return;
+        }
+        followSlow(queue, run, position, key);
+    }
     void Outcome(std::uint32_t queue, Miss miss);
     void Close();
 
@@ -416,6 +427,7 @@ private:
         Miss first = Miss::None;
     };
 
+    void followSlow(std::uint32_t queue, std::uint64_t run, std::uint32_t position, std::uint64_t key);
     void close(Queue& queue);
     [[nodiscard]] Queue& queueFor(std::uint32_t queue);
     [[nodiscard]] bool advance(Queue& state, std::uint64_t run, std::uint32_t position, std::uint64_t key);

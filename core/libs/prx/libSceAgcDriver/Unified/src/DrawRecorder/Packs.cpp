@@ -155,10 +155,20 @@ inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphi
     hand.packCopies.clear();
     hand.packConstants.clear();
     const BlockSeen before{use.answeredSpans, use.answeredConstants};
-    BlockSeen seen{use.askedSpans, use.askedConstants};
+    bool mayTouchSeen = staleSettled || use.changed;
+    if (!mayTouchSeen) {
+        for (auto draw = source.index; draw <= last; ++draw) {
+            if (pack.answers[draw].leavesInputs || pack.answers[draw].leavesConstants) {
+                mayTouchSeen = true;
+                break;
+            }
+        }
+    }
+    std::optional<BlockSeen> seen;
+    if (mayTouchSeen) seen.emplace(BlockSeen{use.askedSpans, use.askedConstants});
     setPackBits(use.answeredSpans, from.spansEnd, to.spansEnd);
     setPackBits(use.answeredConstants, from.constantsEnd, to.constantsEnd);
-    auto stop = askOpen(hand, context, recorder, source, last, seen, staleSettled);
+    auto stop = askOpen(hand, context, recorder, source, last, seen ? &*seen : nullptr, staleSettled);
     if (!stop) stop = holdBlock(hand, recorder, ranges, reads);
     if (!stop && !hand.blockDecodes.empty() && !ResidencyService::Get().UnmappedPagesIn(hand.blockDecodes).empty()) stop = DrawPacks::BlockStop::Unmapped;
     if (stop) {
@@ -167,8 +177,10 @@ inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphi
         use.answeredConstants = before.constants;
         return false;
     }
-    use.askedSpans = seen.spans;
-    use.askedConstants = seen.constants;
+    if (seen) {
+        use.askedSpans = seen->spans;
+        use.askedConstants = seen->constants;
+    }
     hand.chainSpans.clear();
     noteInputCopies(hand, pack, recorder, false);
     for (auto at = from.spansEnd; at < to.spansEnd; ++at) {
@@ -297,7 +309,7 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::placeBlockMemory(Hand& 
     return std::nullopt;
 }
 
-inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen& seen, bool staleSettled) {
+inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen* seen, bool staleSettled) {
     static constexpr DrawPacks::Draw None{};
     const auto& pack = *source.pack;
     auto& use = *hand.packUse;
@@ -339,6 +351,7 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, con
         takeChangedRuns(hand);
         packCounts.openRuns += openEnd - openFrom;
     }
+    if (seen == nullptr) return std::nullopt;
     for (auto draw = source.index; draw <= last; ++draw) {
         const auto& entry = pack.draws[draw];
         const auto& answer = pack.answers[draw];
@@ -362,7 +375,7 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, con
             }
         }
         if (answer.leavesInputs || (staleSettled && answer.hasSmallPlacedInputs)) {
-            if (const auto stop = placeInputs(hand, context, recorder, pack, entry.inputsBegin, entry.inputsBegin + entry.vertexCount + (entry.indexed ? 1u : 0u), seen.spans)) return stop;
+            if (const auto stop = placeInputs(hand, context, recorder, pack, entry.inputsBegin, entry.inputsBegin + entry.vertexCount + (entry.indexed ? 1u : 0u), seen->spans)) return stop;
         }
         if (staleSettled && answer.hasSmallPlacedConstants) {
             for (auto at = entry.knownBegin; at < entry.copiedBegin; ++at) {
@@ -374,7 +387,7 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, con
                 }
             }
         }
-        if ((use.changed || answer.leavesConstants || (staleSettled && answer.hasSmallPlacedConstants)) && !placeConstants(hand, context, pack, entry, seen.constants)) return DrawPacks::BlockStop::Place;
+        if ((use.changed || answer.leavesConstants || (staleSettled && answer.hasSmallPlacedConstants)) && !placeConstants(hand, context, pack, entry, seen->constants)) return DrawPacks::BlockStop::Place;
     }
     return std::nullopt;
 }
@@ -630,8 +643,12 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
     }
     if (use.id != pack.id || use.epoch != hand.chainRangesEpoch) {
         const auto floor = MemoryCore::RecordingEpoch();
+        const bool wasRenews = use.renews;
+        const bool wasChanged = use.changed;
+        const bool wasMixed = use.mixed;
+        const bool wasFailed = use.failed;
         use.older = pack.epoch < floor;
-        const bool renewed = use.id == pack.id && use.renews && use.renewedWhole && use.renewedEpoch >= floor;
+        const bool renewed = use.id == pack.id && wasRenews && use.renewedWhole && use.renewedEpoch >= floor;
         use.renews = use.older && (renewed || source.index == 0u);
         if (use.renews && !renewed) {
             use.renewed = 0;
@@ -652,10 +669,10 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         use.unsendable = false;
         use.sentWritten = 0;
         use.changed = false;
-        use.changedPages = {};
-        use.quietRenewPages = {};
-        use.askedReads = {};
-        use.failedReads = {};
+        if (wasChanged) use.changedPages = {};
+        if (wasRenews) use.quietRenewPages = {};
+        if (wasMixed) use.askedReads = {};
+        if (wasFailed) use.failedReads = {};
         use.askedSpans = {};
         use.askedConstants = {};
         use.answeredSpans = {};

@@ -149,7 +149,7 @@ inline void DrawRecorder::sendBlock(Hand& hand, const Context& context, Graphics
     const auto bind = cmdBindDescriptorSetsFn != nullptr ? cmdBindDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
     bindChainSet(hand, bind, commands, ShaderRecompiler::RuntimeAbi::DirectHeapSet, chain.heap->Set(), {});
     for (; use.chunks < pack.draws[draws.back().packDraw].chunksEnd; ++use.chunks) recorder.Keep(std::const_pointer_cast<DrawPacks::Chunk>(pack.chunks[use.chunks]));
-    if (!block.compared) {
+    if (!block.compared && pack.draws[draws.front().packDraw].writtenBegin != pack.draws[draws.back().packDraw].writtenEnd) {
         for (const auto& item : draws) {
             const auto& entry = pack.draws[item.packDraw];
             for (std::size_t at = entry.writtenBegin; at < entry.writtenEnd; ++at) countSkippedWrite(pack.written[at].bytes);

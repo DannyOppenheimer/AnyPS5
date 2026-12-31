@@ -52,19 +52,6 @@ constexpr std::array<std::uint32_t, TargetAddressCount> targetAddresses = [] {
     return list;
 }();
 
-constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 37> targetPairs = [] {
-    std::array<std::pair<std::uint32_t, std::uint32_t>, 37> list{};
-    std::size_t at = 0;
-    for (const auto pair : {std::pair{0x005u, 0x01eu}, std::pair{0x012u, 0x01au}, std::pair{0x013u, 0x01bu}, std::pair{0x014u, 0x01cu}, std::pair{0x015u, 0x01du}}) list[at++] = pair;
-    for (std::uint32_t slot = 0; slot < 8u; ++slot) {
-        list[at++] = {0x318u + slot * 0xfu, 0x390u + slot};
-        list[at++] = {0x31fu + slot * 0xfu, 0x398u + slot};
-        list[at++] = {0x321u + slot * 0xfu, 0x3a0u + slot};
-        list[at++] = {0x325u + slot * 0xfu, 0x3a8u + slot};
-    }
-    return list;
-}();
-
 constexpr std::array<std::uint32_t, 12> drawPrograms{0x008u, 0x009u, 0x048u, 0x049u, 0x088u, 0x089u, 0x0c8u, 0x0c9u, 0x108u, 0x109u, 0x148u, 0x149u};
 constexpr std::array<std::uint32_t, 10> computeRegisters{0x204u, 0x205u, 0x206u, 0x207u, 0x208u, 0x209u, 0x212u, 0x213u, 0x215u, 0x228u};
 
@@ -102,12 +89,7 @@ void pushWindow(std::vector<PatchWord>& words, const Registers& registers, std::
 }
 
 std::uint64_t present(const Registers& registers, std::uint32_t offset) {
-    const auto it = registers.find(offset);
-    return it != registers.end() ? (std::uint64_t{1} << 32u) | it->second : 0u;
-}
-
-std::uint64_t wideAt(const Registers& registers, std::uint32_t low, std::uint32_t high) {
-    return mix(present(registers, low), present(registers, high));
+    return registers.contains(offset) ? (std::uint64_t{1} << 32u) | *registers.ValuesAt(offset) : 0u;
 }
 
 }
@@ -191,10 +173,14 @@ void StructKeys::contextPart(const QueueState& queue) {
     const auto& registers = queue.context;
     auto part = DriverDetail::DrawKeyFingerprint(registers, Graphics::RegisterBank::Context);
     std::uint64_t layout = 0x636f6e74657874ull;
-    for (const auto offset : targetAddresses) {
-        const auto it = registers.find(offset);
-        if (it == registers.end()) continue;
-        const auto value = it->second;
+    std::array<std::uint32_t, TargetAddressCount> targetValues{};
+    std::array<std::uint64_t, 2> targetPresent{};
+    for (std::size_t idx = 0; idx < TargetAddressCount; ++idx) {
+        const auto offset = targetAddresses[idx];
+        if (!registers.contains(offset)) continue;
+        const auto value = *registers.ValuesAt(offset);
+        targetValues[idx] = value;
+        targetPresent[idx >> 6u] |= std::uint64_t{1} << (idx & 63u);
         part ^= contribution(offset, value);
         layout = mix(layout, offset);
         context.words.push_back({PatchFrom(PatchSource::Context, offset), value});
@@ -202,25 +188,32 @@ void StructKeys::contextPart(const QueueState& queue) {
     for (std::uint32_t slot = 0; slot < StructKey::ColourSlotCount; ++slot) {
         for (std::uint32_t word = 0; word < 2u; ++word) {
             const auto offset = StructKey::ClearWordBase + word + slot * StructKey::ColourRegisterStride;
-            const auto it = registers.find(offset);
-            if (it == registers.end()) continue;
-            const auto value = it->second;
+            if (!registers.contains(offset)) continue;
+            const auto value = *registers.ValuesAt(offset);
             part ^= contribution(offset, value);
             layout = mix(layout, offset);
             context.words.push_back({PatchFrom(PatchSource::Context, offset), value});
         }
     }
     std::uint64_t nonZero = 0;
-    const auto raw = [&](std::uint32_t offset) {
-        const auto it = registers.find(offset);
-        return it != registers.end() ? it->second : 0u;
-    };
-    for (std::size_t index = 0; index < targetPairs.size(); ++index) {
-        const auto [low, high] = targetPairs[index];
-        if (raw(low) != 0u || raw(high) != 0u) nonZero |= std::uint64_t{1} << index;
+    if ((targetValues[0] | targetValues[9]) != 0u) nonZero |= 1ull << 0u;
+    if ((targetValues[1] | targetValues[5]) != 0u) nonZero |= 1ull << 1u;
+    if ((targetValues[2] | targetValues[6]) != 0u) nonZero |= 1ull << 2u;
+    if ((targetValues[3] | targetValues[7]) != 0u) nonZero |= 1ull << 3u;
+    if ((targetValues[4] | targetValues[8]) != 0u) nonZero |= 1ull << 4u;
+    for (std::size_t slot = 0; slot < 8u; ++slot) {
+        const auto loBase = 10u + slot * 4u;
+        const auto pairBase = 5u + slot * 4u;
+        if ((targetValues[loBase + 0u] | targetValues[42u + slot]) != 0u) nonZero |= std::uint64_t{1} << (pairBase + 0u);
+        if ((targetValues[loBase + 1u] | targetValues[50u + slot]) != 0u) nonZero |= std::uint64_t{1} << (pairBase + 1u);
+        if ((targetValues[loBase + 2u] | targetValues[58u + slot]) != 0u) nonZero |= std::uint64_t{1} << (pairBase + 2u);
+        if ((targetValues[loBase + 3u] | targetValues[66u + slot]) != 0u) nonZero |= std::uint64_t{1} << (pairBase + 3u);
     }
-    const bool depthInPlace = wideAt(registers, 0x012u, 0x01au) == wideAt(registers, 0x014u, 0x01cu);
-    const bool stencilInPlace = wideAt(registers, 0x013u, 0x01bu) == wideAt(registers, 0x015u, 0x01du);
+    const auto p = [&](std::size_t idx) -> std::uint64_t {
+        return ((targetPresent[idx >> 6u] >> (idx & 63u)) & 1u) != 0u ? (std::uint64_t{1} << 32u) | targetValues[idx] : 0u;
+    };
+    const bool depthInPlace = mix(p(1u), p(5u)) == mix(p(3u), p(7u));
+    const bool stencilInPlace = mix(p(2u), p(6u)) == mix(p(4u), p(8u));
     context.part = part;
     context.layout = mix(mix(layout, nonZero), (depthInPlace ? 1u : 0u) | (stencilInPlace ? 2u : 0u));
 }

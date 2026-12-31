@@ -132,9 +132,9 @@ struct Ring {
     std::uint32_t batchDepth = 0;
     std::uint64_t reserved = 0;
     std::uint64_t weight = 0;
-    std::mutex wakeMutex;
-    std::condition_variable headCv;
-    std::condition_variable tailCv;
+    SrwMutex wakeMutex;
+    SrwCondVar headCv;
+    SrwCondVar tailCv;
 };
 
 Ring& ring() {
@@ -142,8 +142,8 @@ Ring& ring() {
     return *value;
 }
 
-std::mutex& poolMutex() {
-    static auto* value = new std::mutex();
+SrwMutex& poolMutex() {
+    static auto* value = new SrwMutex();
     return *value;
 }
 
@@ -306,7 +306,7 @@ void publishHead(Ring& queue) {
 void sleepEncoder(Ring& queue) {
     const auto tail = queue.tail.load(std::memory_order_relaxed);
     if (MultiEncoder::ShouldSpin(CpuCacheProfile::Current())) {
-        const auto spinUntil = Waits::Now() + 80000;
+        const auto spinUntil = Waits::Now() + 200000;
         for (;;) {
             for (int round = 0; round < 16; ++round) {
                 if (queue.head.load(std::memory_order_acquire) != tail) {

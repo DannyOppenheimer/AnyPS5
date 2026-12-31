@@ -272,7 +272,7 @@ bool Runs::advance(Queue& state, std::uint64_t run, std::uint32_t position, std:
     return starts;
 }
 
-void Runs::Follow(std::uint32_t queue, std::uint64_t run, std::uint32_t position, std::uint64_t key) {
+void Runs::followSlow(std::uint32_t queue, std::uint64_t run, std::uint32_t position, std::uint64_t key) {
     auto& state = queueFor(queue);
     static_cast<void>(advance(state, run, position, key));
     ++state.work;
