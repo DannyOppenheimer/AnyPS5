@@ -159,7 +159,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
             const auto relroEnd = (header.MappedAddress + header.MemorySize) & ~pageMask;
             if (relroEnd <= relroStart) continue;
             const auto size = relroEnd - relroStart;
-            relroRanges.push_back({image.GetRva(relroStart, size), CheckedRva(size)});
+            relroRanges.push_back({image.GetPageRangeRva(relroStart, size), CheckedRva(size)});
         }
     }
     report(8500);

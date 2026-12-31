@@ -126,6 +126,13 @@ def main():
                 assert partial_res.returncode == 0, (case_name, partial_res.stdout, partial_res.stderr)
                 partial_run = subprocess.run([str(partial_out)], capture_output=True, timeout=20)
                 assert partial_run.returncode == 42, (case_name, partial_run.returncode, partial_run.stderr)
+            padded_relro = [(PT_LOAD, 6, 0x1000, 0x1000, 0x800, 0x800, 0x1000), (PT_GNU_RELRO, 4, 0x1000, 0x1000, 0x800, 0x1000, 1)]
+            padded_image = fixture(padded_relro)
+            padded_image[0x210:0x21d] = b"\xc6\x05" + struct.pack("<i", 0x1010 - 0x217) + b"\x01\xb8\x2a\x00\x00\x00\xc3"
+            padded_res, padded_out = relink(relinker, work, "page-padded-relro-windows-write", padded_image, ["--windows"])
+            assert padded_res.returncode == 0, (padded_res.stdout, padded_res.stderr)
+            padded_run = subprocess.run([str(padded_out)], capture_output=True, timeout=20)
+            assert padded_run.returncode == 0xC0000005 and b"cannot protect RELRO pages" not in padded_run.stderr, (padded_run.returncode, padded_run.stderr)
         for name, load in (("tail", (PT_LOAD, 6, 0x1000, 0x1000, 0x800, 0x800, 0x1000)),
                            ("head", (PT_LOAD, 6, 0x1800, 0x1800, 0x800, 0x800, 0x1000))):
             for options in ([], ["--windows"]):

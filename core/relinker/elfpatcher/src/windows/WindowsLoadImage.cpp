@@ -112,6 +112,22 @@ std::uint32_t WindowsLoadImage::GetRva(const std::uint64_t address, const std::u
     return CheckedRva(LoadRva + address - firstAddress);
 }
 
+std::uint32_t WindowsLoadImage::GetPageRangeRva(const std::uint64_t address, const std::uint64_t rangeSize) const {
+    if (rangeSize == 0)
+        throw Domain::RelinkerException("Cannot map an empty ELF address range", address);
+    if (address > std::numeric_limits<std::uint64_t>::max() - rangeSize)
+        throw Domain::RelinkerException("ELF address is not contained in PT_LOAD memory", address);
+    if (address < firstAddress || address - firstAddress > size || rangeSize > size - (address - firstAddress))
+        throw Domain::RelinkerException("ELF address is not contained in PT_LOAD memory", address);
+    const auto firstPage = static_cast<std::size_t>((address - firstAddress) / SectionAlignment);
+    const auto lastPage = static_cast<std::size_t>((address + rangeSize - 1 - firstAddress) / SectionAlignment);
+    for (auto page = firstPage; page <= lastPage; ++page) {
+        if (pageFlags[page] == 0)
+            throw Domain::RelinkerException("ELF address is not contained in PT_LOAD memory", address);
+    }
+    return CheckedRva(LoadRva + address - firstAddress);
+}
+
 std::uint32_t WindowsLoadImage::GetEndRva() const {
     return CheckedRva(LoadRva + size);
 }
