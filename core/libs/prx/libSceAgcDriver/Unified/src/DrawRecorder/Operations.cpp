@@ -166,7 +166,7 @@ inline void DrawRecorder::WakeAhead(const Resolve::ResolvedDraw& work) {
             if (use.size != 0u && pages.SleepingIn(use.address, use.size) && !copiedIfChanged(work, use)) sleepers.emplace_back(use.address, use.size);
         }
         const PageTable::WakesAhead ahead;
-        if (!sleepers.empty() && !RouteMemory::TryConsumeIn(sleepers)) return;
+        if (!sleepers.empty() && (PassUnits::Enabled() || !RouteMemory::TryConsumeIn(sleepers))) return;
         if (Sleepers::ReadsThroughAddresses(work)) {
             if (work.sleepersAsked != nullptr && !work.sleepersAsked->load(std::memory_order_relaxed)) return;
             if (!Sleepers::PointsToNone(pages, core.Written(), work, search, left)) return;
