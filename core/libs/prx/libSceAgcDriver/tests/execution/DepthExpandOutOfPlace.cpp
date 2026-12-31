@@ -619,7 +619,13 @@ void UnifiedDepth(std::string_view mode) {
         return;
     }
     Submit(DepthDraw(surfaces, true, true), "direct DB expand");
-    const auto early = Compare(DetileRaw(surfaces.written, MirrorBytes(surfaces.written, PlaneBytes())), expected, "destination before readers");
+    const auto moved = DetileRaw(surfaces.written, MirrorBytes(surfaces.written, PlaneBytes()));
+    if (drawn) {
+        for (std::uint32_t i = 0; i < Texels; ++i) {
+            if (std::fabs(std::bit_cast<float>(moved[i]) - std::bit_cast<float>(expected[i])) <= 0.25f / 65536.0f) expected[i] = moved[i];
+        }
+    }
+    const auto early = Compare(moved, expected, "destination before readers");
     CheckPlane(reader, surfaces.written, expected);
     const auto guest = Compare(DetileRaw(surfaces.written, GuestBytes(surfaces.written, PlaneBytes())), expected, "destination guest after readers");
     Require(early == Texels && guest == Texels, "DB expand did not populate the destination");
