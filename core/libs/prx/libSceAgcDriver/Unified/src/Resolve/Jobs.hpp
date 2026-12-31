@@ -40,6 +40,8 @@ struct SharedBank {
     std::shared_ptr<const Registers> registers;
     Plans::Recycled<Registers> copies;
 
+    [[nodiscard]] bool Matches(std::uint64_t now) const { return now != 0u && registers != nullptr && version == now; }
+
     [[nodiscard]] std::shared_ptr<const Registers> Of(const Registers& live, std::uint64_t now) {
         if (now == 0u) return std::make_shared<const Registers>(live);
         if (registers == nullptr || version != now) {
@@ -71,15 +73,28 @@ struct SharedBases {
 struct SharedBanks {
     SharedBank context;
     SharedBank userConfig;
+    SharedBank shaderFull;
     SharedBases shader;
 };
 
 class JobState {
 public:
     void Take(const QueueState& live, const BankVersions& versions, SharedBanks& shared, std::uint64_t base = 0u) {
-        whole.reset();
-        shaderBase = base != 0u ? shared.shader.Of(live.shader, base) : nullptr;
-        if (shaderBase == nullptr) shader.CopyValues(live.shader);
+        if (whole != nullptr) whole.reset();
+        if (shared.shaderFull.Matches(versions.shader)) {
+            shaderFull = shared.shaderFull.Of(live.shader, versions.shader);
+            if (shaderBase != nullptr) shaderBase.reset();
+        } else if (base != 0u) {
+            if (shaderFull != nullptr) shaderFull.reset();
+            shaderBase = shared.shader.Of(live.shader, base);
+        } else if (versions.shader != 0u) {
+            shaderFull = shared.shaderFull.Of(live.shader, versions.shader);
+            if (shaderBase != nullptr) shaderBase.reset();
+        } else {
+            if (shaderFull != nullptr) shaderFull.reset();
+            if (shaderBase != nullptr) shaderBase.reset();
+            shader.CopyValues(live.shader);
+        }
         context = shared.context.Of(live.context, versions.context);
         userConfig = shared.userConfig.Of(live.userConfig, versions.userConfig);
         indexBase = live.indexBase;
@@ -97,11 +112,13 @@ public:
     void Release() {
         context.reset();
         userConfig.reset();
+        shaderFull.reset();
         shaderBase.reset();
         whole.reset();
     }
 
     [[nodiscard]] const Registers& Shader(std::span<const PatchWord> patch) {
+        if (shaderFull != nullptr) return *shaderFull;
         if (shaderBase == nullptr) return shader;
         shader.CopyValues(*shaderBase);
         shaderBase.reset();
@@ -136,6 +153,7 @@ public:
 
 private:
     Registers shader;
+    std::shared_ptr<const Registers> shaderFull;
     std::shared_ptr<const Registers> shaderBase;
     std::shared_ptr<const Registers> context;
     std::shared_ptr<const Registers> userConfig;
@@ -258,15 +276,15 @@ struct BuiltDrawJob : JobFacts {
     void Renew() {
         submission = nullptr;
         targets = nullptr;
-        early.reset();
-        renew = nullptr;
+        if (early != nullptr) early.reset();
+        if (renew) renew = nullptr;
         replay = nullptr;
         finish = nullptr;
         resolver = nullptr;
-        followers.clear();
-        learned.clear();
-        programSet.reset();
-        reason.clear();
+        if (!followers.empty()) followers.clear();
+        if (!learned.empty()) learned.clear();
+        if (programSet != nullptr) programSet.reset();
+        if (!reason.empty()) reason.clear();
         buildNanoseconds = 0;
         memoryTicket = 0;
         submittedAt = 0;
@@ -275,7 +293,7 @@ struct BuiltDrawJob : JobFacts {
         replayed = false;
         learn = false;
         built = false;
-        patch.clear();
+        if (!patch.empty()) patch.clear();
         done.store(false, std::memory_order_relaxed);
         doneWaiters.store(0u, std::memory_order_relaxed);
     }

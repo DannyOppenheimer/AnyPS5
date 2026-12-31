@@ -247,15 +247,25 @@ inline void Runner::store(VulkanDevice& device, const Item& item) {
     if (item.words.empty()) return;
     const auto opcode = (item.words[0] >> 8u) & 0xffu;
     storeOpcode = opcode;
-    std::unique_lock lock(RecordMutex());
+    std::unique_lock<RecordMutexType> lock(RecordMutex(), std::defer_lock);
+    if (!inRow) lock.lock();
     const auto& context = device.graphicsContextRef();
-    const auto stamp = Pm4::DecodeTimestampWrite(item.words);
+    const bool decodedLabel = (opcode == 0x37u || opcode == 0x49u) && item.operation.kind == OpKind::LabelStore;
+    const auto stamp = (opcode == 0x37u || decodedLabel) ? std::nullopt : Pm4::DecodeTimestampWrite(item.words);
     if (stamp) {
         timestamp(device, *stamp);
         if (opcode == 0x40u) return;
     }
     if (opcode == 0x37u || opcode == 0x49u) {
-        if (const auto label = stamp ? std::nullopt : Pm4::DecodeLabelWrite(item.words)) {
+        if (decodedLabel && item.operation.size <= sizeof(item.operation.value)) {
+            if (item.operation.size != 0u) {
+                if (Record::CapturesLoopEvents()) {
+                    captureLoopEvent("label store", item.operation, item.operation.address, item.operation.value, 's');
+                }
+                storeBytes(context, item.operation.address, std::as_bytes(std::span(&item.operation.value, 1u)).first(static_cast<std::size_t>(item.operation.size)));
+                submitSoon(*context.recorder);
+            }
+        } else if (const auto label = stamp ? std::nullopt : Pm4::DecodeLabelWrite(item.words)) {
             if (Record::CapturesLoopEvents()) {
                 std::uint64_t value = 0;
                 const auto bytes = label->Bytes();

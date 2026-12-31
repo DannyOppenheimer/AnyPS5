@@ -11,6 +11,7 @@ class Runner::Row final : public Record::RunSteps {
 public:
     Row(Runner& runner, VulkanDevice& device, const Item& first) : runner(runner), device(device), waiting(QueueFor(runner.queue)) {
         items[0] = &first;
+        places[0] = 0u;
         const auto most = 1u + (first.pack != nullptr && first.guards.empty() ? waiting.Following(first, std::span(items).subspan(1u), true, std::span(places).subspan(1u)) : std::size_t{0});
         for (; count < most; ++count) {
             auto& next = run[count];
@@ -92,8 +93,8 @@ private:
     Runner& runner;
     VulkanDevice& device;
     RecordQueue& waiting;
-    std::array<const Item*, Record::MostRunDraws> items{};
-    std::array<std::uint32_t, Record::MostRunDraws> places{};
+    std::array<const Item*, Record::MostRunDraws> items;
+    std::array<std::uint32_t, Record::MostRunDraws> places;
     std::array<Record::RunDraw, Record::MostRunDraws> run;
     std::array<Record::RunStore, MostStores> stores;
     std::size_t count = 0;

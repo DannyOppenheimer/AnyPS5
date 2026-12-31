@@ -116,7 +116,7 @@ inline Loop::ItemPtr Resolver::loopItem(const Operation& operation, std::shared_
     item.operation = operation;
     item.resolved = std::move(resolved);
     item.submission = state.Held();
-    item.guards = state.Guards();
+    if (!state.Guards().empty()) item.guards = state.Guards();
     item.sampleDumpBlocks = state.Live().sampleDumpBlocks;
     const auto* submission = state.CurrentSubmission();
     if (submission == nullptr || operation.packetOffset >= submission->commands.size()) return made;
@@ -135,7 +135,7 @@ inline Loop::ItemPtr Resolver::loopItem(const Operation& operation, std::shared_
                     for (std::uint32_t axis = 0; axis < 3u; ++axis) item.groups[axis] = DriverDetail::ThreadDimensionGroups(item.groups[axis], std::max(DriverDetail::readRegister(state.Live().shader, 0x207 + axis) & 0xffffu, 1u));
                 }
             }
-        } else {
+        } else if (operation.kind != OpKind::Marker && operation.kind != OpKind::Wait && operation.kind != OpKind::RenderingWait && operation.kind != OpKind::Flip) {
             item.words.assign(packet.begin(), packet.end());
             if (operation.opcode == 0x83u) {
                 if (const auto dump = Pm4::ResolveStore(packet, state.Live(), std::numeric_limits<std::size_t>::max())) {
